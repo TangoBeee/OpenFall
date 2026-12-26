@@ -1,0 +1,52 @@
+name: Website
+
+# A change to the website: check it and, on main, put it online at Cloudflare Pages. The app is not built.
+on:
+  push:
+    branches: [main]
+    paths: &site
+      - 'site/**'
+      - 'scripts/check-site.py'
+      - '.github/workflows/site.yml'
+  pull_request:
+    paths: *site
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 scripts/check-site.py
+      - run: for f in site/*.js; do node --check "$f"; done
+
+  publish:
+    name: Put it online
+    needs: check
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment:
+      name: website
+      url: https://openfall.app
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      # Without the two secrets (docs/releasing.md) there is nothing to publish to, as in a copy of this repository.
+      - if: env.CLOUDFLARE_API_TOKEN == ''
+        run: echo "::warning::Not published. Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID, see docs/releasing.md"
+      - if: env.CLOUDFLARE_API_TOKEN != ''
+        uses: actions/checkout@v7
+      - if: env.CLOUDFLARE_API_TOKEN != ''
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy site --project-name=${{ vars.CLOUDFLARE_PROJECT || 'openfall' }} --branch=main

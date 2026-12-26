@@ -1,0 +1,184 @@
+name: App
+
+# A change to the program: test it on all three systems, build the installers there, and, on main,
+# publish them as the next version. Changes to the website or to texts do not start this.
+on:
+  push:
+    branches: [main]
+    paths: &app
+      - 'crates/**'
+      - 'native/**'
+      - 'packaging/**'
+      - 'scripts/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'site/brand/openfall.svg' # the app's icon is made from it
+      - '.github/workflows/app.yml'
+  pull_request:
+    paths: *app
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One after the other on main, so that no two runs take the same version. In a pull request only the newest counts.
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Next version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: next
+        run: |
+          version=$(git ls-remote --tags origin | python3 scripts/version.py next)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "This build is **$version**" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Test and build (${{ matrix.name }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Mac, os: macos-26 }
+          - { name: Windows, os: windows-2025 }
+          - { name: Linux, os: ubuntu-24.04 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      # Where the app looks for newer versions of itself: the repository that built it.
+      OPENFALL_REPOSITORY: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev libasound2-dev pkg-config desktop-file-utils
+      - uses: Swatinem/rust-cache@v2
+      - name: Set the version
+        shell: bash
+        run: $(command -v python3 || command -v python) scripts/version.py set "$VERSION"
+      - name: Test
+        run: cargo test --locked --workspace
+
+      - if: runner.os == 'macOS'
+        name: Build the disk image
+        run: |
+          sh scripts/package-mac.sh
+          sh packaging/test-mac.sh
+
+      - if: runner.os == 'Windows'
+        name: Build the installer, install it and remove it again
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+          ./scripts/package-windows.ps1
+          Expand-Archive dist/Openfall-Windows.zip build/check-zip
+          $install = "$env:LOCALAPPDATA\Programs\Openfall"
+          $flags = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
+          $setup = Start-Process dist/Openfall-Windows-Setup.exe -ArgumentList $flags -Wait -PassThru
+          if ($setup.ExitCode) { throw 'Install failed' }
+          foreach ($file in 'openfall.exe','openfall-runner.exe') {
+            if (!(Test-Path "build/check-zip/$file")) { throw "Missing $file" }
+            if (!(Test-Path "$install/$file")) { throw "Failed to install $file" }
+          }
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Openfall.lnk'
+          if (!(Test-Path $shortcut)) { throw 'Missing Start menu shortcut' }
+          $remove = Start-Process "$install/unins000.exe" -ArgumentList $flags -Wait -PassThru
+          if ($remove.ExitCode -or (Test-Path "$install/openfall.exe") -or (Test-Path $shortcut)) {
+            throw 'Uninstall failed'
+          }
+
+      - if: runner.os == 'Linux'
+        name: Build the AppImage
+        run: |
+          sh packaging/test-linux.sh
+          curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -o "$RUNNER_TEMP/appimagetool"
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          PATH="$RUNNER_TEMP:$PATH" APPIMAGE_EXTRACT_AND_RUN=1 sh scripts/package-linux.sh
+          ./dist/Openfall-Linux-x86_64.AppImage --appimage-extract
+          desktop-file-validate squashfs-root/openfall.desktop
+          test -x squashfs-root/AppRun
+          test -x squashfs-root/usr/bin/openfall
+          test -x squashfs-root/usr/bin/openfall-runner
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Openfall-${{ matrix.name }}
+          if-no-files-found: error
+          path: |
+            dist/*.dmg
+            dist/Openfall-Windows.zip
+            dist/Openfall-Windows-Setup.exe
+            dist/*.tar.gz
+            dist/*.AppImage
+
+  desktop:
+    name: Drive a real app (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-2025 }
+          - { name: Linux, os: ubuntu-24.04 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      OPENFALL_E2E: '1'
+      # On a throwaway computer the test itself answers the first question for consent.
+      OPENFALL_FIXTURE_CI: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Windows'
+        uses: ssciwr/setup-mesa-dist-win@v2
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install psutil pywinauto
+          cargo test --locked -p openfall --no-default-features --test windows_e2e -- --ignored
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xdotool python3-psutil xvfb xauth dbus-x11 at-spi2-core python3-gi gir1.2-gtk-3.0 libatk-adaptor libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev libx11-dev
+          # shellcheck disable=SC2016
+          xvfb-run -a dbus-run-session -- bash -ec '
+            export PATH=/usr/bin:$PATH NO_AT_BRIDGE=0 GTK_MODULES=gail:atk-bridge
+            gsettings set org.gnome.desktop.interface toolkit-accessibility true
+            cargo test --locked -p openfall --no-default-features --test linux_e2e -- --ignored
+          '
+
+  publish:
+    name: Publish the new version
+    needs: [version, build, desktop]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.version.outputs.version }}
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS.txt
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Openfall ${TAG#v}" --generate-notes -- *

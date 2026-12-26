@@ -3,7 +3,7 @@ use super::{body::Body, eyes::{Area, Side}, pilot::{Do, Pilot, Setup, What}, sce
 use crate::capture::shot::Rgb;
 use std::{sync::{atomic::Ordering::SeqCst, Arc}, time::{Duration, Instant}};
 
-pub const NAMES: [&str; 38] = ["flashes", "press", "objects", "text", "words", "spot", "write", "go", "mine", "use", "pilot", "grid", "way", "things", "find", "blobs", "eta", "ahead", "changed", "color", "colour", "tap", "hold", "release", "move", "click", "down", "up", "turn", "aim", "wheel",
+pub const NAMES: [&str; 39] = ["flashes", "rings", "press", "objects", "text", "words", "spot", "write", "go", "mine", "use", "pilot", "grid", "way", "things", "find", "blobs", "eta", "ahead", "changed", "color", "colour", "tap", "hold", "release", "move", "click", "down", "up", "turn", "aim", "wheel",
     "wait", "tell", "log", "W", "H", "time", "still"];
 
 pub struct Wired<'a> {
@@ -37,7 +37,10 @@ pub type Line = (String, [f64; 4]);
 /// What was read last. As long as a place looks the same, nobody has to read it again: a program may
 /// ask with every picture.
 #[derive(Default)]
-pub struct Reading { places: Vec<(Area, Rgb, Vec<Line>)> }
+pub struct Reading { places: Vec<(Area, Rgb, Vec<Line>)>, /// How large targets are, how late a press shows, and how fast rings close.
+    pub rings: (Vec<f64>, [Vec<f64>; 2], Vec<f64>),
+    /// Looks out for rings as long as no program knows of them, and how many have met their target.
+    spy: super::rings::Rings, met: usize, spying: bool, told: bool }
 impl Reading {
     /// `sharp`: a picture of the same with more pixels. Letters need them.
     pub(super) fn of(&mut self, now: &Rgb, at: Area, sharp: impl FnOnce() -> Result<Rgb, String>) -> Result<Vec<Line>, String> {
@@ -260,12 +263,25 @@ impl Wired<'_> {
         self.body.size = (picture.w as f64, picture.h as f64);
         self.scene.see(picture, self.begun.elapsed().as_secs_f64());
         self.still.note(self.scene.moves());
+        self.spy();
         self.shared.show(self.scene, self.body, self.still);
         Ok(())
     }
 }
 
 impl Wired<'_> {
+    /// Rules of its own come too late for rings that close on targets, and not every model sees what they are: then
+    /// it is told so, once.
+    fn spy(&mut self) {
+        if self.read.told { return; }
+        if !self.read.spying { (self.read.spying, self.read.spy) = (true, super::rings::Rings::of([0, 0, usize::MAX, usize::MAX])); }
+        let t = self.begun.elapsed().as_secs_f64();
+        self.read.spy.see(&self.scene.now, t);
+        self.read.met += self.read.spy.met(t);
+        if self.read.met < 3 { return; }
+        (self.read.told, self.read.spy) = (true, Default::default());
+        self.note("Rings close on targets here. Only rings(0, 0, W, H) presses them in time: write a reflex with it".into());
+    }
     /// Words that were clicked a moment ago, and are to be clicked once more.
     fn again(&self, what: Option<&Value>, at: (f64, f64)) -> bool {
         what.is_some_and(|v| matches!(v, Value::Object(_)) && matches!(v.get("text"), Value::Str(_)))
@@ -317,6 +333,10 @@ impl Host for Wired<'_> {
             "flashes" => {
                 let quiet = number(args, 4).unwrap_or(0.7).clamp(0.2, 5.);
                 return Ok(Value::list(self.flashes(area(args, 0, dims), quiet)?.iter().map(|f| object(f.x, f.y, f.area, f.area[2] * f.area[3], None, (0., 0.))).collect()));
+            }
+            "rings" => {
+                let quiet = number(args, 4).unwrap_or(5.).clamp(0.5, 30.);
+                return Ok(Value::Num(self.rings(area(args, 0, dims), quiet)? as f64));
             }
             "press" => {
                 let again = at(0).is_some_and(|to| self.again(args.first(), to));
@@ -453,6 +473,109 @@ impl Wired<'_> {
             self.rest(0.01)?;
         }
     }
+    /// Press each target at the moment its ring meets it, and hold and follow what slides away then. How long it takes
+    /// until a press shows in a picture is measured as it goes, and made up for. Ends when no ring came for a while.
+    fn rings(&mut self, area: Area, quiet: f64) -> Result<usize, String> {
+        let mut eye = super::rings::Rings::of(area);
+        // How large targets are here, and how long a press takes: known from the time before.
+        self.read.told = true;
+        (eye.sizes, eye.paces) = (std::mem::take(&mut self.read.rings.0), std::mem::take(&mut self.read.rings.2));
+        let lags = std::mem::take(&mut self.read.rings.1);
+        let done = self.ring_after_ring(&mut eye, area, lags, quiet);
+        (self.read.rings.0, self.read.rings.2) = (std::mem::take(&mut eye.sizes), std::mem::take(&mut eye.paces));
+        done
+    }
+    fn ring_after_ring(&mut self, eye: &mut super::rings::Rings, area: Area, mut lags: [Vec<f64>; 2], quiet: f64) -> Result<usize, String> {
+        // How long until a picture shows what the hands did. Many games draw a pointer of their own, and that tells it
+        // best: a target may go by itself just when it is pressed.
+        let median = |all: &[Vec<f64>; 2]| {
+            let mut l = if all[0].len() > 2 { all[0].clone() } else { all[1].clone() };
+            l.sort_by(f64::total_cmp);
+            l.get(l.len() / 2).map_or(0.045, |l| (l - 0.008).clamp(0.01, 0.2))
+        };
+        let mut went: Option<(f64, (f64, f64))> = None;
+        let begun = self.begun;
+        let now = || begun.elapsed().as_secs_f64();
+        let (mut hits, mut late) = (0, median(&lags));
+        let mut busy = now();
+        // How it looks here while nothing is to be done, and since when something large stands in the middle that has
+        // no ring to go by: a wheel, to be turned as long as it is there.
+        let middle = (area[0] as f64 + area[2] as f64 / 2., area[1] as f64 + area[3] as f64 / 2.);
+        let wide = area[3] as f64 * 0.2;
+        let (mut plain, mut wheel) = (None::<Arc<Rgb>>, 0.);
+        // What was pressed: when, where, whether that has shown yet, and what slid since.
+        struct Held { still: bool, at: f64, x: f64, y: f64, shown: bool, slid: Option<(f64, (f64, f64), (f64, f64))> }
+        let mut held: Option<Held> = None;
+        loop {
+            self.rest(0.004)?;
+            let t = now();
+            let new = eye.see(&self.scene.now, t);
+            let usual = eye.usual();
+            let size = usual.unwrap_or(40.);
+            if eye.all.iter().any(|r| r.due(usual).is_some()) { busy = t; }
+            if t - busy > quiet { self.body.release(None)?; self.read.rings.1 = lags; return Ok(hits); }
+            // The next one, by its own time.
+            let next = eye.all.iter().enumerate().filter(|(_, r)| !r.done).filter_map(|(i, r)| Some((i, r.due(usual)? - late))).filter(|n| n.1 > t - 0.1).min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((at, to)) = went.filter(|_| new) {
+                let seen = eye.stir(to, 6.) > 0.3;
+                if seen { lags[0].push(t - at); if lags[0].len() > 15 { lags[0].remove(0); } late = median(&lags); }
+                if seen || t - at > 0.2 { went = None; }
+            }
+            if let Some(h) = held.as_mut().filter(|_| new) {
+                if !h.shown && h.still && t - h.at > 0.008 && t - h.at < 0.3 && eye.stir((h.x, h.y), size * 0.8) > 0.3 {
+                    h.shown = true;
+                    lags[1].push(t - h.at);
+                    if lags[1].len() > 15 { lags[1].remove(0); }
+                    late = median(&lags);
+                }
+                let from = h.slid.map_or((h.x, h.y), |s| s.1);
+                if let Some(p) = eye.slides(from, size) {
+                    let far = (p.0 - from.0).hypot(p.1 - from.1);
+                    let way = h.slid.map_or((0., 0.), |s| { let d = (t - s.0).max(0.008); let k = 0.4; (s.2.0 * (1. - k) + (p.0 - from.0) / d * k, s.2.1 * (1. - k) + (p.1 - from.1) / d * k) });
+                    if h.slid.is_some() || far > 1.5 { h.slid = Some((t, p, way)); self.body.go((p.0 + way.0 * late, p.1 + way.1 * late))?; }
+                }
+                let still = h.slid.map_or(t - h.at > 0.2, |s| t - s.0 > 0.12);
+                if still { self.body.up()?; held = None; }
+            }
+            let soon = next.is_some_and(|n| n.1 - t < 0.13);
+            if hits > 2 && held.is_none() && !soon && !eye.all.iter().any(|r| r.due(usual).is_some_and(|d| d < t + 0.13)) {
+                let other = plain.as_ref().map_or(0., |p| apart(p, &self.scene.now, middle, wide));
+                if other > 0.35 && t - busy > 0.3 {
+                    if wheel == 0. { wheel = t; }
+                    // Six times around in a second, held down.
+                    for _ in 0..2 {
+                        let a = (now() - wheel) * 6. * std::f64::consts::TAU;
+                        let to = (middle.0 + a.cos() * wide * 0.6, middle.1 + a.sin() * wide * 0.6);
+                        self.body.go(to)?;
+                        if self.body.holding().is_empty() { match self.body.down(None, false, None) { Err(e) if e.starts_with("the click") => self.note(e), r => r? } }
+                        self.body.sleep(Instant::now() + Duration::from_millis(5))?;
+                    }
+                    if t - wheel < 15. { continue; }
+                }
+            }
+            if wheel > 0. { wheel = 0.; self.body.up()?; went = None; busy = t; }
+            let Some((i, due)) = next else { continue };
+            // Free for the next one a moment before it.
+            if held.as_ref().is_some_and(|h| due - t < 0.07 && t - h.at > 0.03) { self.body.up()?; held = None; }
+            if held.is_some() { continue; }
+            let to = eye.place(&eye.all[i]);
+            if (self.body.at.0 - to.0).hypot(self.body.at.1 - to.1) > 2. {
+                let far = (self.body.at.0 - to.0).hypot(self.body.at.1 - to.1) > 50. && eye.stir(to, 6.) < 0.02;
+                self.body.go(to)?;
+                went = far.then(|| (now(), to));
+            }
+            if due - t > 0.022 { continue; }
+            let calm = eye.stir(to, size * 0.8) < 0.08;
+            self.body.sleep(begun + Duration::from_secs_f64(due.max(0.)))?;
+            match self.body.down(Some(to), false, None) { Err(e) if e.starts_with("the click") => self.note(e), r => r? }
+            // Whatever else was seen at this place is the same one, unless its time is much later.
+            for r in &mut eye.all { let p = (r.x + area[0] as f64, r.y + area[1] as f64); if (p.0 - to.0).hypot(p.1 - to.1) < size * 0.6 && r.due(usual).map_or(r.now() < size * 1.25, |d| d - late < due + 0.07) { r.done = true; } }
+            if let Some(v) = eye.all[i].speed() { eye.paces.push(v); if eye.paces.len() > 25 { eye.paces.remove(0); } }
+            hits += 1;
+            plain = Some(self.scene.now.clone());
+            held = Some(Held { still: calm, at: now(), x: to.0, y: to.1, shown: false, slid: None });
+        }
+    }
     /// A click that counts only when something came of it there. Many games take none while they still show
     /// something: then once more, a moment later. False when nothing ever came of it.
     fn press_sure(&mut self, to: (f64, f64), again: bool) -> Result<bool, String> {
@@ -479,6 +602,20 @@ fn bare(a: &Rgb, (x, y): (f64, f64)) -> bool {
     let (mut other, mut all) = (0, 0);
     for j in (t..d).step_by(2) { for i in (l..r).step_by(2) { all += 1; let k = (j * a.w + i) * 3; other += usize::from((0..3).map(|c| a.px[k + c].abs_diff(a.px[one + c]) as u32).sum::<u32>() > 48); } }
     other * 50 < all
+}
+/// Which share of a disc looks otherwise in another picture.
+fn apart(a: &Rgb, b: &Rgb, (x, y): (f64, f64), size: f64) -> f64 {
+    if (a.w, a.h) != (b.w, b.h) { return 0.; }
+    let (l, t) = ((x - size).max(0.) as usize, (y - size).max(0.) as usize);
+    let (r, d) = (((x + size) as usize).min(a.w), ((y + size) as usize).min(a.h));
+    let (mut other, mut all) = (0, 0);
+    for j in (t..d).step_by(4) { for i in (l..r).step_by(4) {
+        if (i as f64 - x).hypot(j as f64 - y) > size { continue; }
+        all += 1;
+        let k = (j * a.w + i) * 3;
+        other += usize::from((0..3).map(|c| a.px[k + c].abs_diff(b.px[k + c]) as u32).sum::<u32>() > 48);
+    } }
+    other as f64 / all.max(1) as f64
 }
 /// Does it look otherwise around this place?
 fn came(a: &Rgb, b: &Rgb, (x, y): (f64, f64)) -> bool {

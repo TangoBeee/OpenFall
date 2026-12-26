@@ -45,7 +45,7 @@ More in [What Openfall does](docs/features.md). What is still missing is in [Cov
 | | |
 |---|---|
 | **Mac** (Apple silicon or Intel, macOS 14 or later) | Open the [`.dmg`](../../releases/latest) and drag Openfall to Applications. Apple has not checked it yet: open it once, then choose **Open Anyway** in System Settings → Privacy & Security. |
-| **Windows** | Run [`Openfall-Windows-Setup.exe`](../../releases/latest), or unpack the `.zip`. |
+| **Windows** | Run [`Openfall-Windows-Setup.exe`](../../releases/latest), or unpack the `.zip`. Microsoft has not checked it yet: if a warning comes up, choose **More info**, then **Run anyway**. |
 | **Linux** (x86-64) | Make the [`.AppImage`](../../releases/latest) executable and start it, or unpack the `.tar.gz`. |
 
 On the Mac, allow **Accessibility** and **Screen Recording** when it asks. Then press Option-Space and type what you want, or click the microphone. On Linux, desktop accessibility has to be on ([how](docs/guide.md#windows-and-linux)).

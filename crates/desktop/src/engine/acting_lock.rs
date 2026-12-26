@@ -104,7 +104,14 @@ pub fn acquire() -> Result<File, String> {
     let name = name.as_str();
     #[cfg(not(test))]
     let name = "openfall-acting.lock";
-    let file = acquire_named(name).map_err(|e| {
+    let mut got = acquire_named(name);
+    // Windows frees a lock only some time after its file was closed: the run before this one may be over already.
+    let from = std::time::Instant::now();
+    while cfg!(windows) && from.elapsed().as_millis() < 500 && got.as_ref().is_err_and(|e| e.raw_os_error() == Some(33)) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        got = acquire_named(name);
+    }
+    let file = got.map_err(|e| {
         if e.kind() == io::ErrorKind::WouldBlock || (cfg!(windows) && e.raw_os_error() == Some(33))
         {
             "Blocked: another Openfall run is acting".into()

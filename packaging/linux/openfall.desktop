@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Openfall
+Exec=openfall
+Icon=openfall
+Terminal=false
+Categories=Utility;

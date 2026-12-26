@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+cargo build --workspace --release --locked
+mkdir -p build dist
+stage=$(mktemp -d "$PWD/build/linux.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+arch=$(uname -m)
+out="dist/Openfall-Linux-$arch"
+app="$stage/Openfall.AppDir"
+mkdir -p "$app/usr/bin"
+cp target/release/openfall target/release/openfall-runner "$app/usr/bin/"
+cp LICENSE README.md SECURITY.md "$app/"
+tar -czf "$out.tar.gz" -C "$app" LICENSE README.md SECURITY.md -C usr/bin openfall openfall-runner
+if command -v appimagetool >/dev/null; then
+  cp packaging/linux/AppRun packaging/linux/openfall.* "$app/"
+  chmod +x "$app/AppRun"
+  ARCH="$arch" appimagetool "$app" "$out.AppImage"
+else
+  echo 'appimagetool unavailable, created tarball only' >&2
+fi

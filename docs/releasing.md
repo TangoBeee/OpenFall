@@ -4,7 +4,7 @@ Everything goes online from `main`, by itself. What happens depends on what a pu
 
 | Changed | What runs | Result |
 |---|---|---|
-| `site/` | [Website](../.github/workflows/site.yml) | Checked, then put online at Cloudflare Pages. The app is not built. |
+| `site/` | [Website](../.github/workflows/site.yml) | Checked, then put online at openfall.app. The app is not built. |
 | `crates/`, `native/`, `packaging/`, `scripts/`, Cargo files | [App](../.github/workflows/app.yml) | Tested on Mac, Windows and Linux, built there, and published as the next version. |
 | Both | Both | Both |
 | Only texts such as the README or `docs/` | Nothing | |
@@ -29,10 +29,10 @@ The website takes its download links from `site/links.js`. While they are empty 
 
 **Website**
 
-1. Create the Pages project: `npx wrangler login`, then `npx wrangler pages project create openfall --production-branch main`. If the name is taken, choose another and save it on GitHub under **Settings → Secrets and variables → Actions → Variables** as `CLOUDFLARE_PROJECT`.
-2. In Cloudflare, create an API token with the permission **Account → Cloudflare Pages → Edit**.
+1. Add the domain to Cloudflare. In `wrangler.jsonc`, `routes` names it. It needs a proxied DNS record for the domain and one for `www`; where they lead does not matter, because the website answers before that.
+2. In Cloudflare, create an API token from the template **Edit Cloudflare Workers**, for this account and this domain only.
 3. On GitHub, under **Settings → Secrets and variables → Actions**, add the secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Until they are there, the website is checked but not published.
-4. In the Pages project, add the domain under **Custom domains**.
+4. To publish by hand: `npx wrangler login`, then `npx wrangler deploy`.
 
 **App**
 

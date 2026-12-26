@@ -1,11 +1,12 @@
 name: Website
 
-# A change to the website: check it and, on main, put it online at Cloudflare Pages. The app is not built.
+# A change to the website: check it and, on main, put it online at openfall.app (wrangler.jsonc). The app is not built.
 on:
   push:
     branches: [main]
     paths: &site
       - 'site/**'
+      - 'wrangler.jsonc'
       - 'scripts/check-site.py'
       - '.github/workflows/site.yml'
   pull_request:
@@ -49,4 +50,5 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy site --project-name=${{ vars.CLOUDFLARE_PROJECT || 'openfall' }} --branch=main
+          wranglerVersion: '4.55.0'
+          command: deploy

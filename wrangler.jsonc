@@ -1,0 +1,18 @@
+{
+  // The website at openfall.app: only the files in site/, no code. Put online with `npx wrangler deploy`.
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "openfall",
+  "compatibility_date": "2026-12-26",
+  "assets": {
+    "directory": "./site",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  },
+  "routes": [
+    { "pattern": "openfall.app/*", "zone_name": "openfall.app" },
+    { "pattern": "www.openfall.app/*", "zone_name": "openfall.app" }
+  ],
+  // Only at its own address.
+  "workers_dev": false,
+  "preview_urls": false
+}

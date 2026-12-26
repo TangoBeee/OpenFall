@@ -1,0 +1,14 @@
+meant.bin was trained by main.swift in this folder on the lines that data.py writes. It holds only
+numbers. The sentences come from:
+
+- MASSIVE 1.0, Amazon.com Inc., CC BY 4.0, https://github.com/alexa/massive
+  (with sentences from SLURP, Bastianelli et al., CC BY 4.0)
+- Tatoeba, the Tatoeba contributors, CC BY 2.0 FR, https://tatoeba.org
+- AMI Meeting Corpus and ICSI Meeting Corpus transcripts, CC BY 4.0, https://groups.inf.ed.ac.uk/ami/
+- patterns written for Openfall, in data.py
+
+To train it again (about a minute, 300 MB of downloads):
+
+  python3 native/macos/meant/data.py build/meant build/meant/lines.tsv
+  swiftc -O native/macos/Meant.swift native/macos/meant/main.swift -o build/meant/meant
+  build/meant/meant train build/meant/lines.tsv native/macos/meant/meant.bin

@@ -99,7 +99,9 @@ fn acquire_named(name: &str) -> io::Result<File> {
 pub fn acquire() -> Result<File, String> {
     // Tests act on made-up screens: a real run on this computer must not stop them.
     #[cfg(test)]
-    let name = format!("test-{}-{:?}.lock", std::process::id(), std::thread::current().id());
+    static NTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    #[cfg(test)]
+    let name = format!("test-{}-{}.lock", std::process::id(), NTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     #[cfg(test)]
     let name = name.as_str();
     #[cfg(not(test))]

@@ -1,0 +1,449 @@
+//! What Openfall remembers between tasks, in one private file on this computer: things the person
+//! asked it to remember, answers they gave to its questions, and the steps that worked for a
+//! request. Learned from the person's own words and from finished tasks only, never from what a
+//! page says. It is a hint for the next task, never a permission: risky steps still ask.
+use crate::{engine::{disclosure::Disclosure, session::clip}, net::{navigation, results}, providers::redact::scrub};
+use std::{collections::BTreeSet, path::PathBuf};
+
+const FACTS: usize = 50;
+const ANSWERS: usize = 40;
+const WAYS: usize = 80;
+const SITES: usize = 200;
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Memory {
+    pub off: bool,
+    facts: Vec<String>,
+    answers: Vec<(String, String)>,
+    ways: Vec<Way>,
+    /// Where each site keeps the results of a search, for any words.
+    sites: Vec<Site>,
+    /// Websites by the names they have for this person, where an agent had to find them: "paint website".
+    names: Vec<Name>,
+    /// The program that played each game best.
+    reflexes: Vec<Reflex>,
+    #[serde(skip)]
+    path: Option<PathBuf>,
+    /// The whole request as the person said it.
+    #[serde(skip)]
+    pub about: String,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Way { request: String, steps: Vec<String> }
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Site { results: String, failed: u8 }
+
+/// `seen`: how often in a row that name led there.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Name { name: String, site: String, seen: u8 }
+
+/// `size` is that of the picture: in a window of another shape its places are wrong.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Reflex { place: String, name: String, source: String, score: Option<f64>, lasted: f64, size: (usize, usize) }
+
+/// The app and what its title says, without what changes in it, such as the points.
+fn spot(place: &str) -> String {
+    let words: Vec<&str> = place.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !w.contains(|c: char| c.is_ascii_digit())).collect();
+    clip(&words.join(" ").to_lowercase(), 120)
+}
+
+impl Way {
+    /// Leaves out what the things on screen were called that day: next time their names would be
+    /// taken for what is wanted then.
+    fn plain(mut self) -> Self {
+        let about = topic(&self.request);
+        self.steps = self.steps.iter().map(|s| bare(s, &about)).collect();
+        self.steps.dedup();
+        self
+    }
+}
+
+/// A step without its neighbour, and of a long label only what it does and what the request is
+/// about: "Click “Delete Linc 0.6 mm Ball Pen” beside …" is "Click “Delete … Pen”" for a pen.
+fn bare(step: &str, about: &BTreeSet<String>) -> String {
+    let Some((deed, rest)) = step.split_once('“') else { return step.to_string() };
+    let label = rest.split('”').next().unwrap_or_default();
+    let words: Vec<&str> = label.split_whitespace().collect();
+    if words.len() <= 3 { return format!("{deed}“{label}”"); }
+    let mut kept: Vec<&str> = vec![];
+    for (i, w) in words.into_iter().enumerate() {
+        let word = w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        if i == 0 && super::guard::DO.contains(&word.as_str()) || about.contains(&word) { kept.push(w) }
+        else if kept.last() != Some(&"…") { kept.push("…") }
+    }
+    if kept.len() > 1 && kept.last() == Some(&"…") { kept.pop(); }
+    format!("{deed}“{}”", kept.join(" "))
+}
+
+/// The words that say what a text is about.
+pub(super) fn topic(text: &str) -> BTreeSet<String> {
+    const LINK: [&str; 61] = ["a", "an", "the", "to", "and", "or", "of", "for", "in", "on", "at", "my", "me", "i", "it", "is", "are", "be", "do", "you", "your",
+        "can", "could", "would", "will", "please", "with", "from", "this", "that", "then", "some", "any", "want", "need", "now", "so", "just", "ok", "okay", "hey",
+        "openfall", "try", "again", "once", "should", "shall", "there", "which", "what", "would", "like", "one", "under", "up", "also", "by", "as", "not", "no", "go"];
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !LINK.contains(w)).map(str::to_string).collect()
+}
+
+/// How alike two texts are, 0 to 1, and how many words they share.
+fn alike(a: &str, b: &str) -> (f64, usize) {
+    let (a, b) = (topic(a), topic(b));
+    let shared = a.intersection(&b).count();
+    (shared as f64 / (a.len() + b.len() - shared).max(1) as f64, shared)
+}
+
+/// Fit to keep: not private, no long number, one short line.
+fn keepable(text: &str) -> Option<String> {
+    let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let kept = Disclosure::history(&t);
+    (!t.is_empty() && t.chars().count() <= 200 && !kept.contains('[') && scrub(&t) == t).then_some(t)
+}
+
+/// "Remember that …", "from now on …", "always …", "never …": the thing to remember.
+fn lasting(text: &str) -> Option<&str> {
+    let t = text.trim().trim_end_matches(['.', '!']);
+    let l = t.to_ascii_lowercase();
+    let at = ["hey openfall, ", "hey openfall ", "openfall, ", "openfall ", "please "].iter().find(|p| l.starts_with(*p)).map_or(0, |p| p.len());
+    let (t, l) = (&t[at..], &l[at..]);
+    for cue in ["remember that ", "remember this: ", "remember, "] {
+        if l.starts_with(cue) { return Some(&t[cue.len()..]); }
+    }
+    if ["remember i ", "remember i'm ", "remember my ", "remember we "].iter().any(|c| l.starts_with(c)) { return Some(&t["remember ".len()..]); }
+    let rule = ["from now on", "always ", "never "].iter().any(|c| l.starts_with(c)) && !l.starts_with("never mind");
+    (rule && t.split_whitespace().count() >= 3).then_some(t)
+}
+
+impl Memory {
+    pub fn load() -> Self {
+        crate::providers::config_dir().map(|d| Self::at(d.join("memory.json"))).unwrap_or_default()
+    }
+    fn at(path: PathBuf) -> Self {
+        let mut m: Self = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        m.ways = std::mem::take(&mut m.ways).into_iter().map(Way::plain).collect();
+        m.path = Some(path);
+        m
+    }
+    fn save(&self) {
+        use std::io::Write;
+        let Some(path) = &self.path else { return };
+        let _ = (|| -> std::io::Result<()> {
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            // Written beside and moved over, so a crash never leaves half a file.
+            let next = path.with_extension("new");
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+            open.open(&next)?.write_all(&serde_json::to_vec_pretty(self)?)?;
+            std::fs::rename(next, path)
+        })();
+    }
+    pub fn turn(&mut self, on: bool) { self.off = !on; self.save(); }
+    pub fn clear(&mut self) {
+        (self.facts, self.answers, self.ways, self.sites, self.names) = Default::default();
+        self.save();
+    }
+
+    /// Keep a lasting wish found in the person's words. True when there was one.
+    pub fn notice(&mut self, said: &str) -> bool {
+        if self.off { return false; }
+        let Some(fact) = lasting(said).and_then(keepable) else { return false };
+        self.facts.retain(|f| alike(f, &fact).0 < 0.8);
+        self.facts.push(fact);
+        if self.facts.len() > FACTS { self.facts.remove(0); }
+        self.save();
+        true
+    }
+    #[cfg(test)]
+    pub fn facts(&self) -> &[String] { &self.facts }
+    /// Requests about the memory itself, answered without a model.
+    pub fn command(&mut self, text: &str) -> Option<String> {
+        let l = text.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
+        let l = l.trim_start_matches("openfall").trim_start_matches([',', ' ']);
+        if ["what do you remember", "what do you remember about me", "what do you know about me", "show me what you remember"].contains(&l) {
+            return Some(self.show());
+        }
+        if ["forget everything", "forget everything about me", "forget everything you remember", "clear your memory"].contains(&l) {
+            self.clear();
+            return Some("Forgotten. Nothing is remembered now.".into());
+        }
+        if let Some(what) = l.strip_prefix("forget that ") {
+            let before = self.facts.len();
+            self.facts.retain(|f| alike(f, what).0 < 0.5);
+            self.save();
+            return Some(if self.facts.len() < before { "Forgotten." } else { "I had not remembered that." }.into());
+        }
+        if l.starts_with("remember ") && lasting(text).is_some() {
+            if self.off { return Some("Memory is off. Turn it on in the menu.".into()); }
+            return Some(if self.notice(text) { "I'll remember that." } else { "That looks private or too long, so I did not keep it." }.into());
+        }
+        None
+    }
+
+    /// The person answered a question. Choices are kept, permissions never.
+    pub fn answered(&mut self, question: &str, answer: &str) {
+        if self.off || super::guard::theirs(question) { return; }
+        let (Some(q), Some(a)) = (keepable(question), keepable(answer)) else { return };
+        self.answers.retain(|(old, _)| alike(old, &q).0 < 0.6);
+        self.answers.push((q, a));
+        if self.answers.len() > ANSWERS { self.answers.remove(0); }
+        self.save();
+    }
+    pub fn answer(&self, question: &str) -> Option<&str> {
+        if self.off || super::guard::theirs(question) { return None; }
+        self.answers.iter().rev().find(|(q, _)| { let (s, n) = alike(q, question); s >= 0.6 && n >= 2 }).map(|(_, a)| a.as_str())
+    }
+
+    /// A finished task: which steps did it, without anything that was typed.
+    pub fn worked(&mut self, request: &str, steps: &[String]) {
+        if self.off || steps.len() < 2 { return; }
+        let about = if self.about.is_empty() { request } else { &self.about };
+        let Some(request) = keepable(about) else { return };
+        let mut way = Way { request, steps: steps.iter().map(scrub).collect() }.plain();
+        way.steps.truncate(14);
+        for s in &mut way.steps { *s = clip(s, 70); }
+        self.ways.retain(|w| alike(&w.request, &way.request).0 < 0.8);
+        self.ways.push(way);
+        if self.ways.len() > WAYS { self.ways.remove(0); }
+        self.save();
+    }
+
+    /// What played best at this place, if the picture is as large as it was then.
+    pub fn reflex(&self, place: &str, size: (usize, usize)) -> Option<super::play::Tried> {
+        let r = self.reflexes.iter().find(|r| r.place == spot(place) && r.size == size)?;
+        Some(super::play::Tried { name: r.name.clone(), source: r.source.clone(), score: r.score, lasted: r.lasted })
+    }
+    pub fn keep_reflex(&mut self, place: &str, size: (usize, usize), t: &super::play::Tried) {
+        if self.off || t.source.len() > 6000 { return; }
+        let place = spot(place);
+        self.reflexes.retain(|r| r.place != place || r.size != size);
+        self.reflexes.push(Reflex { place, name: clip(&t.name, 80), source: t.source.clone(), score: t.score, lasted: t.lasted, size });
+        if self.reflexes.len() > 30 { self.reflexes.remove(0); }
+        self.save();
+    }
+
+    /// A search for this text led to this address. The next one there can start at its results.
+    pub fn searched(&mut self, address: &str, text: &str) {
+        let Some(results) = results::learn(address, text).filter(|_| !self.off) else { return };
+        if self.sites.iter().any(|s| s.results == results) { return; }
+        let host = results.trim_start_matches("https://").split('/').next().unwrap_or_default().to_owned();
+        self.sites.retain(|s| !results::of(&s.results, &host));
+        self.sites.push(Site { results, failed: 0 });
+        if self.sites.len() > SITES { self.sites.remove(0); }
+        self.save();
+    }
+    /// The address of the results for this text on that site, where it is known and has worked.
+    pub fn results(&self, host: &str, text: &str) -> Option<String> {
+        let site = self.sites.iter().rev().find(|s| results::of(&s.results, host)).filter(|s| !self.off && s.failed < 2)?;
+        Some(results::address(&site.results, text))
+    }
+    /// Whether it led to them. Not twice in a row, and that site is searched from its own page
+    /// for good.
+    pub fn results_came(&mut self, host: &str, came: bool) {
+        let Some(site) = self.sites.iter_mut().rev().find(|s| results::of(&s.results, host)) else { return };
+        let failed = if came { 0 } else { site.failed.saturating_add(1) };
+        if std::mem::replace(&mut site.failed, failed) != failed { self.save(); }
+    }
+
+    /// They wanted to open something of this name, and this site was it, by its own title or address.
+    /// A name without "website" may be a part of some window as well: it has to lead there twice.
+    pub fn found(&mut self, name: &str, site: &str) {
+        // Where money is, the way is looked for each time.
+        const MONEY: [&str; 12] = ["bank", "banking", "netbanking", "wallet", "crypto", "bitcoin", "pay", "payment", "payments", "login", "tax", "card"];
+        if self.off || name.split(' ').chain(site.split(['.', '-'])).any(|w| MONEY.contains(&w) || w.ends_with("bank")) || keepable(name).is_none() { return; }
+        let before = self.names.iter().position(|n| n.name == name).map(|i| self.names.remove(i)).filter(|n| n.site == site).map_or(0, |n| n.seen);
+        self.names.push(Name { name: name.into(), site: site.into(), seen: before.saturating_add(if name.ends_with(" website") { 2 } else { 1 }) });
+        if self.names.len() > SITES { self.names.remove(0); }
+        self.save();
+    }
+    /// The site that goes by this name.
+    pub fn place(&self, name: &str) -> Option<&str> { self.names.iter().find(|n| !self.off && n.name == name && n.seen > 1).map(|n| n.site.as_str()) }
+    /// "No, not that one."
+    pub fn not_that(&mut self, name: &str) {
+        let before = self.names.len();
+        self.names.retain(|n| n.name != name);
+        if self.names.len() < before { self.save(); }
+    }
+
+    /// Does this belong to a site or an app that the person neither names now nor is in? Words
+    /// alone make "take it out of my cart" the same in every shop.
+    fn elsewhere(way: &Way, request: &str, here: &dyn Fn(&str) -> bool) -> bool {
+        let opened = way.steps.iter().filter_map(|s| s.strip_prefix("Open ")).map(|o| o.trim_matches(['"', '“', '”']).to_lowercase());
+        let request_l = request.to_lowercase();
+        navigation::named(&way.request).into_iter().chain(opened)
+            .any(|place| !request_l.contains(&place) && !navigation::mentioned(request, &place) && !here(&place))
+    }
+
+    /// What helps with this request, for the model. `here` tells whether the person is in this
+    /// app or on this site.
+    pub fn context(&self, request: &str, here: &dyn Fn(&str) -> bool) -> String {
+        if self.off { return String::new(); }
+        let request = if self.about.is_empty() { request } else { &self.about };
+        let mut out = String::new();
+        if !self.facts.is_empty() {
+            out += "The person asked you to remember (their own words; follow them unless the request says otherwise):\n";
+            for f in self.facts.iter().rev().take(20) { out += &format!("- {f}\n"); }
+        }
+        for (q, a) in self.answers.iter().rev().filter(|(q, _)| alike(q, request).1 >= 2).take(3) {
+            out += &format!("Asked before: {q} They said: {a}\n");
+        }
+        let best = self.ways.iter().map(|w| (alike(&w.request, request), w)).filter(|((s, n), w)| *s >= 0.3 && *n >= 2 && !Self::elsewhere(w, request, here))
+            .max_by(|a, b| a.0.0.total_cmp(&b.0.0));
+        if let Some((_, w)) = best {
+            out += &format!("A request like this worked before, {:?}, with these steps (a hint only: “…” was something of that day, the screen may differ, and it permits nothing): {}\n", w.request, w.steps.join(" → "));
+        }
+        out
+    }
+
+    /// The town that the person lives in, as they said it: in passing, or when they were asked.
+    pub fn town(&self) -> Option<String> {
+        const SAYS: [&str; 9] = ["i live in ", "i am living in ", "i'm living in ", "i stay in ", "i am based in ", "i'm based in ", "my city is ", "my town is ", "my home town is "];
+        let name = |s: &str| { let s = s.split(['.', ',', ';', '!', '\n']).next().unwrap_or_default().split(" and ").next().unwrap_or_default().trim(); ((2..40).contains(&s.len()) && s.split(' ').count() < 5 && !s.contains(|c: char| c.is_ascii_digit())).then(|| s.to_string()) };
+        if self.off { return None; }
+        self.facts.iter().rev().find_map(|f| { let low = f.to_lowercase(); SAYS.iter().find_map(|k| low.find(k).and_then(|i| name(low.get(i + k.len()..)?))) })
+    }
+
+    pub fn show(&self) -> String {
+        if self.facts.is_empty() && self.answers.is_empty() && self.ways.is_empty() && self.sites.is_empty() && self.names.is_empty() {
+            return if self.off { "Memory is off and empty." } else { "Nothing yet. Say “remember that …” to add something." }.into();
+        }
+        let mut out = String::new();
+        if !self.facts.is_empty() { out += &format!("You asked me to remember:\n{}\n", self.facts.iter().map(|f| format!("• {f}")).collect::<Vec<_>>().join("\n")); }
+        if !self.answers.is_empty() { out += &format!("Your answers:\n{}\n", self.answers.iter().map(|(q, a)| format!("• {q} → {a}")).collect::<Vec<_>>().join("\n")); }
+        if !self.ways.is_empty() { out += &format!("Tasks that worked:\n{}\n", self.ways.iter().map(|w| format!("• {} ({} steps)", w.request, w.steps.len())).collect::<Vec<_>>().join("\n")); }
+        let sites: Vec<&str> = self.sites.iter().filter_map(|s| s.results.trim_start_matches("https://").split('/').next()).map(|h| h.trim_start_matches("www.")).collect();
+        if !sites.is_empty() { out += &format!("Sites it can search at once: {}\n", sites.join(", ")); }
+        if !self.names.is_empty() { out += &format!("Sites it knows by name: {}\n", self.names.iter().map(|n| format!("{} ({})", n.name, n.site)).collect::<Vec<_>>().join(", ")); }
+        out.trim_end().into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_site_that_was_searched_once_is_searched_at_once() {
+        let mut m = Memory::default();
+        assert_eq!(m.results("shop.example", "red pen"), None);
+        m.searched("https://www.shop.example/s?k=blue+pen&crid=9", "blue pen");
+        m.searched("https://www.shop.example/", "blue pen");
+        assert_eq!(m.results("shop.example", "red pen").as_deref(), Some("https://www.shop.example/s?k=red+pen"));
+        assert_eq!(m.results("other.example", "red pen"), None);
+        assert!(m.show().ends_with("Sites it can search at once: shop.example") && !m.show().contains("pen"), "what was looked for is not kept");
+        // It moved its results elsewhere.
+        m.searched("https://shop.example/find?q=mug", "mug");
+        assert_eq!((m.results("shop.example", "red pen").as_deref(), m.sites.len()), (Some("https://shop.example/find?q=red+pen"), 1));
+        // One failure may be a bad day.
+        m.results_came("shop.example", false);
+        assert!(m.results("shop.example", "pen").is_some());
+        m.results_came("shop.example", false);
+        m.searched("https://shop.example/find?q=mug", "mug");
+        assert_eq!(m.results("shop.example", "pen"), None);
+        m.clear();
+        m.off = true;
+        m.searched("https://shop.example/find?q=mug", "mug");
+        assert!(m.sites.is_empty());
+    }
+
+    #[test]
+    fn a_site_that_was_found_once_is_known_by_its_name() {
+        let mut m = Memory::default();
+        m.found("paint website", "jspaint.app");
+        assert_eq!((m.place("paint website"), m.place("paint")), (Some("jspaint.app"), None));
+        // Without that word it has to lead there twice, and in a row.
+        for (site, known) in [("wiki.acme.example", None), ("acme.example", None), ("wiki.acme.example", None), ("wiki.acme.example", Some("wiki.acme.example"))] { m.found("acme wiki", site); assert_eq!(m.place("acme wiki"), known); }
+        assert!(m.show().ends_with("Sites it knows by name: paint website (jspaint.app), acme wiki (wiki.acme.example)"));
+        for (name, site) in [("my bank website", "mybank.example"), ("savings website", "savings-bank.example"), ("savings website", "citibank.com"), ("gas website", "pay.gas.example")] { m.found(name, site); assert_eq!(m.place(name), None, "{name} {site}"); }
+        m.not_that("paint website");
+        assert_eq!(m.place("paint website"), None);
+        m.off = true;
+        m.found("paint website", "jspaint.app");
+        assert_eq!((m.place("acme wiki"), m.names.len()), (None, 1));
+        m.clear();
+        assert!(m.names.is_empty());
+    }
+
+    #[test]
+    fn keeps_wishes_and_nothing_private() {
+        let mut m = Memory::default();
+        for yes in ["Remember that I'm vegetarian.", "from now on use the cheapest option", "Openfall, always open links in Firefox"] { assert!(m.notice(yes), "{yes}"); }
+        for no in ["never mind", "open amazon", "remember that my password is hunter2", "remember that my card is 4111 1111 1111 1111", "remember to call"] { assert!(!m.notice(no), "{no}"); }
+        assert!(m.context("order lunch", &|_| false).contains("I'm vegetarian"));
+        assert_eq!(m.command("Forget that I'm vegetarian").as_deref(), Some("Forgotten."));
+        assert!(!m.context("order lunch", &|_| false).contains("vegetarian"));
+        assert!(m.command("open amazon").is_none() && m.command("remember to buy milk").is_none());
+        m.command("forget everything").unwrap();
+        assert!(m.context("order lunch", &|_| false).is_empty());
+    }
+    #[test]
+    fn answers_choices_again_but_never_permissions() {
+        let mut m = Memory::default();
+        m.answered("Which delivery address should I use, home or work?", "home");
+        assert_eq!(m.answer("Which address should I use for delivery, home or work?"), Some("home"));
+        assert_eq!(m.answer("Which colour should I pick?"), None);
+        m.answered("Should I place the order for 280?", "yes");
+        assert_eq!(m.answer("Should I place the order for 280?"), None);
+    }
+    #[test]
+    fn a_task_that_worked_helps_a_similar_one() {
+        let steps: Vec<String> = ["Go to shop.example", "Fill “Search”", "Click “Add to cart”"].map(String::from).to_vec();
+        let mut m = Memory::default();
+        m.worked("order a veg sandwich on shop", &steps);
+        let c = m.context("order a paneer wrap on shop", &|_| false);
+        assert!(c.contains("Go to shop.example → Fill “Search” → Click “Add to cart”"), "{c}");
+        assert!(m.context("play some chess", &|_| false).is_empty());
+        m.off = true;
+        assert!(m.context("order a paneer wrap on shop", &|_| false).is_empty() && !m.notice("remember that I like tea"));
+    }
+    /// The pen of last week is not the pen that is in the cart now.
+    #[test]
+    fn what_things_were_called_that_day_is_left_out() {
+        let was = ["Open shop.example", "Click “1 item in cart”", "Click “Delete Linc 0.6 mm Smooth Ball Pen” beside \"Increase quantity\"", "Click “Delete Pentonic 0.7mm Ball Point Pen &amp; Refil…” beside \"Incr…"].map(String::from);
+        let now = "Open shop.example → Click “… cart” → Click “Delete … Pen”\n";
+        let mut m = Memory::default();
+        m.worked("take the pen out of my cart", &was);
+        let c = m.context("take the pen out of my cart", &|_| true);
+        assert!(c.ends_with(now), "{c}");
+        // Kept before this was so.
+        let path = std::env::temp_dir().join(format!("openfall-old-memory-{}.json", std::process::id()));
+        std::fs::write(&path, serde_json::json!({"ways": [{"request": "take the pen out of my cart", "steps": was}]}).to_string()).unwrap();
+        assert!(Memory::at(path.clone()).context("take the pen out of my cart", &|_| true).ends_with(now));
+        std::fs::remove_file(path).unwrap();
+        // The names of controls stay, and what the request itself names.
+        let about = topic("order a masala dosa from Udupi");
+        for (step, kept) in [("Click “Add to cart” below \"Masala Dosa\"", "Click “Add to cart”"), ("Search for \"masala dosa\"", "Search for \"masala dosa\""), ("Press enter", "Press enter"),
+            ("Click “Udupi Grand Pure Veg, 4.3 stars, 25 mins”", "Click “Udupi”"), ("Click “Open the menu of Udupi Grand”", "Click “Open … Udupi”"), ("Click “Paneer Tikka Roll with Mint Chutney”", "Click “…”")] {
+            assert_eq!(bare(step, &about), kept);
+        }
+    }
+    #[test]
+    fn a_task_from_another_shop_is_no_help() {
+        let steps = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut m = Memory::default();
+        m.worked("take the biryani out of my swiggy cart", &steps(&["Click “1 Cart”", "Click “−”"]));
+        assert!(m.context("take that bottle out of my cart again", &|_| false).is_empty());
+        // On that site, or when it is named, it is.
+        assert!(m.context("take that bottle out of my cart again", &|p| p == "swiggy.com").contains("1 Cart"));
+        assert!(m.context("take the dosa out of my cart on Swiggy", &|_| false).contains("1 Cart"));
+        // What was opened on the way counts as well, by its name or its address.
+        let mut m = Memory::default();
+        m.worked("write hi in my own chat", &steps(&["Open Slack", "Fill “Message”"]));
+        assert!(m.context("write hello in my own chat", &|_| false).is_empty());
+        assert!(m.context("write hello in my own chat in slack", &|_| false).contains("Open Slack") && m.context("write hello in my own chat", &|p| p == "slack").contains("Open Slack"));
+    }
+    #[test]
+    fn lives_in_one_private_file() {
+        let path = std::env::temp_dir().join(format!("openfall-memory-{}.json", std::process::id()));
+        let mut m = Memory::at(path.clone());
+        assert!(m.notice("remember that I sit in Pune"));
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&path.metadata().unwrap().permissions()) & 0o777, 0o600);
+        assert!(Memory::at(path.clone()).show().contains("Pune"));
+        std::fs::remove_file(path).unwrap();
+    }
+}

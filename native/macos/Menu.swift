@@ -1,0 +1,810 @@
+import AVFoundation
+import AppKit
+import Carbon
+import ScreenCaptureKit
+import ServiceManagement
+import Speech
+
+extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPickerObserver {
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
+  {
+    let from = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr))?.int32Value
+    if accessPanel == nil, Self.hides(sender: from, dock: Self.dock(), showing: panel.isVisible) {
+      hide()
+    } else {
+      let was = away
+      comeBack()
+      accessPanel?.orderFrontRegardless()
+      if !settingUp, dragHelp == nil { unhide(from: was ? sky : nil) }
+    }
+    giveBack()
+    return false
+  }
+  static var dock = { NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier }
+  /// A click in the Dock puts away what is there. Opening Openfall in any other way always shows it.
+  static func hides(sender: pid_t?, dock: pid_t?, showing: Bool) -> Bool { showing && sender != nil && sender == dock }
+  /// Such a click makes Openfall the active app, but it has nothing to type into: the person goes
+  /// on in the app they were in.
+  func giveBack() {
+    DispatchQueue.main.async { [self] in
+      guard NSApp.isActive, accessPanel == nil, let before, !before.isTerminated else { return }
+      NSApp.yieldActivation(to: before)
+      before.activate(from: .current)
+    }
+  }
+  #if !CHECK_UI
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    // Started by the Mac at login: be ready for the shortcut, show nothing.
+    let event = NSAppleEventManager.shared().currentAppleEvent
+    if event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem {
+      away = true
+      NSApp.setActivationPolicy(.accessory)
+      return
+    }
+    restoreSetup()
+    startPointer()
+    listenAgain()
+  }
+  #endif
+  func applicationDidChangeScreenParameters(_ notification: Notification) {
+    layout()
+    notice.settle()
+    bubble.settle()
+  }
+  func applicationWillTerminate(_ notification: Notification) {
+    CursorOverlay.shared.shutdown()
+    shortcut.remove()
+    stopLive()
+    dropWarm()
+    endSpeech()
+    try? pipe?.fileHandleForWriting.close()
+    run = nil
+    releaseApps()
+    SCContentSharingPicker.shared.remove(self)
+    SCContentSharingPicker.shared.isActive = false
+  }
+  func installMenu() {
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    statusItem = item
+    let menu = NSMenu()
+    menu.delegate = self
+    item.menu = menu
+    #if !CHECK_UI
+    shortcut.register()
+    checkUpdate()
+    #endif
+    refreshSymbol()
+    loadAgents()
+    SCContentSharingPicker.shared.add(self)
+  }
+  func refreshSymbol() {
+    guard let button = statusItem?.button else { return }
+    let symbol =
+      selection == nil ? "circle.bottomhalf.filled" : "rectangle.inset.filled.and.person.filled"
+    var image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Openfall")
+    if selection == nil, let mark = Mark.face?.copy() as? NSImage {
+      mark.isTemplate = true
+      mark.size = NSSize(width: 18, height: 18)
+      image = mark
+    }
+    button.image = image
+    button.toolTip = selection == nil ? "Openfall" : "Openfall · One image selected"
+    button.setAccessibilityLabel("Openfall")
+  }
+  func record(_ outcome: String) {
+    let elapsed = ProcessInfo.processInfo.systemUptime - started
+    receipts.insert(String(format: "%@  ·  %.1f s", outcome, elapsed), at: 0)
+    receipts = Array(receipts.prefix(5))
+  }
+  @discardableResult func add(
+    _ menu: NSMenu, _ name: String, _ selector: Selector? = nil, _ value: String? = nil
+  ) -> NSMenuItem {
+    let item = NSMenuItem(title: name, action: selector, keyEquivalent: "")
+    item.target = self
+    item.representedObject = value
+    menu.addItem(item)
+    return item
+  }
+  var commandPath: String {
+    let home = NSHomeDirectory()
+    let node = home + "/.nvm/versions/node"
+    let versions = (try? FileManager.default.contentsOfDirectory(atPath: node)) ?? []
+    var paths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", home + "/.local/bin"]
+    paths += (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+    paths += [".volta/bin", ".bun/bin", ".npm-global/bin", ".cargo/bin", "bin"].map { home + "/" + $0 }
+    paths += versions.sorted(by: >).map { node + "/" + $0 + "/bin" }
+    return paths.filter { $0.hasPrefix("/") && !$0.contains(":") }.joined(separator: ":")
+  }
+  /// Ask the engine something that needs no agent.
+  @discardableResult func engine(_ arguments: [String], input: String? = nil) -> String {
+    guard let path = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("openfall") else { return "" }
+    let p = Process(), pipe = Pipe()
+    p.executableURL = path
+    p.arguments = arguments
+    p.standardOutput = pipe
+    let feed = Pipe()
+    if input != nil {
+      p.standardInput = feed
+      // An engine that ends without reading it must not end the bar.
+      _ = fcntl(feed.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+    }
+    guard (try? p.run()) != nil else { return "" }
+    if let input { try? feed.fileHandleForWriting.write(contentsOf: Data(input.utf8)); try? feed.fileHandleForWriting.close() }
+    return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+  @objc func toggleMemory(_ item: NSMenuItem) {
+    engine(["memory", item.state == .on ? "off" : "on"])
+    show(item.state == .on ? "Memory is off, and the log is empty" : "Memory is on. It stays on this Mac.")
+  }
+  @objc func showMemory() {
+    let alert = NSAlert()
+    alert.messageText = "What Openfall remembers"
+    alert.informativeText = String(engine(["memory","show"]).prefix(3000))
+    alert.addButton(withTitle: "Close")
+    alert.addButton(withTitle: "Forget Everything")
+    if alert.runModal() == .alertSecondButtonReturn { engine(["memory","forget"]); show("Forgotten.") }
+  }
+  /// What it did for the last tasks, the newest at the end: to read, to copy, or to throw away.
+  @objc func showLog() {
+    let text = engine(["log","30"]), alert = NSAlert()
+    alert.messageText = "What Openfall did lately"
+    alert.informativeText = "Your last tasks: what you asked, each step, and why something went wrong. It stays on this Mac. What was typed into fields is left out."
+    let page = Self.page(text)
+    alert.accessoryView = page
+    for title in ["Close", "Copy", "Clear"] { alert.addButton(withTitle: title) }
+    switch alert.runModal() {
+    case .alertSecondButtonReturn:
+      NSPasteboard.general.clearContents()
+      NSPasteboard.general.setString(text, forType: .string)
+      show("Copied.")
+    case .alertThirdButtonReturn: engine(["log","clear"]); show("Cleared.")
+    default: break
+    }
+  }
+  /// Text to scroll in, which opens at its end.
+  static func page(_ text: String) -> NSScrollView {
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 640, height: 380)), view = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+    scroll.hasVerticalScroller = true
+    scroll.borderType = .bezelBorder
+    view.autoresizingMask = .width
+    view.isVerticallyResizable = true
+    view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+    view.isEditable = false
+    view.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+    view.textContainerInset = NSSize(width: 6, height: 8)
+    view.string = text
+    scroll.documentView = view
+    view.scrollToEndOfDocument(nil)
+    return scroll
+  }
+  func loadAgents() { if let found = Self.catalog(commandPath) { know(found) } }
+  func know(_ found: [AgentChoice]) {
+    agents = found
+    if autoAgent, let best = bestAgent() { agent = best }
+    restoreModel()
+  }
+  /// What the engine finds on this Mac. It takes a moment: not for the main thread while something moves.
+  static func catalog(_ paths: String) -> [AgentChoice]? {
+    guard let path = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("openfall") else { return nil }
+    let p = Process(), pipe = Pipe()
+    p.executableURL = path
+    p.arguments = ["agents"]
+    var env = ProcessInfo.processInfo.environment
+    env["PATH"] = paths
+    p.environment = env
+    p.standardOutput = pipe
+    guard (try? p.run()) != nil else { return nil }
+    return try? JSONDecoder().decode([AgentChoice].self, from: pipe.fileHandleForReading.readDataToEndOfFile())
+  }
+  /// Fastest first among what is set up: an OpenAI key, other API keys, then signed-in agents, then local.
+  func bestAgent() -> String? {
+    let order = ["openai","anthropic","realtime","gemini","openrouter","codex","claude","ollama","lmstudio"]
+    return order.first { id in agents.contains { $0.id == id && $0.available } }
+      // Then a server the person saved, before no AI at all.
+      ?? agents.first { $0.available && $0.route == "builtin" }?.id ?? "local"
+  }
+  @objc func chooseAuto() {
+    guard run == nil, captureID == nil, selection == nil else {return}
+    dropWarm()
+    autoAgent = true
+    UserDefaults.standard.set("auto",forKey:"openfall.agent")
+    if let best = bestAgent() { agent = best }
+    restoreModel()
+    show("")
+  }
+  func restoreModel() {
+    let pref = "openfall.model." + agent
+    let saved = UserDefaults.standard.string(forKey:pref)
+      ?? (agent == "codex" ? UserDefaults.standard.string(forKey:"openfall.model") : nil) ?? ""
+    let choices = currentAgent?.models ?? []
+    model = choices.contains(saved) ? saved : (agent == "ollama" ? choices.first ?? "" : "")
+  }
+  @objc func chooseAgent(_ sender:NSMenuItem) {
+    guard run == nil, captureID == nil, selection == nil,
+      let id = sender.representedObject as? String, agents.contains(where:{$0.id == id && $0.available}) else {return}
+    dropWarm()
+    agent = id
+    autoAgent = false
+    UserDefaults.standard.set(id,forKey:"openfall.agent")
+    restoreModel()
+    if agent == "agy" { browserTarget = nil }
+    show("")
+  }
+  @objc func refreshAgents(){loadAgents()}
+  @objc func addKey() {
+    let ids = ["openai", "anthropic", "gemini", "openrouter"]
+    let pick = NSPopUpButton(frame: NSRect(x: 0, y: 34, width: 300, height: 26))
+    pick.addItems(withTitles: ["OpenAI", "Anthropic", "Gemini", "OpenRouter"])
+    let key = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+    let box = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 62))
+    box.addSubview(pick); box.addSubview(key)
+    let alert = NSAlert()
+    alert.messageText = "Add an API key"
+    alert.accessoryView = box
+    alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Cancel")
+    alert.window.initialFirstResponder = key
+    NSApp.activate(ignoringOtherApps: true)
+    guard alert.runModal() == .alertFirstButtonReturn, !key.stringValue.isEmpty else { return }
+    // The engine says on its output that it was saved, and nothing there when it was not.
+    let saved = engine(["key", ids[pick.indexOfSelectedItem]], input: key.stringValue + "\n")
+    show(saved.isEmpty ? "That does not look like a key. Nothing was saved." : "Saved the \(pick.titleOfSelectedItem ?? "") key.")
+    loadAgents()
+  }
+  @objc func chooseModel(_ sender:NSMenuItem) {
+    guard run == nil, captureID == nil, let id = sender.representedObject as? String else {return}
+    dropWarm()
+    model = id
+    UserDefaults.standard.set(id,forKey:"openfall.model." + agent)
+  }
+  func modelName(_ id:String)->String {
+    if id.isEmpty {
+      guard let usual = currentAgent?.usual, !usual.isEmpty else {return "Default"}
+      return "Default (" + modelName(usual) + ")"
+    }
+    if id.hasPrefix("gpt-") {
+      return "GPT " + id.dropFirst(4).replacingOccurrences(of:"-",with:" ").capitalized
+    }
+    if agent == "ollama" {return id.replacingOccurrences(of:":",with:" · ")}
+    if id.hasPrefix("claude-") {
+      let parts = id.dropFirst(7).split(separator:"-")
+      guard let family = parts.first else {return id}
+      return family.capitalized + " " + parts.dropFirst().joined(separator:".")
+    }
+    return id.capitalized
+  }
+  @objc func chooseMonitor(_ sender: NSMenuItem) {
+    guard let id = sender.representedObject as? String else { return }
+    UserDefaults.standard.set(id, forKey: "bar-monitor")
+    layout()
+  }
+  func menuNeedsUpdate(_ menu: NSMenu) {
+    menu.removeAllItems()
+    menu.autoenablesItems = false
+    let busy = run != nil || captureID != nil
+    let locked = busy || recording || dragHelp != nil
+    @discardableResult func row(_ name:String,_ symbol:String,_ action:Selector? = nil)->NSMenuItem{
+      let item = add(menu,name,action)
+      item.image = NSImage(systemSymbolName:symbol,accessibilityDescription:nil)
+      return item
+    }
+    func setting(_ label:String, _ value:String, _ symbol:String) -> NSMenuItem {
+      let item = row(label + "    " + value,symbol)
+      let style = NSMutableParagraphStyle()
+      style.tabStops = [NSTextTab(textAlignment:.left,location:78)]
+      let title = NSMutableAttributedString(string:label + "\t",attributes:[.font:NSFont.menuFont(ofSize:0),.paragraphStyle:style])
+      title.append(NSAttributedString(string:value,attributes:[.font:NSFont.menuFont(ofSize:12),.foregroundColor:NSColor.secondaryLabelColor,.paragraphStyle:style]))
+      item.attributedTitle = title
+      item.setAccessibilityLabel(label + ", " + value)
+      return item
+    }
+    if settingUp || dragHelp != nil {
+      row("Return to setup","rectangle.on.rectangle",#selector(resumeSetup))
+    } else if listening && run == nil {
+      row("Stop listening","mic.slash",#selector(toggleMic))
+    } else if busy || recording {
+      row(live != nil ? "End live voice" : recording ? "Stop dictation" : "Stop request","stop.circle",#selector(toggleMic))
+    }
+    if !settingUp && dragHelp == nil {
+      row(panel.isVisible ? "Hide Openfall" : "Show Openfall", "rectangle.topthird.inset.filled", #selector(togglePanel))
+        .toolTip = "Only out of sight: a running task and listening go on"
+    }
+    menu.addItem(.separator())
+    row("Show what the agent sees","eye",#selector(preview)).isEnabled = !locked && !settingUp
+    row(setupProgress ?? "Set up a local model","arrow.down.circle",#selector(localSetup)).isEnabled = !locked && selection == nil && setupProgress == nil
+    let providers = NSMenu()
+    providers.autoenablesItems = false
+    let auto = add(providers,"Auto  ·  " + (currentAgent?.name ?? "best available"),#selector(chooseAuto))
+    auto.state = autoAgent ? .on : .off
+    providers.addItem(.separator())
+    for choice in agents {
+      let hint = choice.id == "agy" ? "requires agy" : ["anthropic","openai","gemini","openrouter","realtime"].contains(choice.id) ? "needs an API key" : ["ollama","lmstudio"].contains(choice.id) ? "start it, then refresh" : "unavailable"
+      let option = add(providers,choice.name + (choice.available ? "" : "  ·  " + hint),#selector(chooseAgent(_:)),choice.id)
+      option.isEnabled = choice.available
+      option.state = !autoAgent && choice.id == agent ? .on : .off
+      if choice.available, let why = choice.hint { option.toolTip = why }
+    }
+    providers.addItem(.separator())
+    add(providers,"Add an API key…",#selector(addKey))
+    add(providers,"Refresh agents",#selector(refreshAgents))
+    let agentRow = setting("Agent",(autoAgent ? "Auto · " : "") + (currentAgent?.name ?? agent),"person.crop.circle")
+    agentRow.submenu = providers
+    agentRow.isEnabled = !locked && selection == nil
+    let choices = currentAgent?.models ?? []
+    if !choices.isEmpty {
+      let models = NSMenu()
+      for id in (agent == "ollama" ? [] : [""]) + choices {
+        let option = add(models,modelName(id),#selector(chooseModel(_:)),id)
+        option.state = id == model ? .on : .off
+      }
+      let modelRow = setting("Model",modelName(model),"cpu")
+      modelRow.submenu = models
+      modelRow.isEnabled = !locked
+    }
+    menu.addItem(.separator())
+    let displays = NSMenu()
+    for (i, screen) in NSScreen.screens.enumerated() {
+      guard let id = displayID(screen) else { continue }
+      let item = add(displays, "\(i + 1) · \(screen.localizedName)", #selector(chooseMonitor), id)
+      item.state = screen == barScreen ? .on : .off
+    }
+    row("Bar monitor", "display").submenu = displays
+    let targets = NSMenu()
+    targets.autoenablesItems = false
+    let normal = add(targets,"App you're using",#selector(resetTarget))
+    normal.state = browserTarget == nil && selection == nil ? .on : .off
+    if let browser = defaultBrowser(),agent != "agy" {
+      let option = add(targets,"Current " + (browser.localizedName ?? "browser") + " page · once",#selector(toggleBrowser))
+      option.state = browserTarget != nil ? .on : .off
+      option.isEnabled = selection == nil
+    }
+    if agent == "codex" {
+      targets.addItem(.separator())
+      add(targets,"Choose window or display…",#selector(chooseShare)).isEnabled = browserTarget == nil
+      if selection != nil {add(targets,"Cancel image sharing",#selector(clearShare))}
+    }
+    let source = selection.map { $0.style == .display ? "Display snapshot" : "Window snapshot" } ?? browserTarget?.localizedName ?? "App you're using"
+    let targetRow = setting("Target",source,"macwindow")
+    targetRow.submenu = targets
+    targetRow.isEnabled = !locked && !settingUp
+    let voice = row("Keep listening","waveform",#selector(toggleVoiceMode))
+    voice.isEnabled = !locked && selection == nil
+    voice.state = voiceMode ? .on : .off
+    voice.toolTip = "Click the microphone once and keep talking; click again to stop. Speech becomes text on this Mac, and only requests go to the selected agent."
+    let mode = row("Auto mode","bolt",#selector(toggleAuto))
+    (mode.state, mode.isEnabled) = (self.auto ? .on : .off, warmable.contains(agent))
+    mode.toolTip = mode.isEnabled ? "Never asks, also not before it pays, sends or deletes what you told it to" : "Not with this agent: it asks as ever"
+    let shortcuts = NSMenu()
+    for (name, _) in SummonShortcut.choices {
+      add(shortcuts,name,#selector(setShortcut(_:)),name).state = shortcut.name == name ? .on : .off
+    }
+    setting("Summon",shortcut.name,"keyboard").submenu = shortcuts
+    if shortcut.failed {
+      row("Shortcut unavailable or already in use","exclamationmark.triangle").isEnabled = false
+    }
+    let memory = NSMenu()
+    memory.autoenablesItems = false
+    let remembers = engine(["memory","state"]) != "off"
+    add(memory,"Remember on this Mac",#selector(toggleMemory)).state = remembers ? .on : .off
+    add(memory,"What Openfall remembers…",#selector(showMemory))
+    add(memory,"What Openfall did lately…",#selector(showLog)).isEnabled = remembers
+    row("Memory","brain").submenu = memory
+    let later = waiting()
+    if !later.isEmpty { row("Later (\(later.count))","alarm").submenu = laterMenu(later) }
+    let permissions = NSMenu()
+    permissions.autoenablesItems = false
+    add(permissions,"Review permissions…",#selector(setupAccess)).isEnabled = !locked && selection == nil
+    permissions.addItem(.separator())
+    for (name, key, allowed) in accessRows {
+      let option = add(permissions,name + "…",#selector(settings(_:)),key)
+      option.state = allowed ? .on : .off
+    }
+    row("Permissions","lock.shield").submenu = permissions
+    row("Quick tour","book",#selector(welcome)).isEnabled = !locked && selection == nil && dragHelp == nil
+    if !receipts.isEmpty {
+      let history = NSMenu()
+      for result in receipts {add(history,result).isEnabled = false}
+      row("Recent requests","clock").submenu = history
+    }
+    menu.addItem(.separator())
+    let login = row("Open at login","power.circle",#selector(toggleLogin))
+    login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    login.toolTip = "Starts out of sight, so the shortcut works right after you log in"
+    row("Check for updates daily","arrow.clockwise",#selector(toggleUpdates)).state = updatesEnabled ? .on : .off
+    if releaseURL != nil { row("Update available…","arrow.up.circle",#selector(openRelease)) }
+    row("Close Openfall","xmark.circle",#selector(dismiss)).toolTip = closeHint
+    row("Quit Openfall","power",#selector(quit)).keyEquivalent = "q"
+  }
+  @objc func setShortcut(_ item:NSMenuItem) {
+    shortcut.name = item.title
+    UserDefaults.standard.set(shortcut.name,forKey:"openfall.shortcut")
+    shortcut.register()
+  }
+  @objc func toggleLogin() {
+    let item = SMAppService.mainApp
+    do {
+      if item.status == .enabled { try item.unregister() } else { try item.register() }
+      show(item.status == .requiresApproval ? "Allow Openfall in System Settings → General → Login Items" : "")
+    } catch {
+      show("Could not change that. Use System Settings → General → Login Items.")
+    }
+  }
+  /// The shortcut shows the island with the field open. Pressed once more, while the person could
+  /// type or a task leaves nothing to type into, it puts the island away.
+  func summon() {
+    let showing = panel.isVisible
+    comeBack()
+    if settingUp || dragHelp != nil { resumeSetup(); return }
+    if showing, !field.isEnabled || typing && Self.hasKeyboard(panel) { hide(); return }
+    unhide()
+    startTyping()
+  }
+  @objc func toggleVoiceMode() {
+    guard !recording,run == nil,selection == nil,captureID == nil else {return}
+    voiceMode.toggle()
+    UserDefaults.standard.set(voiceMode,forKey:"openfall.autoVoice")
+    if !voiceMode { listenOff("not wanted all the time") }
+    show(voiceMode ? "The microphone stays on until you click it again" : "Voice fills the field; press Return to send")
+  }
+  @objc func resumeSetup(){dragHelp?.stop(); accessPanel?.orderFrontRegardless()}
+  @objc func resetTarget(){
+    browserTarget = nil
+    clearShare()
+  }
+  func defaultBrowser() -> NSRunningApplication? {
+    guard let url = URL(string: "https://example.org"),
+      let appURL = NSWorkspace.shared.urlForApplication(toOpen: url),
+      let identifier = Bundle(url: appURL)?.bundleIdentifier else { return nil }
+    let matches = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+      .filter { !$0.isTerminated && $0.activationPolicy == .regular }
+    return matches.count == 1 ? matches.first : nil
+  }
+  @objc func toggleBrowser() {
+    guard run == nil, selection == nil, captureID == nil else { return }
+    browserTarget = browserTarget == nil ? defaultBrowser() : nil
+    show(browserTarget == nil ? "Browser target cleared" : "Current page · next request")
+  }
+  @objc func togglePanel() {
+    let was = away
+    if panel.isVisible { hide() } else { comeBack(); if !settingUp { unhide(from: was ? sky : nil) } }
+  }
+  @objc func settings(_ item: NSMenuItem) {
+    guard let key = item.representedObject as? String,
+      let link = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + key)
+    else { return }
+    guard !recording, run == nil, captureID == nil, selection == nil else {return}
+    if accessPanel == nil || step != .access { setupAccess() }
+    guard NSWorkspace.shared.open(link) else { show("Open Privacy & Security in System Settings."); return }
+    if (key == "Accessibility" && !AXIsProcessTrusted()) ||
+       (key == "ScreenCapture" && !CGPreflightScreenCaptureAccess()) {
+      showDragHelp(key)
+    }
+  }
+  @objc func chooseShare() {
+    guard run == nil, captureID == nil else { return }
+    if accessPanel != nil { finishAccess() }
+    clearShare()
+    let picker = SCContentSharingPicker.shared
+    var config = SCContentSharingPickerConfiguration()
+    config.allowedPickerModes = [.singleWindow, .singleDisplay]
+    config.excludedBundleIDs = [Bundle.main.bundleIdentifier ?? "org.openfall.composer"]
+    picker.defaultConfiguration = config
+    picker.isActive = true
+    picker.present()
+  }
+  @objc func clearShare() {
+    selection = nil
+    captureID = nil
+    SCContentSharingPicker.shared.isActive = false
+    refreshSymbol()
+    if run == nil {
+      field.isEnabled = true
+      if recording { placeholder(Self.idle) } else { rest() }
+      show("")
+    }
+  }
+  func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
+    DispatchQueue.main.async { self.clearShare() }
+  }
+  func contentSharingPickerStartDidFailWithError(_ error: Error) {
+    DispatchQueue.main.async {
+      self.clearShare()
+      self.show("Unable to open the macOS sharing picker.")
+    }
+  }
+  func contentSharingPicker(
+    _ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?
+  ) {
+    DispatchQueue.main.async {
+      guard self.run == nil else { return }
+      self.selection = filter
+      self.refreshSymbol()
+      self.unhide()
+      let target = filter.style == .display ? "display" : "window"
+      self.placeholder("Ask about this " + target + "…")
+      self.startTyping()
+      self.show("Return sends one image of this " + target + " to Codex. View only.")
+    }
+  }
+  func capture(_ filter: SCContentFilter, _ text: String, previewOnly: Bool = false) {
+    let id = UUID()
+    captureID = id
+    field.isEnabled = false
+    stopTyping()
+    placeholder("Working…")
+    mic.turn(.stop, "Cancel capture")
+    let config = SCStreamConfiguration()
+    let size = filter.contentRect.size
+    guard size.width > 0, size.height > 0 else {
+      clearShare()
+      show("No image available.")
+      return
+    }
+    let scale = min(CGFloat(filter.pointPixelScale), 1600 / max(size.width, size.height))
+    config.width = max(1, Int(size.width * scale))
+    config.height = max(1, Int(size.height * scale))
+    config.showsCursor = false
+    config.capturesAudio = false
+    SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { image, _ in
+      let data = image.flatMap {
+        NSBitmapImageRep(cgImage: $0).representation(
+          using: .jpeg, properties: [.compressionFactor: 0.82])
+      }
+      DispatchQueue.main.async {
+        guard self.captureID == id else { return }
+        self.clearShare()
+        guard let data = data else {
+          self.show("Capture failed. Nothing sent. Choose a window again.")
+          return
+        }
+        if previewOnly { self.displayPreview("Selected snapshot",data) }
+        else { self.launch(text, data) }
+      }
+    }
+  }
+}
+
+// Access stays under the user's control. Opening this list never starts a capture.
+extension Composer {
+  var accessRows: [(String,String,Bool)] {
+    [
+      ("Accessibility", "Accessibility", AXIsProcessTrusted()),
+      ("Screen Recording", "ScreenCapture", CGPreflightScreenCaptureAccess()),
+      ("Microphone", "Microphone", AVCaptureDevice.authorizationStatus(for: .audio) == .authorized),
+      ("Speech Recognition", "SpeechRecognition", SFSpeechRecognizer.authorizationStatus() == .authorized)
+    ]
+  }
+
+  func applicationDidBecomeActive(_ notification: Notification) { refreshAccess() }
+  func refreshAccess() {
+    guard step == .access, accessPanel != nil else { return }
+    // Asking macOS takes some hundredths of a second: not while the window is drawn and clicked.
+    DispatchQueue.global(qos: .userInitiated).async { [self] in
+      let rows = accessRows
+      DispatchQueue.main.async { self.renderAccess(rows) }
+    }
+  }
+  @objc func requestAccess(_ sender:NSButton) {
+    guard let key = sender.identifier?.rawValue else { return }
+    switch key {
+    case "Microphone" where AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined:
+      AVCaptureDevice.requestAccess(for:.audio){ [weak self] _ in DispatchQueue.main.async { self?.refreshAccess() } }
+    case "SpeechRecognition" where SFSpeechRecognizer.authorizationStatus() == .notDetermined:
+      SFSpeechRecognizer.requestAuthorization { [weak self] _ in DispatchQueue.main.async { self?.refreshAccess() } }
+    default:
+      // The system's own request also puts Openfall in the list, ready to be switched on.
+      if key == "ScreenCapture" { CGRequestScreenCaptureAccess() }
+      if key == "Accessibility" {
+        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+      }
+      let item = NSMenuItem()
+      item.representedObject = key
+      settings(item)
+    }
+  }
+}
+
+final class SummonShortcut {
+  static let choices: [(String, [Int])] = [
+    ("Option-Space", [optionKey]), ("Control-Space", [controlKey]),
+    ("Option-Space or Control-Space", [optionKey, controlKey]),
+    ("Control-Option-Space", [controlKey | optionKey]), ("Shift-Option-Space", [shiftKey | optionKey]), ("Off", [])]
+  var name = UserDefaults.standard.string(forKey:"openfall.shortcut") ?? "Option-Space"
+  private var keys: [EventHotKeyRef] = []
+  private var handler: EventHandlerRef?
+  private var wanted: [Int] { Self.choices.first { $0.0 == name }?.1 ?? [] }
+  var held: Int { keys.count }
+  var failed: Bool { keys.count < wanted.count }
+
+  func remove() {
+    keys.forEach { UnregisterEventHotKey($0) }
+    keys = []
+    if let handler { RemoveEventHandler(handler); self.handler = nil }
+  }
+  func register() {
+    remove()
+    guard !wanted.isEmpty else { return }
+    var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+    let target = GetApplicationEventTarget()
+    guard InstallEventHandler(target, { _, event, _ in
+      var id = EventHotKeyID()
+      guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+        nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr, id.signature == 0x4F46414C
+      else { return OSStatus(eventNotHandledErr) }
+      DispatchQueue.main.async { (NSApp.delegate as? Composer)?.summon() }
+      return noErr
+    }, 1, &spec, nil, &handler) == noErr else { return }
+    for (i, flags) in wanted.enumerated() {
+      var key: EventHotKeyRef?
+      let id = EventHotKeyID(signature:0x4F46414C,id:UInt32(i + 1))
+      if RegisterEventHotKey(UInt32(kVK_Space),UInt32(flags),id,target,0,&key) == noErr, let key { keys.append(key) }
+    }
+    if keys.isEmpty { remove() }
+  }
+}
+
+extension Composer {
+  func displayPreview(_ text:String,_ jpeg:Data?) {
+    let alert = NSAlert()
+    alert.messageText = "Local preview · Nothing sent"
+    let scroll = NSScrollView(frame:NSRect(x:0,y:0,width:560,height:400))
+    scroll.hasVerticalScroller = true
+    let view = NSTextView(frame:scroll.bounds)
+    view.isEditable = false
+    view.isVerticallyResizable = true
+    view.textContainer?.widthTracksTextView = true
+    view.font = .monospacedSystemFont(ofSize:12,weight:.regular)
+    view.string = text
+    if let data = jpeg, let image = NSImage(data:data) {
+      let attachment = NSTextAttachment()
+      attachment.image = image
+      let scale = min(1,530/max(1,image.size.width))
+      attachment.bounds = NSRect(x:0,y:0,width:image.size.width*scale,height:image.size.height*scale)
+      view.textStorage?.append(NSAttributedString(string:"\n"))
+      view.textStorage?.append(NSAttributedString(attachment:attachment))
+    }
+    scroll.documentView = view
+    alert.accessoryView = scroll
+    alert.runModal()
+  }
+
+  @objc func preview() {
+    if let filter = selection { capture(filter,"",previewOnly:true); return }
+    guard let dir = Bundle.main.executableURL?.deletingLastPathComponent() else { return }
+    let p = Process(), input = Pipe(), output = Pipe()
+    p.executableURL = dir.appendingPathComponent("openfall")
+    p.arguments = ["mcp"]
+    p.standardInput = input
+    p.standardOutput = output
+    p.standardError = FileHandle.nullDevice
+    var env = ProcessInfo.processInfo.environment
+    env["OPENFALL_BROWSER_PID"] = browserTarget.map { String($0.processIdentifier) }
+    p.environment = env
+    DispatchQueue.global().async {
+      defer { input.fileHandleForWriting.closeFile() }
+      do {
+        try p.run()
+        let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"observe","arguments":{}}}"#
+        try input.fileHandleForWriting.write(contentsOf:Data((request+"\n").utf8))
+        var data = Data()
+        while data.last != 10 {
+          let chunk = output.fileHandleForReading.availableData
+          if chunk.isEmpty { break }
+          data.append(chunk)
+        }
+        let reply = try JSONSerialization.jsonObject(with:data) as? [String:Any]
+        let result = reply?["result"] as? [String:Any]
+        let parts = result?["content"] as? [[String:String]]
+        let text = parts?.first?["text"] ?? "Observation unavailable."
+        let image = parts?.compactMap { $0["data"].flatMap { Data(base64Encoded:$0) } }.first
+        DispatchQueue.main.async { self.displayPreview(text,image) }
+      } catch {
+        DispatchQueue.main.async { self.show("Observation unavailable.") }
+      }
+    }
+  }
+
+  var updatesEnabled:Bool { !UserDefaults.standard.bool(forKey:"openfall.updatesOff") }
+  @objc func toggleUpdates() {
+    UserDefaults.standard.set(updatesEnabled,forKey:"openfall.updatesOff")
+    releaseURL = nil
+    checkUpdate()
+  }
+  @objc func openRelease() {
+    if let url = releaseURL { NSWorkspace.shared.open(url) }
+  }
+  func checkUpdate() {
+    guard updatesEnabled, let cache = FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask).first else { return }
+    helper(["update",cache.appendingPathComponent("Openfall").path]) { line in
+      if self.updatesEnabled && line.hasPrefix("https://github.com/") { self.releaseURL = URL(string:line) }
+    }
+  }
+
+  func helper(_ args:[String],_ receive:@escaping (String)->Void) {
+    let p = Process(), output = Pipe()
+    p.executableURL = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("openfall-tools")
+    p.arguments = args
+    var env = ProcessInfo.processInfo.environment
+    env["PATH"] = commandPath + ":/Applications/Ollama.app/Contents/Resources"
+    p.environment = env
+    p.standardOutput = output
+    p.standardError = FileHandle.nullDevice
+    DispatchQueue.global().async {
+      do {
+        try p.run()
+        var pending = Data()
+        while true {
+          let chunk = output.fileHandleForReading.availableData
+          if chunk.isEmpty { break }
+          pending.append(chunk)
+          while let end = pending.firstIndex(of:10) {
+            let line = String(decoding:pending[..<end],as:UTF8.self)
+            pending.removeSubrange(...end)
+            DispatchQueue.main.async { receive(line) }
+          }
+        }
+        p.waitUntilExit()
+        if p.terminationStatus != 0 { DispatchQueue.main.async { receive("failed") } }
+      } catch { DispatchQueue.main.async { receive("failed") } }
+    }
+  }
+
+  @objc func localSetup() {
+    setupProgress = "Checking local servers…"
+    helper(["detect"]) { servers in
+      self.setupProgress = nil
+      let alert = NSAlert()
+      alert.messageText = "Set up a local model"
+      let missing = servers.hasPrefix("missing:")
+      let names = missing ? String(servers.dropFirst(8)) : servers
+      alert.informativeText = "Local ports detected: " + (names.isEmpty ? "none" : names)
+        + (missing ? "\nInstall Ollama, then try setup again." : "\nDownload qwen3-vl:2b-instruct through Ollama and select it for desktop requests?")
+      alert.addButton(withTitle:"Cancel")
+      alert.addButton(withTitle:missing ? "Get Ollama…" : "Download and select")
+      guard alert.runModal() == .alertSecondButtonReturn else { return }
+      if missing {
+        NSWorkspace.shared.open(URL(string:"https://ollama.com/download")!)
+        return
+      }
+      self.setupProgress = "Downloading qwen3-vl:2b-instruct…"
+      self.show("Downloading qwen3-vl:2b-instruct…")
+      self.helper(["pull"]) { line in
+        if line.hasSuffix("%") {
+          self.setupProgress = "Downloading · " + line
+          // The menu has every step. A notice comes and goes by itself: one for every tenth is enough.
+          if line.hasSuffix("0%") { self.show("Downloading · " + line) }
+          return
+        }
+        self.setupProgress = nil
+        if line == "missing" {
+          NSWorkspace.shared.open(URL(string:"https://ollama.com/download")!)
+        } else if line == "qwen3-vl:2b-instruct" {
+          self.loadAgents()
+          guard self.run == nil && !self.recording && self.selection == nil else {
+            self.show("Downloaded. Choose Ollama when idle.")
+            return
+          }
+          self.dropWarm()
+          self.agent = "ollama"
+          self.model = line
+          self.autoAgent = false
+          UserDefaults.standard.set(self.agent,forKey:"openfall.agent")
+          UserDefaults.standard.set(line,forKey:"openfall.model.ollama")
+          self.show("Selected " + line)
+        } else { self.show("Start Ollama and retry the download.") }
+      }
+    }
+  }
+}
+
+extension Composer {
+  /// Openfall's pointer lives as long as the app. It comes out of the island, and stays beside the widest one.
+  func startPointer() {
+    let home = panel.frame.width > 0 ? global(NSPoint(x: nest.x + Island.most / 2 + 24, y: nest.y)) : nil
+    CursorOverlay.shared.start(home: home, from: panel.isVisible ? global(nest) : nil, after: island.opensIn + 0.25) { [weak self] in
+      if let self, self.run != nil { self.stopRun() }
+    }
+  }
+  /// The same point counted from the top of the first screen, as the pointer and the engine do.
+  func global(_ p: NSPoint) -> CGPoint { CGPoint(x: p.x, y: (NSScreen.screens.first?.frame.height ?? 0) - p.y) }
+}

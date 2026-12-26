@@ -1,0 +1,927 @@
+import AppKit
+import QuartzCore
+
+/// The first start: one dark window like the island, in four steps. Later only the one with the permissions
+/// comes back, when macOS has forgotten them.
+enum Step: Int, CaseIterable { case hello, access, brain, trial }
+
+private func ivory(_ alpha: CGFloat) -> NSColor { .ivory.withAlphaComponent(alpha) }
+private let easy = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
+
+// MARK: - What the pages are made of
+
+/// Words of a page. `wide` is where they turn into a second line.
+private func words(_ text: String, _ size: CGFloat, _ weight: NSFont.Weight = .regular, _ alpha: CGFloat = 1, wide: CGFloat, center: Bool = false) -> NSTextField {
+  let field = NSTextField(wrappingLabelWithString: text), style = NSMutableParagraphStyle()
+  (style.lineSpacing, style.alignment) = (size < 20 ? 2 : 0, center ? .center : .left)
+  // Large letters stand too far apart, small ones too close.
+  field.attributedStringValue = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: size, weight: weight), .foregroundColor: ivory(alpha), .paragraphStyle: style, .kern: size > 20 ? -0.4 : size < 12 ? 0.1 : 0])
+  field.isSelectable = false
+  field.frame.size = NSSize(width: wide, height: ceil(field.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: wide, height: 1000)).height))
+  return field
+}
+private func symbol(_ name: String, _ size: CGFloat, _ colour: NSColor, _ weight: NSFont.Weight = .medium) -> NSImage? {
+  NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: size, weight: weight).applying(.init(paletteColors: [colour])))
+}
+
+/// What can be pressed in this window. It lights up under the pointer, gives way while it is held down, and acts
+/// when it is let go: who pressed by mistake can still move away from it.
+class Plate: Control {
+  private let radius: CGFloat, small: CGFloat
+  /// Its ground, and that with the pointer on it.
+  var ground: (rest: CGFloat, over: CGFloat) = (0, 0) { didSet { paint() } }
+  private var over = false, down = false
+
+  init(_ size: NSSize, _ radius: CGFloat, gives small: CGFloat = 0.985) {
+    (self.radius, self.small) = (radius, small)
+    super.init(frame: NSRect(origin: .zero, size: size))
+    (isBordered, title, wantsLayer) = (false, "", true)
+    setButtonType(.momentaryChange)
+    layer?.cornerRadius = radius
+    layer?.cornerCurve = .continuous
+    addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited], owner: self))
+  }
+  required init?(coder: NSCoder) { nil }
+  // A button counts from its top; these are built like the rest, from below.
+  override var isFlipped: Bool { false }
+  /// Pictures and words in it are only to be seen: the press is for all of it.
+  override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+  /// What cannot be pressed just now is dim.
+  override var isEnabled: Bool { didSet { layer?.opacity = isEnabled ? 1 : 0.45 } }
+  // For who goes through a window with the keyboard.
+  override var focusRingMaskBounds: NSRect { bounds }
+  override func drawFocusRingMask() { NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill() }
+
+  private func paint() { layer?.backgroundColor = ivory(over ? ground.over : ground.rest).cgColor }
+  override func mouseEntered(with event: NSEvent) { over = true; paint() }
+  override func mouseExited(with event: NSEvent) { over = false; paint() }
+  override func mouseDown(with event: NSEvent) { give(true); super.mouseDown(with: event); give(false) }
+  override func sendAction(_ action: Selector?, to target: Any?) -> Bool { give(false); return super.sendAction(action, to: target) }
+  private func give(_ to: Bool) {
+    guard to != down, isEnabled else { return }
+    down = to
+    guard !Island.still() else { return }
+    let middle = CGPoint(x: 0.5, y: 0.5), held = NSValue(caTransform3D: Spring.shrunk(bounds.size, to: middle, by: small))
+    if to { layer?.stay(Spring.move("transform", NSValue(caTransform3D: CATransform3DIdentity), held, 0.1), as: "give") } else { layer?.add(Spring.grow(bounds.size, from: middle, by: small), forKey: "give") }
+  }
+}
+
+/// A button with a word on it: the one that goes on, another one, or no more than the word.
+final class Key: Plate {
+  enum Look { case main, soft, plain }
+  private(set) var look = Look.plain
+
+  init(_ name: String, _ look: Look, _ target: AnyObject?, _ action: Selector?) {
+    super.init(.zero, 10, gives: 0.96)
+    (self.target, self.action) = (target, action)
+    say(name, look)
+  }
+  required init?(coder: NSCoder) { nil }
+
+  func say(_ name: String, _ to: Look? = nil) {
+    look = to ?? look
+    attributedTitle = NSAttributedString(string: name, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: look == .main ? .semibold : .medium), .foregroundColor: look == .main ? NSColor.night : ivory(look == .plain ? 0.6 : 0.95)])
+    setAccessibilityLabel(name)
+    ground = switch look { case .main: (0.94, 1); case .soft: (0.11, 0.18); case .plain: (0, 0.08) }
+  }
+  /// As wide as its words, with some room on both sides.
+  func fit(_ height: CGFloat, least: CGFloat = 0) { frame.size = NSSize(width: max(least, ceil(attributedTitle.size().width) + 30), height: height) }
+}
+
+/// A green tick in a circle, drawn when something goes on.
+final class Tick: CALayer {
+  private let line = CAShapeLayer()
+  init(_ side: CGFloat) {
+    super.init()
+    bounds = CGRect(x: 0, y: 0, width: side, height: side)
+    cornerRadius = side / 2
+    backgroundColor = NSColor.leaf.withAlphaComponent(0.18).cgColor
+    let path = CGMutablePath(), k = side / 24
+    path.addLines(between: [CGPoint(x: 7 * k, y: 12.2 * k), CGPoint(x: 10.6 * k, y: 8.6 * k), CGPoint(x: 17 * k, y: 15.8 * k)])
+    (line.path, line.fillColor, line.strokeColor, line.lineWidth, line.lineCap, line.lineJoin) = (path, nil, NSColor.leaf.cgColor, 2.1 * k, .round, .round)
+    line.contentsScale = 2
+    addSublayer(line)
+  }
+  override init(layer: Any) { super.init(layer: layer) }
+  required init?(coder: NSCoder) { nil }
+  func draw() {
+    guard !Island.still() else { return }
+    line.go("strokeEnd", 0, 1, 0.3, after: 0.08, .easeInEaseOut)
+    play(Spring.move("transform.scale", 0.5, 1, 0.3), as: "pop")
+    go("opacity", 0, 1, 0.12)
+  }
+}
+
+/// One row of a list: a picture, a name, and why.
+class Row: Plate {
+  static let height: CGFloat = 54
+  let name: String
+  init(_ icon: String, _ name: String, _ why: String, _ width: CGFloat, room: CGFloat = 100) {
+    self.name = name
+    super.init(NSSize(width: width, height: Self.height), 14)
+    let picture = NSImageView(frame: NSRect(x: 14, y: (Self.height - 24) / 2, width: 26, height: 24))
+    picture.image = symbol(icon, 16, ivory(0.9))
+    let head = words(name, 13.5, .semibold, wide: width - 52 - room), tail = words(why, 12, .regular, 0.58, wide: width - 52 - room)
+    head.frame.origin = NSPoint(x: 52, y: Self.height / 2 - 0.5)
+    tail.frame.origin = NSPoint(x: 52, y: Self.height / 2 - 1 - tail.frame.height)
+    for view in [picture, head, tail] { addSubview(view) }
+    setAccessibilityLabel(name)
+    setAccessibilityHelp(why)
+  }
+  required init?(coder: NSCoder) { nil }
+}
+
+/// A permission: a button until it is on, and then a tick.
+final class Permit: Row {
+  let key: String, allow: Key
+  private let tick = Tick(22)
+  private(set) var on: Bool?
+  init(_ key: String, _ icon: String, _ name: String, _ why: String, _ width: CGFloat, _ target: AnyObject, _ action: Selector) {
+    self.key = key
+    allow = Key("Allow", .soft, target, action)
+    super.init(icon, name, why, width)
+    allow.identifier = NSUserInterfaceItemIdentifier(key)
+    allow.fit(28, least: 72)
+    allow.frame.origin = NSPoint(x: width - 14 - allow.frame.width, y: (Self.height - 28) / 2)
+    allow.setAccessibilityLabel("Allow " + name)
+    addSubview(allow)
+    CALayer.quiet { tick.position = CGPoint(x: width - 14 - 36, y: Self.height / 2); tick.isHidden = true; layer?.addSublayer(tick) }
+    // Only its button does something.
+    refusesFirstResponder = true
+    setAccessibilityRole(.group)
+  }
+  required init?(coder: NSCoder) { nil }
+  override func hitTest(_ point: NSPoint) -> NSView? { allow.hitTest(convert(point, from: superview)) }
+  /// Says whether that is news.
+  func set(_ granted: Bool) -> Bool {
+    guard on != granted else { return false }
+    let first = on == nil
+    on = granted
+    allow.isHidden = granted
+    CALayer.quiet { tick.isHidden = !granted }
+    if granted, !first { tick.draw() }
+    setAccessibilityLabel(name + (granted ? ", allowed" : ", not allowed yet"))
+    return true
+  }
+}
+
+/// One of several, of which one is taken. One that is not ready yet only says how it would be.
+final class Choice: Row {
+  let id: String
+  private let ring = CALayer(), dot = CALayer()
+  private(set) var on = false
+  init(_ id: String, _ icon: String, _ name: String, _ why: String, _ width: CGFloat, ready: Bool = true, _ target: AnyObject, _ action: Selector) {
+    self.id = id
+    super.init(icon, name, why, width, room: 52)
+    (self.target, self.action, isEnabled) = (target, action, ready)
+    setAccessibilityRole(.radioButton)
+    guard ready else { return }
+    ground = (0, 0.05)
+    CALayer.quiet {
+      for (layer, side) in [(ring, 18), (dot, 8)] as [(CALayer, CGFloat)] {
+        (layer.bounds, layer.cornerRadius) = (CGRect(x: 0, y: 0, width: side, height: side), side / 2)
+        layer.position = CGPoint(x: width - 27, y: Self.height / 2)
+        self.layer?.addSublayer(layer)
+      }
+      ring.borderWidth = 1.5
+      dot.backgroundColor = NSColor.night.cgColor
+      show()
+    }
+  }
+  required init?(coder: NSCoder) { nil }
+  func set(_ to: Bool) {
+    guard on != to else { return }
+    on = to
+    show()
+    if to, !Island.still() { dot.add(Spring.move("transform.scale", 0.2, 1, 0.25), forKey: "pop") }
+  }
+  private func show() {
+    (ring.backgroundColor, ring.borderColor) = (on ? NSColor.ivory.cgColor : nil, ivory(on ? 1 : 0.35).cgColor)
+    dot.opacity = on ? 1 : 0
+    setAccessibilityValue(on)
+  }
+}
+
+/// On or off, with a knob that slides.
+final class Flip: Row {
+  private let track = CALayer(), knob = CALayer()
+  private(set) var on = false
+  init(_ icon: String, _ name: String, _ why: String, _ width: CGFloat, _ target: AnyObject, _ action: Selector) {
+    super.init(icon, name, why, width, room: 76)
+    (self.target, self.action) = (target, action)
+    CALayer.quiet {
+      (track.bounds, track.cornerRadius, track.position) = (CGRect(x: 0, y: 0, width: 40, height: 24), 12, CGPoint(x: width - 34, y: Self.height / 2))
+      (knob.bounds, knob.cornerRadius) = (CGRect(x: 0, y: 0, width: 20, height: 20), 10)
+      layer?.addSublayer(track)
+      track.addSublayer(knob)
+      show()
+    }
+    setAccessibilityRole(.checkBox)
+  }
+  required init?(coder: NSCoder) { nil }
+  func set(_ to: Bool) {
+    guard on != to else { return }
+    on = to
+    CATransaction.begin()
+    CATransaction.setAnimationDuration(Island.still() ? 0 : 0.2)
+    CATransaction.setAnimationTimingFunction(easy)
+    show()
+    CATransaction.commit()
+  }
+  private func show() {
+    track.backgroundColor = (on ? NSColor.amber : ivory(0.18)).cgColor
+    knob.backgroundColor = (on ? NSColor.night : NSColor.ivory).cgColor
+    knob.position = CGPoint(x: on ? 28 : 12, y: 12)
+    setAccessibilityValue(on)
+  }
+}
+
+/// A request to try: it goes to the island with one click, and gets a tick when it is done.
+final class Trial: Plate {
+  let request: String
+  private let tick = Tick(20), arrow = NSImageView()
+  private(set) var went = false
+  init(_ icon: String, _ request: String, _ width: CGFloat, _ target: AnyObject, _ action: Selector) {
+    self.request = request
+    super.init(NSSize(width: width, height: 42), 12)
+    (self.target, self.action, ground) = (target, action, (0.07, 0.13))
+    let picture = NSImageView(frame: NSRect(x: 13, y: 10, width: 24, height: 22)), text = words(request, 13.5, .medium, wide: width - 96)
+    picture.image = symbol(icon, 14, ivory(0.8))
+    text.frame.origin = NSPoint(x: 48, y: (42 - text.frame.height) / 2)
+    arrow.frame = NSRect(x: width - 38, y: 11, width: 24, height: 20)
+    arrow.image = symbol("return", 11, ivory(0.45), .semibold)
+    for view in [picture, text, arrow] { addSubview(view) }
+    CALayer.quiet { tick.position = CGPoint(x: width - 26, y: 21); tick.isHidden = true; layer?.addSublayer(tick) }
+    setAccessibilityLabel("Try: " + request)
+  }
+  required init?(coder: NSCoder) { nil }
+  func done() {
+    (went, arrow.isHidden) = (true, true)
+    CALayer.quiet { tick.isHidden = false }
+    tick.draw()
+  }
+}
+
+/// Where one is: the dot of this step is a longer one.
+final class Dots: NSView {
+  private let dots: [CALayer]
+  init(_ count: Int) {
+    dots = (0..<count).map { _ in CALayer() }
+    super.init(frame: NSRect(x: 0, y: 0, width: CGFloat(count) * 14 + 14, height: 6))
+    wantsLayer = true
+    for dot in dots { dot.cornerRadius = 3; layer?.addSublayer(dot) }
+    CALayer.quiet { at(0) }
+    setAccessibilityElement(true)
+    setAccessibilityRole(.staticText)
+  }
+  required init?(coder: NSCoder) { nil }
+  func at(_ step: Int) {
+    CATransaction.begin()
+    if CATransaction.disableActions() == false { CATransaction.setAnimationDuration(Island.still() ? 0 : 0.28); CATransaction.setAnimationTimingFunction(easy) }
+    var x: CGFloat = 0
+    for (i, dot) in dots.enumerated() {
+      let wide: CGFloat = i == step ? 20 : 6
+      dot.frame = CGRect(x: x, y: 0, width: wide, height: 6)
+      dot.backgroundColor = ivory(i == step ? 1 : 0.24).cgColor
+      x += wide + 8
+    }
+    CATransaction.commit()
+    setAccessibilityLabel("Step \(step + 1) of \(dots.count)")
+  }
+}
+
+// MARK: - The film on the first page
+
+/// What it does, as a small film that repeats: a request is typed, the pointer goes and does it, a tick, a reply.
+/// Every layer has its own tracks, all of one length. Core Animation plays them; no timer runs, nothing is recorded.
+final class Demo: NSView {
+  static let long = 10.5
+  /// Who wants no movement sees how it ends.
+  private static let end = 7.4
+  private let since = CACurrentMediaTime()
+  private let still = Island.still()
+
+  /// From the first value to the next ones: when each change begins, how long it takes, and where it goes.
+  private func play(_ layer: CALayer, _ path: String, _ first: Any, _ moves: [(at: Double, takes: Double, to: Any)], _ pace: CAMediaTimingFunction = easy) {
+    if still { CALayer.quiet { layer.setValue(moves.last { $0.at <= Self.end }?.to ?? first, forKeyPath: path) }; return }
+    var (values, times, was) = ([first], [0.0], first)
+    for move in moves { values += [was, move.to]; times += [move.at, move.at + move.takes]; was = move.to }
+    let way = CAKeyframeAnimation(keyPath: path)
+    (way.values, way.keyTimes) = (values + [was], (times + [Self.long]).map { NSNumber(value: $0 / Self.long) })
+    way.timingFunctions = Array(repeating: pace, count: values.count)
+    (way.duration, way.repeatCount, way.beginTime) = (Self.long, .infinity, since)
+    layer.add(way, forKey: path)
+  }
+  /// It is there from one moment to another.
+  private func shows(_ layer: CALayer, _ from: Double, _ to: Double, _ takes: Double = 0.16) { play(layer, "opacity", 0, [(from, takes, 1), (to, takes, 0)]) }
+
+  private func text(_ string: String, _ size: CGFloat, _ colour: NSColor, _ weight: NSFont.Weight = .medium) -> CATextLayer {
+    let layer = CATextLayer(), words = NSAttributedString(string: string, attributes: [.font: NSFont.systemFont(ofSize: size, weight: weight), .foregroundColor: colour])
+    (layer.string, layer.contentsScale, layer.anchorPoint) = (words, 2, CGPoint(x: 0, y: 0.5))
+    layer.bounds = CGRect(origin: .zero, size: CGSize(width: ceil(words.size().width) + 2, height: ceil(words.size().height)))
+    return layer
+  }
+  /// The words come letter by letter.
+  private func types(_ words: CATextLayer, _ from: Double, _ seconds: Double) {
+    guard !still, let all = words.string as? NSAttributedString else { return }
+    let mask = CALayer(), count = all.length
+    (mask.backgroundColor, mask.anchorPoint, mask.bounds) = (.black, .zero, words.bounds)
+    words.mask = mask
+    let way = CAKeyframeAnimation(keyPath: "bounds.size.width"), start = from / Self.long, each = seconds / Self.long / Double(count)
+    // One value for each stretch between two times.
+    way.values = [0] + (1...count).map { $0 == count ? words.bounds.width : all.attributedSubstring(from: NSRange(location: 0, length: $0)).size().width }
+    way.keyTimes = ([0] + (0..<count).map { start + Double($0) * each } + [1]).map { NSNumber(value: $0) }
+    way.calculationMode = .discrete
+    (way.duration, way.repeatCount, way.beginTime) = (Self.long, .infinity, since)
+    mask.add(way, forKey: "types")
+  }
+  private func box(_ rect: CGRect, _ colour: NSColor, _ radius: CGFloat, in parent: CALayer) -> CALayer {
+    let layer = CALayer()
+    (layer.frame, layer.backgroundColor, layer.cornerRadius, layer.cornerCurve) = (rect, colour.cgColor, radius, .continuous)
+    parent.addSublayer(layer)
+    return layer
+  }
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    layer?.masksToBounds = true
+    CALayer.quiet { draw(in: layer!) }
+    setAccessibilityElement(true)
+    setAccessibilityRole(.image)
+    setAccessibilityLabel("Openfall is asked for a cheap blue pen, and finds one while you watch")
+  }
+  required init?(coder: NSCoder) { nil }
+
+  private func draw(in scene: CALayer) {
+    let (w, h) = (frame.width, frame.height)
+    // An evening sky over hills, which ends in the black of the window.
+    let sky = CAGradientLayer()
+    sky.frame = CGRect(x: 0, y: 0, width: w, height: h)
+    func tint(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1) -> NSColor { NSColor(srgbRed: r, green: g, blue: b, alpha: a) }
+    sky.colors = [tint(0.10, 0.11, 0.24), tint(0.25, 0.20, 0.40), tint(0.56, 0.33, 0.44), tint(0.90, 0.58, 0.42)].map(\.cgColor)
+    (sky.locations, sky.startPoint, sky.endPoint) = ([0, 0.38, 0.68, 1], CGPoint(x: 0.42, y: 1), CGPoint(x: 0.58, y: 0.12))
+    scene.addSublayer(sky)
+    for i in 0..<26 {
+      let side: CGFloat = i % 5 == 0 ? 2 : 1.2
+      _ = box(CGRect(x: CGFloat((i * 113 + 41) % Int(w)), y: h * 0.62 + CGFloat((i * 67 + 13) % Int(h * 0.36)), width: side, height: side), ivory(i % 5 == 0 ? 0.55 : 0.3), side / 2, in: scene)
+    }
+    for (i, colour) in [tint(0.34, 0.20, 0.36), tint(0.20, 0.13, 0.27), tint(0.09, 0.07, 0.15)].enumerated() {
+      let hill = CAShapeLayer(), path = CGMutablePath(), base = h * (0.44 - 0.13 * CGFloat(i)), swing = CGFloat(i % 2 == 0 ? 1 : -1) * 26
+      path.move(to: .zero)
+      path.addLine(to: CGPoint(x: 0, y: base + swing))
+      path.addCurve(to: CGPoint(x: w, y: base - swing * 0.4), control1: CGPoint(x: w * 0.32, y: base + swing * 2.1), control2: CGPoint(x: w * 0.62, y: base - swing * 2.4))
+      path.addLine(to: CGPoint(x: w, y: 0))
+      (hill.path, hill.fillColor, hill.contentsScale) = (path, colour.cgColor, 2)
+      scene.addSublayer(hill)
+    }
+    let ground = CAGradientLayer()
+    (ground.frame, ground.colors, ground.startPoint, ground.endPoint) = (CGRect(x: 0, y: 0, width: w, height: 90), [NSColor.night.cgColor, NSColor.night.withAlphaComponent(0).cgColor], .zero, CGPoint(x: 0, y: 1))
+    scene.addSublayer(ground)
+
+    // All that moves goes dark together before it begins again.
+    let all = CALayer()
+    all.frame = scene.bounds
+    scene.addSublayer(all)
+    play(all, "opacity", 0, [(0.05, 0.2, 1), (Self.long - 0.55, 0.35, 0)])
+    shop(in: all, CGRect(x: w / 2 - 158, y: 62, width: 316, height: 188))
+    reply(in: all, CGPoint(x: w / 2 + 96, y: 66))
+    island(in: all, CGPoint(x: w / 2, y: h - 40))
+    pointer(in: all, [(0.95, 0.5, CGPoint(x: w / 2 + 150, y: h - 44)), (3.35, 0.55, CGPoint(x: w / 2 - 34, y: 224)), (4.95, 0.5, CGPoint(x: w / 2 + 12, y: 116))], from: CGPoint(x: w / 2 + 20, y: h - 40), clicks: [3.95, 5.5])
+  }
+
+  /// A shop where it looks for the pen.
+  private func shop(in all: CALayer, _ rect: CGRect) {
+    let shop = box(rect, NSColor(srgbRed: 0.985, green: 0.982, blue: 0.97, alpha: 1), 12, in: all)
+    (shop.shadowColor, shop.shadowOpacity, shop.shadowRadius, shop.shadowOffset) = (.black, 0.45, 18, CGSize(width: 0, height: -8))
+    play(shop, "transform.scale", 0.96, [(0.1, 0.45, 1)])
+    let top = rect.height - 17
+    for (i, colour) in [NSColor.systemRed, .systemYellow, .systemGreen].enumerated() { _ = box(CGRect(x: 13 + CGFloat(i) * 14, y: top - 4, width: 8, height: 8), colour.withAlphaComponent(0.85), 4, in: shop) }
+    let field = box(CGRect(x: 66, y: top - 11, width: 200, height: 22), NSColor(white: 0.9, alpha: 1), 7, in: shop), looks = CALayer()
+    looks.frame = CGRect(x: 7, y: 5, width: 12, height: 12)
+    (looks.contents, looks.contentsGravity) = (symbol("magnifyingglass", 10, NSColor(white: 0.45, alpha: 1), .semibold)?.layerContents(forContentsScale: 2), .resizeAspect)
+    field.addSublayer(looks)
+    let asked = text("blue pen", 11.5, NSColor(white: 0.12, alpha: 1))
+    asked.position = CGPoint(x: 24, y: 11)
+    field.addSublayer(asked)
+    types(asked, 4.1, 0.35)
+    field.borderColor = NSColor(srgbRed: 0.25, green: 0.5, blue: 1, alpha: 1).cgColor
+    play(field, "borderWidth", 0, [(3.97, 0.08, 1.5), (4.6, 0.1, 0)])
+    // What is there first, and what the search finds.
+    func shelf(_ pens: [(NSColor, String)]) -> CALayer {
+      let shelf = CALayer()
+      shelf.frame = CGRect(x: 0, y: 0, width: rect.width, height: rect.height - 38)
+      shop.addSublayer(shelf)
+      for (i, (colour, price)) in pens.enumerated() {
+        let card = box(CGRect(x: 14 + CGFloat(i) * 98, y: 14, width: 92, height: 122), .white, 9, in: shelf), pen = CALayer()
+        (card.borderColor, card.borderWidth) = (NSColor(white: 0, alpha: 0.08).cgColor, 1)
+        (pen.bounds, pen.position) = (CGRect(x: 0, y: 0, width: 9, height: 66), CGPoint(x: 46, y: 74))
+        pen.setAffineTransform(CGAffineTransform(rotationAngle: -0.62))
+        card.addSublayer(pen)
+        _ = box(CGRect(x: 0, y: 12, width: 9, height: 54), colour, 3, in: pen)
+        _ = box(CGRect(x: 0, y: 48, width: 9, height: 3), .white.withAlphaComponent(0.55), 0, in: pen)
+        let tip = CAShapeLayer(), path = CGMutablePath()
+        path.addLines(between: [CGPoint(x: 0.5, y: 13), CGPoint(x: 8.5, y: 13), CGPoint(x: 4.5, y: 0)])
+        path.closeSubpath()
+        (tip.path, tip.fillColor, tip.contentsScale) = (path, NSColor(white: 0.25, alpha: 1).cgColor, 2)
+        pen.addSublayer(tip)
+        let tag = text(price, 12.5, NSColor(white: 0.15, alpha: 1), .semibold)
+        tag.position = CGPoint(x: 46 - tag.bounds.width / 2, y: 18)
+        card.addSublayer(tag)
+        guard price == "$2" else { continue }
+        // The one that is taken.
+        let ring = box(card.bounds.insetBy(dx: -2, dy: -2), .clear, 11, in: card)
+        (ring.borderColor, ring.borderWidth) = (NSColor(srgbRed: 0.18, green: 0.70, blue: 0.36, alpha: 1).cgColor, 2.5)
+        shows(ring, 5.55, 9.9, 0.1)
+        play(card, "transform.scale", 1, [(5.5, 0.09, 0.95), (5.6, 0.25, 1)])
+      }
+      return shelf
+    }
+    let first = shelf([(.systemOrange, "$3"), (.systemGreen, "$5"), (.systemPink, "$4")]), found = shelf([(NSColor(srgbRed: 0.20, green: 0.36, blue: 0.85, alpha: 1), "$4"), (NSColor(srgbRed: 0.16, green: 0.52, blue: 0.96, alpha: 1), "$2"), (NSColor(srgbRed: 0.28, green: 0.62, blue: 0.86, alpha: 1), "$6")])
+    play(first, "opacity", 1, [(4.55, 0.15, 0)])
+    play(found, "opacity", 0, [(4.6, 0.2, 1)])
+    play(found, "transform.translation.y", -8, [(4.6, 0.3, 0)])
+  }
+
+  /// The island, smaller than the real one: the bird comes, it opens, is typed into, works, and is done.
+  private func island(in all: CALayer, _ middle: CGPoint) {
+    let high: CGFloat = 34, pill = CALayer(), asked = text("find a cheap blue pen", 12.5, .ivory), works = text("Looking…", 12.5, .ivory), wide = ceil(asked.bounds.width) + 84
+    /// How wide it is, and when that changes.
+    let widths: [(at: Double, takes: Double, to: CGFloat)] = [(0.75, 0.3, 76), (1.35, 0.25, wide), (3.1, 0.25, 136), (6.05, 0.25, 76)]
+    (pill.bounds, pill.position, pill.cornerRadius) = (CGRect(x: 0, y: 0, width: high, height: high), middle, high / 2)
+    (pill.backgroundColor, pill.borderColor, pill.borderWidth) = (NSColor.night.cgColor, ivory(0.45).cgColor, 1)
+    all.addSublayer(pill)
+    play(pill, "opacity", 0, [(0.66, 0.1, 1)])
+    play(pill, "bounds.size.width", high, widths.map { ($0.at, $0.takes, $0.to) })
+    // A light goes round its edge while it works.
+    let ring = CALayer(), edge = CALayer(), light = CAGradientLayer()
+    for part in [edge, ring] {
+      (part.bounds, part.position, part.cornerRadius) = (CGRect(x: 0, y: 0, width: 136, height: high), middle, high / 2)
+    }
+    ring.position = CGPoint(x: 68, y: high / 2)
+    (ring.borderWidth, ring.borderColor) = (1.75, .black)
+    edge.mask = ring
+    all.addSublayer(edge)
+    (light.type, light.bounds, light.startPoint, light.endPoint) = (.radial, CGRect(x: 0, y: 0, width: 96, height: 96), CGPoint(x: 0.5, y: 0.5), CGPoint(x: 1, y: 1))
+    light.colors = [1, 0.55, 0].map { ivory($0).cgColor }
+    edge.addSublayer(light)
+    shows(edge, 3.35, 6.0, 0.15)
+    let level = CAMediaTimingFunction(name: .linear)
+    play(light, "position.x", 0, [(3.3, 0.6, 136), (4.0, 0.6, 0), (4.7, 0.6, 136), (5.4, 0.6, 0)], level)
+    play(light, "position.y", high, [(3.9, 0.1, 0), (4.6, 0.1, high), (5.3, 0.1, 0), (6.0, 0.1, high)], level)
+
+    // Words in the middle, the bird on the left, and what one can press on the right.
+    asked.position = CGPoint(x: middle.x - wide / 2 + 34, y: middle.y)
+    works.position = CGPoint(x: middle.x - 34, y: middle.y)
+    for words in [asked, works] { all.addSublayer(words) }
+    shows(asked, 1.5, 3.05, 0.08)
+    types(asked, 1.65, 1.15)
+    shows(works, 3.3, 6.0, 0.12)
+    let bird = Bird(19), mic = CALayer(), stop = CALayer(), left = widths.map { ($0.at, $0.takes, middle.x - $0.to / 2 + 17 as Any) }, right = widths.map { ($0.at, $0.takes, middle.x + $0.to / 2 - 17 as Any) }
+    for (knob, name, front, back) in [(mic, "mic.fill", NSColor.ivory, NSColor(white: 0.17, alpha: 1)), (stop, "stop.fill", .night, .ivory)] {
+      (knob.bounds, knob.cornerRadius, knob.backgroundColor, knob.position) = (CGRect(x: 0, y: 0, width: 26, height: 26), 13, back.cgColor, middle)
+      let glyph = CALayer()
+      glyph.frame = CGRect(x: 6, y: 6, width: 14, height: 14)
+      (glyph.contents, glyph.contentsGravity) = (symbol(name, 12, front, .semibold)?.layerContents(forContentsScale: 2), .resizeAspect)
+      knob.addSublayer(glyph)
+      all.addSublayer(knob)
+      play(knob, "position.x", middle.x, right)
+    }
+    play(mic, "opacity", 0, [(0.85, 0.15, 1), (3.1, 0.1, 0), (6.05, 0.15, 1)])
+    shows(stop, 3.1, 6.05, 0.1)
+    bird.position = middle
+    all.addSublayer(bird)
+    play(bird, "position.x", middle.x - 250, [(0, 0.7, middle.x)] + left)
+    play(bird, "position.y", middle.y - 46, [(0.1, 0.6, middle.y), (6.2, 0.15, middle.y + 7), (8.1, 0.15, middle.y)])
+    play(bird, "opacity", 1, [(6.2, 0.12, 0), (8.1, 0.15, 1)])
+    if !still { bird.beat(fast: 0...0.8, calm: 3.3...6.1, of: Self.long, since: since) }
+    let tick = CAShapeLayer(), path = CGMutablePath()
+    path.addLines(between: [CGPoint(x: -5.5, y: 0), CGPoint(x: -1.6, y: -3.9), CGPoint(x: 5.6, y: 4.8)])
+    (tick.path, tick.fillColor, tick.strokeColor, tick.lineWidth, tick.lineCap, tick.lineJoin, tick.contentsScale) = (path, nil, NSColor.leaf.cgColor, 2.4, .round, .round, 2)
+    tick.position = CGPoint(x: middle.x - 38 + 17, y: middle.y)
+    all.addSublayer(tick)
+    shows(tick, 6.25, 8.05, 0.1)
+    play(tick, "strokeEnd", 0, [(6.28, 0.26, 1)])
+  }
+
+  /// What it says when it is done.
+  private func reply(in all: CALayer, _ corner: CGPoint) {
+    let words = text("Got one for $2 💙", 12.5, .ivory), bubble = box(CGRect(x: corner.x, y: corner.y - 16, width: words.bounds.width + 26, height: 32), .night, 11, in: all)
+    (bubble.borderColor, bubble.borderWidth) = (ivory(0.9).cgColor, 1.2)
+    words.position = CGPoint(x: 13, y: 16)
+    bubble.addSublayer(words)
+    shows(bubble, 6.5, 9.85, 0.12)
+    play(bubble, "transform.scale", 0.86, [(6.5, 0.28, 1)])
+  }
+
+  /// Openfall's own pointer: where it goes and when, and when it presses.
+  private func pointer(in all: CALayer, _ stops: [(at: Double, takes: Double, to: CGPoint)], from nest: CGPoint, clicks: [Double]) {
+    let pointer = CALayer(), arrow = CGMutablePath(), rim = CAShapeLayer(), fill = CAGradientLayer(), shape = CAShapeLayer()
+    arrow.addLines(between: [CGPoint(x: 1, y: 21), CGPoint(x: 1, y: 3), CGPoint(x: 6.2, y: 7.2), CGPoint(x: 14.5, y: 7.6)])
+    arrow.closeSubpath()
+    (pointer.bounds, pointer.anchorPoint) = (CGRect(x: 0, y: 0, width: 18, height: 22), CGPoint(x: 0.05, y: 0.95))
+    (rim.path, rim.fillColor, rim.strokeColor, rim.lineWidth, rim.lineJoin, rim.contentsScale) = (arrow, NSColor.white.cgColor, NSColor.white.cgColor, 3.4, .round, 2)
+    (rim.shadowColor, rim.shadowOpacity, rim.shadowRadius, rim.shadowOffset) = (.black, 0.4, 3, CGSize(width: 0, height: -1))
+    (shape.path, shape.lineJoin, shape.contentsScale) = (arrow, .round, 2)
+    (fill.frame, fill.mask, fill.contentsScale) = (pointer.bounds, shape, 2)
+    fill.colors = [NSColor(srgbRed: 0.25, green: 0.55, blue: 1, alpha: 1).cgColor, NSColor(srgbRed: 0.60, green: 0.30, blue: 1, alpha: 1).cgColor]
+    (fill.startPoint, fill.endPoint) = (CGPoint(x: 0.3, y: 1), CGPoint(x: 0.7, y: 0))
+    for (i, at) in clicks.enumerated() {
+      let ripple = CALayer(), place = stops[stops.count - clicks.count + i].to
+      (ripple.bounds, ripple.cornerRadius, ripple.position) = (CGRect(x: 0, y: 0, width: 44, height: 44), 22, place)
+      (ripple.borderColor, ripple.borderWidth) = (NSColor(srgbRed: 0.38, green: 0.45, blue: 1, alpha: 1).cgColor, 2)
+      all.addSublayer(ripple)
+      play(ripple, "opacity", 0, [(at, 0.02, 0.9), (at + 0.03, 0.4, 0)])
+      play(ripple, "transform.scale", 0.2, [(at, 0.45, 1)])
+    }
+    for part in [rim, fill] { pointer.addSublayer(part) }
+    all.addSublayer(pointer)
+    play(pointer, "opacity", 0, [(0.95, 0.15, 1)])
+    // Not in a straight line: up and down it starts later than to the side.
+    play(pointer, "position.x", nest.x, stops.map { ($0.at, $0.takes, $0.to.x) }, CAMediaTimingFunction(name: .easeInEaseOut))
+    play(pointer, "position.y", nest.y, stops.map { ($0.at, $0.takes, $0.to.y) }, CAMediaTimingFunction(controlPoints: 0.6, 0, 0.3, 1))
+    play(pointer, "transform.scale", 1, clicks.flatMap { [($0 - 0.06, 0.06, 0.82), ($0 + 0.02, 0.18, 1)] })
+  }
+}
+
+// MARK: - The window
+
+/// One page, written from the top down.
+final class Page: NSView {
+  static let side: CGFloat = 36
+  /// Where the next thing goes.
+  var y: CGFloat = 0
+  var permits: [Permit] = [], choices: [Choice] = [], trials: [Trial] = [], auto: Flip?
+  override var isFlipped: Bool { true }
+  var wide: CGFloat { frame.width - 2 * Self.side }
+
+  func add(_ view: NSView, gap: CGFloat = 0, x: CGFloat? = nil) {
+    y += gap
+    view.setFrameOrigin(NSPoint(x: x ?? ((frame.width - view.frame.width) / 2).rounded(), y: y.rounded()))
+    view.wantsLayer = true
+    addSubview(view)
+    y += view.frame.height
+  }
+  func head(_ title: String, _ text: String) {
+    add(words(title, 27, .bold, wide: wide, center: true))
+    add(words(text, 14, .regular, 0.66, wide: min(wide, 400), center: true), gap: 7)
+  }
+  /// Rows on a card, with a thin line between them.
+  func card(_ rows: [Row], gap: CGFloat) {
+    let card = NSView(frame: NSRect(x: 0, y: 0, width: wide, height: CGFloat(rows.count) * Row.height))
+    card.wantsLayer = true
+    card.layer?.backgroundColor = ivory(0.055).cgColor
+    card.layer?.cornerRadius = 14
+    card.layer?.cornerCurve = .continuous
+    for (i, row) in rows.enumerated() {
+      row.setFrameOrigin(NSPoint(x: 0, y: card.frame.height - CGFloat(i + 1) * Row.height))
+      card.addSubview(row)
+      guard i > 0 else { continue }
+      let line = NSView(frame: NSRect(x: 52, y: card.frame.height - CGFloat(i) * Row.height, width: wide - 52, height: 1))
+      line.wantsLayer = true
+      line.layer?.backgroundColor = ivory(0.07).cgColor
+      card.addSubview(line)
+    }
+    add(card, gap: gap)
+  }
+  /// Everything on it comes from the side where the page comes from, one thing after the other.
+  func come(_ way: CGFloat) {
+    let still = Island.still()
+    for (i, view) in subviews.enumerated() {
+      guard let layer = view.layer else { continue }
+      let after = still ? 0 : 0.05 + Double(i) * 0.035
+      layer.go("opacity", 0, 1, 0.24, after: after)
+      if !still, way != 0 { layer.play(Spring.move("transform.translation.x", way * 34, 0, 0.45), after: after, as: "comes") }
+    }
+  }
+}
+
+/// The pages slide; what is below them, and the bird above them, stands still.
+final class Guide: NSView {
+  static let size = NSSize(width: 540, height: 600), foot: CGFloat = 74
+  let back: Key, next: Key, dots = Dots(Step.allCases.count)
+  private(set) var page = Page()
+  private let bird = Bird(46), perch = NSView(), up = NSImageView()
+
+  init(_ target: AnyObject, back: Selector, next: Selector) {
+    (self.back, self.next) = (Key("Back", .plain, target, back), Key("Continue", .main, target, next))
+    super.init(frame: NSRect(origin: .zero, size: Self.size))
+    wantsLayer = true
+    layer?.backgroundColor = NSColor.night.cgColor
+    let glow = CAGradientLayer()
+    (glow.type, glow.frame) = (.radial, CGRect(x: 0, y: Self.size.height - 330, width: Self.size.width, height: 420))
+    (glow.startPoint, glow.endPoint) = (CGPoint(x: 0.5, y: 0.6), CGPoint(x: 1.05, y: 0))
+    glow.colors = [ivory(0.09).cgColor, ivory(0).cgColor]
+    layer?.addSublayer(glow)
+    let line = NSView(frame: NSRect(x: 0, y: Self.foot, width: Self.size.width, height: 1))
+    line.wantsLayer = true
+    line.layer?.backgroundColor = ivory(0.08).cgColor
+    self.next.fit(36, least: 116)
+    self.next.setFrameOrigin(NSPoint(x: Self.size.width - 22 - self.next.frame.width, y: 19))
+    self.next.keyEquivalent = "\r"
+    self.back.fit(36)
+    self.back.setFrameOrigin(NSPoint(x: 14, y: 19))
+    dots.setFrameOrigin(NSPoint(x: ((Self.size.width - dots.frame.width) / 2).rounded(), y: 34))
+    perch.frame = NSRect(x: Self.size.width / 2 - 32, y: Self.size.height - 100, width: 64, height: 64)
+    perch.wantsLayer = true
+    bird.position = CGPoint(x: 32, y: 32)
+    perch.layer?.addSublayer(bird)
+    up.frame = perch.frame
+    up.image = symbol("arrow.up", 26, .ivory, .semibold)
+    up.wantsLayer = true
+    for view in [line, self.back, self.next, dots, perch, up] { addSubview(view) }
+    (perch.isHidden, up.isHidden) = (true, true)
+  }
+  required init?(coder: NSCoder) { nil }
+
+  /// Where the bird sits, in this view.
+  var nest: NSPoint { NSPoint(x: perch.frame.midX, y: perch.frame.midY) }
+
+  /// This page instead of the one that is there. `way` is 1 for one that comes from the right.
+  func turn(to new: Page, _ step: Step, _ way: CGFloat) {
+    let old = page
+    page = new
+    addSubview(new, positioned: .below, relativeTo: back)
+    if old.superview != nil {
+      let layer = old.layer!
+      layer.stay({ let fade = CABasicAnimation(keyPath: "opacity"); (fade.fromValue, fade.toValue, fade.duration) = (1, 0, 0.14); return fade }(), as: "goes")
+      if !Island.still() { layer.stay(Spring.move("transform.translation.x", 0, -way * 26, 0.3), as: "leaves") }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { old.removeFromSuperview() }
+    }
+    new.come(way)
+    // The bird sits above the pages in between. Before them it is in the film, and after them it has flown.
+    let sits = step == .access || step == .brain
+    if sits, perch.isHidden { perch.layer?.go("opacity", 0, 1, 0.25); cheer() }
+    perch.isHidden = !sits
+    up.isHidden = step != .trial
+    guard step == .trial else { up.layer?.removeAllAnimations(); return }
+    up.layer?.go("opacity", 0, 1, 0.3, after: 0.1)
+    guard !Island.still() else { return }
+    let bob = CABasicAnimation(keyPath: "transform.translation.y")
+    (bob.fromValue, bob.toValue, bob.duration, bob.autoreverses, bob.repeatCount) = (-3, 5, 0.7, true, .infinity)
+    bob.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+    bob.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 60, preferred: 30)
+    up.layer?.add(bob, forKey: "bob")
+  }
+  func cheer() { if !Island.still() { bird.cheer() } }
+  /// The way on is bright, or may still wait.
+  func onward(_ name: String, bright: Bool) {
+    guard next.accessibilityLabel() != name || (next.look == .main) != bright else { return }
+    let was = next.superview != nil && window?.isVisible == true
+    next.say(name, bright ? .main : .soft)
+    if was, bright, !Island.still() { next.layer?.add(Spring.grow(next.bounds.size, from: CGPoint(x: 0.5, y: 0.5), by: 0.92), forKey: "pop") }
+  }
+}
+
+extension Composer: NSWindowDelegate {
+  /// The window is open, and not yet at its last step: there the island is up and works like always.
+  var settingUp: Bool { accessPanel != nil && step != .trial }
+  private static let stepKey = "openfall.setup.step", tourKey = "openfall.setup.tour"
+  /// Another number shows all of it once more after an update: when there is something new in it.
+  private static let seenKey = "openfall.welcome.v2"
+
+  func restoreSetup() {
+    // macOS starts Openfall anew after some permissions: it goes on where it was.
+    if let saved = (setupDefaults.object(forKey: Self.stepKey) as? Int).flatMap(Step.init) {
+      touring = setupDefaults.bool(forKey: Self.tourKey)
+      present(saved)
+    } else if CommandLine.arguments.contains("--tour") || !setupDefaults.bool(forKey: Self.seenKey) {
+      welcome()
+    } else if missingAccess {
+      // An update can drop what was allowed before. Say so now, not in the middle of a task.
+      setupAccess()
+    } else {
+      unhide(from: sky)
+    }
+  }
+  /// The two Openfall cannot work well without: acting in apps, and seeing their windows.
+  var missingAccess: Bool {
+    #if CHECK_UI
+    return Self.lacks
+    #else
+    return !AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess() && !setupDefaults.bool(forKey: "openfall.noScreenRecording")
+    #endif
+  }
+  #if CHECK_UI
+  static var lacks = false
+  #endif
+  @objc func welcome() { touring = true; present(.hello) }
+  /// Only the permissions, unless one is on the way through all of it.
+  @objc func setupAccess() { touring = touring && accessPanel != nil; present(.access) }
+
+  func present(_ next: Step) {
+    guard run == nil, captureID == nil, !recording, selection == nil, dragHelp == nil else { return }
+    // Before the last page there is no island, nor anything it said.
+    if next != .trial, panel.isVisible { vanish(); notice.close(); bubble.tuck() }
+    let fresh = accessPanel == nil, window = accessPanel ?? setupWindow(), guide = window.contentView as! Guide
+    let way: CGFloat = fresh || next == step ? 0 : next.rawValue > step.rawValue ? 1 : -1
+    accessPanel = window
+    accessTimer?.invalidate()
+    accessTimer = nil
+    step = next
+    setupDefaults.set(next.rawValue, forKey: Self.stepKey)
+    setupDefaults.set(touring, forKey: Self.tourKey)
+    let page = Page(frame: NSRect(x: 0, y: Guide.foot + 1, width: Guide.size.width, height: Guide.size.height - Guide.foot - 1))
+    page.wantsLayer = true
+    page.y = next == .hello ? 0 : 108
+    onAuto = {}
+    switch next {
+    case .hello: hello(page)
+    case .access: access(page)
+    case .brain: brain(page)
+    case .trial: trial(page)
+    }
+    guide.turn(to: page, next, way)
+    guide.dots.isHidden = !touring
+    guide.dots.at(next.rawValue)
+    guide.back.isHidden = !touring
+    guide.back.say(next == .hello ? "Skip" : "Back")
+    let waits = next == .brain && brains.isEmpty
+    guide.onward(next == .hello ? "Let’s go" : next == .trial || !touring ? "Done" : waits ? "Later" : "Continue", bright: !waits)
+    // What they do elsewhere shows here by itself: a switch in System Settings, or a sign-in.
+    if next == .access { refreshAccess(); watch(every: 0.35) { [weak self] in self?.refreshAccess() } }
+    if next == .brain { refreshBrain(); watch(every: 3) { [weak self] in self?.refreshBrain() } }
+    // The keyboard only when they are in Openfall anyway, as at its first start.
+    if NSApp.isActive { window.makeKeyAndOrderFront(nil) } else { window.orderFrontRegardless() }
+    if fresh {
+      window.alphaValue = 0
+      NSAnimationContext.runAnimationGroup { $0.duration = 0.2; window.animator().alphaValue = 1 }
+      if !Island.still() { guide.layer?.add(Spring.grow(Guide.size, from: CGPoint(x: 0.5, y: 0.5), by: 0.96), forKey: "grow") }
+    }
+    // Now for real: the bird flies up to where it lives, and the island opens round it.
+    guard next == .trial else { return }
+    unhide(from: window.convertPoint(toScreen: guide.nest))
+    // A request that needed a permission waits in the field.
+    if typing { startTyping() }
+  }
+  /// While a request is being done, the last page waits with it.
+  func pause() {
+    guard step == .trial, let guide = accessPanel?.contentView as? Guide else { return }
+    guide.back.isEnabled = run == nil
+    for one in guide.page.trials { one.isEnabled = run == nil }
+  }
+  private func watch(every seconds: Double, _ look: @escaping () -> Void) {
+    let timer = Timer(timeInterval: seconds, repeats: true) { _ in look() }
+    RunLoop.main.add(timer, forMode: .common)
+    accessTimer = timer
+  }
+  private func setupWindow() -> NSPanel {
+    let window = NSPanel(contentRect: NSRect(origin: .zero, size: Guide.size), styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel], backing: .buffered, defer: false)
+    (window.title, window.titleVisibility, window.titlebarAppearsTransparent) = ("Welcome to Openfall", .hidden, true)
+    window.isMovableByWindowBackground = true
+    // Shown over a full-screen app too, as the bar is.
+    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    (window.hidesOnDeactivate, window.isReleasedWhenClosed, window.isFloatingPanel) = (false, false, false)
+    (window.level, window.animationBehavior) = (.normal, .none)
+    (window.backgroundColor, window.appearance) = (.night, NSAppearance(named: .darkAqua))
+    for name in [NSWindow.ButtonType.miniaturizeButton, .zoomButton] { window.standardWindowButton(name)?.isHidden = true }
+    window.delegate = self
+    window.contentView = Guide(self, back: #selector(previousSetup), next: #selector(nextSetup))
+    window.center()
+    return window
+  }
+
+  // The four pages.
+
+  private func hello(_ page: Page) {
+    page.add(Demo(frame: NSRect(x: 0, y: 0, width: page.frame.width, height: 338)))
+    page.add(words("Hi, I’m Openfall", 29, .bold, wide: page.wide, center: true), gap: 26)
+    page.add(words("Say it or type it, and I do it on your Mac,\nin any app, while you watch.", 15, .regular, 0.68, wide: page.wide, center: true), gap: 9)
+  }
+  private func access(_ page: Page) {
+    if touring { page.head("Let me see and click", "macOS asks you about each one. I need the first two.\nThe other two are for talking with me.") }
+    else if missingAccess { page.head("Let me back in", "An update can make macOS forget these.\nI need the first two to work.") }
+    else { page.head("What I may do", "I need the first two to work.\nThe other two are for talking with me.") }
+    page.permits = [
+      ("Accessibility", "cursorarrow.click.2", "Accessibility", "So I can click, type and read windows"),
+      ("ScreenCapture", "rectangle.dashed.badge.record", "Screen Recording", "So I can see pages and pictures"),
+      ("Microphone", "mic.fill", "Microphone", "So I can hear you, only while I listen"),
+      ("SpeechRecognition", "waveform", "Speech Recognition", "Turns your voice into text, on this Mac"),
+    ].map { Permit($0, $1, $2, $3, page.wide, self, #selector(requestAccess(_:))) }
+    page.card(Array(page.permits[..<2]), gap: 24)
+    page.card(Array(page.permits[2...]), gap: 10)
+    page.add(words("On in System Settings, but not here?\nTake Openfall off that list there, and add it again.", 11.5, .regular, 0.45, wide: 400, center: true), gap: 16)
+  }
+  /// The AIs that are ready to think for it.
+  private var brains: [AgentChoice] { agents.filter { $0.available && !["local", "realtime"].contains($0.id) } }
+  private func brain(_ page: Page) {
+    page.head("Pick my brain", "Which AI should think for me?\nYou can change it any time in the menu bar.")
+    let icons = ["codex": "terminal", "claude": "terminal", "ollama": "desktopcomputer", "lmstudio": "desktopcomputer", "local": "command"]
+    let why = ["openai": "Your API key", "anthropic": "Your API key", "gemini": "Your API key", "openrouter": "Your API key, with many models", "realtime": "Your OpenAI key, live voice", "codex": "On this Mac, with your ChatGPT plan",
+               "claude": "On this Mac, with your own sign-in", "ollama": "On this Mac: nothing leaves it", "lmstudio": "On this Mac: nothing leaves it", "agy": "Your Antigravity", "local": "No AI, only simple commands"]
+    let how = [("codex", "Codex", "Install it and sign in, to use your ChatGPT plan"), ("claude", "Claude Code", "Install it and sign in"), ("ollama", "Ollama", "Free, on this Mac. The menu bar can set it up")]
+    // Three that are ready, and among them always the one that was picked in the menu. With fewer, also what else there is.
+    let ready = brains, other = agents.filter { a in !autoAgent && a.id == agent && !ready.prefix(3).contains { $0.id == a.id } }, some = ready.prefix(3 - other.count) + other
+    let best = agents.first { $0.id == bestAgent() }
+    let auto = ready.isEmpty ? "Takes the best one that is ready. So far none is" : "Takes the best one that is ready. Now: \(best?.name ?? "")"
+    page.choices = [Choice("auto", "sparkles", "Auto", auto, page.wide, self, #selector(pickBrain(_:)))]
+      + some.map { Choice($0.id, icons[$0.id] ?? "key.fill", $0.name, why[$0.id] ?? "Your own server", page.wide, self, #selector(pickBrain(_:))) }
+      + how.filter { h in !ready.contains { $0.id == h.0 } }.prefix(max(0, 3 - some.count)).map { Choice($0.0, icons[$0.0]!, $0.1, $0.2, page.wide, ready: false, self, #selector(pickBrain(_:))) }
+    page.card(page.choices, gap: 24)
+    let add = Key("Add an API key…", .soft, self, #selector(addBrain))
+    add.fit(32)
+    page.add(add, gap: 14)
+    page.add(words("What you ask, and what I see for that, goes to the AI you pick.\nI have no servers, and I collect nothing.", 11.5, .regular, 0.45, wide: 420, center: true), gap: 16)
+    showBrain(on: page)
+  }
+  private func trial(_ page: Page) {
+    let keys = ["Option-Space": "⌥ Space", "Control-Space": "⌃ Space", "Option-Space or Control-Space": "⌥ Space", "Control-Option-Space": "⌃⌥ Space", "Shift-Option-Space": "⇧⌥ Space"][shortcut.name]
+    page.head("I’m up there now", (keys.map { "Press \($0) and type" } ?? "Click me and type") + ", or click my microphone and talk.\nTry one of these:")
+    for (i, (icon, request)) in [("percent", "What is 18% of 2450?"), ("plus.forwardslash.minus", "Open Calculator"), ("alarm", "Remind me in 2 minutes to drink water")].enumerated() {
+      page.trials.append(Trial(icon, request, page.wide, self, #selector(tryOut(_:))))
+      page.add(page.trials[i], gap: i == 0 ? 18 : 8)
+    }
+    let flip = Flip("bolt.fill", "Auto mode", "I never ask, not even before I pay, send or delete", page.wide, self, #selector(toggleAuto))
+    page.auto = flip
+    flip.set(self.auto)
+    onAuto = { [weak self, weak flip] in if let self { flip?.set(self.auto) } }
+    page.card([flip], gap: 18)
+    page.add(words("To stop me say “stop”, click my button, or press Escape twice.", 11.5, .regular, 0.45, wide: 420, center: true), gap: 16)
+  }
+
+  private var page: Page? { (accessPanel?.contentView as? Guide)?.page }
+  /// How the permissions stand. Says how many of them are news.
+  @discardableResult
+  func renderAccess(_ rows: [(String, String, Bool)]) -> Int {
+    guard step == .access, let guide = accessPanel?.contentView as? Guide else { return 0 }
+    var (news, gained) = (0, false)
+    for permit in guide.page.permits {
+      guard let row = rows.first(where: { $0.1 == permit.key }) else { continue }
+      let was = permit.on
+      guard permit.set(row.2) else { continue }
+      news += 1
+      gained = gained || was == false
+    }
+    if gained { guide.cheer() }
+    let ready = guide.page.permits.prefix(2).allSatisfy { $0.on == true }
+    guide.onward(ready ? touring ? "Continue" : "Done" : "Later", bright: ready)
+    return news
+  }
+  private func showBrain(on page: Page?) { for choice in page?.choices ?? [] { choice.set(autoAgent ? choice.id == "auto" : choice.id == agent) } }
+  @objc func pickBrain(_ choice: Choice) {
+    if choice.id == "auto" { chooseAuto() } else { let item = NSMenuItem(); item.representedObject = choice.id; chooseAgent(item) }
+    showBrain(on: page)
+  }
+  @objc func addBrain() {
+    addKey()
+    if step == .brain, accessPanel != nil { present(.brain) }
+  }
+  /// A key or a sign-in that is there now shows up on the page. Looking for it takes a moment.
+  private func refreshBrain() {
+    let paths = commandPath
+    DispatchQueue.global(qos: .userInitiated).async {
+      guard let found = Self.catalog(paths) else { return }
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.step == .brain, self.accessPanel != nil, self.run == nil, found != self.agents else { return }
+        self.know(found)
+        self.present(.brain)
+      }
+    }
+  }
+  @objc func tryOut(_ one: Trial) {
+    guard run == nil else { return }
+    tried = one
+    sendRequest(one.request, spoken: false)
+  }
+
+  @objc func previousSetup() {
+    guard step == .hello else { present(Step(rawValue: step.rawValue - 1)!); return }
+    // Without the tour only what it cannot do without.
+    touring = false
+    if missingAccess { present(.access) } else { finishAccess() }
+  }
+  @objc func nextSetup() {
+    if touring, let next = Step(rawValue: step.rawValue + 1) { present(next) } else { finishAccess() }
+  }
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    if sender === accessPanel { finishAccess(); return false }
+    return true
+  }
+  /// The window goes, and with it what was still to do in it.
+  func endSetup() {
+    accessTimer?.invalidate()
+    (accessTimer, tried, onAuto) = (nil, nil, {})
+    if let window = accessPanel {
+      NSAnimationContext.runAnimationGroup { $0.duration = 0.16; window.animator().alphaValue = 0 }
+      if !Island.still() { window.contentView?.layer?.stay(Spring.move("transform", NSValue(caTransform3D: CATransform3DIdentity), NSValue(caTransform3D: Spring.shrunk(Guide.size, to: CGPoint(x: 0.5, y: 0.5), by: 0.97))), as: "grow") }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { window.orderOut(nil) }
+    }
+    accessPanel = nil
+    dragHelp?.stop()
+    setupDefaults.set(true, forKey: Self.seenKey)
+    for key in [Self.stepKey, Self.tourKey] { setupDefaults.removeObject(forKey: key) }
+    setupDefaults.set(AXIsProcessTrusted() && !CGPreflightScreenCaptureAccess(), forKey: "openfall.noScreenRecording")
+  }
+  @objc func finishAccess() {
+    let from = accessPanel.flatMap { window in (window.contentView as? Guide).map { window.convertPoint(toScreen: $0.nest) } }
+    // On its last page a reply may just be there.
+    let quiet = accessPanel != nil && step == .trial
+    endSetup()
+    if !quiet { show("") }
+    unhide(from: from)
+    // The request that needed the permission waits in the field.
+    if typing { startTyping() }
+    // The microphone may just have been allowed again.
+    if !listening { listenAgain() }
+  }
+}

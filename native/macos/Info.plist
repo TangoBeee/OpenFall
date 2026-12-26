@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>LSUIElement</key><true/>
+<key>CFBundleExecutable</key><string>OpenfallUI</string>
+<key>CFBundleIdentifier</key><string>org.openfall.composer</string>
+<key>CFBundleIconFile</key><string>Openfall.icns</string>
+<key>CFBundleName</key><string>Openfall</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSMicrophoneUsageDescription</key><string>Hear what you ask for, from when you click the microphone until you click it again.</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>Turn speech into text on this Mac.</string>
+<key>NSDesktopFolderUsageDescription</key><string>So Openfall can find, open and sort the files you ask for.</string>
+<key>NSDocumentsFolderUsageDescription</key><string>So Openfall can find, open and sort the files you ask for.</string>
+<key>NSDownloadsFolderUsageDescription</key><string>So Openfall can find, open and sort the files you ask for.</string>
+</dict></plist>

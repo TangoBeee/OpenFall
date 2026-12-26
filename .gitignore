@@ -1,0 +1,21 @@
+/target/
+/build/
+/dist/
+.DS_Store
+/site/openfall-source.zip
+
+# Editors, their extensions and agents
+/.vscode/
+/.idea/
+/.claude/
+/.github/modernize/
+
+# Keys and settings of your own
+.env
+.env.*
+*.key
+*.pem
+*.p12
+
+__pycache__/
+*.pyc

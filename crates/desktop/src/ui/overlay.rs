@@ -1,0 +1,440 @@
+//! Windows and Linux overlay: the same picture as the macOS helper. A ghost
+//! cursor flies to each target, a ring marks it, a caption says what is about
+//! to happen, and a card lists the steps with their verified marks. The window
+//! is transparent, click-through, never takes focus and (on Windows) is
+//! excluded from screen capture so models never see it.
+//!
+//! Reads the JSON-lines protocol from `show.rs` on stdin; prints `stop` when
+//! the person presses Escape twice (Windows; elsewhere use the bar's Stop).
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, ViewportCommand};
+use serde_json::Value;
+use std::{
+    io::{self, BufRead},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+const TITLE: &str = "Openfall overlay";
+const ACCENT: Color32 = Color32::from_rgb(255, 122, 69);
+const INK: Color32 = Color32::from_rgb(250, 248, 242);
+
+struct Step {
+    id: u64,
+    text: String,
+    state: String,
+}
+
+struct Overlay {
+    rx: mpsc::Receiver<Option<Value>>,
+    status: String,
+    steps: Vec<Step>,
+    caption: String,
+    target: Option<Rect>,
+    /// Live control moves the pointer, many times a second: how long the way to the next place takes,
+    /// and whether a button is down.
+    live: Option<(Duration, bool)>,
+    from: Pos2,
+    to: Pos2,
+    moved: Instant,
+    last: Instant,
+    closing: Option<Instant>,
+    display: Option<Rect>,
+    window: Option<[f64; 4]>,
+    scale: f32,
+    badges: Vec<[f64; 4]>,
+    numbered: Instant,
+    reduce_motion: bool,
+    flight: Duration,
+    #[cfg(windows)]
+    esc: (bool, Option<Instant>),
+    #[cfg(windows)]
+    hidden: bool,
+}
+
+impl Overlay {
+    fn new(rx: mpsc::Receiver<Option<Value>>, flight: Duration) -> Self {
+        Overlay {
+            rx,
+            status: String::new(),
+            steps: vec![],
+            caption: String::new(),
+            target: None,
+            live: None,
+            from: pos2(200., 200.),
+            to: pos2(200., 200.),
+            moved: Instant::now(),
+            last: Instant::now(),
+            closing: None,
+            display: None,
+            window: None,
+            scale: 0.,
+            badges: vec![],
+            numbered: Instant::now(),
+            reduce_motion: std::env::var("OPENFALL_REDUCE_MOTION").as_deref() == Ok("1"),
+            flight,
+            #[cfg(windows)]
+            esc: (false, None),
+            #[cfg(windows)]
+            hidden: false,
+        }
+    }
+    fn apply(&mut self, ctx: &egui::Context, v: Value) {
+        self.last = Instant::now();
+        let ev = v["ev"].as_str().unwrap_or_default();
+        let window = serde_json::from_value(v["window"].clone()).ok();
+        let elsewhere = window != self.window;
+        if elsewhere {
+            self.badges.clear();
+            self.target = None;
+            self.window = window;
+        }
+        // Asking for the screens takes longer than all the rest: not many times a second.
+        if ev != "at" || elsewhere || self.display.is_none() {
+            self.place(ctx);
+        }
+        let text = v["text"].as_str().unwrap_or_default().to_owned();
+        match ev {
+            "at" => {
+                let at = |k: &str| v[k].as_f64().filter(|n| n.is_finite());
+                if let Some(r) = at("x").zip(at("y")).and_then(|(x, y)| local([x - 0.5, y - 0.5, 1., 1.], self.display, self.scale)) {
+                    // There by the time the next of these comes, so that all look like one movement.
+                    let way = self.moved.elapsed().clamp(Duration::from_millis(16), Duration::from_millis(50));
+                    self.from = self.cursor();
+                    self.to = r.center();
+                    self.moved = Instant::now();
+                    self.live = Some((way, v["down"] == true));
+                    self.target = None;
+                    self.caption.clear();
+                }
+            }
+            "badges" => {
+                self.badges = serde_json::from_value(v["rects"].clone()).unwrap_or_default();
+                self.numbered = Instant::now();
+            }
+            "status" => self.status = text,
+            "say" | "end" => {
+                self.status = text;
+                if ev == "end" {
+                    self.badges.clear();
+                    self.target = None;
+                    self.live = None;
+                    self.caption.clear();
+                }
+            }
+            "step" => {
+                let id = v["id"].as_u64().unwrap_or(0);
+                let state = v["state"].as_str().unwrap_or("run").to_owned();
+                match self.steps.iter_mut().find(|s| s.id == id) {
+                    Some(s) => {
+                        s.text = text;
+                        s.state = state;
+                    }
+                    None => self.steps.push(Step { id, text, state }),
+                }
+                if self.steps.len() > 6 {
+                    self.steps.remove(0);
+                }
+            }
+            "aim" => {
+                if let Ok(r) = serde_json::from_value(v["rect"].clone()) {
+                    let Some(rect) = local(r, self.display, self.scale) else { return };
+                    self.from = self.cursor();
+                    self.live = None;
+                    self.to = rect.center();
+                    self.moved = Instant::now();
+                    // Land when the engine acts, however late this line arrived.
+                    if let Some(at) = v["land"].as_f64() {
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+                        self.flight = Duration::from_secs_f64((at - now).clamp(0.05, 2.));
+                    }
+                    self.target = Some(rect);
+                    self.caption = text;
+                }
+            }
+            _ => {}
+        }
+    }
+    fn place(&mut self, ctx: &egui::Context) {
+        let scale = ctx.pixels_per_point();
+        let screens = crate::platform::displays();
+        let display = crate::ui::show::choose(&screens, self.window).and_then(|r| local(r, None, 1.))
+            .or_else(|| ctx.input(|i| i.viewport().monitor_size).map(|size| Rect::from_min_size(Pos2::ZERO, size * scale)));
+        if self.display != display || self.scale != scale {
+            if let Some(r) = display {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(r.min / scale));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(r.size() / scale));
+            }
+            if let Some(old) = self.display {
+                let shift = old.min - display.unwrap_or(old).min;
+                let project = |p: Pos2| (p * self.scale + shift) / scale;
+                self.from = project(self.from);
+                self.to = project(self.to);
+                self.target = self.target.map(|r| Rect::from_min_max(project(r.min), project(r.max)));
+            }
+            self.display = display;
+            self.scale = scale;
+        }
+    }
+    /// How long the pointer is on its way.
+    fn way(&self) -> Duration { self.live.map_or(self.flight, |l| l.0) }
+    fn cursor(&self) -> Pos2 {
+        let t = if self.reduce_motion || self.way().is_zero() {
+            1.
+        } else {
+            (self.moved.elapsed().as_secs_f32() / self.way().as_secs_f32()).min(1.)
+        };
+        let e = if self.live.is_some() { t } else { 1. - (1. - t).powi(3) };
+        self.from + (self.to - self.from) * e
+    }
+    /// Does live control hold a button? It says so again and again: when that ends, nothing is held.
+    fn pressed(&self) -> bool { self.live.is_some_and(|l| l.1) && self.moved.elapsed() < Duration::from_millis(800) }
+    fn alpha(&self) -> f32 {
+        match self.closing {
+            Some(at) => 1. - (at.elapsed().as_secs_f32() / 0.6).min(1.),
+            None if self.last.elapsed() > Duration::from_secs(30) => 0.,
+            None => 1.,
+        }
+    }
+    #[cfg(windows)]
+    fn watch_escape(&mut self) {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetAsyncKeyState(key: i32) -> i16;
+        }
+        let down = unsafe { GetAsyncKeyState(0x1B) } as u16 & 0x8000 != 0;
+        if down && !self.esc.0 {
+            if self.esc.1.is_some_and(|t| t.elapsed() < Duration::from_millis(800)) {
+                println!("stop");
+                let _ = io::Write::flush(&mut io::stdout());
+                self.status = "Stopping…".into();
+                self.esc.1 = None;
+            } else {
+                self.esc.1 = Some(Instant::now());
+            }
+        }
+        self.esc.0 = down;
+    }
+    #[cfg(windows)]
+    fn hide_from_capture(&mut self) {
+        if self.hidden {
+            return;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+            fn SetWindowDisplayAffinity(hwnd: isize, affinity: u32) -> i32;
+        }
+        if std::env::var("OPENFALL_OVERLAY_IN_CAPTURES").as_deref() == Ok("1") {
+            self.hidden = true;
+            return;
+        }
+        let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        if hwnd != 0 {
+            // WDA_EXCLUDEFROMCAPTURE: visible to the person, absent from screenshots.
+            unsafe { SetWindowDisplayAffinity(hwnd, 0x11) };
+            self.hidden = true;
+        }
+    }
+}
+
+fn arrow(at: Pos2, color: Color32, size: f32) -> Vec<Shape> {
+    let pts = [(0., 0.), (0., 17.), (4.5, 13.), (7.5, 20.), (10., 19.), (7., 12.), (13., 12.)]
+        .iter()
+        .map(|(x, y)| at + vec2(*x, *y) * size)
+        .collect::<Vec<_>>();
+    vec![Shape::convex_polygon(pts, color, Stroke::new(1.5, Color32::WHITE))]
+}
+
+impl eframe::App for Overlay {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0., 0., 0., 0.]
+    }
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            self.hide_from_capture();
+            self.watch_escape();
+        }
+        if self.scale != ctx.pixels_per_point() {
+            self.place(ctx);
+        }
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Some(v) => self.apply(ctx, v),
+                None => {
+                    let mut at = Instant::now() + Duration::from_millis(2900);
+                    if !self.badges.is_empty() { at = at.max(self.numbered + Duration::from_secs(20)); }
+                    self.closing.get_or_insert(at);
+                }
+            }
+        }
+        if self.closing.is_some_and(|at| at.elapsed() > Duration::from_millis(650)) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        let a = if self.closing.is_some_and(|at| Instant::now() < at) { 1. } else { self.alpha() };
+        let fade = |c: Color32, k: f32| c.gamma_multiply(a * k);
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("overlay")));
+        let marks = if self.last.elapsed() > Duration::from_secs(6) { 0. } else { 1. };
+
+        if let Some(rect) = self.target.filter(|_| marks > 0.) {
+            let pulse = 0.5 + 0.5 * (self.moved.elapsed().as_secs_f32() * 4.).sin().abs();
+            painter.rect_stroke(rect.expand(4.), 6., Stroke::new(2.5, fade(ACCENT, 0.6 + 0.4 * pulse)), egui::StrokeKind::Outside);
+            painter.rect_filled(rect.expand(4.), 6., fade(ACCENT, 0.08));
+            let tip = self.cursor();
+            painter.extend(arrow(tip, fade(ACCENT, 1.), 1.));
+            if !self.caption.is_empty() {
+                let font = FontId::proportional(13.);
+                let galley = painter.layout_no_wrap(self.caption.chars().take(80).collect(), font, fade(INK, 1.));
+                let at = pos2(tip.x + 18., tip.y + 22.);
+                let pill = Rect::from_min_size(at, galley.size() + vec2(18., 10.));
+                painter.rect_filled(pill, 10., fade(Color32::from_rgb(28, 26, 24), 0.92));
+                painter.galley(at + vec2(9., 5.), galley, fade(INK, 1.));
+            }
+        } else if self.live.is_some() && marks > 0. {
+            let (color, size) = if self.pressed() { (Color32::from_rgb(205, 84, 40), 0.8) } else { (ACCENT, 1.) };
+            painter.extend(arrow(self.cursor(), fade(color, 1.), size));
+        }
+
+        // The step card, top right.
+        let screen = ctx.screen_rect();
+        let w = 300.;
+        let rows = self.steps.len() as f32;
+        let card = Rect::from_min_size(pos2(screen.right() - w - 18., 18.), vec2(w, 64. + rows * 20.));
+        if a > 0. && (!self.status.is_empty() || !self.steps.is_empty()) {
+            painter.rect_filled(card, 12., fade(Color32::from_rgb(24, 23, 21), 0.9));
+            painter.rect_stroke(card, 12., Stroke::new(1., fade(Color32::from_gray(80), 1.)), egui::StrokeKind::Inside);
+            painter.text(card.min + vec2(14., 12.), Align2::LEFT_TOP, "Openfall", FontId::proportional(13.), fade(ACCENT, 1.));
+            let status: String = self.status.chars().take(44).collect();
+            painter.text(card.min + vec2(80., 12.), Align2::LEFT_TOP, status, FontId::proportional(13.), fade(INK, 1.));
+            for (i, s) in self.steps.iter().enumerate() {
+                let (mark, color) = match s.state.as_str() {
+                    "ok" => ("✓", Color32::from_rgb(110, 200, 120)),
+                    "fail" => ("✗", Color32::from_rgb(235, 95, 85)),
+                    "ask" => ("?", Color32::from_rgb(240, 190, 80)),
+                    "warn" => ("!", Color32::from_rgb(240, 190, 80)),
+                    _ => ("●", ACCENT),
+                };
+                let y = 36. + i as f32 * 20.;
+                painter.text(card.min + vec2(14., y), Align2::LEFT_TOP, mark, FontId::proportional(13.), fade(color, 1.));
+                let text: String = s.text.chars().take(40).collect();
+                painter.text(card.min + vec2(32., y), Align2::LEFT_TOP, text, FontId::proportional(12.5), fade(INK, 0.9));
+            }
+            let hint = if cfg!(windows) { "esc esc to stop" } else { "Stop in the Openfall bar" };
+            painter.text(card.left_bottom() + vec2(14., -18.), Align2::LEFT_TOP, hint, FontId::proportional(11.), fade(Color32::from_gray(150), 1.));
+        }
+        if self.numbered.elapsed() < Duration::from_secs(20) {
+            for (i, r) in self.badges.iter().enumerate() {
+                if let Some(rect) = local(*r, self.display, self.scale).filter(|r| screen.intersects(*r)) {
+                    let at = screen.shrink(16.).clamp(rect.min + vec2(10., 10.));
+                    painter.circle_filled(at, 14., fade(ACCENT, 1.));
+                    painter.text(at, Align2::CENTER_CENTER, i+1, FontId::proportional(12.), fade(Color32::BLACK, 1.));
+                }
+            }
+        }
+        let busy = self.moved.elapsed() < self.way() + Duration::from_millis(50) || self.closing.is_some();
+        ctx.request_repaint_after(if busy { Duration::from_millis(16) } else { Duration::from_millis(120) });
+    }
+}
+
+pub fn run() -> Result<(), String> {
+    let (tx, rx) = mpsc::channel();
+    let pace = if crate::platform::rhythm::slow() { 450 } else { 120 };
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(TITLE)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_mouse_passthrough(true)
+        .with_always_on_top()
+        .with_active(false)
+        .with_taskbar(false)
+        .with_resizable(false)
+        .with_position([0., 0.])
+        .with_inner_size([1280., 800.]);
+    eframe::run_native(
+        TITLE,
+        eframe::NativeOptions { viewport, ..Default::default() },
+        Box::new(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                for line in io::stdin().lock().lines().map_while(|l| l.ok()) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                        if tx.send(Some(v)).is_err() {
+                            return;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                let _ = tx.send(None);
+                ctx.request_repaint();
+            });
+            Ok(Box::new(Overlay::new(rx, Duration::from_millis(pace.max(120)))))
+        }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn local([x,y,w,h]: [f64; 4], display: Option<Rect>, scale: f32) -> Option<Rect> {
+    let origin = display.map_or(Pos2::ZERO, |r| r.min);
+    let at = (pos2(x as f32, y as f32) - origin) / scale;
+    let r = Rect::from_min_size(at.to_pos2(), vec2(w as f32, h as f32) / scale);
+    (r.is_positive() && r.is_finite()).then_some(r)
+}
+
+/// Persist only the display name. Resolve fresh bounds every time the bar is placed.
+#[allow(dead_code)]
+pub fn bar_monitor(path: &std::path::Path, selection: Option<&str>) -> Result<[f64; 4], String> {
+    let saved = std::fs::read_to_string(path).ok();
+    let id = selection.or(saved.as_deref()).ok_or("Choose a monitor")?;
+    let rect = resolve(&crate::platform::displays(), id).ok_or("Monitor unavailable. Choose again.")?;
+    if selection.is_some() {
+        std::fs::write(path, id).map_err(|_| "Cannot save monitor choice")?;
+    }
+    Ok(rect)
+}
+
+fn resolve(screens: &[(String, [f64; 4])], id: &str) -> Option<[f64; 4]> {
+    screens.iter().find(|(key, _)| key == id).map(|(_, r)| *r)
+}
+
+#[test]
+fn staggered_displays() {
+    let screens = [("left".into(), [-2000., -400., 2000., 1200.]), ("right".into(), [0.,0.,1600.,900.])];
+    let d = crate::ui::show::choose(&screens, Some([-600., 0., 700., 400.])).and_then(|r| local(r, None, 1.));
+    let r = local([-1800., -300., 100., 60.], d, 2.).unwrap();
+    assert_eq!(r.min, pos2(100., 50.));
+    assert_eq!(r.size(), vec2(50., 30.));
+    assert_eq!(resolve(&screens, "left"), Some(screens[0].1));
+    assert_eq!(resolve(&screens[1..], "left"), None);
+}
+
+#[test]
+fn live_control_moves_the_pointer_itself() {
+    let mut o = Overlay::new(mpsc::channel().1, Duration::from_millis(400));
+    (o.display, o.scale, o.reduce_motion) = (Some(Rect::from_min_size(pos2(100., 0.), vec2(1000., 800.))), 2., false);
+    let ctx = egui::Context::default();
+    let near = |a: Pos2, b: Pos2| (a - b).length() < 0.6;
+    let tell = |o: &mut Overlay, x: f64, down: bool| o.apply(&ctx, serde_json::json!({"ev":"at","x":x,"y":200.,"down":down}));
+    tell(&mut o, 300., true);
+    assert!(o.pressed() && o.target.is_none(), "no ring around a place that changes all the time");
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(near(o.cursor(), pos2(100., 100.)), "there within the time of the next one: {:?}", o.cursor());
+    // The next one starts from there, and a button that is up looks so.
+    tell(&mut o, 500., false);
+    assert!(!o.pressed() && o.cursor().x < 199.);
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(near(o.cursor(), pos2(200., 100.)));
+    // What is not told any more is not held any more.
+    tell(&mut o, 500., true);
+    o.moved -= Duration::from_millis(900);
+    assert!(!o.pressed());
+    // An ordinary step takes its own time again, from where the pointer is.
+    tell(&mut o, 500., true);
+    std::thread::sleep(Duration::from_millis(60));
+    o.apply(&ctx, serde_json::json!({"ev":"aim","rect":[800.,600.,40.,20.],"text":"Click Save"}));
+    assert!(o.live.is_none() && o.target.is_some() && !o.pressed() && o.way() == Duration::from_millis(400));
+    tell(&mut o, 500., true);
+    o.apply(&ctx, serde_json::json!({"ev":"end","text":"Score 12"}));
+    assert!(o.live.is_none() && !o.pressed());
+}

@@ -1,0 +1,500 @@
+//! Client for the on-screen overlay that shows the work as it happens: a ghost
+//! cursor that flies to each target, a ring around it, a caption, and a live
+//! step list with verified / failed marks. The overlay is click-through,
+//! never takes focus and is hidden from screen capture. Escape twice on the
+//! overlay host stops the running task.
+//!
+//! Protocol: one JSON object per line on the helper's stdin. The helper prints
+//! `stop` on stdout when the person asks to stop.
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+static WINDOW: std::sync::Mutex<Option<[f64; 4]>> = std::sync::Mutex::new(None);
+/// The attached window, in global screen points.
+pub(crate) fn tracked() -> Option<[f64; 4]> {
+    *WINDOW.lock().unwrap()
+}
+pub(crate) fn track(rect: [f64; 4]) {
+    *WINDOW.lock().unwrap() = Some(rect);
+}
+
+use crate::platform::rhythm::slow;
+/// How long a press stays down before it is let go: an app that looks at the button once for every
+/// picture it draws has to see it. By hand it takes longer, and a person can follow it then.
+pub(crate) fn hold() -> Duration { Duration::from_millis(if slow() { 70 } else { 24 }) }
+/// From announcing a press to the button being fully down: time for the overlay to show it.
+const LEAD: Duration = Duration::from_millis(50);
+/// What a press brings is seen a moment later: the app has to draw it, and the screen to show it. A
+/// pointer that is only this far from its place when the button goes down is there in time.
+const GLIMPSE: Duration = Duration::from_millis(35);
+
+/// The moment `after` from now on the clock that every process on this machine shares.
+fn moment(after: Duration) -> f64 {
+    (std::time::SystemTime::now() + after).duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+/// True once the person pressed Stop or a platform emergency shortcut.
+pub fn stopped() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+pub(crate) fn stop() {
+    STOP.store(true, Ordering::SeqCst);
+}
+pub fn reset() {
+    STOP.store(false, Ordering::SeqCst)
+}
+
+/// Where events go: to the overlay of the bar, which reads them from stderr, or to a helper of our own.
+#[derive(Clone, Default)]
+struct Line {
+    input: Arc<Mutex<Option<ChildStdin>>>,
+    /// The command bar owns one overlay for its whole life; events go to it through stderr.
+    bar: bool,
+    #[cfg(test)]
+    log: Option<Arc<Mutex<Vec<(Instant, Value)>>>>,
+}
+/// The one that is open now, for whoever moves the pointer without a `Show` at hand.
+static LINE: Mutex<Option<Line>> = Mutex::new(None);
+
+impl Line {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<ChildStdin>> { self.input.lock().unwrap_or_else(|e| e.into_inner()) }
+    /// Somebody looks.
+    fn watched(&self) -> bool {
+        #[cfg(test)]
+        if self.log.is_some() { return true; }
+        self.bar || self.held().is_some()
+    }
+    fn send(&self, mut v: Value) {
+        #[cfg(test)]
+        if let Some(log) = &self.log { log.lock().unwrap().push((Instant::now(), v)); return; }
+        v["window"] = json!(*WINDOW.lock().unwrap());
+        if self.bar { eprintln!("\u{1}overlay {v}"); return; }
+        let mut input = self.held();
+        if input.as_mut().is_some_and(|i| writeln!(i, "{v}").and_then(|_| i.flush()).is_err()) { *input = None; }
+    }
+}
+
+/// The pointer goes along with something that is dragged.
+pub fn along((x, y): (f64, f64), down: bool) {
+    let line = LINE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(line) = line { line.send(json!({"ev":"at","x":x.round(),"y":y.round(),"down":down})); }
+}
+
+/// The pointer, for hands that work on a thread of their own. It sets out before a press, so that both
+/// come together, and is where these hands are in all else they do.
+#[derive(Default)]
+pub struct Pointer {
+    line: Option<Line>,
+    at: Option<(f64, f64)>,
+    down: bool,
+    /// It flew here, and here the press is shown.
+    flown: bool,
+    told: Option<Instant>,
+}
+impl Pointer {
+    pub fn new() -> Self { Self { line: LINE.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(Line::watched), ..Default::default() } }
+    #[cfg(test)]
+    pub fn logged(log: Arc<Mutex<Vec<(Instant, Value)>>>) -> Self { Self { line: Some(Line { log: Some(log), ..Default::default() }), ..Default::default() } }
+    /// Off to where something will be pressed. How long until it is about there.
+    pub fn fly(&mut self, to: (f64, f64)) -> Duration {
+        let Some(line) = &self.line else { return Duration::ZERO };
+        let takes = flight(self.at.map_or(400., |(x, y)| (to.0 - x).hypot(to.1 - y)));
+        (self.at, self.down, self.flown) = (Some(to), false, true);
+        if !takes.is_zero() { line.send(json!({"ev":"aim","rect":[to.0, to.1, 0., 0.],"text":"","land":moment(takes)})); }
+        takes.saturating_sub(GLIMPSE)
+    }
+    /// These hands are here now.
+    pub fn at(&mut self, to: (f64, f64), down: bool) {
+        let Some(line) = &self.line else { return };
+        let near = self.at.is_some_and(|(x, y)| (to.0 - x).hypot(to.1 - y) < 0.6);
+        let turned = down != self.down;
+        if near && !turned { return; }
+        if near && self.flown {
+            if down { line.send(json!({"ev":"click","rect":[to.0, to.1, 0., 0.],"down":moment(Duration::ZERO),"up":moment(hold())})); }
+        // Told a hundred times a second is enough for the eye.
+        } else if turned || self.told.is_none_or(|t| t.elapsed() > Duration::from_millis(9)) {
+            line.send(json!({"ev":"at","x":to.0.round(),"y":to.1.round(),"down":down}));
+            self.told = Some(Instant::now());
+        } else { return; }
+        self.flown &= near;
+        (self.at, self.down) = (Some(to), down);
+    }
+}
+
+pub struct Show {
+    child: Option<Child>,
+    line: Line,
+    /// Extra time for the pointer beyond its flight, for whoever wants to follow each step. None: a press
+    /// comes together with it, and nothing else waits.
+    pace: Option<Duration>,
+    /// Where the pointer was last sent, and how long that flight takes.
+    at: Option<(f64, f64)>,
+    flight: Duration,
+    /// When it gets there.
+    lands: Option<Instant>,
+    /// Also print every event as a JSON line on stdout (live mode, for the bar).
+    pub mirror: bool,
+}
+
+impl Show {
+    pub fn off() -> Self {
+        Self::on(None, Line::default(), None)
+    }
+    fn on(child: Option<Child>, line: Line, pace: Option<Duration>) -> Self {
+        Self { child, line, pace, at: None, flight: Duration::ZERO, lands: None, mirror: false }
+    }
+    /// The pointer takes its time, but nobody draws it.
+    #[cfg(test)]
+    pub fn unseen() -> Self { Self::on(None, Line { bar: true, ..Default::default() }, Some(Duration::from_millis(15))) }
+    /// Start the overlay helper. Missing helpers are not an error: the work
+    /// still runs and is still reported in text.
+    pub fn start() -> Self {
+        let pace = slow().then_some(Duration::from_millis(15));
+        if std::env::var("OPENFALL_OVERLAY").as_deref() == Ok("0") {
+            return Self::off();
+        }
+        if std::env::var("OPENFALL_BAR_OVERLAY").as_deref() == Ok("1") {
+            return Self::open(None, Line { bar: true, ..Default::default() }, pace);
+        }
+        let Ok(exe) = std::env::current_exe() else { return Self::off() };
+        #[cfg(target_os = "macos")]
+        let mut cmd = Command::new(exe.with_file_name("openfall-overlay"));
+        #[cfg(not(target_os = "macos"))]
+        let mut cmd = {
+            let mut c = Command::new(&exe);
+            c.arg("--overlay");
+            c
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
+            return Self::off();
+        };
+        let line = Line { input: Arc::new(Mutex::new(child.stdin.take())), ..Default::default() };
+        if let Some(out) = child.stdout.take() {
+            thread::spawn(move || {
+                for line in BufReader::new(out).lines().map_while(|l| l.ok()) {
+                    if line.trim() == "stop" {
+                        stop();
+                    }
+                }
+            });
+        }
+        Self::open(Some(child), line, pace)
+    }
+    fn open(child: Option<Child>, line: Line, pace: Option<Duration>) -> Self {
+        *LINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(line.clone());
+        Self::on(child, line, pace)
+    }
+    fn send(&mut self, v: Value) {
+        if self.mirror {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{v}");
+            let _ = out.flush();
+        }
+        if self.line.watched() { self.line.send(v); }
+    }
+    pub fn status(&mut self, text: &str) {
+        bar_line(text);
+        self.send(json!({"ev":"status","text":text}));
+    }
+    /// One-based, in input order. An empty list clears the badges.
+    #[allow(dead_code)]
+    pub fn badges(&mut self, rects: &[[f64; 4]]) {
+        self.send(badge_event(rects));
+    }
+    pub fn aim(&mut self, rect: [f64; 4], text: &str) {
+        bar_line(text);
+        let rect = spot(rect, std::process::id());
+        let to = (rect[0] + rect[2] / 2., rect[1] + rect[3] / 2.);
+        // On its way there already.
+        if self.at == Some(to) && self.lands.is_some_and(|t| t > Instant::now()) { return; }
+        // From an unknown spot, allow for a middling distance.
+        let d = self.at.map_or(500., |(x, y)| (to.0 - x).hypot(to.1 - y));
+        self.flight = flight(d);
+        self.at = Some(to);
+        self.lands = Some(Instant::now() + self.flight);
+        // Both sides work from one timeline, so a slow start does not make the pointer late.
+        self.send(json!({"ev":"aim","rect":rect,"text":text,"land":moment(self.flight)}));
+    }
+    /// Where the pointer of live control is now. It is moved many times a second, so there is no flight.
+    pub fn at(&mut self, (x, y): (f64, f64), down: bool) {
+        self.at = Some((x, y));
+        self.send(json!({"ev":"at","x":x.round(),"y":y.round(),"down":down}));
+    }
+    /// Hands on a thread of their own have left it here.
+    pub fn left(&mut self, at: (f64, f64)) { (self.at, self.lands) = (Some(at), None); }
+    /// Press here. Returns when the pointer is seen to be down, so a real button press
+    /// belongs right after; something that acts on release also waits for `release`.
+    pub fn press(&mut self, rect: [f64; 4]) {
+        let rect = spot(rect, std::process::id());
+        let lead = if self.shown() { LEAD } else { Duration::ZERO };
+        self.send(json!({"ev":"click","rect":rect,"down":moment(lead),"up":moment(lead + hold())}));
+        thread::sleep(lead);
+    }
+    pub fn release(&self) {
+        if self.shown() { thread::sleep(hold()); }
+    }
+    /// Is anyone watching the pointer, with the work waiting for it?
+    fn shown(&self) -> bool {
+        self.pace.is_some() && self.line.watched()
+    }
+    /// Shapes in global screen points; see engine::session::draw.
+    pub fn draw(&mut self, shapes: Vec<Value>) {
+        self.send(json!({"ev":"draw","shapes":shapes}));
+    }
+    /// Remove drawings here and in any overlay still showing them.
+    pub fn clear(&mut self) {
+        self.send(json!({"ev":"clear"}));
+    }
+    /// state: run | ok | warn | fail | ask
+    pub fn step(&mut self, n: usize, text: &str, state: &str) {
+        if state == "ask" { bar_line("Waiting for your approval"); }
+        self.send(json!({"ev":"step","id":n,"text":text,"state":state}));
+    }
+    pub fn say(&mut self, text: &str) {
+        bar_line(text);
+        self.send(json!({"ev":"say","text":text}));
+    }
+    /// idle | listening | thinking | working | loading | asking | approval | done | error
+    pub fn state(&mut self, state: &str) {
+        self.send(json!({"ev":"state","state":state}));
+    }
+    pub fn end(&mut self, text: &str) {
+        self.send(json!({"ev":"end","text":text}));
+    }
+    /// Let the cursor arrive so the person sees where the action lands.
+    pub fn pause(&self) {
+        thread::sleep(self.arrival());
+    }
+    /// How long until a press at the last aim comes together with the pointer.
+    pub fn arrival(&self) -> Duration {
+        let Some(lands) = self.lands.filter(|_| self.line.watched()) else { return Duration::ZERO };
+        let left = lands.saturating_duration_since(Instant::now());
+        match self.pace { Some(extra) => left + extra, None => left.saturating_sub(GLIMPSE) }
+    }
+}
+
+/// A hand never lands on the exact middle of a button. The same control moved a little, so that
+/// its middle is where the pointer goes: always the same place for the same control, well inside
+/// it. Small things and points on a picture are met exactly.
+fn spot(rect: [f64; 4], seed: u32) -> [f64; 4] {
+    let [x, y, w, h] = rect;
+    if w <= 30. { return rect; }
+    let mut n = u64::from(seed) ^ 0x9e37_79b9_7f4a_7c15;
+    for v in rect { n = (n ^ (v.round() as i64 as u64)).wrapping_mul(0xff51_afd7_ed55_8ccd); n ^= n >> 32; }
+    let part = |n: u64| (n % 1000) as f64 / 500. - 1.;
+    [x + part(n) * (w * 0.18).min(24.), y + part(n >> 20) * (h * 0.15).min(6.), w, h]
+}
+
+#[test]
+fn the_pointer_lands_inside_and_not_always_in_the_middle() {
+    let middle = |r: [f64; 4]| (r[0] + r[2] / 2., r[1] + r[3] / 2.);
+    let mut off = 0;
+    for i in 0..200 {
+        let r = [i as f64 * 7., i as f64 * 3., 40. + i as f64, 18. + (i % 30) as f64];
+        let (a, b) = (middle(r), middle(spot(r, 7)));
+        assert!((a.0 - b.0).abs() <= r[2] * 0.18 && (a.1 - b.1).abs() <= r[3] * 0.15, "{r:?}");
+        assert_eq!(spot(r, 7), spot(r, 7));
+        off += usize::from((a.0 - b.0).abs() > 2.);
+    }
+    assert!(off > 140);
+    assert_eq!(spot([5., 5., 28., 28.], 7), [5., 5., 28., 28.]);
+}
+
+/// Seconds the pointer takes to something `d` points away: a dart that the eye can still follow, or
+/// as long as a hand takes. Keep in step with `flightTime` in native/macos/Overlay.swift.
+fn flight(d: f64) -> Duration { flies(d, slow()) }
+fn flies(d: f64, by_hand: bool) -> Duration {
+    if d <= 1.5 { return Duration::ZERO; }
+    let far = (d / 20. + 1.).log2();
+    Duration::from_secs_f64(if by_hand { (0.11 + 0.05 * far).min(0.6) } else { (0.05 + 0.016 * far).min(0.15) })
+}
+
+#[test]
+fn a_press_comes_together_with_the_pointer() {
+    let click = |show: &mut Show, x: f64| {
+        let begun = Instant::now();
+        show.aim([x, 300., 40., 20.], "Click");
+        show.pause();
+        let late = show.lands.unwrap().saturating_duration_since(Instant::now());
+        show.press([x, 300., 40., 20.]);
+        show.release();
+        (begun.elapsed(), late)
+    };
+    let ms = Duration::from_millis;
+    let mut quick = Show::on(None, Line { bar: true, ..Default::default() }, None);
+    for x in [100., 900., 200.] {
+        let (all, late) = click(&mut quick, x);
+        assert!(all > ms(30) && all < ms(180) && late <= GLIMPSE, "{all:?} {late:?}");
+    }
+    // It is there already, or nobody looks: then nothing waits.
+    assert!(click(&mut quick, 200.).0 < ms(20));
+    let mut alone = Show::off();
+    let (all, begun) = (3, Instant::now());
+    for x in 0..all { click(&mut alone, x as f64 * 400.); }
+    assert!(begun.elapsed() < ms(30), "{:?}", begun.elapsed());
+    assert!(flies(800., false) < flies(800., true) / 2 && flies(20., false) > Duration::from_millis(30));
+    let mut followed = Show::unseen();
+    followed.aim([900., 300., 40., 20.], "Click");
+    assert!(followed.arrival() > Duration::from_millis(50));
+}
+
+impl Drop for Show {
+    fn drop(&mut self) {
+        // Closing stdin tells the helper to fade out and exit on its own,
+        // so the last result stays visible for a moment after we finish.
+        self.line.held().take();
+        let mut open = LINE.lock().unwrap_or_else(|e| e.into_inner());
+        if open.as_ref().is_some_and(|l| Arc::ptr_eq(&l.input, &self.line.input)) { *open = None; }
+        self.child.take();
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn double_escape(previous: &mut Option<u32>, time: u32) -> bool {
+    // X server timestamps are wrapping milliseconds.
+    previous.replace(time).is_some_and(|t| time.wrapping_sub(t) < 600)
+}
+
+#[test]
+fn escape_timing() {
+    let mut last = None;
+    assert!(!double_escape(&mut last, 100));
+    assert!(!double_escape(&mut last, 900));
+    assert!(double_escape(&mut last, 1100));
+    assert!(double_escape(&mut Some(u32::MAX - 80), 100));
+}
+
+fn badge_event(rects: &[[f64; 4]]) -> Value {
+    json!({"ev":"badges","rects":rects})
+}
+
+#[test]
+fn badge_numbers_follow_input_order_and_clear() {
+    let rects = [[120., 20., 80., 24.], [-300., -60., 90., 20.]];
+    let event = badge_event(&rects);
+    assert_eq!(event["ev"], "badges");
+    assert_eq!(event["rects"][1], json!(rects[1]));
+    assert_eq!(badge_event(&[])["rects"], json!([]));
+}
+
+/// Physical desktop coordinates. Prefer the display containing most of the window.
+#[cfg(any(test, not(target_os = "macos")))]
+pub(crate) fn choose(screens: &[(String, [f64; 4])], window: Option<[f64; 4]>) -> Option<[f64; 4]> {
+    let [x, y, w, h] = window.unwrap_or([0., 0., 1., 1.]);
+    let mut best = None;
+    let mut area = 0.;
+    for &(_, rect @ [left, top, width, height]) in screens {
+        let dx = (x + w).min(left + width) - x.max(left);
+        let dy = (y + h).min(top + height) - y.max(top);
+        if dx > 0. && dy > 0. && dx * dy > area {
+            area = dx * dy;
+            best = Some(rect);
+        }
+    }
+    best
+}
+
+#[test]
+fn monitor_changes_and_negative_origins() {
+    let screens = [("left".into(), [-1920., -500., 1920., 1080.]), ("main".into(), [0., 0., 1280., 1024.])];
+    assert_eq!(choose(&screens, None), Some(screens[1].1));
+    assert_eq!(choose(&screens, Some([-400., -100., 500., 500.])), Some(screens[0].1));
+    assert_eq!(choose(&screens[1..], Some([-400., -100., 200., 200.])), None);
+}
+
+/// Tell the bar how many of the things the person added were taken up.
+pub fn took(count: usize) {
+    if count > 0 && std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}took {count}"); }
+}
+
+/// Tell the bar that the task ends with a question: what the person says next answers it.
+pub fn asks() {
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}asks"); }
+}
+
+/// Tell the bar that this task waits for something new to come, or that it goes on: while it waits, what is said
+/// in the room is most likely not for it.
+pub fn awaits(waits: bool) {
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}awaits{}", if waits { "" } else { " over" }); }
+}
+
+/// Tell the bar that a tick says all of it.
+pub fn tick() {
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}tick"); }
+}
+
+/// Tell the bar that words of which nobody knew whether they were for Openfall are for it.
+pub fn meant() {
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}meant"); }
+}
+
+/// Tell the bar that the request was talk with someone else: it shows nothing for it.
+pub fn nothing() {
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}nothing"); }
+}
+
+/// A step that only the person can allow: the bar asks them out loud, and they answer in words. The
+/// number goes back with the answer, so that a late one never belongs to another question.
+pub fn confirm(n: usize, question: &str, about: &str) {
+    let plain = |s: &str, most: usize| s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(most).collect::<String>();
+    eprintln!("\u{1}confirm {}", serde_json::json!({"n": n, "question": plain(question, 200), "about": plain(about, 300)}));
+}
+/// That question is over, answered or not.
+pub fn settled(n: usize) { eprintln!("\u{1}settled {n}"); }
+
+/// Tell the bar which site the answer is from.
+pub fn source(site: &str) {
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}from {}", site.chars().filter(|c| !c.is_control()).take(60).collect::<String>()); }
+}
+
+/// The few words that the bar shows during a task. What each step does is plain to see on the screen,
+/// and all of it is in the log, so one word is enough: it only changes when the kind of work does,
+/// and never back. Only what the person has to know, or to do, is told as it is.
+fn few(text: &str, before: usize) -> (&str, usize) {
+    const KINDS: [&str; 5] = ["Thinking", "Working", "Typing", "Drawing", "Playing"];
+    let is = |all: &[&str]| all.iter().any(|w| text.starts_with(w));
+    if is(&["Waiting for your"]) { return ("Waiting for you", before); }
+    if is(&["Paused"]) { return ("Paused for you", before); }
+    if is(&["Waiting — ", "Please ", "Preview only"]) { return (text, before); }
+    let kind = if is(&["Playing", "Looking at the game", "Trying the controls", "Working out how to play"]) { 4 }
+        else if is(&["Draw", "Sketch", "Paint", "Colour"]) { 3 }
+        else if is(&["Typing the words"]) { 2 }
+        else { usize::from(!is(&["Thinking", "Using ", "Looking", "Listening", "Continuing"])) };
+    let kind = kind.max(before);
+    (KINDS[kind], kind)
+}
+/// The Mac bar shows one line of progress text. It reads these marked lines from stderr.
+fn bar_line(text: &str) {
+    static KIND: Mutex<usize> = Mutex::new(0);
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_none() || text.trim().is_empty() { return; }
+    let mut kind = KIND.lock().unwrap_or_else(|e| e.into_inner());
+    let (line, now) = few(text, *kind);
+    *kind = now;
+    eprintln!("\u{1}status {}", line.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
+}
+
+#[test]
+fn the_bar_shows_few_words() {
+    let mut kind = 0;
+    let mut told = vec![];
+    for text in ["Thinking", "Using openai gpt-6-luna", "Looking at the window", "Click “Save”", "Thinking about the next step", "Waiting for the page", "Paused — you're using this window", "Opening Notes", "Drawing", "Looking", "Waiting for your approval", "Thinking"] {
+        let (line, now) = few(text, kind);
+        kind = now;
+        if told.last() != Some(&line) { told.push(line); }
+    }
+    assert_eq!(told, ["Thinking", "Working", "Paused for you", "Working", "Drawing", "Waiting for you", "Drawing"]);
+    assert_eq!(few("Please do the human check, then I'll carry on", 3), ("Please do the human check, then I'll carry on", 3));
+    assert_eq!((few("Looking at the game", 0).0, few("Playing", 1).0, few("Working out how to play", 0).0), ("Playing", "Playing", "Playing"));
+}

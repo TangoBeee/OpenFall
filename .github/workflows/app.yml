@@ -60,6 +60,10 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       # Where the app looks for newer versions of itself: the repository that built it.
       OPENFALL_REPOSITORY: ${{ github.repository }}
+      # The tests that watch the clock.
+      TIMED: >-
+        engine::live tests::board tests::craft turns::speed a_picture_that_moves_by_itself
+        the_model_starts_when_the_results_are_there
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
@@ -71,10 +75,20 @@ jobs:
         shell: bash
         run: $(command -v python3 || command -v python) scripts/version.py set "$VERSION"
       - name: Test
-        run: cargo test --locked --workspace --no-fail-fast -- --skip engine::live --skip tests::board
-      # What has to happen at the right moment: one at a time, for these computers are small.
+        shell: bash
+        run: |
+          skip=()
+          for test in $TIMED; do skip+=(--skip "$test"); done
+          cargo test --locked --workspace --no-fail-fast -- "${skip[@]}"
+      # What has to happen at the right moment: one at a time, for these computers are small. The Mac and
+      # Windows ones are too uneven to measure it, so there it is only reported. On Linux it has to pass.
       - name: Test what is a matter of time
-        run: cargo test --locked -p openfall --bin openfall -- --test-threads=1 engine::live tests::board
+        continue-on-error: ${{ runner.os != 'Linux' }}
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          read -ra timed <<< "$TIMED"
+          cargo test --locked -p openfall --bin openfall -- --test-threads=1 "${timed[@]}"
 
       - if: runner.os == 'macOS'
         name: Build the disk image

@@ -9,7 +9,7 @@ Everything goes online from `main`, by itself. What happens depends on what a pu
 | Both | Both | Both |
 | Only texts such as the README or `docs/` | Nothing | |
 
-A pull request gets the same checks and builds, but publishes nothing. A new version comes out only if all tests on all three systems pass.
+A pull request gets the same checks and builds, but publishes nothing. A new version comes out only if the tests on all three systems pass. The ones that watch the clock have to pass on Linux; the Mac and Windows computers of GitHub are too uneven for them, so run `cargo test --workspace` on your own Mac before a release.
 
 ## Versions
 

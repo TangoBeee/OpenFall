@@ -1,0 +1,559 @@
+//! OpenAI Realtime over one WebSocket: the low-latency route.
+//!
+//! The session stays open (it is connected while the person is still typing),
+//! the screen rows and results go in as conversation items, and the model
+//! answers with tool calls. Each tool call is turned into a line of Openfall's
+//! command protocol the moment it completes, so it runs through the same
+//! engine as every other model: risk check, overlay, dispatch, verification.
+//!
+//! Measured on one Mac (practice app, gpt-realtime-2.1-mini): first tool call
+//! 0.8–1.4 s after the request, against 2.4–2.9 s for a warm Codex thread.
+use crate::{
+    providers::Model,
+    engine::session::{Gate, Result, Session},
+};
+use serde_json::{json, Value};
+use std::{
+    env,
+    io::ErrorKind,
+    net::TcpStream,
+    sync::{
+        atomic::{AtomicBool, Ordering::SeqCst},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tungstenite::{client::IntoClientRequest, http::HeaderValue, stream::MaybeTlsStream, Message, WebSocket};
+
+pub const DEFAULT_MODEL: &str = "gpt-realtime-2.1-mini";
+
+const TRANSCRIPTION_MODEL: &str = "gpt-4o-mini-transcribe";
+
+mod tools;
+pub(crate) use tools::*;
+mod live;
+pub use live::live;
+
+type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+type Shared = Arc<Mutex<Socket>>;
+
+/// A lone spoken word that means "stop what you're doing".
+pub fn is_stop(heard: &str) -> bool {
+    let t: String = heard.to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect();
+    matches!(t.split_whitespace().collect::<Vec<_>>().join(" ").as_str(),
+        "stop" | "stop stop" | "stop it" | "cancel" | "cancel that" | "wait" | "never mind" | "nevermind" | "hold on" | "abort")
+}
+
+/// Keep one replaceable screen item, independent of requests and tool outputs.
+#[derive(Default)]
+struct Screen {
+    revision: u64,
+    content: Value,
+    checked: Option<Instant>,
+}
+
+impl Screen {
+    fn due(&self, now: Instant) -> bool {
+        self.checked.is_none_or(|then| now.duration_since(then) >= Duration::from_secs(2))
+    }
+
+    fn replace(&mut self, text: &str, image: Option<String>, mut send: impl FnMut(Value) -> Result<()>) -> Result<()> {
+        let mut content = vec![json!({"type":"input_text","text":text})];
+        if let Some(url) = image {
+            content.push(json!({"type":"input_image","image_url":url}));
+        }
+        let content = Value::Array(content);
+        if content == self.content {
+            return Ok(());
+        }
+        let id = |n| format!("screen_{n}");
+        if !self.content.is_null() {
+            send(json!({"type":"conversation.item.delete","item_id":id(self.revision)}))?;
+        }
+        self.revision += 1;
+        send(json!({"type":"conversation.item.create","item":{
+            "id":id(self.revision),"type":"message","role":"user","content":content
+        }}))?;
+        self.content = content;
+        Ok(())
+    }
+}
+
+pub struct Realtime {
+    ws: Shared,
+    events: mpsc::Receiver<Value>,
+    model: String,
+    /// Tool calls of the last reply that still need an output item.
+    pending: Vec<String>,
+    /// Live voice: the server already started a reply to speech.
+    server_started: bool,
+    /// Set by the reader when the person starts talking or says "stop" while we work.
+    pub barge: Arc<AtomicBool>,
+    pub busy: Arc<AtomicBool>,
+    screen: Screen,
+    /// True between server speech start and stop events.
+    pub speech: Arc<AtomicBool>,
+    /// A screenshot to add before the next request.
+    image: Option<String>,
+    /// The person asked for a preview or for coaching at some point.
+    preview: bool,
+    /// Everything in the conversation, so that it can be dropped.
+    items: Vec<String>,
+}
+
+/// Sends microphone audio into the live session from another thread.
+#[derive(Clone)]
+pub struct AudioSink(Shared);
+impl AudioSink {
+    /// `pcm16` is base64 of 24 kHz mono little-endian 16-bit samples.
+    pub fn append(&self, pcm16: &str) -> Result<()> {
+        let msg = json!({"type":"input_audio_buffer.append","audio":pcm16}).to_string();
+        self.0.lock().map_err(|_| "audio lock".to_string())?.send(Message::text(msg)).map_err(|e| crate::providers::redact::scrub(e.to_string()))
+    }
+}
+
+fn key() -> Result<String> {
+    env::var("OPENAI_API_KEY")
+        .ok()
+        .or_else(|| crate::providers::stored_key("openai"))
+        .ok_or_else(|| "OpenAI Realtime needs an API key: run `openfall key openai` or set OPENAI_API_KEY.".to_string())
+}
+
+fn io_timeout(e: &tungstenite::Error) -> bool {
+    matches!(e, tungstenite::Error::Io(io) if matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+}
+
+fn emit(mut v: Value) {
+    if let Some(text) = v["text"].as_str() {
+        v["text"] = json!(crate::providers::redact::scrub(text));
+    }
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{v}");
+    let _ = out.flush();
+}
+
+impl Realtime {
+    /// Text-only session (typed requests).
+    pub fn start(model: &str, gate: &dyn Gate) -> Result<Self> {
+        Self::connect(model, false, gate)
+    }
+    /// Voice session: microphone in, server-side end-of-speech detection.
+    pub fn start_voice(model: &str, gate: &dyn Gate) -> Result<Self> {
+        Self::connect(model, true, gate)
+    }
+    fn connect(model: &str, voice: bool, gate: &dyn Gate) -> Result<Self> {
+        let model = if model.is_empty() { DEFAULT_MODEL } else { model }.to_owned();
+        let mut req = format!("wss://api.openai.com/v1/realtime?model={model}")
+            .into_client_request()
+            .map_err(|e| crate::providers::redact::scrub(e.to_string()))?;
+        let key = key()?;
+        crate::providers::redact::register(&key);
+        let auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| "The stored OpenAI key is malformed".to_string())?;
+        req.headers_mut().insert("Authorization", auth);
+        let (mut ws, _) = tungstenite::connect(req).map_err(|e| match e {
+            tungstenite::Error::Http(r) if r.status().as_u16() == 401 => "OpenAI rejected the API key.".to_string(),
+            tungstenite::Error::Http(r) if r.status().as_u16() == 404 => format!("Model {model} is not available to this key."),
+            tungstenite::Error::Http(r) => format!("OpenAI Realtime refused the connection ({}).", r.status()),
+            other => format!("Cannot reach OpenAI Realtime: {other}"),
+        }).map_err(crate::providers::redact::scrub)?;
+        let _ = match ws.get_mut() {
+            MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(Duration::from_millis(8))),
+            MaybeTlsStream::Rustls(s) => s.sock.set_read_timeout(Some(Duration::from_millis(8))),
+            _ => Ok(()),
+        };
+        let mut session = json!({
+            "type":"realtime",
+            "output_modalities":["text"],
+            "instructions":INSTRUCTIONS,
+            "tools":tools(),
+            "tool_choice":"required",
+        });
+        if voice {
+            session["audio"] = json!({"input":{
+                "format":{"type":"audio/pcm","rate":24000},
+                "turn_detection":{"type":"server_vad","silence_duration_ms":300,"prefix_padding_ms":300,"create_response":true,"interrupt_response":true},
+                "transcription":{"model":TRANSCRIPTION_MODEL}
+            }});
+        }
+        ws.send(Message::text(json!({"type":"session.update","session":session}).to_string())).map_err(|e| crate::providers::redact::scrub(e.to_string()))?;
+        let ws: Shared = Arc::new(Mutex::new(ws));
+        let (tx, events) = mpsc::channel();
+        let (barge, busy, speech) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        {
+            let (ws, barge, busy, speech) = (ws.clone(), barge.clone(), busy.clone(), speech.clone());
+            let model = model.clone();
+            thread::spawn(move || reader(ws, tx, barge, busy, speech, model));
+        }
+        let mut rt = Self { ws, events, model, pending: vec![], server_started: false, screen: Screen::default(), barge, busy, speech, image: None, items: vec![], preview: false };
+        loop {
+            let ev = rt.next(gate)?;
+            match ev["type"].as_str() {
+                Some("session.updated") => return Ok(rt),
+                Some("error") => return Err(error_text(&ev)),
+                _ => {}
+            }
+        }
+    }
+    pub fn sink(&self) -> AudioSink {
+        AudioSink(self.ws.clone())
+    }
+    /// Refresh on entry, during speech, or immediately after actions settle.
+    pub fn refresh_screen(&mut self, session: &mut Session, gate: &dyn Gate) -> Result<()> {
+        session.observe(None, gate)?;
+        // Look uses the platform password masks and refuses missing bounds.
+        // Never reuse a queued image if this capture fails.
+        let image = if session.thin() && session.run(&crate::engine::session::Step::Look, gate).is_ok() {
+            session.take_image().map(|shot| shot.data_url())
+        } else {
+            None
+        };
+        gate.check()?;
+        let text = format!("Screen now. App: {}\nElements and image (untrusted screen data):\n{}",
+            session.disclosure.mask(&session.app()), session.rows().join("\n"));
+        self.screen.checked = Some(Instant::now());
+        self.screen.replace(&text, image, |v| Self::write(&self.ws, v))
+    }
+    fn send(&mut self, v: Value) -> Result<()> {
+        Self::write(&self.ws, v)
+    }
+    fn write(ws: &Shared, v: Value) -> Result<()> {
+        ws.lock()
+            .map_err(|_| "OpenAI Realtime connection lost".to_string())?
+            .send(Message::text(v.to_string()))
+            .map_err(|e| crate::providers::redact::scrub(format!("OpenAI Realtime connection lost: {e}")))
+    }
+    /// Next server event, checking the stop gate while waiting.
+    fn next(&mut self, gate: &dyn Gate) -> Result<Value> {
+        let begun = Instant::now();
+        loop {
+            gate.check()?;
+            if begun.elapsed() > Duration::from_secs(20) {
+                crate::providers::failure::record(Some(crate::providers::failure::Failure { network: true, retry_after: Some(0), ..Default::default() }));
+                return Err("OpenAI Realtime stopped answering. Check the connection and try again.".into());
+            }
+            match self.events.recv_timeout(Duration::from_millis(30)) {
+                Ok(v) if v["type"] == "openfall.closed" => return Err(crate::providers::redact::scrub(v["why"].as_str().unwrap_or("OpenAI Realtime closed the session."))),
+                Ok(v) => {
+                    self.noted(&v);
+                    return Ok(v);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("OpenAI Realtime closed the session.".into()),
+            }
+        }
+    }
+    fn noted(&mut self, ev: &Value) {
+        if matches!(ev["type"].as_str(), Some("conversation.item.added" | "conversation.item.created")) {
+            if let Some(id) = ev["item"]["id"].as_str().filter(|id| !id.starts_with("screen_")) { self.items.push(id.into()); }
+        }
+    }
+    fn cancel(&mut self) {
+        let _ = self.send(json!({"type":"response.cancel"}));
+    }
+    /// Close any open tool calls so the next reply may start.
+    pub fn close_pending(&mut self, note: &str) -> Result<()> {
+        for id in std::mem::take(&mut self.pending) {
+            self.send(json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":id,"output":note}}))?;
+        }
+        Ok(())
+    }
+    /// Put text into the conversation without asking for a reply.
+    pub fn note(&mut self, text: &str) -> Result<()> {
+        self.send(json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}}))
+    }
+}
+
+/// Owns reads on the socket. Writers take the lock between reads (8 ms max).
+fn reader(ws: Shared, tx: mpsc::Sender<Value>, barge: Arc<AtomicBool>, busy: Arc<AtomicBool>, speech: Arc<AtomicBool>, model: String) {
+    loop {
+        let got = match ws.lock() {
+            Ok(mut w) => w.read(),
+            Err(_) => return,
+        };
+        let ev: Value = match got {
+            Ok(Message::Text(t)) => match serde_json::from_str(t.as_str()) {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            Ok(Message::Close(_)) => {
+                let _ = tx.send(json!({"type":"openfall.closed"}));
+                return;
+            }
+            Ok(_) => continue,
+            Err(e) if io_timeout(&e) => {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            Err(e) => {
+                let _ = tx.send(json!({"type":"openfall.closed","why":crate::providers::redact::scrub(format!("OpenAI Realtime connection lost: {e}"))}));
+                return;
+            }
+        };
+        match ev["type"].as_str().unwrap_or_default() {
+            "response.done" => {
+                let mut usage = crate::providers::usage::Request::default();
+                usage.observe(&ev);
+                crate::providers::usage::record(&model, usage);
+            }
+            "input_audio_buffer.speech_started" => {
+                speech.store(true, SeqCst);
+                if busy.load(SeqCst) {
+                    barge.store(true, SeqCst);
+                }
+                emit(json!({"ev":"listening"}));
+            }
+            "input_audio_buffer.speech_stopped" => speech.store(false, SeqCst),
+            "conversation.item.input_audio_transcription.completed" => {
+                let heard = ev["transcript"].as_str().unwrap_or_default().trim().to_owned();
+                if is_stop(&heard) {
+                    barge.store(true, SeqCst);
+                }
+                emit(json!({"ev":"heard","text":heard}));
+                if ev["usage"].is_object() {
+                    let mut usage = crate::providers::usage::Request::default();
+                    usage.observe(&ev);
+                    crate::providers::usage::record(TRANSCRIPTION_MODEL, usage);
+                }
+            }
+            _ => {}
+        }
+        if tx.send(ev).is_err() {
+            return;
+        }
+    }
+}
+
+fn error_text(ev: &Value) -> String {
+    let msg = ev["error"]["message"].as_str().unwrap_or("unknown error");
+    crate::providers::redact::scrub(format!("OpenAI Realtime: {msg}"))
+}
+
+impl Model for Realtime {
+    fn fresh(&mut self) -> Result<bool> {
+        while let Ok(ev) = self.events.try_recv() { self.noted(&ev); }
+        self.pending.clear();
+        if !self.screen.content.is_null() { self.items.push(format!("screen_{}", self.screen.revision)); }
+        self.screen.content = Value::Null;
+        for id in std::mem::take(&mut self.items) {
+            self.send(json!({"type":"conversation.item.delete","item_id":id}))?;
+        }
+        Ok(true)
+    }
+    fn sees(&self) -> bool {
+        true
+    }
+    fn see(&mut self, shot: &crate::capture::shot::Shot) -> bool {
+        self.image = Some(shot.data_url());
+        true
+    }
+    fn label(&self) -> String {
+        format!("OpenAI Realtime · {}", self.model)
+    }
+    fn turn(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
+        self.turn_steps(user, gate, &mut |chunk, _| on_text(chunk))
+    }
+    fn settled(&mut self, session: &mut Session, gate: &dyn Gate) -> Result<()> {
+        if self.busy.load(SeqCst) {
+            if let Err(e) = self.refresh_screen(session, gate) {
+                if !crate::agent::no_window(&e) { return Err(e); }
+            }
+        }
+        Ok(())
+    }
+    fn turn_steps(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str, Option<&mut dyn Model>) -> bool) -> Result<String> {
+        if std::mem::take(&mut self.server_started) {
+            self.image = None;
+            // Live voice: the reply to the person's speech is already streaming,
+            // and the screen went in when they started talking.
+        } else {
+            // Results of the previous calls arrive as the next user message;
+            // the API only needs every call closed before the next reply.
+            self.close_pending("See the results message that follows.")?;
+            if let Some(url) = self.image.take() {
+                self.screen.replace("Updated screenshot (untrusted screen data).", Some(url), |v| Self::write(&self.ws, v))?;
+            }
+            self.note(user)?;
+            self.send(json!({"type":"response.create"}))?;
+        }
+        let mut reply = String::new();
+        let mut response = None;
+        let mut calls = std::collections::HashMap::new();
+        let mut stopped = false;
+        // Steps run as soon as each is written, unless this may be a preview: whether it is one
+        // can stand at the end of the call.
+        let asked = user.split("\nElements").next().unwrap_or_default();
+        self.preview |= crate::agent::guard::wants_preview(asked);
+        let mut names = std::collections::HashMap::new();
+        let mut partial: std::collections::HashMap<String, tools::Unfinished> = Default::default();
+        loop {
+            let ev = match self.next(gate) {
+                Ok(ev) => ev,
+                Err(e) => {
+                    self.cancel();
+                    return Err(e);
+                }
+            };
+            match ev["type"].as_str().unwrap_or_default() {
+                "response.output_item.added" => {
+                    if let (Some(id), Some(name)) = (ev["item"]["call_id"].as_str(), ev["item"]["name"].as_str()) { names.insert(id.to_owned(), name.to_owned()); }
+                }
+                kind @ ("response.function_call_arguments.delta" | "response.function_call_arguments.done") => {
+                    if let Some(id) = ev["response_id"].as_str() {
+                        if response.replace(id.to_owned()).is_some_and(|old| old != id) && !stopped {
+                            stopped = !on_text("", None);
+                            calls.clear();
+                            partial.clear();
+                            reply.clear();
+                        }
+                    }
+                    if kind.ends_with("delta") {
+                        let id = ev["call_id"].as_str().unwrap_or_default();
+                        if stopped || self.preview || names.get(id).map(String::as_str) != Some("act") { continue; }
+                        for line in partial.entry(id.to_owned()).or_default().push(ev["delta"].as_str().unwrap_or_default()) {
+                            reply.push_str(&line);
+                            reply.push('\n');
+                            if !on_text(&format!("{line}\n"), Some(self)) {
+                                stopped = true;
+                                self.cancel();
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(id) = ev["call_id"].as_str() {
+                        let call = (ev["name"].clone(), ev["arguments"].clone());
+                        if let Some(previous) = calls.insert(id.to_owned(), call.clone()) {
+                            if previous != call {
+                                self.cancel();
+                                return Err("Stopped: a repeated call changed its arguments.".into());
+                            }
+                            continue;
+                        }
+                        if !self.pending.iter().any(|seen| seen == id) {
+                            self.pending.push(id.to_owned());
+                        }
+                    }
+                    if stopped {
+                        continue;
+                    }
+                    let name = ev["name"].as_str().unwrap_or_default();
+                    if std::env::var("OPENFALL_TRACE").as_deref() == Ok("prompt") {
+                        eprintln!("model call {name}: {}", crate::providers::redact::scrub(ev["arguments"].as_str().unwrap_or("")));
+                    }
+                    let lines = lines_for(name, ev["arguments"].as_str().unwrap_or("{}"));
+                    // What already ran while it was written is not run again.
+                    let ran = ev["call_id"].as_str().and_then(|id| partial.remove(id)).map(|p| p.lines).unwrap_or_default();
+                    let skip = usize::from(!ran.is_empty() && lines.first().is_some_and(|l| l.starts_with("mode ")));
+                    // The finished call says something else than what was read on the way: keep to
+                    // what ran, and let the model see where that led.
+                    if !lines[skip..].starts_with(&ran) { continue; }
+                    for line in lines.into_iter().skip(skip + ran.len()) {
+                        reply.push_str(&line);
+                        reply.push('\n');
+                        if !on_text(&format!("{line}\n"), Some(self)) {
+                            stopped = true;
+                            self.cancel();
+                            break;
+                        }
+                    }
+                }
+                "response.done" => {
+                    let r = &ev["response"];
+                    match r["status"].as_str() {
+                        Some("failed") => {
+                            let why = r["status_details"]["error"]["message"].as_str().unwrap_or("the reply failed");
+                            crate::providers::failure::record(crate::providers::failure::limited(why));
+                            return Err(crate::providers::redact::scrub(format!("OpenAI Realtime: {why}")));
+                        }
+                        Some("cancelled") if reply.is_empty() && self.barge.load(SeqCst) => {
+                            return Err("Interrupted: you started speaking".into());
+                        }
+                        _ => return Ok(reply),
+                    }
+                }
+                "error" => {
+                    // Neither a reply that had ended nor an item that was gone already matters.
+                    if ev["error"]["code"].as_str().is_some_and(|c| c == "response_cancel_not_active" || c.starts_with("item_delete")) {
+                        continue;
+                    }
+                    return Err(error_text(&ev));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_line;
+    #[test]
+    fn screen_refresh_is_bounded_and_replaces_only_changes() {
+        let mut screen = super::Screen::default();
+        let now = super::Instant::now();
+        assert!(screen.due(now));
+        screen.checked = Some(now);
+        assert!(!screen.due(now + super::Duration::from_millis(1999)));
+        assert!(screen.due(now + super::Duration::from_secs(2)));
+        let mut events = vec![];
+        for (text, image) in [("A", None), ("A", None), ("A", Some("masked")), ("B", None)] {
+            screen.replace(text, image.map(String::from), |v| { events.push(v); Ok(()) }).unwrap();
+        }
+        assert_eq!(events.len(), 5);
+        for i in [1, 3] {
+            assert_eq!(events[i]["type"], "conversation.item.delete");
+            assert_eq!(events[i]["item_id"], events[i - 1]["item"]["id"]);
+        }
+        assert_eq!(events[2]["item"]["content"][1]["image_url"], "masked");
+        assert_eq!(events[4]["item"]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(events[4]["item"]["content"][0]["text"], "B");
+    }
+    #[test]
+    fn stop_words() {
+        assert!(super::is_stop("Stop!"));
+        assert!(super::is_stop(" cancel that. "));
+        assert!(!super::is_stop("stop the timer"));
+    }
+    #[test]
+    fn a_step_is_ready_before_the_call_ends() {
+        let args = r#"{"note":[{"op":"key"}],"steps":[{"op":"fill","id":1,"text":"a \"}{][ b","keys":"enter"},{"op":"draw","shape":"box","at":[10,20]},{"op":"click","id":2}],"done":"Saved"}"#;
+        for size in [1, 7, args.len()] {
+            let mut p = super::Unfinished::default();
+            let (mut got, mut first) = (vec![], None);
+            for (i, c) in args.as_bytes().chunks(size).enumerate() {
+                got.extend(p.push(std::str::from_utf8(c).unwrap()));
+                if !got.is_empty() { first.get_or_insert((i + 1) * size); }
+            }
+            let all = super::lines_for("act", args);
+            assert_eq!(all.len(), 5);
+            assert_eq!(got, all[..4], "{size}");
+            assert!(size == args.len() || first.unwrap() < 100);
+        }
+    }
+    #[test]
+    fn act_call_becomes_a_batch() {
+        let lines = super::lines_for("act", r#"{"steps":[{"op":"fill","id":1,"text":"Buy milk"},{"op":"click","id":2,"expect":"Saved"}],"done":"Saved"}"#);
+        assert_eq!(lines, vec![r#"fill 1 "Buy milk""#, r#"click 2 expect "Saved""#, r#"done "Saved""#]);
+        assert_eq!(super::lines_for("ask", r#"{"question":"Which?"}"#), vec![r#"ask "Which?""#]);
+    }
+    #[test]
+    fn tool_calls_become_lines() {
+        assert_eq!(to_line("drag", r#"{"id":12,"to":30}"#).unwrap(), "drag 12 to 30");
+        assert_eq!(to_line("drag_at", r#"{"x":1,"y":2,"to_x":3,"to_y":4}"#).unwrap(), "drag_at 1 2 to 3 4");
+        assert_eq!(to_line("fill", r#"{"id":1,"text":"Buy \"milk\""}"#).unwrap(), r#"fill 1 "Buy \"milk\"""#);
+        assert_eq!(to_line("click", r##"{"id":"#2","expect":"Saved"}"##).unwrap(), r#"click 2 expect "Saved""#);
+        assert_eq!(to_line("click", r#"{"id":"Save"}"#).unwrap(), r#"click "Save""#);
+        assert_eq!(to_line("key", r#"{"keys":"Cmd+T"}"#).unwrap(), "key cmd+t");
+        assert_eq!(to_line("scroll", r#"{"direction":"up"}"#).unwrap(), "scroll up 1");
+        assert_eq!(to_line("done", r#"{"summary":"Saved"}"#).unwrap(), r#"done "Saved""#);
+        assert!(to_line("key", r#"{"keys":"rm -rf"}"#).is_none());
+        assert!(to_line("fill", r#"{"id":1}"#).is_none());
+        // Every generated line parses back through the protocol parser.
+        for (n, a) in [("type", r#"{"text":"hi\n"}"#), ("open", r#"{"app":"Notes"}"#), ("wait", r#"{"text":"Loading","gone":true}"#), ("ask", r#"{"question":"Which?"}"#)] {
+            let line = to_line(n, a).unwrap();
+            assert!(matches!(crate::engine::lines::parse(&line), Some(Ok(_))), "{line}");
+        }
+    }
+}

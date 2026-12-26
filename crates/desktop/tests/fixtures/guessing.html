@@ -1,0 +1,71 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Doodle party</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px Helvetica,Arial,sans-serif;background:#2c5fc0;color:#222}
+#top{margin:8px;background:#fff;border-radius:4px;height:46px;display:flex;align-items:center;justify-content:space-between;padding:0 16px;font-weight:700}
+#hint{text-align:center;font-size:12px}#hint b{display:block;font:700 20px monospace;letter-spacing:4px;white-space:pre}
+#all{display:grid;grid-template-columns:150px 560px 210px;gap:8px;margin:0 8px}
+#who div{background:#fff;padding:6px;margin-bottom:2px;display:flex;justify-content:space-between}#who .in{background:#7be17b}
+#mid{position:relative}canvas{background:#fff;display:block;border-radius:4px;cursor:crosshair}
+#over{position:absolute;left:0;top:0;width:560px;height:420px;background:#0009;color:#fff;display:none;flex-direction:column;align-items:center;justify-content:center;gap:16px;font-size:22px;border-radius:4px}
+#over .w{display:flex;gap:12px}#over .w div{border:2px solid #fff;padding:8px 14px;border-radius:4px;cursor:pointer;font-size:18px}
+#tools{display:none;margin-top:8px;gap:8px;align-items:center}#cur{width:44px;height:44px;border-radius:4px;border:2px solid #fff}
+#pal div{display:flex}#pal i{display:block;width:22px;height:22px;cursor:pointer}
+#tools span{background:#fff;border-radius:4px;width:44px;height:44px;display:flex;align-items:center;justify-content:center;font-size:22px;cursor:pointer}#tools .on{background:#ab66eb}
+#chat{background:#fff;height:470px;border-radius:4px;display:flex;flex-direction:column}#log{flex:1;overflow:hidden;display:flex;flex-direction:column;justify-content:flex-end}#log p{margin:0;padding:3px 6px}#log .g{color:#2a9d2a}
+#chat input{margin:4px;padding:6px;border:1px solid #aaa;border-radius:4px;font:14px Helvetica}
+</style>
+<div id="top"><span id="clock">0</span><span id="hint"></span><span id="round"></span></div>
+<div id="all"><div id="who"></div><div id="mid"><canvas id="c" width="560" height="420"></canvas><div id="over"></div>
+<div id="tools"><div id="cur"></div><div id="pal"></div><span data-t="pen" class="on">✏️</span><span data-t="fill">🪣</span><span data-t="undo">↩</span><span data-t="clear">🗑</span></div></div>
+<div id="chat"><div id="log"></div><input id="say" placeholder="Type your guess here..." maxlength="100" autocomplete="off"></div></div>
+<script>
+// A round of drawing and guessing against three others that are only code: nobody is behind them.
+const $=q=>document.querySelector(q),C=$('#c'),X=C.getContext('2d',{willReadFrequently:true}),opts=new URLSearchParams(location.search);
+const TURN=+(opts.get('turn')||45),ROUNDS=+(opts.get('rounds')||2);let seed=+(opts.get('seed')||7);const R=()=>(seed=seed*16807%2147483647)/2147483647;
+const T={you:['You',0],a:['Bot A',0],b:['Bot B',0],c:['Bot C',0]};
+const PAL=[['#ffffff','#c1c1c1','#ef130b','#ff7100','#ffe400','#00cc00','#00ff91','#00b2ff','#231fd3','#a300ba','#df69a7','#ffac8e','#a0522d'],['#000000','#505050','#740b07','#c23800','#e8a200','#004619','#00785d','#00569e','#0e0865','#550069','#873554','#cc774d','#63300d']];
+let colour='#000000',tool='pen',mine=false,word='',undo=[];
+const st={guessed:[],missed:[],drawn:[],turns:0,over:false,winner:null,said:0,coloured:[]};window.__state=()=>({...st,points:Object.fromEntries(Object.values(T).map(p=>p))});
+const log=(t,g)=>{const p=document.createElement('p');p.textContent=t;if(g)p.className='g';$('#log').append(p);while($('#log').children.length>22)$('#log').firstChild.remove()};
+const who=()=>{$('#who').innerHTML=Object.entries(T).sort((a,b)=>b[1][1]-a[1][1]).map(([k,p],i)=>`<div class="${done.has(k)?'in':''}"><span>#${i+1} ${p[0]}</span><span>${p[1]} points</span></div>`).join('')};
+const done=new Set();
+PAL.forEach(r=>{const d=document.createElement('div');r.forEach(c=>{const i=document.createElement('i');i.style.background=c;i.onclick=()=>{colour=c;$('#cur').style.background=c};d.append(i)});$('#pal').append(d)});$('#cur').style.background=colour;
+document.querySelectorAll('#tools span').forEach(s=>s.onclick=()=>{const t=s.dataset.t;if(t=='clear'){keep();X.clearRect(0,0,560,420)}else if(t=='undo'){const u=undo.pop();if(u)X.putImageData(u,0,0)}else{tool=t;document.querySelectorAll('#tools span').forEach(o=>o.classList.toggle('on',o==s))}});
+// bare: the tools have no names, as on many pages. Keys choose them, unless nokeys.
+if(opts.has('bare'))document.querySelectorAll('#tools span').forEach((s,i)=>{s.textContent='';s.style.backgroundImage=`linear-gradient(${45+i*50}deg,#fff 40%,#667 40% 60%,#fff 60%)`});
+if(!opts.has('nokeys'))document.addEventListener('keydown',e=>{if(!mine||e.target.id=='say'||e.metaKey||e.ctrlKey)return;const t={b:'pen',f:'fill',u:'undo',c:'clear'}[e.key];if(t)$(`#tools [data-t=${t}]`).click()});
+const keep=()=>{undo.push(X.getImageData(0,0,560,420));if(undo.length>30)undo.shift()};
+let last=null;C.onmousedown=e=>{if(!mine)return;keep();const p=[e.offsetX,e.offsetY];if(tool=='fill')return flood(p);last=p;seg(p,p)};onmousemove=e=>{if(!last||!mine)return;const r=C.getBoundingClientRect(),p=[e.clientX-r.left,e.clientY-r.top];seg(last,p);last=p};onmouseup=()=>last=null;
+const seg=(a,b,c=colour,w=5)=>{X.strokeStyle=c;X.lineWidth=w;X.lineCap='round';X.beginPath();X.moveTo(...a);X.lineTo(...b);X.stroke()};
+const rgb=c=>[1,3,5].map(i=>parseInt(c.slice(i,i+2),16));
+function flood([x,y],c=colour){x|=0;y|=0;const im=X.getImageData(0,0,560,420),d=im.data,i0=(y*560+x)*4,o=[...d.slice(i0,i0+4)],n=[...rgb(c),255];if(o.every((v,i)=>Math.abs(v-n[i])<3))return;const st=[y*560+x],ok=i=>o.every((v,k)=>Math.abs(v-d[i*4+k])<40);const seen=new Uint8Array(560*420);while(st.length){const i=st.pop();if(seen[i]||!ok(i))continue;seen[i]=1;const px=i%560;if(px>0)st.push(i-1);if(px<559)st.push(i+1);if(i>=560)st.push(i-560);if(i<560*419)st.push(i+560)}for(let i=0;i<seen.length;i++)if(seen[i])d.set(n,i*4);X.putImageData(im,0,0)}
+// What the others draw: colour, then points. An o is a circle: x, y, radius. f fills.
+const circ=(x,y,r)=>[...Array(25).keys()].map(i=>[x+r*Math.cos(i*Math.PI/12),y+r*Math.sin(i*Math.PI/12)]);
+const D={sun:[['#e8a200',circ(280,200,70)],['f','#ffe400',280,200],...[...Array(8).keys()].map(i=>['#e8a200',[[280+90*Math.cos(i*.785),200+90*Math.sin(i*.785)],[280+140*Math.cos(i*.785),200+140*Math.sin(i*.785)]]])],
+house:[['#000000',[[180,220],[180,360],[380,360],[380,220],[180,220]]],['f','#ffac8e',200,300],['#740b07',[[160,220],[280,110],[400,220],[160,220]]],['f','#ef130b',280,180],['#63300d',[[260,360],[260,290],[300,290],[300,360]]],['#00569e',[[320,250],[320,285],[355,285],[355,250],[320,250]]]],
+fish:[['#00569e',[...Array(25).keys()].map(i=>[260+110*Math.cos(i*Math.PI/12),210+60*Math.sin(i*Math.PI/12)])],['f','#00b2ff',260,210],['#00569e',[[365,210],[430,160],[430,260],[365,210]]],['f','#00b2ff',410,210],['#000000',circ(195,195,7)]],
+tree:[['#63300d',[[260,380],[260,250],[300,250],[300,380],[260,380]]],['f','#a0522d',280,320],['#004619',circ(280,170,85)],['f','#00cc00',280,170]],
+snowman:[['#000000',circ(280,310,75)],['#000000',circ(280,190,50)],['#000000',circ(265,180,4)],['#000000',circ(295,180,4)],['#ff7100',[[280,195],[315,202],[280,206]]],['#000000',[[235,145],[325,145]]],['#000000',[[250,145],[250,100],[310,100],[310,145]]],['f','#000000',280,120]],
+ladder:[['#63300d',[[230,60],[210,380]]],['#63300d',[[330,60],[350,380]]],...[...Array(7).keys()].map(i=>['#63300d',[[228-i*3,95+i*42],[332+i*3,95+i*42]]])],
+umbrella:[['#550069',[...[...Array(13).keys()].map(i=>[280-140*Math.cos(i*Math.PI/12),210-120*Math.sin(i*Math.PI/12)]),[140,210]]],['f','#a300ba',280,150],['#000000',[[280,210],[280,360],[270,375],[250,370],[248,355]]]],
+apple:[['#740b07',circ(280,230,85)],['f','#ef130b',280,230],['#63300d',[[280,148],[290,105]]],['#004619',[[290,120],[330,95],[345,115],[290,120]]],['f','#00cc00',325,108]]};
+const MINE=[['flower','bridge','robot'],['car','guitar','castle'],['moon','rocket','cactus'],['boat','clock','cheese']];
+const names=Object.keys(D);let order=[];const next=()=>{if(!order.length)order=[...names].sort(()=>R()-.5);return order.pop()};
+const wait=s=>new Promise(r=>setTimeout(r,s*1000));let over=null;
+const show=h=>{$('#over').style.display=h?'flex':'none';$('#over').innerHTML=h||''};
+const coloured=()=>{const d=X.getImageData(0,0,560,420).data,s={};let n=0;for(let i=0;i<d.length;i+=4)if(d[i+3]>40&&!(d[i]>250&&d[i+1]>250&&d[i+2]>250)){n++;s[(d[i]>>6)+','+(d[i+1]>>6)+','+(d[i+2]>>6)]=(s[(d[i]>>6)+','+(d[i+1]>>6)+','+(d[i+2]>>6)]||0)+1}return[n,Object.values(s).filter(v=>v>150).length]};
+async function turn(k,round){
+ done.clear();st.turns++;X.clearRect(0,0,560,420);undo=[];colour='#000000';$('#cur').style.background=colour;tool='pen';$('#round').textContent=`Round ${round} of ${ROUNDS}`;$('#hint').innerHTML='WAITING';who();
+ if(k=='you'){const c=MINE[(st.drawn.length)%4];word=await new Promise(r=>{show(`Choose a word<div class="w">${c.map(w=>`<div>${w}</div>`).join('')}</div>`);const t=setTimeout(()=>r(c[0]),15000);document.querySelectorAll('#over .w div').forEach(d=>d.onclick=()=>{clearTimeout(t);r(d.textContent)})});show('');mine=true;$('#tools').style.display='flex'}
+ else{show(`${T[k][0]} is choosing a word!`);await wait(1.5);show('');word=next()}
+ const at=Date.now(),open=new Set(),n=word.length;const hint=()=>{$('#hint').innerHTML=(k=='you'?'DRAW THIS':'GUESS THIS')+`<b>${k=='you'?word:[...word].map((c,i)=>open.has(i)?c:'_').join('')}</b>`};hint();if(k!='you')log(`${T[k][0]} is drawing now!`);
+ let ended=false;const left=()=>TURN-(Date.now()-at)/1000;
+ $('#say').onkeydown=e=>{if(e.key!='Enter')return;const v=e.target.value.trim();e.target.value='';if(!v)return;st.said++;if(k!='you'&&!done.has('you')&&v.toLowerCase()==word){done.add('you');const p=Math.round(100+left()/TURN*300);T.you[1]+=p;log('You guessed the word!',1);st.guessed.push([word,+((Date.now()-at)/1000).toFixed(1)]);who()}else log('You: '+v)};
+ if(k!='you')(async()=>{for(const s of D[word]){if(ended)return;if(s[0]=='f'){flood([s[2],s[3]],s[1]);await wait(.3);continue}for(let i=1;i<s[1].length;i++){if(ended)return;const[a,b]=[s[1][i-1],s[1][i]],m=6;for(let j=0;j<m;j++){seg([a[0]+(b[0]-a[0])*j/m,a[1]+(b[1]-a[1])*j/m],[a[0]+(b[0]-a[0])*(j+1)/m,a[1]+(b[1]-a[1])*(j+1)/m],s[0]);await wait(.012)}}await wait(.4)}})();
+ const others=Object.keys(T).filter(o=>o!='you'&&o!=k),when=others.map((o,i)=>TURN*(.45+i*.2+R()*.12));
+ while(left()>0){await wait(.2);$('#clock').textContent=Math.ceil(left());const g=TURN-left();if(k!='you'){for(const f of[.5,.75])if(g>TURN*f&&open.size<(f==.5?1:2)&&n>3){let i=R()*n|0;while(open.has(i))i=(i+1)%n;open.add(i);hint()}}
+  others.forEach((o,i)=>{if(!done.has(o)&&g>when[i]&&(k!='you'||coloured()[0]>1500)){done.add(o);T[o][1]+=Math.round(100+left()/TURN*300);if(k=='you')T.you[1]+=60;log(T[o][0]+' guessed the word!',1);who()}});
+  if(others.every(o=>done.has(o))&&(k=='you'||done.has('you')))break}
+ ended=true;if(k=='you'){const[p,c]=coloured();st.drawn.push([word,p,c])}else if(!done.has('you'))st.missed.push(word);mine=false;last=null;$('#tools').style.display='none';log('The word was '+word,1);show(`The word was ${word}`);await wait(2)}
+(async()=>{for(;;){Object.values(T).forEach(p=>p[1]=0);for(let r=1;r<=ROUNDS;r++)for(const k of(opts.get('me')=='first'?['you','a','b','c']:['a','you','b','c']))await turn(k,r);const w=Object.values(T).sort((a,b)=>b[1]-a[1])[0];st.over=true;st.winner=w[0];$('#hint').textContent='GAME OVER';show(`${w[0]=='You'?'You are':w[0]+' is'} the winner!<div>${Object.values(T).sort((a,b)=>b[1]-a[1]).map((p,i)=>`#${i+1} ${p[0]} ${p[1]}`).join('<br>')}</div>`);await wait(+(opts.get('pause')||15));show('')}})();
+</script></html>

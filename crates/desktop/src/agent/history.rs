@@ -170,7 +170,8 @@ fn conversation_expires_and_resets() {
     let mut s = Session::new(Box::<crate::platform::Notes>::default(), true);
     let task = |_: &mut Session| Ok(Outcome { message:"saved".into(), ok:true });
     with_history(&mut s, "first", task).unwrap();
-    s.history.last = Some(Instant::now() - std::time::Duration::from_secs(600));
+    let Some(then) = Instant::now().checked_sub(std::time::Duration::from_secs(600)) else { return }; // Started just now: on Windows its clock goes back no further.
+    s.history.last = Some(then);
     with_history(&mut s, "second", |s| {
         assert!(s.history.context().is_empty());
         task(s)

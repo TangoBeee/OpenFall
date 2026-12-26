@@ -71,7 +71,7 @@ jobs:
         shell: bash
         run: $(command -v python3 || command -v python) scripts/version.py set "$VERSION"
       - name: Test
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
 
       - if: runner.os == 'macOS'
         name: Build the disk image

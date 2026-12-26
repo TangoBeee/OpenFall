@@ -1295,5 +1295,5 @@ fn the_resume_is_known_before_the_first_step_and_given_to_the_form() {
     assert!(p[1].contains("Not given"), "{}", p[1]);
     let given = given.borrow().clone();
     std::fs::remove_dir_all(&home).unwrap();
-    assert!(given.len() == 1 && given[0].ends_with("/Asha 2026.pdf"), "{given:?}");
+    assert!(given.len() == 1 && std::path::Path::new(&given[0]).ends_with("Asha 2026.pdf"), "{given:?}");
 }

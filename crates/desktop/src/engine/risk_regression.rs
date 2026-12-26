@@ -64,7 +64,8 @@ fn replay() {
                     Risk::Block(_) => "block",
                 };
                 if actual != expect { wrong.push(format!("{action} {context:?} {:?} is {actual}", input)); break; }
-                if elapsed <= Duration::from_millis(5) {
+                // Built for tests it is many times slower than what people get.
+                if elapsed <= Duration::from_millis(if cfg!(debug_assertions) { 50 } else { 5 }) {
                     break;
                 }
                 assert!(attempt < 3, "case {count} ({action}) took {elapsed:?}");

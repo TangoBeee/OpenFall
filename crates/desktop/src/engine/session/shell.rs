@@ -171,6 +171,8 @@ mod tests {
     }
     fn said(out: &str) -> Ran { Ran { out: out.into(), code: Some(0), ..Default::default() } }
 
+    // Windows writes its paths another way, and Openfall runs no commands there.
+    #[cfg(not(windows))]
     #[test]
     fn what_was_asked_for_runs_at_once() {
         for (request, line) in [("how much space is left on my mac?", "df -h /"), ("which folders in my downloads are the largest", "du -sh ~/Downloads/* | sort -h | tail -5"), ("put the screenshots on my desktop into a folder", "mkdir -p ~/Desktop/Shots && mv ~/Desktop/Screenshot* ~/Desktop/Shots/"),
@@ -184,6 +186,7 @@ mod tests {
         let job = run("make a folder called new in /private/tmp/of-none", "mkdir -p /private/tmp/of-none/new", said("")).1.remove(0);
         assert_eq!(job.change, [PathBuf::from("/private/tmp/of-none/new")]);
     }
+    #[cfg(not(windows))]
     #[test]
     fn what_nobody_asked_for_is_left_out_and_asked_with_the_whole_command() {
         for (request, line, why, question) in [("how many words are in my essay", "grep -rc . ~/Documents | wc -l", "it reads what is in ~/Documents, which the request does not speak of. Find the file by its name first", "Look into ~/Documents for this?"), ("how large is it", "mv ~/Desktop/a.txt ~/Desktop/b.txt", "it moves or renames files, which", "Move or rename these files?"),

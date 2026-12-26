@@ -13,7 +13,7 @@
   const links = window.OPENFALL_LINKS || {}, ok = u => typeof u === 'string' && u.startsWith('https://'), given = ['windows', 'mac', 'linux', 'source'].filter(k => ok(links[k]));
   if (given.length) {
     $('.buttons').hidden = false; for (const k of given) { const a = $(`[data-${k}]`); a.href = links[k]; a.hidden = false; }
-    if (given.some(k => k !== 'source')) { $('[data-title]').textContent = 'Get Openfall.'; $('[data-text]').textContent = 'An early version, free and open source.'; $('[data-get]').textContent = 'Download'; }
+    if (given.some(k => k !== 'source')) { $('[data-title]').textContent = 'Get Openfall.'; $('[data-text]').textContent = 'An early version, free and open source.'; $('[data-get]').textContent = 'Download'; $('[data-note]').hidden = false; $('[data-note] a').onclick = () => { $('#first').open = true; }; }
   }
 
   /* The paintings are wet: they drift a little, give way to the mouse, and run into the next one. */

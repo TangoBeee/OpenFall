@@ -26,6 +26,16 @@ With the agent already waiting when the request comes, which is so for two minut
 
 Time of one turn in longer tasks, when everything is connected (December 2026, this Mac, median): Codex with its model for using a computer (`gpt-6.1-terra`, low) 1.4 s, with a larger one (`gpt-6.3-astra`, low) 2.4 s; Claude Code with Haiku 2.5 s; the OpenAI API with `gpt-6-luna` 0.4 to 0.8 s.
 
+Whole tasks: the 17 practice tasks of `tests/practice.rs` (shopping, mail, a form, settings, a board game, in memory only, so without the time a real page needs to load), one after the other, on 27 December 2026. Each was run once per route, so differences of a second mean nothing.
+
+| Route | Right | Time per task (mean) | Time per turn |
+|---|---:|---:|---:|
+| OpenAI API, `gpt-6-luna` | 17 of 17 | 2.7 s | 0.7 s |
+| Claude Code, Haiku | 17 of 17 | 6.4 s | 1.7 s |
+| Codex, `gpt-6.2-sol` (taken when none is chosen) | 17 of 17 | 9.9 s | 2.8 s |
+
+Codex with `gpt-6.1-terra`, which was taken before, needed 18.2 s. Its speed changes with the hour: earlier in December it took 1.4 s a turn, that night 5 s. Asked in turn with `gpt-6.2-sol` on the same tasks, it needed 18.4 s and the other 6.0 s (5 and 6 runs).
+
 Spoken runs used synthesized speech streamed in real time; a follow-up ("now change it to call mom") resolved "it" from the earlier request. Some runs need an extra turn when the model leaves out `done` (about 1 s more). These numbers come from the practice app, because the development terminal has no Accessibility permission. They show loop cost, not success rates on real apps.
 
 ## Next measurements

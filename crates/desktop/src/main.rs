@@ -1,0 +1,104 @@
+mod agent;
+mod capture;
+mod cli;
+mod engine;
+mod mcp;
+mod net;
+mod platform;
+mod providers;
+mod ui;
+mod voice;
+#[cfg(feature = "realtime")]
+mod browser;
+
+use cli::dictate::dictate_command;
+use engine::session;
+use providers::usage;
+use std::env;
+#[cfg(not(target_os = "macos"))]
+use ui::overlay;
+
+const USAGE: &str = concat!("Openfall ", env!("CARGO_PKG_VERSION"), " — let your own agent use your desktop, visibly and safely.
+
+  openfall mcp [--demo]                 MCP server for Claude Code, Codex, Cursor, …
+  openfall notes APP [TEXT|--clear]      read, set or clear app instructions
+  openfall memory [show|forget|on|off]   what it remembers between tasks, on this computer only
+  openfall log [NUMBER|all|clear]        what it did for the last tasks, on this computer only
+  openfall run [--provider P] [--model M] [--demo] [--dry-run|--guide]
+                                         read one request on stdin and do it
+                                         P: codex | realtime | anthropic | openai | openrouter | ollama | lmstudio | gemini | NAME | local
+  openfall dictate                       speak once; prints the text (needs whisper.cpp)
+  openfall workflow list|show|run|save|forget   saved tasks with parameters
+  openfall browser open https://…        open a page in Openfall's own browser profile
+  openfall live [--model M] [--demo] [--events] [--mic]
+                                         voice session (OpenAI Realtime); stdin: JSON lines with audio or text;
+                                         --mic listens to the default microphone (Windows, Linux)
+  openfall setup claude-code|codex|antigravity [--demo]
+  openfall models add NAME --base-url URL --model M [--key-from-store NAME]
+  openfall models test NAME              list server models before using --provider NAME
+  openfall usage                         daily token totals and estimated costs
+  openfall key anthropic|openai|openrouter|gemini|NAME   store an API key (read from stdin)
+  openfall doctor                        check permissions and agents
+  openfall agents                        list agents and models found on this computer");
+
+fn main() {
+    #[cfg(target_os = "macos")]
+    platform::load_layout();
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1)
+    }
+}
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if dictate_command(&args)? {
+        return cli::dictate::dictate();
+    }
+    let demo = args.iter().any(|s| s == "--demo");
+    match args.first().map(String::as_str) {
+        Some("agents") => cli::agents::command(),
+        Some("usage") => usage::print()?,
+        Some("models") if args.len() > 1 => cli::models::command(&args[1..])?,
+        Some("models") => cli::models::list(),
+        #[cfg(feature = "realtime")]
+        Some("browser") => cli::browser::command(&args[1..])?,
+        Some("notes") => cli::notes::command(&args[1..])?,
+        Some("memory") => cli::memory::command(&args[1..])?,
+        Some("later") => cli::memory::later(&args[1..])?,
+        Some("log") => cli::memory::log(&args[1..])?,
+        Some("doctor") => cli::doctor::doctor(),
+        Some("workflow") => cli::workflow::command(&args[1..], demo)?,
+        #[cfg(feature = "realtime")]
+        Some("live") => cli::live::live(flag(&args, "--model").unwrap_or_default(), demo, args.iter().any(|a| a == "--events"), args.iter().any(|a| a == "--mic"))?,
+        Some("key") => cli::key::command(&args)?,
+        Some("mcp") => cli::mcp::command(demo),
+        Some("run") => cli::run::request(
+            flag(&args, "--provider").unwrap_or_else(|| "codex".into()),
+            flag(&args, "--model").unwrap_or_default(),
+            demo,
+            match (args.iter().any(|a| a == "--dry-run"), args.iter().any(|a| a == "--guide")) {
+                (true, true) => return Err("Choose one mode".into()),
+                (true, _) => session::Mode::DryRun,
+                (_, true) => session::Mode::Guide,
+                _ => session::Mode::Run,
+            },
+        )?,
+        Some("setup") => cli::setup::setup(&args)?,
+        #[cfg(target_os = "macos")]
+        Some("--release-apps") => if let Some(bar) = args.get(1).and_then(|p| p.parse().ok()) { platform::release_apps(bar) },
+        #[cfg(not(target_os = "macos"))]
+        Some("--review") => ui::run(true)?,
+        #[cfg(not(target_os = "macos"))]
+        Some("--overlay") => overlay::run()?,
+        #[cfg(not(target_os = "macos"))]
+        None => ui::run(false)?,
+        Some("--version" | "-V") => println!("openfall {}", env!("CARGO_PKG_VERSION")),
+        _ => println!("{USAGE}"),
+    }
+    Ok(())
+}

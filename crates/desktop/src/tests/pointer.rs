@@ -573,7 +573,14 @@ fn a_picture_that_moves_by_itself_is_not_waited_for() {
 /// A film editor in a browser, whose rows are one picture. A pressed button gets the focus there, which says
 /// nothing of what it did: that is in the picture. A click on the picture takes the focus away, which is no more.
 #[test]
-fn where_the_window_is_a_picture_the_focus_tells_nothing() {
+fn where_the_window_is_a_picture_the_focus_tells_nothing() { film_editor(); }
+/// And nobody waits for long there.
+#[test]
+fn in_a_picture_a_click_is_judged_in_time() {
+    let took = film_editor();
+    assert!(took < Duration::from_millis(900), "{took:?}");
+}
+fn film_editor() -> Duration {
     /// `cuts`: "Razor" has something to cut. `grid`: a click on the rows is answered there.
     struct Editor { name: &'static str, cuts: bool, grid: bool, own: bool, cut: bool, marked: bool, on: Option<&'static str>, lent: bool, clicks: Rc<RefCell<Vec<bool>>> }
     impl Desktop for Editor {
@@ -632,7 +639,8 @@ fn where_the_window_is_a_picture_the_focus_tells_nothing() {
     };
     assert_eq!((rows(true, true).0, rows(true, true).1), (true, 1));
     let (seen, clicks, took) = rows(false, true);
-    assert!(!seen && clicks == 1 && took < Duration::from_millis(900), "{seen} {clicks} {took:?}");
+    assert!(!seen && clicks == 1, "{seen} {clicks}");
     let (seen, clicks, _) = rows(false, false);
     assert!(!seen && clicks == 1, "{seen} {clicks}");
+    took
 }

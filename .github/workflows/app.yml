@@ -63,7 +63,8 @@ jobs:
       # The tests that watch the clock.
       TIMED: >-
         engine::live tests::board tests::craft turns::speed a_picture_that_moves_by_itself
-        the_model_starts_when_the_results_are_there
+        the_model_starts_when_the_results_are_there a_page_is_used_as_soon_as_it_is_there
+        a_press_comes_together_with_the_pointer in_a_picture_a_click_is_judged_in_time
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'

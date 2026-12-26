@@ -12,6 +12,9 @@ const MISSING: &str = "Claude Code not found. Install it and sign in, or pick an
 const SILENT_NOW: &str = "Claude Code stopped answering. Try again, or pick another agent or model in the Openfall menu.";
 /// What the instructions for every model leave open: how the commands get to the engine.
 const HOW: &str = "\n\nYour commands go through the tool act: `commands` holds the lines, and what the call returns is what came of them and what is on the screen now. Every answer of yours is one single call of act and nothing else: no words before it, and never two calls at once. `done` and `ask` go through it as well.";
+/// These models think before every reply unless they are told not to, also at the lowest effort, and the
+/// first command waits for that. A plain screen needs no thought; the exceptions are where it helps.
+pub(super) const AT_ONCE: &str = "\n\nReply immediately, without thinking first: on an ordinary screen even one line of thinking is too slow. Think only where prices, amounts or several conditions have to be compared, or when your last commands did not work.";
 /// Takes the place of a reply that never came.
 const AGAIN: &str = "(Your last reply did not arrive. Give it again now.)";
 /// One that takes over in the middle of the work is told the beginning, and then what came last.
@@ -94,7 +97,7 @@ impl Program {
         let (config, rules) = (dir.join("tools.json"), dir.join("rules.txt"));
         let bridge = env::var_os("OPENFALL_BRIDGE").filter(|_| cfg!(test)).map(PathBuf::from).or_else(|| env::current_exe().ok()).ok_or(FAIL)?;
         let tools = json!({"mcpServers":{"openfall":{"command":bridge,"args":["mcp"],"env":{(crate::mcp::join::VAR):door.address()}}}});
-        for (file, text) in [(&config, tools.to_string()), (&rules, format!("{system}{HOW}"))] { fs::write(file, text).map_err(|e| e.to_string())?; }
+        for (file, text) in [(&config, tools.to_string()), (&rules, format!("{system}{HOW}{AT_ONCE}"))] { fs::write(file, text).map_err(|e| e.to_string())?; }
         let mut cmd = Command::new(exe);
         cmd.args(["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--no-session-persistence"]);
         // Nothing of the person's own setup for writing code: no tools, hooks, plugins or notes.

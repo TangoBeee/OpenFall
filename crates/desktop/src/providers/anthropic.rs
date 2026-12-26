@@ -35,7 +35,7 @@ impl Anthropic {
         Self {
             url: "https://api.anthropic.com/v1/messages".into(),
             model: if model.is_empty() { DEFAULT.into() } else { model.into() },
-            system: system.into(),
+            system: format!("{system}{}", super::claude::AT_ONCE),
             auth,
             history: vec![],
             image: None,

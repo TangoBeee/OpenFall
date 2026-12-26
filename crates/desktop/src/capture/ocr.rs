@@ -128,7 +128,11 @@ fn upright(text: &str) -> String {
 fn recognize(shot: &Shot, _quick: bool) -> Option<Vec<Label>> {
     use windows::{Graphics::Imaging::{BitmapDecoder, BitmapPixelFormat, BitmapAlphaMode}, Media::Ocr::OcrEngine,
         Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
-        Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED}};
+        Win32::System::{Com::CoIncrementMTAUsage, WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED}}};
+    // The classes used below are kept for the next picture. They live in the runtime, so it has to stay when
+    // the thread that read this one ends: without that, the second picture would be read through dead pointers.
+    static STAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*STAYS.get_or_init(|| unsafe { CoIncrementMTAUsage() }.is_ok()) { return None; }
     std::thread::scope(|scope| scope.spawn(|| {
         unsafe { RoInitialize(RO_INIT_MULTITHREADED).ok()? };
         let result = (|| -> windows::core::Result<Vec<Label>> {

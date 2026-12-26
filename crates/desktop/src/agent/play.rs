@@ -33,6 +33,7 @@ words(x, y, w, h)          the same line by line, each with its place: [{text, x
 spot("Next")               where these words stand in the picture, {x, y, ...}, or null. click(spot("Next")) presses a button by its name, wherever it is; spot("Next", x, y, w, h) looks only there
 write("4711\n")            types an answer into the field for it and hands it in with enter
 flashes(x, y, w, h)        looks on until things have lit up there and all is dark again, and gives them in their order, [] when nothing more comes. It knows by itself what is lit, for how long and when it is over; what lights up at once comes at once
+rings(x, y, w, h)          plays by itself wherever a ring closes on a target, or several do, and each is to be pressed just when they meet (rhythm games): it presses in time, holds and follows what slides, and turns wheels. Comes back when no ring came for 5 seconds
 press(list)                clicks a thing, or each of a list in its order, and sees to it that every click took: a game that takes none yet gets it again. For tiles, cards and buttons
 objects(x, y, w, h)        what stands on the plain ground of this area, each as one thing whatever colours it has inside, biggest first: targets, cards, figures. {x, y, w, h, ...}
 things(x, y, w, h)         what stands out from the background in this area (its middle is in it), biggest first. Each has x, y (its middle), left, right, top, bottom, w, h, size, color ("orange"), and vx, vy (its speed in pixels a second; vx < 0 is to the left). Without numbers: the whole picture.
@@ -54,6 +55,8 @@ Things that light up, one after the other or all at once, and are to be pressed 
   press(spot("Start")); while (true) { const o = flashes(0, 60, 960, 520); if (!o.length) break; press(o) }
 Numbers in boxes, to be pressed in their order, also when they are hidden after the first:
   press(spot("Start")); while (!spot("Try again")) { const b = spot("Continue"); if (b) { press(b); continue } const o = words(0, 60, 960, 520).filter(o => /^\d+$/.test(o.text)).sort((a, b) => a.text - b.text); if (o.length > 2) press(o); wait(0.15) }
+Rings that close on numbered circles, to the beat of a song. Never with rules of your own, which come too late; a skip or a start button is pressed first:
+  while (!spot("Retry")) rings(0, 0, W, H)
 A number that is shown for a while and has to be written then:
   let n = ""; press(spot("Start")); while (spot("Start")) wait(0.05); while (!spot("Try again")) { if (spot("Submit")) { write((n || "0") + "\n"); n = ""; while (spot("Submit")) wait(0.05) } else if (spot("Next")) { press(spot("Next")); n = "" } else { const s = words(0, 150, 960, 300).map(o => o.text.replace(/\s/g, "")).filter(w => /^\d+$/.test(w)).join(""); if (s.length >= n.length) n = s } wait(0.05) }
 Words, each to be judged as new or seen before (the word is the biggest line without a digit):
@@ -91,6 +94,7 @@ A snake on a board, its area taken from the list, an orange one that eats what i
   function frame(t) { const w = way(grid(120, 60, 640, 480), "orange", "pink", ["black"]); if (w.length) tap(w[0]); if (still() > 1) tap("right") }
 
 How to play well:
+- Is it still a menu, or a list of songs, levels, characters or modes? Choose one yourself, any one when the request names none: click it in the picture, then its start. Then play. In menus use the commands of B (click 320 410), one or two in a reply, and no reflex: the next picture comes at once, and you see what the next menu looks like.
 - A reflex also starts the game, and starts it again when it is over (still() > 0.8). The pilot does so by itself.
 - A game with an end (so many rounds, a result, "Try again", "Save score"): the reflex stops there by itself and clicks nothing more. Never while (true) with a click in it that does not first look whether there is something to click.
 - When the report shows short rounds, change what went wrong (wrong place for me, wrong colours, wrong area), not everything. Leave what works alone: keep.
@@ -247,7 +251,7 @@ impl Lines {
         match say {
             Say::Begin(name) => { self.program = Some((name, String::new())); None }
             // Small models leave the first line out.
-            Say::Other if ["function ", "let ", "const ", "var "].iter().any(|k| line.trim_start().starts_with(k)) => { self.program = Some(("program".into(), format!("{line}\n"))); None }
+            Say::Other if ["function ", "let ", "const ", "var ", "while (", "while(", "for (", "for(", "if (", "if(", "rings(", "pilot("].iter().any(|k| line.trim_start().starts_with(k)) => { self.program = Some(("program".into(), format!("{line}\n"))); None }
             Say::Other if line.trim().is_empty() || line.trim() == "end" => None,
             say => Some(Piece::Say(say, line.trim().to_string())),
         }
@@ -388,6 +392,8 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
     if keeps { prompt.push_str(KEEPS); }
     if several { prompt.push_str(&format!("{NEXT}\n{}", played(session))); }
     if let Some(b) = &best { prompt.push_str(&format!("The best reflex from an earlier time here ({}) runs already:\n{}end\n", b.says(), b.source)); }
+    // How often it was told that its round is not over, and what had been pressed by then.
+    let mut played_on = (0usize, 0usize);
     let (mut turn, mut probed, mut nudges, mut back, mut quiet) = (0usize, false, 0, 0, 0);
     let (mut sent, mut pictures) = (prompt.len(), 0);
     let mut patience = 4.;
@@ -700,8 +706,14 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
                 let empty = world && nudges < 2 && !acted && last.as_ref().is_none_or(|l| failed(l));
                 // Else it is looked at once more with a fresh picture: a small model likes to say so too early.
                 let sure = through || claim.is_some() && !acted || wrong > 3 || super::guard::ended(&t) && r.still > 0.8;
-                if !short && !empty && sure || gate.waiting() { live.halt(); return Ok(End::Done(t)); }
-                if short || empty {
+                // A reflex that plays until the end of the round by itself, and is at it: the round is not over.
+                let midst = !gate.waiting() && played_on.0 < 12 && !["minute", "second"].iter().any(|k| whole.to_lowercase().contains(k)) && !super::guard::ended(&t) && !super::guard::enough_of_it(&own(session, whole)) && r.running && !r.finished
+                    && now.as_ref().is_some_and(|n| n.source.contains("while (!") || n.source.contains("while(!")) && r.acts.values().sum::<usize>() > played_on.1 && { played_on = (played_on.0 + 1, r.acts.values().sum()); true };
+                if midst {
+                    prompt.push_str("(Not done: the round is still on, and your reflex plays it to its end. keep, until its result shows.)\n");
+                    keep = true;
+                } else if !short && !empty && sure || gate.waiting() { live.halt(); return Ok(End::Done(t)); }
+                if midst {} else if short || empty {
                     nudges += 1;
                     prompt.push_str(&if short { "(Not yet: there is time for more. Write a better reflex and go on.)\n".into() } else {
                         format!("(Not done: {}. Go on with the next command for what is still missing.)\n", last.as_deref().unwrap_or("none of your commands has brought anything yet")) });
@@ -717,10 +729,13 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
         claim = doubt;
         if cut { prompt.push_str("(Your reply was cut off: write a shorter one.)\n"); }
         if late { prompt.push_str("(What came after the walk was left out: the picture is another one now. Give it again for the new picture.)\n"); }
+        // The very same once more, while it still runs: it goes on, a new start would forget what it has learned.
+        let same = !acted && changed.as_ref().zip(now.as_ref()).is_some_and(|(c, n)| c.1.trim() == n.source.trim()) && !live.report().finished;
+        if same { (changed, keep) = (None, true); }
         if let Some((name, source)) = changed {
             live.program(&name, &source);
             // The pilot learns by itself and needs a while for that; the model's own rules are looked at sooner.
-            patience = if source.contains("pilot(") { 12. } else if source.contains("function frame") { 5. } else { 22. };
+            patience = if source.contains("rings(") { 30. } else if source.contains("pilot(") { 12. } else if source.contains("function frame") { 5. } else { 22. };
             now = Some(Tried { name, source, ..Default::default() });
             session.show.status("Playing");
         } else if keep {
@@ -1144,6 +1159,10 @@ mod tests {
         let mut l = Lines::default();
         l.push("function frame(t) { tap('a') }");
         assert!(matches!(&l.finish()[..], [Piece::Program(n, p)] if n == "program" && p.contains("tap")));
+        // A loop is one too, also below a command.
+        let mut l = Lines::default();
+        l.push("click \"Start\"\nwhile (!spot(\"Retry\")) rings(0, 0, W, H)");
+        assert!(matches!(&l.finish()[..], [Piece::Program(n, p)] if n == "program" && p.contains("rings")));
     }
     #[test]
     fn the_best_one_stays() {

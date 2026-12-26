@@ -1,0 +1,316 @@
+use super::*;
+
+impl Desktop for Native {
+    fn hands(&mut self) -> Result<Box<dyn crate::engine::session::Hands>> { Ok(Box::new(self.quick()?)) }
+    fn view(&self) -> Option<[f64; 4]> { self.page }
+    fn soft_breaks(&mut self, on: bool) { self.soft = on; }
+    fn default_browser(&self) -> Option<String> { default_browser_os() }
+    fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { crate::platform::files::by_hand(want, stop) }
+    fn settings(&self, words: &str) -> Option<(String, bool)> { crate::platform::pages::pick(&crate::platform::pages::windows(), words) }
+    fn show(&mut self, what: &str) -> Result<()> { show(what) }
+    fn truncation(&self) -> Truncation { self.left_out }
+    fn instance(&self) -> Result<Option<crate::platform::Identity>> { self.identity().map(Some) }
+    fn rebind(&mut self) -> Result<()> {
+        self.follow();
+        self.rebind_window()
+    }
+    fn attach(&mut self, app: Option<&str>) -> Result<()> {
+        let ui = api()?;
+        let w = match app {
+            Some(name) => find(&ui, name, false).ok_or_else(|| format!("{name} is not open. Use open first."))?,
+            None => {
+                let fg = unsafe { GetForegroundWindow() };
+                let all = windows(&ui, false);
+                let pick = all.iter().position(|w| w.hwnd == fg).unwrap_or(0);
+                all.into_iter().nth(pick).ok_or("No app window is open")?
+            }
+        };
+        self.take(ui, w);
+        self.bind()
+    }
+    fn app(&self) -> String {
+        if self.title.is_empty() || self.title == self.name { self.name.clone() } else { format!("{} — {}", self.name, self.title) }
+    }
+    fn read(&mut self) -> Result<Vec<Node>> {
+        self.confirm_identity()?;
+        self.follow();
+        let _px = PhysicalPixels::new();
+        if let Some(t) = self.root()?.get_name().ok().map(|t| clean(&t)).filter(|t| !t.is_empty()) {
+            self.title = t;
+        }
+        // A browser builds the tree of its page only once somebody asks, and that takes a moment:
+        // the first answers are its bars alone.
+        let wait = self.wait.take().map(|t| t + Duration::from_millis(2300));
+        loop {
+            let nodes = self.walk()?;
+            if !self.no_page || wait.is_none_or(|t| Instant::now() >= t) || crate::ui::show::stopped() { return Ok(nodes); }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    fn adjust(&mut self, index: usize, to: f64) -> Result<()> {
+        self.confirm_identity()?;
+        self.element(Some(index))?.get_pattern::<UIRangeValuePattern>().and_then(|p| p.set_value(to)).map_err(err)
+    }
+    fn perform(&mut self, index: Option<usize>, op: &Op) -> Result<()> {
+        self.confirm_identity()?;
+        match op {
+            Op::Click => click(self.element(index)?),
+            Op::Focus => self.element(index)?.set_focus().map_err(err),
+            Op::Fill(text) => {
+                let el = self.element(index)?;
+                if let Ok(p) = el.get_pattern::<UIValuePattern>() {
+                    if p.is_readonly().ok() == Some(false) && p.set_value(text).is_ok() {
+                        return Ok(());
+                    }
+                }
+                // Rich editors without a writable Value: focus, select all, type.
+                el.set_focus().map_err(err)?;
+                self.front()?;
+                Keyboard::new().interval(0).send_keys(if text.is_empty() { "{ctrl}(a){DELETE}" } else { "{ctrl}(a)" }).map_err(err)?;
+                self.type_text(text)
+            }
+            Op::Type(text) => {
+                if let Some(i) = index {
+                    self.element(Some(i))?.set_focus().map_err(err)?;
+                }
+                self.front()?;
+                self.type_text(text)
+            }
+            Op::Key(k) => {
+                let expr = chord(k)?;
+                if let Some(i) = index {
+                    self.element(Some(i))?.set_focus().map_err(err)?;
+                }
+                self.front()?;
+                Keyboard::new().interval(0).send_keys(&expr).map_err(err)
+            }
+            Op::Scroll(pages) => {
+                // Half a page is a few lines.
+                let half = pages.abs() == crate::engine::session::HALF;
+                let times = if half { 8 } else { pages.unsigned_abs().max(1) };
+                let amount = match (*pages > 0, half) { (true, false) => ScrollAmount::LargeIncrement, (false, false) => ScrollAmount::LargeDecrement, (true, true) => ScrollAmount::SmallIncrement, (false, true) => ScrollAmount::SmallDecrement };
+                // The element itself, then its ancestors, then the window.
+                let walker = self.ui()?.get_control_view_walker().map_err(err)?;
+                let mut at = match index {
+                    Some(i) => Some(self.element(Some(i))?.clone()),
+                    None => self.ui()?.get_focused_element().ok().filter(|e| e.get_process_id().ok() == Some(self.pid)),
+                };
+                for _ in 0..12 {
+                    let Some(el) = at else { break };
+                    // A box that only goes sideways, or shows all it has, refuses: the next one around it.
+                    if let Some(p) = scrolls(&el) {
+                        for _ in 0..times {
+                            p.scroll(ScrollAmount::NoAmount, amount).map_err(err)?;
+                        }
+                        return Ok(());
+                    }
+                    at = walker.get_parent(&el).ok();
+                }
+                if let Some(p) = self.root().ok().and_then(|r| scrolls(&r)) {
+                    return p.scroll(ScrollAmount::NoAmount, amount).map_err(err);
+                }
+                self.front()?;
+                let key = if *pages > 0 { "{pagedown}" } else { "{pageup}" };
+                Keyboard::new().interval(0).send_keys(key).map_err(err)
+            }
+        }
+    }
+    fn open(&mut self, name: &str) -> Result<()> {
+        let ui = api()?;
+        if let Some(w) = find(&ui, name, true) {
+            unsafe {
+                if IsIconic(w.hwnd) != 0 {
+                    ShowWindowAsync(w.hwnd, 9); // SW_RESTORE, without waiting for an app that hangs
+                    for _ in 0..50 {
+                        if IsIconic(w.hwnd) == 0 { break; }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                // With a dialog open, it is the dialog that takes the keys.
+                let top = GetLastActivePopup(w.hwnd);
+                SetForegroundWindow(if top == 0 { w.hwnd } else { top });
+            }
+            self.take(ui, w);
+            return self.bind();
+        }
+        launch(name)?;
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(250));
+            if let Some(w) = find(&ui, name, false) {
+                self.take(ui, w);
+                return self.bind();
+            }
+        }
+        Err(format!("Started {name}, but no window appeared"))
+    }
+    fn user_idle(&self) -> Option<Duration> {
+        let mut info = LastInput { size: std::mem::size_of::<LastInput>() as u32, time: 0 };
+        if unsafe { GetLastInputInfo(&mut info) } == 0 {
+            return None;
+        }
+        Some(Duration::from_millis(unsafe { GetTickCount() }.wrapping_sub(info.time) as u64))
+    }
+    fn pictured(&mut self) -> bool { true }
+    fn capture(&mut self, full: bool) -> Result<Shot> {
+        let (img, rect) = self.frame(full)?;
+        img.shot(rect, full)
+    }
+    fn capture_rgb(&mut self) -> Result<(Rgb, [f64; 4])> {
+        self.frame(true)
+    }
+    fn held_key(&mut self, key: &str, down: bool) -> Result<()> {
+        if down { self.confirm_identity()?; self.front()?; }
+        let vk = match key {
+            "shift" => 0x10, "ctrl" | "cmd" => 0x11, "alt" => 0x12, "meta" => 0x5b,
+            _ => return Err("Unsupported modifier".into()),
+        };
+        let input = Input { kind: 1, data: InputData { keyboard: KeyboardInput {
+            vk, scan: 0, flags: if down { 0 } else { 2 }, time: 0, extra: 0,
+        }}};
+        if unsafe { SendInput(1, &input, std::mem::size_of::<Input>() as i32) } != 1 {
+            return Err("Windows refused keyboard input".into());
+        }
+        Ok(())
+    }
+    fn held_mouse(&mut self, at: Option<Point>) -> Result<()> {
+        let Some((x,y)) = at else { return mouse(4) };
+        self.confirm_identity()?;
+        let _px = PhysicalPixels::new();
+        let p = Pt { x: x.round() as i32, y: y.round() as i32 };
+        let mut actual = Pt::default();
+        unsafe {
+            if GetAncestor(WindowFromPoint(p), 2) != self.hwnd || SetCursorPos(p.x,p.y) == 0
+                || GetCursorPos(&mut actual) == 0 || actual.x != p.x || actual.y != p.y
+                || GetAncestor(WindowFromPoint(actual), 2) != self.hwnd {
+                return Err("Cannot reach the attached window".into());
+            }
+        }
+        self.confirm_identity()?;
+        mouse(2)
+    }
+    fn gesture(&mut self, kind: Gesture, from: Point, to: Option<Point>, gate: &dyn Gate) -> Result<()> {
+        self.confirm_identity()?;
+        self.root()?;
+        let _px = PhysicalPixels::new();
+        let mut back = Pt::default();
+        if unsafe { GetCursorPos(&mut back) } == 0 {
+            return Err("Cannot save pointer position".into());
+        }
+        let move_to = |x, y| {
+            let mut actual = Pt::default();
+            if unsafe { SetCursorPos(x, y) } == 0 || unsafe { GetCursorPos(&mut actual) } == 0
+                || actual.x != x || actual.y != y {
+                return Err("Cannot move pointer".into());
+            }
+            Ok(())
+        };
+        pointer(kind, from, to, gate, |(x, y)| {
+            let p = Pt { x: x.round() as i32, y: y.round() as i32 };
+            let root = unsafe { GetAncestor(WindowFromPoint(p), 2) };
+            if root != self.hwnd || owner(root) != self.pid {
+                return Err("Another window covers that point".into());
+            }
+            Ok(())
+        }, |event, (x, y), _| match event {
+            Mouse::Move | Mouse::Drag => move_to(x.round() as i32, y.round() as i32),
+            Mouse::Down if kind == Gesture::RightClick => mouse(8),
+            Mouse::Up if kind == Gesture::RightClick => mouse(16),
+            Mouse::Down => mouse(2),
+            Mouse::Up => mouse(4),
+        }, || move_to(back.x, back.y))
+    }
+    fn click_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> {
+        self.confirm_identity()?;
+        self.root()?;
+        let _px = PhysicalPixels::new();
+        let p = Pt { x: x.round() as i32, y: y.round() as i32 };
+        let target = unsafe { WindowFromPoint(p) };
+        if target == 0 || owner(target) != self.pid || unsafe { GetAncestor(target, 2) } != self.hwnd {
+            return Err("Another window covers that point".into());
+        }
+        if !borrow {
+            // Window messages reach the app without touching the pointer.
+            let mut c = p;
+            unsafe { ScreenToClient(target, &mut c) };
+            let lp = ((c.y as isize & 0xFFFF) << 16) | (c.x as isize & 0xFFFF);
+            let post = |message, button| match unsafe { PostMessageW(target, message, button, lp) } {
+                0 if std::io::Error::last_os_error().raw_os_error() == Some(5) => // ERROR_ACCESS_DENIED
+                    Err(format!("{} runs as administrator, so Windows lets no other app click in it", self.name)),
+                0 => Err("Windows refused the click".into()),
+                _ => Ok(()),
+            };
+            post(0x0200, 0)?; // WM_MOUSEMOVE
+            post(0x0201, 1)?; // WM_LBUTTONDOWN, MK_LBUTTON
+            std::thread::sleep(Duration::from_millis(30));
+            return post(0x0202, 0); // WM_LBUTTONUP
+        }
+        let mut back = Pt::default();
+        let saved = unsafe { GetCursorPos(&mut back) } != 0;
+        unsafe { SetCursorPos(p.x, p.y) };
+        std::thread::sleep(Duration::from_millis(15));
+        let down = mouse(0x0002); // LEFTDOWN
+        std::thread::sleep(Duration::from_millis(30));
+        let up = mouse(0x0004); // LEFTUP
+        std::thread::sleep(Duration::from_millis(20));
+        if saved {
+            unsafe { SetCursorPos(back.x, back.y) };
+        }
+        down.and(up)
+    }
+    fn hit(&mut self, x: f64, y: f64) -> Option<Node> {
+        let _px = PhysicalPixels::new();
+        let p = Pt { x: x.round() as i32, y: y.round() as i32 };
+        // By the window and not by the element: what is in a Store app belongs to a second process.
+        if owner(unsafe { WindowFromPoint(p) }) != self.pid {
+            return None;
+        }
+        let ui = self.ui().ok()?;
+        let walker = ui.get_control_view_walker().ok()?;
+        let mut el = ui.element_from_point(uiautomation::types::Point::new(p.x, p.y)).ok()?;
+        let mut names: Vec<String> = vec![];
+        for _ in 0..4 {
+            let kind = el.get_control_type().map(simple_role).unwrap_or("");
+            let name = el.get_name().unwrap_or_default();
+            if !name.trim().is_empty() && !names.contains(&name) {
+                names.push(crate::engine::session::clip(&name, 120));
+            }
+            if !matches!(kind, "" | "text" | "image") {
+                return Some(Node::new("", kind, &names.join(" "), ""));
+            }
+            el = walker.get_parent(&el).ok()?;
+        }
+        (!names.is_empty()).then(|| Node::new("", "text", &names.join(" "), ""))
+    }
+}
+
+/// What can go up and down.
+fn scrolls(el: &UIElement) -> Option<UIScrollPattern> {
+    el.get_pattern::<UIScrollPattern>().ok().filter(|p| p.is_vertically_scrollable().unwrap_or(false))
+}
+
+impl Native {
+    /// One key at a time, at a quick person's pace.
+    fn type_text(&self, text: &str) -> Result<()> {
+        let text = text.replace("\r\n", "\n");
+        let (all, mut breaks) = (text.matches('\n').count(), 0);
+        for (key, gap) in crate::platform::rhythm::beats(&text) {
+            if crate::ui::show::stopped() { return Err("Stopped".into()); }
+            // Keys go to whatever is in front, and that can change while a long text goes in.
+            if unsafe { GetForegroundWindow() } != self.hwnd {
+                return Err(format!("Another window came in front of {} before all of the text was typed. Observe again.", self.title));
+            }
+            match key.as_str() {
+                "\n" => {
+                    breaks += 1;
+                    let last = breaks == all && text.ends_with('\n');
+                    Keyboard::new().interval(0).send_keys(if self.soft && !last { "{shift}({enter})" } else { "{enter}" }).map_err(err)?
+                }
+                "\t" => Keyboard::new().interval(0).send_keys("{tab}").map_err(err)?,
+                _ => letters(&key)?,
+            }
+            std::thread::sleep(gap);
+        }
+        Ok(())
+    }
+}

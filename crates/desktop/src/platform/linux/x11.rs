@@ -1,0 +1,292 @@
+use super::{same_place, Result, Rgb};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        composite::{ConnectionExt as _, Redirect},
+        screensaver,
+        xfixes::ConnectionExt as _,
+        xinput::{ConnectionExt as _, EventMask, KeyEventFlags, XIEventMask},
+        xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask as Mask, ImageFormat, ImageOrder},
+        xtest::ConnectionExt as _,
+        Event,
+    },
+    rust_connection::RustConnection,
+};
+
+pub fn keycode(sym: u32) -> Option<i32> {
+    let (c, _) = x11rb::connect(None).ok()?;
+    let setup = c.setup();
+    let first = setup.min_keycode;
+    let keys = c.get_keyboard_mapping(first, setup.max_keycode - first + 1).ok()?.reply().ok()?;
+    keys.keysyms.chunks(keys.keysyms_per_keycode.max(1) as usize)
+        .position(|row| row[0] == sym).map(|i| first as i32 + i as i32)
+}
+
+/// The picture of a window, and where on the screen it is: without the frame around it, which the app
+/// may count in `rect`.
+pub fn capture(pid: u32, title: &str, rect: [f64; 4]) -> Result<(Rgb, [f64; 4])> {
+    pixels(pid, title, rect).ok_or_else(|| "Cannot isolate this X11 window. Check XComposite and window bounds.".into())
+}
+
+// Name the redirected backing pixmap. Reading an obscured window directly
+// can return undefined pixels. Closing this connection releases the pixmap.
+fn pixels(pid: u32, title: &str, rect: [f64; 4]) -> Option<(Rgb, [f64; 4])> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let root = c.setup().roots[screen].root;
+    c.composite_query_version(0, 4).ok()?.reply().ok()?;
+    let (id, at) = window(&c, root, pid, title, Some(rect))?;
+    // Reparenting window managers may only redirect the enclosing frame.
+    c.composite_redirect_window(id, Redirect::AUTOMATIC).ok()?.check().ok()?;
+    let pixmap = c.generate_id().ok()?;
+    c.composite_name_window_pixmap(id, pixmap).ok()?.check().ok()?;
+    let (w, h) = (at[2] as u16, at[3] as u16);
+    let image = c.get_image(ImageFormat::Z_PIXMAP, pixmap, 0, 0, w, h, u32::MAX).ok()?.reply().ok()?;
+    if window(&c, root, pid, title, Some(rect))? != (id, at) {
+        return None;
+    }
+    if !matches!(image.depth, 24 | 32)
+        || c.setup().image_byte_order != ImageOrder::LSB_FIRST
+        || image.data.len() != w as usize * h as usize * 4
+    {
+        return None;
+    }
+    Some((Rgb::from_bgra(w.into(), h.into(), &image.data)?, at))
+}
+
+/// Ask the window manager to bring a window to the front, the way a task bar does.
+/// https://specifications.freedesktop.org/wm-spec/latest/ar01s03.html (_NET_ACTIVE_WINDOW)
+pub fn raise(pid: u32, title: &str) -> Option<()> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let root = c.setup().roots[screen].root;
+    let (id, _) = window(&c, root, pid, title, None)?;
+    let active = c.intern_atom(true, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+    // 2: it comes from a tool that acts for the person, and not from the app itself.
+    let ask = ClientMessageEvent::new(32, id, active, [2u32, 0, 0, 0, 0]);
+    let sent = c.send_event(false, root, Mask::SUBSTRUCTURE_REDIRECT | Mask::SUBSTRUCTURE_NOTIFY, ask).ok()?.check();
+    sent.ok()
+}
+
+/// Where on the screen the window of a process with this title is.
+pub fn place(pid: u32, title: &str) -> Option<[f64; 4]> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    Some(window(&c, c.setup().roots[screen].root, pid, title, None)?.1)
+}
+
+/// The one window of a process with this title and, where that is known, at this place. And where its
+/// inside is.
+fn window(c: &impl Connection, root: u32, pid: u32, title: &str, rect: Option<[f64; 4]>) -> Option<(u32, [f64; 4])> {
+    let atom = |name| Some(c.intern_atom(true, name).ok()?.reply().ok()?.atom);
+    let list = atom(b"_NET_CLIENT_LIST")?;
+    let process = atom(b"_NET_WM_PID")?;
+    let name = atom(b"_NET_WM_NAME")?;
+    let utf8 = atom(b"UTF8_STRING")?;
+    let extents = atom(b"_NET_FRAME_EXTENTS")?;
+    let clients = c.get_property(false, root, list, AtomEnum::WINDOW, 0, 4096).ok()?.reply().ok()?;
+    let matches = |id| {
+        let p = c.get_property(false, id, process, AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok()?;
+        if pid == 0 || p.value32()?.next()? != pid || id == root {
+            return None;
+        }
+        let t = c.get_property(false, id, name, utf8, 0, 4096).ok()?.reply().ok()?;
+        let g = c.get_geometry(id).ok()?.reply().ok()?;
+        let at = c.translate_coordinates(id, root, 0, 0).ok()?.reply().ok()?;
+        // Left, right, top, bottom. Nothing where no window manager puts a frame around it.
+        let frame = (extents != 0).then(|| c.get_property(false, id, extents, AtomEnum::CARDINAL, 0, 4).ok()?.reply().ok())
+            .flatten().and_then(|f| f.value32()?.map(f64::from).collect::<Vec<_>>().try_into().ok()).unwrap_or([0.; 4]);
+        let client = [at.dst_x as f64, at.dst_y as f64, g.width as f64, g.height as f64];
+        (t.bytes_after == 0
+            && t.value == title.as_bytes()
+            && g.border_width == 0
+            && rect.is_none_or(|r| same_place(client, frame, r)))
+            .then_some((id, client))
+    };
+    let mut candidates = clients.value32()?.filter_map(matches);
+    let id = candidates.next()?;
+    if candidates.next().is_some() || clients.bytes_after != 0 {
+        return None;
+    }
+    Some(id)
+}
+
+// The isolated frame cannot show an overlapping app. Check the actual
+// topmost root child at the click point, allowing for WM reparenting.
+pub fn exposed(pid: u32, title: &str, rect: [f64; 4], x: i32, y: i32) -> Option<()> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let root = c.setup().roots[screen].root;
+    let id = window(&c, root, pid, title, Some(rect))?.0;
+    on_top(&c, root, id, x.try_into().ok()?, y.try_into().ok()?)
+}
+fn on_top(c: &impl Connection, root: u32, mut id: u32, x: i16, y: i16) -> Option<()> {
+    let top = c.translate_coordinates(root, root, x, y).ok()?.reply().ok()?.child;
+    for _ in 0..16 {
+        if id == top {
+            return Some(());
+        }
+        id = c.query_tree(id).ok()?.reply().ok()?.parent;
+        if id == root {
+            break;
+        }
+    }
+    None
+}
+
+/// One window for as long as live control has it. All goes through a single connection: a look or a
+/// press many times a second leaves no time for finding the window again.
+pub struct Held {
+    c: RustConnection,
+    root: u32,
+    id: u32,
+    active: u32,
+    /// The inside of the window on the screen.
+    pub at: [f64; 4],
+    /// What the keys write, from the first one on, so many for each.
+    keys: (u8, usize, Vec<u32>),
+}
+
+impl Held {
+    pub fn new(pid: u32, title: &str, rect: [f64; 4]) -> Option<Self> {
+        let (c, screen) = x11rb::connect(None).ok()?;
+        let (root, first, last) = { let s = c.setup(); (s.roots[screen].root, s.min_keycode, s.max_keycode) };
+        c.composite_query_version(0, 4).ok()?.reply().ok()?;
+        c.xtest_get_version(2, 2).ok()?.reply().ok()?;
+        c.xfixes_query_version(4, 0).ok()?.reply().ok()?;
+        let (id, at) = window(&c, root, pid, title, Some(rect))?;
+        c.composite_redirect_window(id, Redirect::AUTOMATIC).ok()?.check().ok()?;
+        let active = c.intern_atom(true, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+        let map = c.get_keyboard_mapping(first, last - first + 1).ok()?.reply().ok()?;
+        Some(Self { root, id, active, at, keys: (first, map.keysyms_per_keycode.max(1) as usize, map.keysyms), c })
+    }
+    /// The part of the window at `x`, `y` from its corner, as BGRA rows, whatever lies over it.
+    pub fn picture(&self, x: i16, y: i16, w: u16, h: u16) -> Option<Vec<u8>> {
+        let pixmap = self.c.generate_id().ok()?;
+        // What goes wrong here shows in the answer to the question after it.
+        self.c.composite_name_window_pixmap(self.id, pixmap).ok()?.ignore_error();
+        let image = self.c.get_image(ImageFormat::Z_PIXMAP, pixmap, x, y, w, h, u32::MAX).ok()?;
+        self.c.free_pixmap(pixmap).ok()?.ignore_error();
+        let image = image.reply().ok()?;
+        (matches!(image.depth, 24 | 32) && self.c.setup().image_byte_order == ImageOrder::LSB_FIRST
+            && image.data.len() == w as usize * h as usize * 4).then_some(image.data)
+    }
+    pub fn front(&self) -> bool {
+        let now = self.c.get_property(false, self.root, self.active, AtomEnum::WINDOW, 0, 1).ok().and_then(|q| q.reply().ok());
+        now.is_some_and(|p| p.value32().and_then(|mut v| v.next()) == Some(self.id))
+    }
+    /// Where its inside is now. None once it is closed.
+    pub fn place(&self) -> Option<[f64; 4]> {
+        let (size, at) = (self.c.get_geometry(self.id).ok()?, self.c.translate_coordinates(self.id, self.root, 0, 0).ok()?);
+        let (size, at) = (size.reply().ok()?, at.reply().ok()?);
+        Some([at.dst_x as f64, at.dst_y as f64, size.width as f64, size.height as f64])
+    }
+    /// Is it this window that is seen, and would be clicked, at this place of the screen?
+    pub fn seen_at(&self, x: i16, y: i16) -> bool { on_top(&self.c, self.root, self.id, x, y).is_some() }
+    pub fn pointer(&self) -> Option<(i16, i16)> {
+        let p = self.c.query_pointer(self.root).ok()?.reply().ok()?;
+        p.same_screen.then_some((p.root_x, p.root_y))
+    }
+    /// Does the app hide the pointer? Games do that when they turn the view with it.
+    pub fn no_pointer(&self) -> bool {
+        self.c.xfixes_get_cursor_image().ok().and_then(|q| q.reply().ok()).is_some_and(|i| i.cursor_image.iter().all(|p| p >> 24 == 0))
+    }
+    /// The key that writes this: by itself where there is one, or else together with others.
+    pub fn code(&self, sym: u32) -> Option<u8> {
+        let (first, each, syms) = &self.keys;
+        let at = syms.chunks(*each).position(|k| k[0] == sym).or_else(|| syms.chunks(*each).position(|k| k.contains(&sym)))?;
+        first.checked_add(at.try_into().ok()?)
+    }
+    /// One event of a keyboard or mouse: a key goes down (2) or up (3), a button (4, 5), or the pointer
+    /// moves (6), to a place or by so much (1).
+    pub fn send(&self, kind: u8, detail: u8, (x, y): (i16, i16)) -> Result<()> {
+        let root = if kind == 6 && detail == 0 { self.root } else { x11rb::NONE };
+        let sent = self.c.xtest_fake_input(kind, detail, x11rb::CURRENT_TIME, root, x, y, 0).map(|c| c.ignore_error()).is_ok() && self.c.flush().is_ok();
+        if sent { Ok(()) } else { Err("The X server took no input".into()) }
+    }
+}
+
+/// When the person last did something, and when they last pressed a key or a button.
+#[derive(Default)]
+pub struct Theirs { any: Option<Instant>, press: Option<Instant> }
+
+pub struct Monitor {
+    listener: std::thread::JoinHandle<()>,
+    last: Arc<Mutex<Theirs>>,
+}
+
+impl Monitor {
+    pub fn start() -> Self {
+        let last = Arc::new(Mutex::new(Theirs::default()));
+        let weak = Arc::downgrade(&last);
+        let listener = std::thread::spawn(move || {
+            let _ = listen(weak);
+        });
+        Self { last, listener }
+    }
+
+    pub fn idle(&self) -> Option<Duration> {
+        if !self.listener.is_finished() {
+            return self.last.lock().ok()?.any.map(|last| last.elapsed());
+        }
+        // Also works on older servers without XI2.
+        let (c, screen) = x11rb::connect(None).ok()?;
+        let info = screensaver::query_info(&c, c.setup().roots[screen].root).ok()?.reply().ok()?;
+        Some(Duration::from_millis(info.ms_since_user_input.into()))
+    }
+    /// Tells whether they pressed something after a moment. None where the X server does not say whose
+    /// key it was.
+    pub fn presses(&self) -> Option<impl Fn(Instant) -> bool + Send> {
+        let last = self.last.clone();
+        (!self.listener.is_finished()).then_some(move |since| last.lock().map_or(true, |l| l.press.is_some_and(|t| t > since)))
+    }
+}
+
+fn listen(last: std::sync::Weak<Mutex<Theirs>>) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let (c, screen) = x11rb::connect(None)?;
+    let setup = c.setup();
+    let root = setup.roots[screen].root;
+    c.xinput_xi_query_version(2, 1)?.reply()?;
+    let devices = c.xinput_xi_query_device(0u16)?.reply()?.infos;
+    let synthetic = |id| devices.iter().any(|d| d.deviceid == id && d.name.windows(5).any(|s| s == b"XTEST"));
+    let keys = c.get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?.reply()?;
+    let escape = keys
+        .keysyms
+        .chunks(keys.keysyms_per_keycode as usize)
+        .position(|k| k[0] == 0xff1b)
+        .map(|i| i as u32 + setup.min_keycode as u32);
+    let mask = XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_BUTTON_PRESS | XIEventMask::RAW_MOTION;
+    c.xinput_xi_select_events(root, &[EventMask { deviceid: 1, mask: vec![mask] }])?.check()?;
+    let mut previous = None;
+    while last.strong_count() != 0 {
+        let Some(event) = c.poll_for_event()? else {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        let (source, press, esc, time) = match event {
+            Event::XinputRawKeyPress(k) => {
+                let fresh = u32::from(k.flags) & u32::from(KeyEventFlags::KEY_REPEAT) == 0;
+                (k.sourceid, fresh, fresh && Some(k.detail) == escape, k.time)
+            }
+            Event::XinputRawButtonPress(b) => (b.sourceid, true, false, b.time),
+            Event::XinputRawMotion(m) => (m.sourceid, false, false, m.time),
+            _ => continue,
+        };
+        if synthetic(source) {
+            continue;
+        }
+        let Some(last) = last.upgrade() else { break };
+        let now = Some(Instant::now());
+        { let mut last = last.lock().unwrap(); last.any = now; if press { last.press = now; } }
+        if esc && crate::ui::show::double_escape(&mut previous, time) {
+            crate::ui::show::stop();
+        }
+    }
+    Ok(())
+}
+
+pub fn pointer_position() -> Option<(i32, i32)> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let p = c.query_pointer(c.setup().roots[screen].root).ok()?.reply().ok()?;
+    p.same_screen.then_some((p.root_x.into(), p.root_y.into()))
+}

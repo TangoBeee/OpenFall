@@ -1,0 +1,246 @@
+use super::{Connection, Duration, OwnedObjectPath, Proxy, Result, Rgb};
+use futures_lite::{future, StreamExt};
+use std::{
+    collections::HashMap,
+    os::fd::OwnedFd,
+    process::{Command, Stdio},
+};
+use zbus::{
+    blocking::MessageIterator,
+    zvariant::{DynamicType, OwnedValue, Value},
+    MatchRule,
+};
+
+const SERVICE: &str = "org.freedesktop.portal.Desktop";
+const PATH: &str = "/org/freedesktop/portal/desktop";
+const REMOTE: &str = "org.freedesktop.portal.RemoteDesktop";
+const CAST: &str = "org.freedesktop.portal.ScreenCast";
+const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
+const ERROR: &str = "Wayland requires a desktop portal supporting window sharing and remote input.";
+type Options<'a> = HashMap<&'a str, Value<'a>>;
+type Props = HashMap<String, OwnedValue>;
+
+fn error(_: impl std::fmt::Debug) -> String {
+    ERROR.into()
+}
+
+fn proxy<'a>(bus: &'a Connection, interface: &'static str) -> Result<Proxy<'a>> {
+    Proxy::new(bus, SERVICE, PATH, interface).map_err(error)
+}
+
+// Subscribe before sending the method so an immediate denial isn't missed.
+fn request(p: &Proxy, method: &str, args: &(impl serde::Serialize + DynamicType)) -> Result<Props> {
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(SERVICE)
+        .map_err(error)?
+        .interface("org.freedesktop.portal.Request")
+        .map_err(error)?
+        .member("Response")
+        .map_err(error)?
+        .build();
+    let mut responses = MessageIterator::for_match_rule(rule, p.connection(), None).map_err(error)?.into_inner();
+    let path: OwnedObjectPath = p.call(method, args).map_err(error)?;
+    future::block_on(future::or(
+        async {
+            while let Some(msg) = responses.next().await {
+                let msg = msg.map_err(error)?;
+                if msg.header().path() != Some(&*path) {
+                    continue;
+                }
+                let (code, props): (u32, Props) = msg.body().deserialize().map_err(error)?;
+                return if code == 0 { Ok(props) } else { Err(format!("Wayland portal declined {method}")) };
+            }
+            Err(ERROR.into())
+        },
+        async {
+            let deadline = std::time::Instant::now() + Duration::from_secs(90);
+            while std::time::Instant::now() < deadline {
+                if crate::ui::show::stopped() {
+                    return Err("Stopped".into());
+                }
+                async_io::Timer::after(Duration::from_millis(100)).await;
+            }
+            Err(format!("Wayland portal timed out during {method}"))
+        },
+    ))
+}
+
+fn session(p: &Proxy) -> Result<OwnedObjectPath> {
+    let opts = Options::from([("session_handle_token", Value::from("openfall"))]);
+    let mut props = request(p, "CreateSession", &(opts,))?;
+    let path = String::try_from(props.remove("session_handle").ok_or(ERROR)?).map_err(error)?;
+    OwnedObjectPath::try_from(path).map_err(error)
+}
+
+fn window_stream(streams: Vec<(u32, Props)>) -> Result<(u32, (i32, i32))> {
+    let [(node, mut info)] = <[_; 1]>::try_from(streams).map_err(|_| "Select just the attached window")?;
+    if info.remove("source_type").and_then(|v| u32::try_from(v).ok()) != Some(2) {
+        return Err("Wayland refused to confirm a single window source".into());
+    }
+    let size = <(i32, i32)>::try_from(info.remove("size").ok_or("Missing portal window dimensions")?).map_err(error)?;
+    crate::capture::shot::frame_len(size.0, size.1)?;
+    Ok((node, size))
+}
+
+pub struct Remote {
+    bus: Connection,
+    path: OwnedObjectPath,
+    node: u32,
+    size: (i32, i32),
+    devices: u32,
+}
+
+impl Remote {
+    pub fn start() -> Result<Self> {
+        let bus = Connection::session().map_err(error)?;
+        let remote = proxy(&bus, REMOTE)?;
+        let cast = proxy(&bus, CAST)?;
+        // A screen sharing portal can work even without remote input.
+        let available = remote.get_property::<u32>("AvailableDeviceTypes").unwrap_or(0) & 3;
+        let controller = if available == 0 { &cast } else { &remote };
+        let path = session(controller)?;
+        if available != 0 {
+            let devices = Options::from([("types", Value::from(available))]);
+            request(&remote, "SelectDevices", &(&path, devices))?;
+        }
+        let sources = Options::from([("types", Value::from(2u32)), ("multiple", Value::from(false))]);
+        request(&cast, "SelectSources", &(&path, sources))?;
+        let mut props = request(controller, "Start", &(&path, "", Options::new()))?;
+        let devices = props.remove("devices").and_then(|v| u32::try_from(v).ok()).unwrap_or(0) & available;
+        let streams = Vec::<(u32, Props)>::try_from(props.remove("streams").ok_or(ERROR)?).map_err(error)?;
+        let (node, size) = window_stream(streams)?;
+        drop(remote);
+        drop(cast);
+        Ok(Self { bus, path, node, size, devices })
+    }
+
+    pub fn matches(&self, rect: [f64; 4]) -> bool {
+        self.size == (rect[2] as i32, rect[3] as i32)
+    }
+
+    pub fn capture(&self) -> Result<Rgb> {
+        let (w, h) = self.size;
+        let len = crate::capture::shot::frame_len(w, h)?;
+        let fd: zbus::zvariant::OwnedFd =
+            proxy(&self.bus, CAST)?.call("OpenPipeWireRemote", &(&self.path, Options::new())).map_err(error)?;
+        // Only the restricted portal socket is inherited, as stdin. The portal gives the size in
+        // points, and on a scaled screen the picture has more pixels: it is brought to that size. A
+        // window that has been resized is refused by its bounds, before and after this.
+        let out = Command::new("timeout")
+            .args([
+                "8",
+                "gst-launch-1.0",
+                "-q",
+                "pipewiresrc",
+                "fd=0",
+                &format!("path={}", self.node),
+                "num-buffers=1",
+                "!",
+                "videoconvert",
+                "!",
+                "videoscale",
+                "!",
+                &format!("video/x-raw,format=BGRx,width={w},height={h}"),
+                "!",
+                "fdsink",
+                "fd=1",
+            ])
+            .stdin(Stdio::from(OwnedFd::from(fd)))
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|_| "Wayland window capture requires timeout and GStreamer with PipeWire")?;
+        if !out.status.success() || out.stdout.len() != len {
+            return Err("Wayland window frame unavailable. Check GStreamer PipeWire support and window size.".into());
+        }
+        Rgb::from_bgra(w as usize, h as usize, &out.stdout).ok_or_else(|| ERROR.into())
+    }
+
+    pub fn keys(&self, mods: u32, sym: i32) -> Result<()> {
+        let p = proxy(&self.bus, REMOTE)?;
+        if self.devices & 1 == 0 {
+            return Err("Wayland portal keyboard access unavailable".into());
+        }
+        let send = |key: i32, state: u32| {
+            p.call::<_, _, ()>("NotifyKeyboardKeysym", &(&self.path, Options::new(), key, state)).map_err(error)
+        };
+        let mut held = vec![];
+        let mut result = Ok(());
+        for (bit, key) in [(1, 0xffe1), (4, 0xffe3), (8, 0xffe9), (64, 0xffeb), (0, sym)] {
+            if bit == 0 || mods & bit != 0 {
+                held.push(key);
+                result = send(key, 1);
+                if result.is_err() {
+                    break;
+                }
+            }
+        }
+        for key in held.into_iter().rev() {
+            result = result.and(send(key, 0));
+        }
+        result
+    }
+
+    pub fn click(&self, x: f64, y: f64) -> Result<()> {
+        let p = proxy(&self.bus, REMOTE)?;
+        if self.devices & 2 == 0 {
+            return Err("Wayland portal pointer access unavailable".into());
+        }
+        p.call::<_, _, ()>("NotifyPointerMotionAbsolute", &(&self.path, Options::new(), self.node, x, y)).map_err(error)?;
+        let button =
+            |state: u32| p.call::<_, _, ()>("NotifyPointerButton", &(&self.path, Options::new(), 0x110i32, state)).map_err(error);
+        button(1).and(button(0))
+    }
+}
+
+pub struct Shortcut(Connection);
+
+impl Shortcut {
+    pub fn start() -> Option<Self> {
+        let bus = Connection::session().ok()?;
+        let monitor = Self(bus.clone());
+        std::thread::spawn(move || {
+            let _ = listen(&bus);
+        });
+        Some(monitor)
+    }
+}
+
+impl Drop for Shortcut {
+    fn drop(&mut self) {
+        let _ = self.0.clone().close();
+    }
+}
+
+fn listen(bus: &Connection) -> Result<()> {
+    let p = proxy(bus, SHORTCUTS)?;
+    let path = session(&p)?;
+    let mut signals = p.receive_signal("Activated").map_err(error)?;
+    let opts =
+        Options::from([("description", Value::from("Stop Openfall")), ("preferred_trigger", Value::from("CTRL+ALT+Escape"))]);
+    request(&p, "BindShortcuts", &(&path, vec![("stop", opts)], "", Options::new()))?;
+    for msg in &mut signals {
+        let (session, id, _, _): (OwnedObjectPath, String, u64, Props) = msg.body().deserialize().map_err(error)?;
+        if session == path && id == "stop" {
+            crate::ui::show::stop();
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_desktops_and_ambiguous_streams() {
+    let stream = |kind: u32| {
+        (
+            7,
+            Props::from([
+                ("source_type".into(), OwnedValue::from(kind)),
+                ("size".into(), OwnedValue::try_from(Value::from((640i32, 480i32))).unwrap()),
+            ]),
+        )
+    };
+    assert_eq!(window_stream(vec![stream(2)]).unwrap(), (7, (640, 480)));
+    assert!(window_stream(vec![stream(1)]).is_err());
+    assert!(window_stream(vec![stream(2), stream(2)]).is_err());
+    assert!(window_stream(vec![(7, Props::new())]).is_err());
+}

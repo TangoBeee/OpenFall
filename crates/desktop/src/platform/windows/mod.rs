@@ -1,0 +1,325 @@
+//! Windows through UI Automation. Clicks, fills, focus and scrolling go through
+//! UIA patterns, so they work without moving the mouse. Typing and key chords
+//! need keyboard input, which Windows only delivers to the foreground window:
+//! Openfall brings the attached window to the front first and refuses to type
+//! if it cannot.
+use super::{pointer, reading::*, Mouse, Point};
+use crate::{
+    engine::risk::Gesture, engine::session::Gate,
+    platform::keys::{self, Key},
+    engine::session::{Desktop, Node, Op, Result, Truncation},
+    capture::shot::{mask, Rgb, SecureFields, Shot},
+};
+use std::{
+    path::PathBuf,
+    process::{Command, Stdio},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use uiautomation::{
+    inputs::Keyboard,
+    patterns::{
+        UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UIScrollPattern,
+        UIRangeValuePattern, UISelectionItemPattern, UITogglePattern, UIValuePattern,
+    },
+    core::UICacheRequest,
+    types::{ControlType, ExpandCollapseState, ScrollAmount, ToggleState, UIProperty},
+    UIAutomation, UIElement, UITreeWalker,
+};
+
+#[repr(C)]
+struct LastInput {
+    size: u32,
+    time: u32,
+}
+#[link(name = "user32")]
+extern "system" {
+    fn GetForegroundWindow() -> isize;
+    fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn IsWindow(hwnd: isize) -> i32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn ShowWindowAsync(hwnd: isize, how: i32) -> i32;
+    fn GetWindow(hwnd: isize, which: u32) -> isize;
+    fn GetLastActivePopup(hwnd: isize) -> isize;
+    fn GetShellWindow() -> isize;
+    fn GetWindowTextLengthW(hwnd: isize) -> i32;
+    fn GetClassNameW(hwnd: isize, name: *mut u16, max: i32) -> i32;
+    fn FindWindowExW(parent: isize, after: isize, class: *const u16, title: *const u16) -> isize;
+    fn GetLastInputInfo(info: *mut LastInput) -> i32;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount() -> u32;
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, PartialEq)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Pt {
+    x: i32,
+    y: i32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct BitmapInfo {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bits: u16,
+    compression: u32,
+    image_size: u32,
+    xppm: i32,
+    yppm: i32,
+    used: u32,
+    important: u32,
+    colors: [u32; 4],
+}
+#[repr(C)]
+struct Input {
+    kind: u32,
+    // The native INPUT union is pointer-aligned on 64-bit Windows.
+    data: InputData,
+}
+#[repr(C)]
+union InputData {
+    mouse: MouseInput,
+    keyboard: KeyboardInput,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KeyboardInput {
+    vk: u16, scan: u16, flags: u32, time: u32, extra: usize,
+}
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Input>() == 40);
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MouseInput {
+    dx: i32,
+    dy: i32,
+    data: u32,
+    flags: u32,
+    time: u32,
+    extra: usize,
+}
+#[link(name = "user32")]
+extern "system" {
+    fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+    fn PrintWindow(hwnd: isize, dc: isize, flags: u32) -> i32;
+    fn GetWindowDC(hwnd: isize) -> isize;
+    fn ReleaseDC(hwnd: isize, dc: isize) -> i32;
+    fn WindowFromPoint(p: Pt) -> isize;
+    fn GetAncestor(hwnd: isize, flags: u32) -> isize;
+    fn ScreenToClient(hwnd: isize, p: *mut Pt) -> i32;
+    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    fn GetCursorPos(p: *mut Pt) -> i32;
+    fn SetCursorPos(x: i32, y: i32) -> i32;
+    fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
+    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+}
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateCompatibleDC(dc: isize) -> isize;
+    fn CreateCompatibleBitmap(dc: isize, w: i32, h: i32) -> isize;
+    fn SelectObject(dc: isize, obj: isize) -> isize;
+    fn PatBlt(dc: isize, x: i32, y: i32, w: i32, h: i32, op: u32) -> i32;
+    fn GetDIBits(dc: isize, bitmap: isize, start: u32, lines: u32, bits: *mut u8, info: *mut BitmapInfo, usage: u32) -> i32;
+    fn DeleteObject(obj: isize) -> i32;
+    fn DeleteDC(dc: isize) -> i32;
+}
+/// Physical pixels for this thread while alive, the same units UI Automation reports.
+struct PhysicalPixels(isize);
+impl PhysicalPixels {
+    fn new() -> Self {
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        Self(unsafe { SetThreadDpiAwarenessContext(-4) })
+    }
+}
+impl Drop for PhysicalPixels {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { SetThreadDpiAwarenessContext(self.0) };
+        }
+    }
+}
+fn owner(hwnd: isize) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetAncestor(hwnd, 2), &mut pid) };
+    pid
+}
+/// The window that this one belongs to, as a dialog does. 0 for one that stands on its own.
+fn belongs_to(hwnd: isize) -> isize { unsafe { GetWindow(hwnd, 4) } } // GW_OWNER
+fn class(hwnd: isize) -> String {
+    let mut name = [0u16; 256];
+    let n = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
+    String::from_utf16_lossy(&name[..n.max(0) as usize])
+}
+fn frame_of(hwnd: isize) -> Option<[f64; 4]> {
+    let _px = PhysicalPixels::new();
+    let mut r = Rect::default();
+    (unsafe { GetWindowRect(hwnd, &mut r) } != 0).then(|| {
+        [r.left as f64, r.top as f64, (r.right-r.left) as f64, (r.bottom-r.top) as f64]
+    })
+}
+/// When a process started, and the program file it runs.
+fn process(pid: u32) -> Result<(u64, PathBuf)> {
+    use ::windows::{core::PWSTR, Win32::{Foundation::{CloseHandle, FILETIME}, System::Threading::*}};
+    use std::os::windows::ffi::OsStringExt;
+    let mut start = FILETIME::default();
+    let mut path = vec![0u16; 32768];
+    let mut n = path.len() as u32;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(err)?;
+        let times = GetProcessTimes(h, &mut start, &mut FILETIME::default(), &mut FILETIME::default(), &mut FILETIME::default());
+        let image = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut n);
+        let _ = CloseHandle(h);
+        times.and(image).map_err(err)?;
+    }
+    Ok(((start.dwHighDateTime as u64) << 32 | start.dwLowDateTime as u64, std::ffi::OsString::from_wide(&path[..n as usize]).into()))
+}
+/// Who started a process, when, and the program file it runs.
+pub(super) fn running(pid: u32) -> Option<(u32, u64, PathBuf)> {
+    use ::windows::Win32::{Foundation::CloseHandle, System::Diagnostics::ToolHelp::*};
+    let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let parent = unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut more = Process32FirstW(all, &mut entry).is_ok();
+        while more && entry.th32ProcessID != pid { more = Process32NextW(all, &mut entry).is_ok(); }
+        let _ = CloseHandle(all);
+        more.then_some(entry.th32ParentProcessID)?
+    };
+    process(pid).ok().map(|(started, path)| (parent, started, path))
+}
+pub fn doctor() -> Result<String> {
+    let ui = api()?;
+    ui.get_root_element().map_err(err)?;
+    Ok("UI Automation: connected".into())
+}
+
+#[derive(Default)]
+pub struct Native {
+    pub(super) bound: Option<super::Identity>,
+    secure: SecureFields,
+    api: Option<UIAutomation>,
+    /// The window that is read and typed into.
+    hwnd: isize,
+    /// The window it belongs to, to go back to when a dialog closes.
+    main: isize,
+    pid: u32,
+    name: String,
+    title: String,
+    /// Several apps share this process, so another window of it may be another app.
+    shared: bool,
+    /// Since when a browser may still be building the tree of its page.
+    wait: Option<Instant>,
+    /// The last read found no web page, or an empty one.
+    no_page: bool,
+    /// See `Desktop::soft_breaks`.
+    soft: bool,
+    /// Where that page is seen, without the bars of its browser.
+    page: Option<Area>,
+    left_out: Truncation,
+    handles: Vec<UIElement>,
+}
+
+impl Native {
+    fn geometry(&self) -> Option<[f64; 4]> { frame_of(self.hwnd) }
+    /// The window of the app that is in use now: the attached one, or a dialog or a new window of
+    /// the same process that has come in front of it.
+    fn live(&self) -> isize {
+        let mine = |w: isize| w != 0 && unsafe { IsWindowVisible(w) } != 0 && owner(w) == self.pid;
+        let front = unsafe { GetForegroundWindow() };
+        // The desktop and the task bar belong to the same process as the windows with folders.
+        let apart = |w: isize| w == unsafe { GetShellWindow() } || unsafe { GetWindowTextLengthW(w) } == 0 && belongs_to(w) == 0;
+        if front == self.hwnd || !self.shared && mine(front) && !apart(front) { return front; }
+        // Openfall itself or another app is in front: then it is the dialog that was used last.
+        for w in [self.hwnd, self.main] {
+            let last = unsafe { GetLastActivePopup(GetAncestor(w, 3)) }; // GA_ROOTOWNER
+            if let Some(w) = [last, w].into_iter().find(|w| mine(*w)) { return w; }
+        }
+        self.hwnd
+    }
+    /// Go on in the window that is in use now.
+    fn follow(&mut self) {
+        let now = self.live();
+        if now == self.hwnd { return; }
+        self.hwnd = now;
+        if belongs_to(now) == 0 { self.main = now; }
+        self.title = self.root().ok().and_then(|r| r.get_name().ok()).map(|t| clean(&t)).unwrap_or_default();
+        self.secure = SecureFields::default();
+        self.handles.clear();
+    }
+    pub fn identity(&self) -> Result<super::Identity> {
+        let hwnd = self.live();
+        let rect = frame_of(hwnd).ok_or("The window closed. Observe again.")?;
+        if self.pid == 0 || owner(hwnd) != self.pid {
+            return Err("Cannot verify the attached window".into());
+        }
+        let (started, program) = process(self.pid)?;
+        crate::ui::show::track(rect);
+        Ok(super::Identity::new(self.pid, started, program, hwnd.to_string()))
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn chords() {
+        assert_eq!(super::chord("cmd+t").unwrap(), "{ctrl}(t)");
+        assert_eq!(super::chord("enter").unwrap(), "{ENTER}");
+        assert_eq!(super::chord("ctrl+shift+tab").unwrap(), "{ctrl}{shift}({TAB})");
+    }
+}
+
+pub fn displays() -> Vec<(String, [f64; 4])> {
+    use ::windows::{core::BOOL, Win32::{Foundation::{LPARAM, RECT}, Graphics::Gdi::*}};
+    unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of_val(&info) as u32;
+        if GetMonitorInfoW(m, &mut info.monitorInfo).as_bool() {
+            let id = String::from_utf16_lossy(&info.szDevice).trim_end_matches('\0').to_owned();
+            let r = info.monitorInfo.rcMonitor;
+            let out = &mut *(data.0 as *mut Vec<(String, [f64; 4])>);
+            out.push((id, [r.left as f64, r.top as f64, (r.right-r.left) as f64, (r.bottom-r.top) as f64]));
+        }
+        BOOL(1)
+    }
+    let _px = PhysicalPixels::new();
+    let mut out = vec![];
+    unsafe { let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(std::ptr::addr_of_mut!(out) as isize)); }
+    out
+}
+
+mod rules;
+use rules::*;
+
+mod tree;
+use tree::*;
+
+mod input;
+use input::*;
+
+mod layout;
+use layout::*;
+
+mod capture;
+
+mod apps;
+pub use apps::*;
+
+mod desktop;
+
+mod hands;
+
+/// Bring the app with this process id to the front (the browser does it itself here).
+#[cfg_attr(not(feature = "realtime"), allow(dead_code))]
+pub fn activate_pid(_pid: i32) {}

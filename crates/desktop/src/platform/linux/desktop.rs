@@ -1,0 +1,401 @@
+use super::*;
+
+impl Desktop for Native {
+    fn hands(&mut self) -> Result<Box<dyn crate::engine::session::Hands>> { Ok(Box::new(self.quick()?)) }
+    fn view(&self) -> Option<[f64; 4]> { self.page }
+    fn soft_breaks(&mut self, on: bool) { self.soft = on; }
+    fn default_browser(&self) -> Option<String> { default_browser_os() }
+    fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { crate::platform::files::by_hand(want, stop) }
+    fn settings(&self, words: &str) -> Option<(String, bool)> { crate::platform::pages::pick(&crate::platform::pages::gnome(), words) }
+    fn show(&mut self, what: &str) -> Result<()> { show(what) }
+    fn instance(&self) -> Result<Option<crate::platform::Identity>> { self.identity().map(Some) }
+    fn truncation(&self) -> Truncation { self.left_out }
+    fn rebind(&mut self) -> Result<()> {
+        self.follow()?;
+        self.rebind_window()
+    }
+    fn attach(&mut self, app: Option<&str>) -> Result<()> {
+        let bus = connect()?;
+        let w = match app {
+            Some(name) => find(&bus, name, &also_called(name))?.ok_or_else(|| format!("{name} is not open. Use open first.{}", hint()))?,
+            None => window(&bus, |_, _, s| s & ACTIVE != 0)?.ok_or_else(|| format!("No active app window. Click the app you want, then ask again.{}", hint()))?,
+        };
+        self.take(bus, w)?;
+        self.bind()
+    }
+    fn app(&self) -> String {
+        if self.title.is_empty() || self.title == self.app {
+            self.app.clone()
+        } else {
+            format!("{} — {}", self.app, self.title)
+        }
+    }
+    fn read(&mut self) -> Result<Vec<Node>> {
+        self.confirm_identity()?;
+        self.follow()?;
+        // A browser builds the tree of its page a moment after its own bars.
+        let wait = self.wait.take().map(|t| t + Duration::from_millis(2300));
+        loop {
+            let nodes = self.walk()?;
+            if !self.no_page || wait.is_none_or(|t| Instant::now() >= t) || crate::ui::show::stopped() { return Ok(nodes); }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    fn adjust(&mut self, index: usize, to: f64) -> Result<()> {
+        self.confirm_identity()?;
+        let bus = self.bus()?.clone();
+        proxy(&bus, &self.handle(Some(index))?.id, VALUE)?.set_property("CurrentValue", to).map_err(|e| e.to_string())
+    }
+    fn perform(&mut self, index: Option<usize>, op: &Op) -> Result<()> {
+        self.confirm_identity()?;
+        let bus = self.bus()?.clone();
+        match op {
+            Op::Click => {
+                let h = self.handle(index)?;
+                if h.action.is_none() && h.edit { return self.focus(&h.id); }
+                let n = h.action.ok_or("This element has no click action in AT-SPI")?;
+                let ok: bool = proxy(&bus, &h.id, ACTION)?.call("DoAction", &(n,)).map_err(e)?;
+                if ok {
+                    Ok(())
+                } else {
+                    Err("The app declined the click".into())
+                }
+            }
+            Op::Focus => self.focus(&self.handle(index)?.id),
+            Op::Fill(text) => {
+                let h = self.handle(index)?;
+                if !h.direct {
+                    // Where the text cannot be set: select all of it with the keyboard and type.
+                    self.focus(&h.id)?;
+                    self.wait_for_focus(&h.id)?;
+                    self.keys("ctrl+a")?;
+                    return if text.is_empty() { self.keys("backspace") } else { self.type_text(text) };
+                }
+                let ok: bool = proxy(&bus, &h.id, EDIT)?.call("SetTextContents", &(text.as_str(),)).map_err(e)?;
+                if ok {
+                    Ok(())
+                } else {
+                    Err("The field would not accept text".into())
+                }
+            }
+            Op::Type(text) => {
+                if let Some(i) = index {
+                    let h = self.handle(Some(i))?;
+                    let focused = self.focus(&h.id);
+                    if h.edit && !h.direct { focused.and_then(|_| self.wait_for_focus(&h.id))?; }
+                    // Insert at the caret when the field supports it: no key events needed.
+                    if h.direct && !text.contains('\n') {
+                        let caret = proxy(&bus, &h.id, TEXT).ok().and_then(|t| t.get_property::<i32>("CaretOffset").ok());
+                        if let (Some(at), Ok(edit)) = (caret, proxy(&bus, &h.id, EDIT)) {
+                            let len = length(text, &self.toolkit);
+                            if edit.call::<_, _, bool>("InsertText", &(at.max(0), text.as_str(), len)).unwrap_or(false) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                self.type_text(text)
+            }
+            Op::Key(k) => {
+                if let Some(i) = index {
+                    let h = self.handle(Some(i))?;
+                    if self.focus(&h.id).is_ok() && h.edit { let _ = self.wait_for_focus(&h.id); }
+                }
+                self.keys(k)
+            }
+            Op::Scroll(pages) => {
+                if let Some(i) = index {
+                    let _ = self.focus(&self.handle(Some(i))?.id);
+                }
+                for _ in 0..crate::engine::session::pages(*pages).abs().max(1.) as u32 {
+                    self.keys(if *pages > 0 { "pagedown" } else { "pageup" })?;
+                }
+                Ok(())
+            }
+        }
+    }
+    fn user_idle(&self) -> Option<Duration> {
+        self.monitor.as_ref()?.idle()
+    }
+    // Under Wayland the system itself asks the person for each picture.
+    fn pictured(&mut self) -> bool { !wayland() }
+    fn capture(&mut self, full: bool) -> Result<Shot> {
+        let (img, rect) = self.frame(full)?;
+        img.shot(rect, full)
+    }
+    fn capture_rgb(&mut self) -> Result<(Rgb, [f64; 4])> {
+        self.frame(true)
+    }
+    fn held_key(&mut self, key: &str, down: bool) -> Result<()> {
+        let code = if down {
+            if wayland() { return Err("Held input is unavailable on Wayland".into()); }
+            self.front()?;
+            let sym = match key {
+                "shift" => 0xffe1, "ctrl" | "cmd" => 0xffe3, "alt" => 0xffe9, "meta" => 0xffeb,
+                _ => return Err("Unsupported modifier".into()),
+            };
+            x11::keycode(sym).ok_or("Cannot locate modifier")?
+        } else {
+            *self.pressed.get(key).ok_or("Modifier not held")?
+        };
+        self.dec()?.call::<_, _, ()>("GenerateKeyboardEvent", &(code, "", u32::from(!down))).map_err(e)?;
+        if down { self.pressed.insert(key.into(), code); } else { self.pressed.remove(key); }
+        Ok(())
+    }
+    fn held_mouse(&mut self, at: Option<Point>) -> Result<()> {
+        if wayland() { return Err("Held input is unavailable on Wayland".into()); }
+        let (x,y,code) = if let Some((x,y)) = at {
+            self.confirm_identity()?;
+            let (x,y) = (x.round() as i32, y.round() as i32);
+            x11::exposed(self.pid()?, &self.title, self.extents()?, x, y).ok_or("Window covered")?;
+            (x,y,"b1p")
+        } else { (-1,-1,"b1r") };
+        self.dec()?.call("GenerateMouseEvent", &(x,y,code)).map_err(e)
+    }
+    fn gesture(&mut self, kind: Gesture, from: Point, to: Option<Point>, gate: &dyn Gate) -> Result<()> {
+        self.confirm_identity()?;
+        if wayland() {
+            return Err("Cannot verify window coverage and restore the pointer on Wayland".into());
+        }
+        let r = self.extents()?;
+        let pid = self.pid()?;
+        let back = x11::pointer_position().ok_or("Cannot save pointer position")?;
+        let dec = self.dec()?;
+        let emit = |x, y, event: &str| dec.call::<_, _, ()>("GenerateMouseEvent", &(x, y, event)).map_err(e);
+        let exposed = |(x, y): Point| {
+            if x < r[0] || y < r[1] || x >= r[0] + r[2] || y >= r[1] + r[3] {
+                return Err("Outside the window".into());
+            }
+            x11::exposed(pid, &self.title, r, x.round() as i32, y.round() as i32)
+                .ok_or_else(|| "Cannot confirm the attached window is under that point".into())
+        };
+        let restore = || emit(back.0, back.1, "abs");
+        if matches!(kind, Gesture::DoubleClick | Gesture::RightClick) {
+            exposed(from)?;
+            gate.check()?;
+            let code = if kind == Gesture::DoubleClick { "b1d" } else { "b3c" };
+            return emit(from.0.round() as i32, from.1.round() as i32, code).and(restore());
+        }
+        pointer(kind, from, to, gate, exposed, |event, (x, y), _| {
+            let code = match event {
+                Mouse::Move | Mouse::Drag => "abs",
+                Mouse::Down => "b1p",
+                Mouse::Up => "b1r",
+            };
+            emit(x.round() as i32, y.round() as i32, code)
+        }, restore)
+    }
+    fn click_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> {
+        self.confirm_identity()?;
+        if !borrow {
+            return Err(NO_BACKGROUND.into());
+        }
+        let r = self.extents()?;
+        if !(x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]) {
+            return Err("That point is outside the window".into());
+        }
+        if wayland() {
+            return self.remote(r)?.click(x - r[0], y - r[1]);
+        }
+        let (x, y) = (x.round() as i32, y.round() as i32);
+        x11::exposed(self.pid()?, &self.title, r, x, y).ok_or("Cannot confirm the attached window is under that point")?;
+        self.dec()?.call::<_, _, ()>("GenerateMouseEvent", &(x, y, "b1c")).map_err(e)
+    }
+    fn hit(&mut self, x: f64, y: f64) -> Option<Node> {
+        let bus = self.bus().ok()?;
+        let win = self.win.as_ref()?;
+        let kind = match self.place { Place::Screen => 0u32, Place::Window => 1, Place::Unknown => return None };
+        let id: Id = proxy(bus, win, COMPONENT).ok()?.call("GetAccessibleAtPoint", &(x.round() as i32, y.round() as i32, kind)).ok()?;
+        let p = proxy(bus, &id, ACCESS).ok()?;
+        let kind = simple_role(&p.call::<_, _, String>("GetRoleName", &()).ok()?);
+        let n = name(&p);
+        (!n.trim().is_empty() || !kind.is_empty()).then(|| Node::new("", if kind.is_empty() { "text" } else { kind }, &crate::engine::session::clip(&n, 120), ""))
+    }
+    fn open(&mut self, name: &str) -> Result<()> {
+        let bus = connect()?;
+        let others = also_called(name);
+        if let Some(w) = find(&bus, name, &others)? {
+            self.take(bus, w)?;
+            self.bind()?;
+            // In front, because keys go there. Where the desktop does not allow it, clicks still work.
+            let _ = self.front();
+            return Ok(());
+        }
+        launch(name)?;
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(250));
+            if let Some(w) = find(&bus, name, &others)? {
+                self.take(bus, w)?;
+                return self.bind();
+            }
+        }
+        Err(format!("Started {name}, but its window did not appear in AT-SPI.{}", hint()))
+    }
+}
+
+impl Native {
+    fn walk(&mut self) -> Result<Vec<Node>> {
+        let bus = self.bus()?.clone();
+        let win = self.win.clone().ok_or("Attach first")?;
+        let place = self.place;
+        let root = proxy(&bus, &win, ACCESS).map_err(|_| "The window closed. Observe again.".to_string())?;
+        let t = name(&root);
+        if !t.is_empty() {
+            self.title = t;
+        }
+        let start = Instant::now();
+        let window = self.extents().ok();
+        let browser = crate::platform::is_browser(&self.app);
+        self.secure = SecureFields::at(window);
+        self.handles.clear();
+        self.page = None;
+        self.left_out = Truncation::default();
+        // Without a place for the window nothing is out of its view.
+        let view = window.unwrap_or([f64::MIN, f64::MIN, f64::INFINITY, f64::INFINITY]);
+        let inside = |id: &Id, layer| Rc::new(Within { id: id.clone(), end: None, web: false, layer, said: None, view });
+        let within = inside(&win, layer(&role(&root), false));
+        let mut stack: Vec<(Id, Rc<Within>)> = children(&root).into_iter().rev().map(|c| (c, within.clone())).collect();
+        // A menu that is open is a window of its own under the app. Popped last-in first: it is read
+        // before the window under it.
+        for id in self.from.as_ref().and_then(|app| proxy(&bus, app, ACCESS).ok()).map_or(vec![], |app| children(&app)).into_iter().take(64) {
+            let Ok(p) = proxy(&bus, &id, ACCESS) else { continue };
+            if id == win || state(&p) & SHOWING == 0 || !matches!(role(&p).as_str(), "window" | "menu" | "popup menu") { continue; }
+            let within = inside(&id, Some("menu"));
+            stack.extend(children(&p).into_iter().rev().map(|c| (c, within.clone())));
+        }
+        let mut nodes = vec![];
+        let mut later: [Vec<(Id, Area)>; 2] = [vec![], vec![]];
+        let (mut limit, mut visits, mut time) = budget(false);
+        let (mut visited, mut largest, mut page) = (0, 0., None);
+        while let Some((id, within)) = stack.pop() {
+            visited += 1;
+            if visited > visits || nodes.len() >= limit || start.elapsed() > time {
+                self.left_out.truncated = true;
+                break;
+            }
+            let Ok(p) = proxy(&bus, &id, ACCESS) else { continue };
+            let Ok(raw) = p.call::<_, _, String>("GetRoleName", &()) else { continue };
+            if raw.contains("password") {
+                self.secure.record(bounds(&bus, &id, place));
+                continue;
+            }
+            let all = states(&p);
+            let bits = all[0];
+            let mut role = simple_role(&raw);
+            let mut end = None;
+            if bits & SHOWING == 0 {
+                if control(role) {
+                    // Only counted, never listed, and beyond a certain number not even that.
+                    if enabled(all) && self.left_out.above.min(self.left_out.below) < MANY {
+                        match bounds(&bus, &id, place).and_then(|r| way(r, within.view)) {
+                            Some(0) => self.left_out.above += 1,
+                            Some(_) => self.left_out.below += 1,
+                            None => {}
+                        }
+                    }
+                    continue;
+                }
+                if !matches!(role, "" | "row") { continue; }
+                let next = stack.last().filter(|(_, w)| Rc::ptr_eq(w, &within)).map(|(id, _)| id);
+                let Some(hangs) = hangs_to(&bus, &id, next, &within, place) else {
+                    if let Some(i) = bounds(&bus, &id, place).and_then(|r| way(r, within.view)) { later[i].push((id.clone(), within.view)); }
+                    continue;
+                };
+                end = hangs;
+            }
+            let layer = within.layer.or(layer(&raw, within.web));
+            // The page itself, or a page in the page.
+            if matches!(raw.as_str(), "document web" | "document frame") {
+                (limit, visits, time) = budget(true);
+                let rect = bounds(&bus, &id, place);
+                let kids = children(&p);
+                // The largest page is the one that counts: some apps keep a small empty one for good.
+                let size = rect.map_or(0., |r| r[2] * r[3]);
+                let view = if within.web { within.view } else { port(rect, view) };
+                if !within.web && size >= largest {
+                    (largest, page) = (size, Some(kids.is_empty()));
+                    self.page = rect.map(|_| view);
+                }
+                let inside = Rc::new(Within { id: id.clone(), end, web: true, layer, said: None, view });
+                stack.extend(kids.into_iter().rev().map(|c| (c, inside.clone())));
+                continue;
+            }
+            let label = name(&p);
+            let interfaces: Vec<String> = p.call("GetInterfaces", &()).unwrap_or_default();
+            let has = |iface: &str| interfaces.iter().any(|s| s == iface);
+            let edit = bits & EDITABLE != 0 && (has(EDIT) || has(TEXT));
+            if edit && matches!(role, "" | "textfield") { role = if bits & MULTI_LINE != 0 { "textarea" } else { "textfield" }; }
+            let mut node = Node::new(format!("{}{}", id.0, id.1.as_str()), role, &label, "");
+            if has(TEXT) && (edit || role == "text" && label.is_empty()) {
+                if let Ok(t) = proxy(&bus, &id, TEXT) {
+                    let count = t.get_property::<i32>("CharacterCount").unwrap_or(0);
+                    if let Ok(s) = t.call::<_, _, String>("GetText", &(0i32, count.clamp(0, 2001))) {
+                        // Stands for a picture or a link in the text, which is read by itself.
+                        let s = s.replace('\u{fffc}', "");
+                        if role == "text" {
+                            node.name = crate::engine::session::shorten(s.trim(), crate::engine::session::NAME);
+                        } else {
+                            node.value = crate::engine::session::clip(&s, 2000);
+                        }
+                    }
+                }
+            }
+            node.edit = edit;
+            let named = !node.name.trim().is_empty();
+            let told = role == "text" && repeats(within.said.as_deref(), &node.name);
+            // What is in a field is its value, whether the field has a name or not.
+            if !edit && (!named || !whole(role)) {
+                let said = if named && matches!(role, "text" | "heading" | "row" | "cell" | "treeitem") { Some(node.name.clone()) } else { within.said.clone() };
+                let inside = Rc::new(Within { id: id.clone(), end, web: within.web, layer, said, view: within.view });
+                stack.extend(children(&p).into_iter().take(2000).rev().map(|c| (c, inside.clone())));
+            }
+            if bits & SHOWING == 0 || told { continue; }
+            let held = bits & if role == "tab" { SELECTED } else { CHECKED } != 0;
+            if let Some(held) = crate::platform::held(role, if held { "1" } else { "0" }) { node.value = held.into(); }
+            if matches!(role, "slider" | "stepper") && node.value.is_empty() && has(VALUE) {
+                if let Ok(v) = proxy(&bus, &id, VALUE).and_then(|p| p.get_property::<f64>("CurrentValue").map_err(e)) { node.value = v.to_string(); }
+            }
+            // A field is clicked to write in it. Its own action is what Return does there.
+            let action = if has(ACTION) && !edit { action(&bus, &id, if role == "text" { 1 } else { 6 }) } else { None };
+            node.click = action.is_some();
+            if node.role.is_empty() {
+                if node.click {
+                    node.role = "button".into();
+                } else if node.name.is_empty() {
+                    continue;
+                } else {
+                    node.role = "group".into();
+                }
+            }
+            if node.name.is_empty() && node.value.is_empty() && !node.click && !node.edit {
+                continue;
+            }
+            node.focused = bits & FOCUSED != 0;
+            node.enabled = !(node.click || node.edit) || enabled(all);
+            node.layer = within.layer;
+            node.toolbar = browser && !within.web;
+            if has(COMPONENT) {
+                node.rect = bounds(&bus, &id, place);
+            }
+            nodes.push(node);
+            self.handles.push(Handle { id: id.clone(), action, edit, direct: has(EDIT) });
+        }
+        self.left_out.empty_web = page == Some(true);
+        self.no_page = page != Some(false);
+        for (i, boxes) in later.into_iter().enumerate() {
+            let found = if i == 0 { &mut self.left_out.above } else { &mut self.left_out.below };
+            look(boxes, found, |(id, view), more| {
+                let Ok(p) = proxy(&bus, &id, ACCESS) else { return 0 };
+                let raw = role(&p);
+                let role = simple_role(&raw);
+                if control(role) {
+                    return usize::from(enabled(states(&p)) && bounds(&bus, &id, place).and_then(|r| way(r, view)) == Some(i));
+                }
+                if !whole(role) && !raw.contains("password") { more.extend(children(&p).into_iter().take(200).map(|id| (id, view))); }
+                0
+            }, || start.elapsed() > time);
+        }
+        Ok(nodes)
+    }
+}

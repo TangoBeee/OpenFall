@@ -4,6 +4,10 @@ use std::{env, fs, path::PathBuf};
 pub fn list() -> Vec<String> { cached().map(|b| parse(&b)).unwrap_or_default() }
 /// The first one offered whose description says this.
 pub fn said_of(what: &str) -> Option<String> { described(&cached()?, what) }
+/// The one that is taken when the person picks none: the quick one for everyday work. On the same 17 jobs, one
+/// after the other, it needed 11 seconds each and the one that is described as made for computers 18, both with
+/// the same ones right.
+pub fn usual() -> Option<String> { said_of("everyday work").or_else(|| said_of("computer use")) }
 fn described(bytes: &[u8], what: &str) -> Option<String> {
     let offered = parse(bytes);
     let data: Value = serde_json::from_slice(bytes).ok()?;
@@ -116,7 +120,7 @@ fn installed(name: &str) -> bool {
 pub fn catalog() -> Value {
     let (ollama, lmstudio) = crate::providers::local::found();
     let own = crate::providers::config_dir().map(|d| saved(&d.join("servers"))).unwrap_or_default();
-    entries(first(major(list()), said_of("computer use")), ollama, lmstudio, own)
+    entries(first(major(list()), usual()), ollama, lmstudio, own)
 }
 /// The one that is taken when the person picks none stands first.
 fn first(mut models: Vec<String>, usual: Option<String>) -> (Vec<String>, Option<String>) {

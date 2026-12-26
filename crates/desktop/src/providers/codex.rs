@@ -98,8 +98,8 @@ fn it_waits_as_long_as_makes_sense() {
     assert!(s(1.2, 0) == 5. && (7. ..8.).contains(&s(2.4, 0)) && s(9., 0) == 8. && s(2.4, 1) > 10. && s(9., 1) <= 12.);
 }
 
-/// The model of the person's plan that is made for this: Codex says of each what it is for. The newest
-/// one that is offered comes first in its list. None: Codex takes its own default.
+/// The model of the person's plan that is described as made for this. The newest one that is offered comes first
+/// in Codex's list.
 fn made_for_this() -> Option<String> { crate::providers::models::said_of("computer use") }
 /// When a model falls silent it does so for everybody and for half a minute. So for that long another
 /// one of the same plan answers: it has the whole conversation, too.
@@ -144,7 +144,7 @@ impl Drop for Codex {
 }
 impl Codex {
     pub fn start(model: &str, system: &str, gate: &dyn Gate) -> Result<Self> {
-        let ours = if model.is_empty() { made_for_this() } else { None };
+        let ours = if model.is_empty() { crate::providers::models::usual() } else { None };
         let exe = crate::providers::models::locate("codex").ok_or("Codex CLI not found. Install it and sign in, or pick another agent.")?;
         Self::run(&exe, ours.as_deref().unwrap_or(model), system, gate)
     }
@@ -352,6 +352,7 @@ impl Codex {
         let mut relieved = self.relieved.is_some_and(|t| t > Instant::now());
         // Named every time: Codex goes on with the one it had last.
         if let Some((other, effort)) = &self.other { (params["model"], params["effort"]) = if relieved { (json!(other), json!(effort)) } else { (json!(self.model), json!(self.effort)) }; }
+        if let Ok(tier) = env::var("OPENFALL_TIER") { params["serviceTierForTurn"] = json!(tier); }
         self.write(json!({"id":id,"method":"turn/start","params":params}))?;
         let sent = Instant::now();
         let mut turn = Turn { id: None, old: self.last.take(), thread: self.thread.clone() };

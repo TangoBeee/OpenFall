@@ -1,0 +1,5 @@
+/* Only for a browser without scripts: everything the scripts would show or move is simply there, or left out. */
+:is(.deck,.jobs,.split,.answer,.stage+*,.island,.pad,.halt,.ask){display:none}
+.scene *{opacity:1;transform:none}
+.cells s{color:inherit}
+:is(.cursor,.ring){display:none}

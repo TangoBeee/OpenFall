@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Privacy. Openfall</title>
+<meta name="description" content="What Openfall and this website know about you, what is sent, and what stays on your computer.">
+<link rel="canonical" href="https://openfall.app/privacy">
+<meta name="theme-color" content="#ffffff">
+<link rel="icon" href="brand/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/mona-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script defer src="links.js"></script>
+<script defer src="page.js"></script>
+</head>
+<body>
+<svg class="defs" aria-hidden="true" width="0" height="0"><defs><symbol id="bird" viewBox="0 0 64 64"><path fill="var(--wing,#b9b7ae)" d="M3 4C21 5 33 11 40 22L29 32C17 28 9 19 3 4Z"/><path fill="var(--bird,#fffdf2)" d="M62 9C58 30 49 41 32 47L13 61L19 42L10 36C24 38 34 32 43 23Z"/></symbol></defs></svg>
+<header class="nav"><a class="brand" href="./" aria-label="Openfall, start page"><svg class="mark" aria-hidden="true"><use href="#bird"/></svg>Openfall</a><nav aria-label="Pages"><a href="terms.html">Terms</a></nav></header>
+<main class="paper-page">
+<h1>Privacy</h1>
+<p class="short">No account, and no servers of our own. Openfall runs on your computer and works with the AI you choose. This page says what leaves your computer and what stays.</p>
+
+<h2>This website</h2>
+<p>It sets no cookies, counts no visits and loads nothing from other companies. The company that hosts it may keep ordinary server logs, such as your internet address and the time, to keep the site running.</p>
+
+<h2>What the app sends to your AI</h2>
+<p>When you ask for something, this goes to the AI you connected:</p>
+<ul>
+<li>Your request, and up to four requests from the last ten minutes.</li>
+<li>The name of the app, and the visible text and buttons of the window it works in. Email addresses, phone numbers and card numbers are masked, unless your request is about them. This goes by patterns, which can miss some.</li>
+<li>Now and then a picture of that one window, when its text is not enough. Password fields are painted black first. If the place of one is not known, no picture is sent.</li>
+<li>The text of your resume, but only when you ask it to fill in a form or apply for a job.</li>
+<li>The sound of your voice, but only in a live voice session that you start with your own OpenAI key.</li>
+</ul>
+<p>What that company does with it is written in its own privacy policy. If you use an AI that runs on your computer, these things stay with you.</p>
+
+<h2>When the microphone is on</h2>
+<p>On a Mac, speech becomes text on the Mac itself. The sound is never saved. Plain talk is ignored. But during a task and for five minutes after it, a sentence that might be meant for Openfall can go to your AI as text, together with what is visible in the app in front. So a part of what people say near you can reach that company. Switch the microphone off when you do not want this, and tell the people around you that it is on.</p>
+<p>On Windows and Linux there is no open microphone. You type, or you start a voice recording or a live voice session yourself.</p>
+
+<h2>Quick answers</h2>
+<p>Some questions are looked up without opening a browser. The words of the question then go to the service that has the answer: DuckDuckGo, Wikipedia, Open-Meteo for the weather, Frankfurter for currencies, Coinbase for coins, and at most three websites from the search. They see your internet address, the name and version of Openfall, and your languages. No cookies and no account are used. Websites that Openfall opens in your browser see you as they always do.</p>
+
+<h2>What stays on your computer</h2>
+<ul>
+<li>A log of the last 100 tasks, for at most 14 days. Private details are masked where they are recognised. You can clear it at any time.</li>
+<li>Things you asked it to remember, and tasks for later.</li>
+<li>Your API keys, in your system’s key store or in a file that only your user account can open.</li>
+</ul>
+<p>Openfall never reads your ChatGPT or Claude login. It refuses to type into fields for passwords, card numbers, PINs and one time codes.</p>
+
+<h2>What we get</h2>
+<p>Nothing. The app sends us no reports, no statistics and no crash data. If update checks are on, it only reads the public list of versions.</p>
+
+<h2>Your choices</h2>
+<p>Clear the log and the memory in the app’s menu, or delete Openfall’s settings folder to remove everything it kept. For what your AI provider stored, ask that provider.</p>
+<p>If any of this changes, this page changes first, with a new date.</p>
+<p data-contact hidden></p>
+<p class="small">Last changed on 26 December 2026.</p>
+</main>
+<footer><p class="links"><a href="./">Start page</a><a href="terms.html">Terms</a></p></footer>
+</body>
+</html>

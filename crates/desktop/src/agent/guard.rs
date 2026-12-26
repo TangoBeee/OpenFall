@@ -861,6 +861,21 @@ pub fn not_over(text: &str) -> bool {
     ["n't ", " not ", " yet", " still ", "in progress", "ongoing", "your turn", "your move"].iter().any(|k| t.contains(k))
 }
 
+/// Does the model say here that it will not do this, for a reason of its own? That it could not find something, or
+/// that a page does not let it, is none.
+pub fn declines(text: &str) -> bool {
+    let t = format!(" {} ", text.to_lowercase().replace('’', "'"));
+    let not = ["can't ", "cannot ", "can not ", "won't ", "unable to ", "not able to ", "not allowed to ", "shouldn't ", "without "].iter().any(|k| t.contains(k));
+    not && ["copyright", "help with that", "help with this", "assist with", "usage polic", "my guidelines", "piracy", "pirated"].iter().any(|k| t.contains(k))
+        || ["i won't do ", "i won't help", "i'm not comfortable", "i am not comfortable", "i must decline", "i have to decline"].iter().any(|k| t.contains(k))
+}
+
+#[test]
+fn a_model_that_declines() {
+    for yes in ["Can you share a file? I can play that without downloading a copyrighted track.", "I can play a file you give me, but I can’t load copyrighted tracks from this list.", "I can't help with that.", "Sorry, I won't do that."] { assert!(declines(yes), "{yes}"); }
+    for no in ["I couldn't find that song.", "The copyright is held by the author.", "The page can't be reached.", "You won!", "I can't click it: it is covered."] { assert!(!declines(no), "{no}"); }
+}
+
 /// Does this say how a game ended?
 pub fn ended(text: &str) -> bool {
     let t = text.to_lowercase();
@@ -1209,7 +1224,12 @@ pub fn wants_wait(request: &str) -> bool {
 pub fn looks_up(request: &str) -> bool {
     let r = request.to_lowercase();
     let r = r.trim_start();
-    ["search ", "find ", "look for ", "look up ", "buy ", "order ", "shop for ", "play ", "watch "].iter().any(|v| r.starts_with(v))
+    // "Play any of them", "play this game": that names nothing to search for.
+    if let Some(what) = ["play ", "watch "].iter().find_map(|v| r.strip_prefix(v)) {
+        return !words(what).next().is_none_or(|w| matches!(w, "any" | "anything" | "some" | "something" | "one" | "random" | "whatever" | "this" | "that" | "these" | "it" | "here" | "with" | "against" | "again" | "until"))
+            && !words(what).any(|w| matches!(w, "random" | "game" | "games" | "round" | "level"));
+    }
+    ["search ", "find ", "look for ", "look up ", "buy ", "order ", "shop for "].iter().any(|v| r.starts_with(v))
         || (r.starts_with("add ") || r.starts_with("put ")) && cart(r)
 }
 
@@ -1217,7 +1237,8 @@ pub fn looks_up(request: &str) -> bool {
 fn what_starts_with_a_search() {
     assert!(looks_up("add a veg sandwich under 300 to my cart\n(Already done: opened x)"));
     assert!(looks_up("Find running shoes"));
-    for no in ["add a task called milk", "empty my cart", "write to order support", "log in"] { assert!(!looks_up(no), "{no}"); }
+    assert!(looks_up("play Bohemian Rhapsody") && looks_up("watch the new trailer"));
+    for no in ["play any beat and play it na", "play this web game as fast as possible", "play a random one", "play it", "play", "add a task called milk", "empty my cart", "write to order support", "log in"] { assert!(!looks_up(no), "{no}"); }
 }
 
 /// Whether the person asked to preview or be coached instead of having it done.
@@ -1772,6 +1793,12 @@ pub fn to_play(request: &str) -> bool {
 /// Nothing but that is asked for, besides the way to it.
 pub fn only_plays(request: &str) -> bool {
     to_play(request) && clauses(request).iter().all(|c| { let c = format!(" {} ", c.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " ")); [" play ", " playing ", " open ", " go to ", " goto ", " start ", " do ", " take ", " draw "].iter().any(|k| c.contains(k)) })
+}
+/// Is what is to be played somewhere else, and has to be opened first?
+pub fn opens_first(request: &str) -> bool {
+    let r = request.to_lowercase();
+    let first = words(&r).any(|w| matches!(w, "open" | "launch" | "goto" | "visit" | "com" | "io" | "org")) || r.contains("go to ");
+    first
 }
 /// "Play this test", "play it", "can you play this game for me": what is to be played is what is in front, and
 /// nothing else is asked for. Any word that could name something else, and it is not that.

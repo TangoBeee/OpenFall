@@ -162,3 +162,32 @@ fn whom_to_write_to_is_asked_at_once() {
     let (out, told, _) = play(people(), "message Sam about dinner", vec!["ask \"Which Sam should I message?\""; 5], |s| s.memory.answered("Which Sam should I message?", "Sam Roy"));
     assert!(told.iter().all(|t| !t.contains("already known")) && out.unwrap().message.contains("Which Sam"), "{told:?}");
 }
+
+/// A model that will not do something is not argued with: it is asked once for a way it is fine with, and
+/// then the person hears its reason. Before, "go on" was answered with the same words for a minute.
+#[test]
+fn a_model_that_declines_is_not_argued_with() {
+    for alone in [false, true] {
+        let set = move |s: &mut Session| { s.auto.store(alone, std::sync::atomic::Ordering::SeqCst); s.user_request = "play any song of this list".into(); };
+        let (desk, _) = shop(Shop::default());
+        let no = "ask \"Can you give me a file? I can't load copyrighted songs from this list.\"";
+        let (out, told, _) = play(desk, "play any song of this list", vec![no, "done \"I can't load copyrighted songs from here.\""], set);
+        let out = out.unwrap();
+        assert!(!out.ok && out.message.contains("copyrighted") && out.message.contains("decided that, not Openfall"), "{}", out.message);
+        assert!(told.len() == 2 && told[1].contains("another way here") && !told[1].contains("ignored"), "{}", told[1]);
+        // Another way that it is fine with is taken.
+        let (desk, _) = shop(Shop::default());
+        let (out, told, _) = play(desk, "play any song of this list", vec![no, "fill \"Search the shop\" \"free song\"\nkey enter\n", "done \"A free one is there\""], set);
+        assert!(out.unwrap().message.starts_with("A free one is there") && told.len() == 3);
+    }
+}
+
+/// The same end again and again, without a step: it gets a fresh look each time, and then that is told.
+#[test]
+fn the_same_end_is_not_refused_for_ever() {
+    let (desk, _) = shop(Shop::default());
+    let (out, told, _) = play(desk, "play this game until it is over", vec!["done \"The game has not started yet\""; 4], |_| {});
+    let out = out.unwrap();
+    assert!(!out.ok && out.message.contains("has not started"), "{}", out.message);
+    assert!(told.len() == 4 && told[3].contains("something on it leads on"), "{:?}", told.last());
+}

@@ -183,12 +183,14 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     // Few readable controls: the app draws its own. Start with a screenshot. So does a drawing.
     // How to draw is of no use, and misleads, before there is something to draw in.
     let mut placeless = crafts.0 && !session.easel() && craft::opens(&session.user_request);
-    if (session.thin() || crafts.0) && !placeless && model.sees() && !at_once {
+    // A page of games shows them as pictures, and what is no button to a program is in no list.
+    let shown = game && session.in_browser() && !guard::opens_first(request);
+    if (session.thin() || crafts.0 || shown) && !placeless && model.sees() && !at_once {
         if let Ok(view) = session.run(&crate::engine::session::Step::Look, gate) {
             if view["untrusted_elements"].is_array() {
                 prompt.push_str(&format!("\nUpdated rows with untrusted OCR labels:\n{}", rows(&view)));
             }
-            prompt.push_str(if crafts.0 { "\n\nA screenshot of its window is attached." } else { "\n\nThis app shows few readable controls, so a screenshot of its window is attached." });
+            prompt.push_str(if crafts.0 { "\n\nA screenshot of its window is attached." } else if shown && !session.thin() { "\n\nA screenshot of the page is attached: what is to be pressed may show only there. click_at presses it." } else { "\n\nThis app shows few readable controls, so a screenshot of its window is attached." });
         }
     }
     if placeless { prompt.push_str(&format!("\n\n{}", craft::OPENING)); }
@@ -207,7 +209,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     let (mut stand, mut came, mut watched) = (if session.mode == Mode::Run { stands::stands(&guard_words(session, request)) } else { None }, false, None::<String>);
     let newest = stand.and_then(|_| session.newest());
     if let Some(s) = stand { prompt.push_str(&stands::note(s, newest.as_ref())); }
-    if game && !at_once { prompt.push_str("\n\n(A game is played with the command play: write it as soon as the game itself is in front, and nothing else before. Is it not open yet, open it first.)"); }
+    if game && !at_once { prompt.push_str("\n\n(A game is played with the command play: write it as soon as the game itself is in front. A start page, a menu or a list of songs, levels, characters or modes is not the game yet: choose one there yourself, any one when the request names none, press its start, and write play below that. Is the game not open yet, open it first.)"); }
     // What code did before counts as steps that worked.
     let useful_before = found.as_ref().map_or(0, |a| a.useful);
     let (mut verified, mut unverified) = (found.as_ref().map_or(0, |a| a.steps), 0usize);
@@ -316,6 +318,10 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     let mut by_eye = false;
     // How often it said that it is done with a game that it never played.
     let mut talks = 0;
+    // Ends that were refused one after the other, without a step between them.
+    let mut argued = 0;
+    // The model said that it will not do this: told once that another way is fine too.
+    let mut declined = false;
     // The next step where code takes it because the model did not, and what is said about it: a search
     // of the web (see `guard::of_the_world`), or the button of an order.
     let mut next = None::<(String, &str)>;
@@ -1153,6 +1159,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         session.games.push((name, clip(&scrub(&why), 80)));
                         feedback.push(play::played(session).trim_end().into());
                     }
+                    if guard::declines(&why) { declined = true; feedback.push(ANOTHER_WAY.into()); }
                     onward = std::mem::take(&mut session.onward);
                     feedback.push(format!("(Live control is over: {}. The usual commands work again. Write play to go back to it.)", scrub(why).trim_end_matches('.')));
                     (did, tried, acted) = (true, true, true);
@@ -1256,7 +1263,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             let white = if white.is_empty() { String::new() } else if session.recolours() { format!(" Parts that have no colour yet, as x y w h: {}. If one of them belongs to what is meant, give it a colour now, with sketch and that box.", white.join("; ")) } else { format!(" Closed shapes that are still white, at these pixels: {}. If one should have a colour, sketch a small box there with \"dot 50 50 red\".", white.join(", ")) };
             feedback.push(format!("(This is what it looks like now. Fix only what is clearly wrong or missing, once, then done.{white} If it is fine, just write done.)"));
         }
-        if !unloaded && session.mode == Mode::Run && (acted || !guard::asks(request)) && ending.as_ref().is_some_and(|(_, text)| guard::not_loaded(text)) {
+        if !unloaded && session.mode == Mode::Run && (acted || !guard::asks(request)) && ending.as_ref().is_some_and(|(_, text)| guard::not_loaded(text) && !guard::declines(text)) {
             (ending, unloaded) = (None, true);
             if !big {
                 session.expect_page();
@@ -1307,7 +1314,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         }
         // Auto mode: they want no question. To whom something goes is not guessed, though, and what only they
         // can do is left to them.
-        if !halted && alone < 2 && session.mode == Mode::Run && session.alone() && !gate.waiting() && ending.as_ref().is_some_and(|(done, text)| (!*done || guard::asks_to_pay(text, request)) && !guard::by_hand(text) && !guard::whom(text, request)) {
+        if !halted && alone < 2 && session.mode == Mode::Run && session.alone() && !gate.waiting() && ending.as_ref().is_some_and(|(done, text)| (!*done || guard::asks_to_pay(text, request)) && !guard::by_hand(text) && !guard::whom(text, request) && !guard::declines(text)) {
             (ending, alone) = (None, alone + 1);
             feedback.push("(not asked: the person has auto mode on and wants no questions. Decide it yourself, the way that fits the request best, and go on to its end. Only what nobody but they can do, such as a sign-in or a code, is asked.)".into());
         }
@@ -1388,6 +1395,29 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             (did, tried, acted, parsed_any, changed, loading) = (true, true, true, true, true, false);
             ran += 1;
         }
+        let ends = ending.is_some() && ran == 0 && !halted;
+        // It will not do that, and that is its own to decide: nobody argues with it, and the person hears it at
+        // once. Only another way that it is fine with is asked for, one time.
+        if let Some(text) = ending.as_ref().map(|(_, t)| t.clone()).filter(|t| ends && !gate.waiting() && session.mode == Mode::Run && !guard::asks(request) && guard::declines(t)) {
+            if std::mem::replace(&mut declined, true) {
+                trace(started, "the model declines");
+                let text = format!("{} ({} decided that, not Openfall.)", crate::providers::redact::scrub(text).trim_end(), model.label());
+                session.finish(&text);
+                return Ok(Outcome { message: text, ok: false });
+            }
+            ending = None;
+            aimed = true;
+            feedback.push(ANOTHER_WAY.into());
+        }
+        // Told several times to go on, with a fresh look at it, and it still has no step: more of the same words
+        // only cost time. What it says is missing is for the person to hear.
+        if let Some((true, text)) = ending.as_ref().filter(|(_, text)| (guard::gave_up(text) || guard::not_over(text)) && ends && !gate.waiting() && session.mode == Mode::Run && argued >= if guard::keeps_on(request) { 6 } else { 3 }) {
+            trace(started, "it has no further step");
+            let text = crate::providers::redact::scrub(text.clone());
+            session.finish(&text);
+            return Ok(Outcome { ok: guard::ended(&text) && !guard::gave_up(&text), message: text });
+        }
+        argued = if ends { argued + 1 } else if ran > 0 { 0 } else { argued };
         if let Some((done, text)) = ending {
             // A done written before the model saw the screen that a step just changed is a guess.
             // What a request that only asks something says was not done is the answer to it.
@@ -1648,6 +1678,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // Working by position means looking after every step. Doing it here saves asking for it.
         by_place = if aimed { by_place + 1 } else if did { 0 } else { by_place };
         aimed |= sketched || untold_press || crafts.0 && opened;
+        // An end that does not count: the same words again would bring the same answer. It gets a fresh look.
+        let again = ends && argued > 0 && next.is_none() && certain.is_none();
+        aimed |= again;
+        if again && argued > 1 {
+            feedback.push("(That was no step again. Look at the screen as it is now: something on it leads on. Choose one yourself and press it, with click_at where it is in no list. If there is truly no way from here, call done and say in a few words what is missing.)".into());
+        }
         if aimed && session.mode == Mode::Run && model.sees() && !gate.waiting() {
             session.hold_still(long, gate)?;
             if session.run(&crate::engine::session::Step::Look, gate).is_ok_and(|v| v["screenshot"] != "unavailable") {
@@ -1905,6 +1941,8 @@ fn asked(session: &mut Session, text: String) -> Outcome {
 /// What a model has to know once a spreadsheet is in front.
 const CELLS: &str = "\n\n(This is a spreadsheet. Write into a cell with cell D8 \"=D7/4\": any cell, by its letter and number. It goes there, types, confirms and checks. Several at once: cell A1 \"Item\\tPrice\\nPen\\t3\", where \\t is the next column and \\n the next row. Never click a cell in the picture to write into it.)";
 
+/// Said once to a model that will not do something. It is not talked into it.
+const ANOTHER_WAY: &str = "(You need not do what you will not do. Is there another way here to what they want that you are fine with? Then take it now, by yourself. If not, call done with the reason in a few words.)";
 /// What a model has to know when the person wants no questions.
 const ALONE: &str = "\n\n(The person has auto mode on: they want no questions. Do what the request asks for up to its very end, ordering, paying, sending and deleting as well, and decide yourself what it leaves open. Do nothing of that kind which it does not ask for. ask is only for what nobody but they can do: a sign-in, a code, a human check, a password or Touch ID that the computer wants, a switch in its privacy settings, a restart of the computer that a program needs (say so at once with ask, and try no more). Then say in it exactly what to press.)";
 

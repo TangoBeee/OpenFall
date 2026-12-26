@@ -97,6 +97,8 @@ impl Session {
         self.follow(id).and_then(|now| self.index(now).ok()).zip(self.told.get(&id))
             .is_some_and(|(i, t)| self.nodes[i].role == t.role && self.nodes[i].name == t.name)
     }
+    /// What the control stands beside, or did when the model was told about it: the last one left has no other to be told from.
+    pub fn told_beside(&self, id: usize) -> Option<String> { self.owner(id).or_else(|| self.told.get(&id).and_then(|t| t.near.clone())) }
     /// What a control sits next to, when others share its name.
     pub(super) fn owner(&self, id: usize) -> Option<String> {
         let i = self.index(id).ok()?;

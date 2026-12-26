@@ -1470,7 +1470,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             } else if let Some(open) = (done && !halted && formed < 2 && session.mode == Mode::Run && guard::fills_form(request)).then(|| session.still_empty()).filter(|o| !o.is_empty()) {
                 formed += 1;
                 feedback.push(format!("(done ignored: the form is not filled in to its end. Still open here: {}. Fill in each one that can be known or worked out, and look at the rest of the form too. What only the person can say is named in done.)", open.join(", ")));
-            } else if let Some(lead) = Some(session.leads_on()).filter(|lead| done && !halted && session.mode == Mode::Run && !each.settled()
+            } else if let Some(lead) = Some(session.leads_on()).filter(|lead| done && !halted && session.mode == Mode::Run && !each.settled() && (lead.is_some() || !each.one_by_one())
                 && (searched == 0 && guard::gave_up(&text) || searched < 3 && lead.is_some() && looked != Some(useful) && (guard::gave_up(&text) || guard::none(&text)))) {
                 (searched, looked) = (searched + 1, Some(useful));
                 feedback.push(match lead {

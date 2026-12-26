@@ -292,8 +292,11 @@ impl Session {
         let w = w.clone();
         Ok(self.bring(&|n| (n.click || n.edit) && !n.toolbar && n.role == w.role && called(&n.name) == w.name, gate)?.is_some())
     }
-    /// How many controls of this name could be pressed now.
-    pub fn more_like(&self, label: &str, role: &str) -> usize { self.like(role, &called(label), None).iter().filter(|i| self.nodes[**i].enabled).count() }
+    /// The controls of this name that could be pressed now: what each of them stands beside, where that can be told.
+    pub fn more_like(&self, label: &str, role: &str) -> Vec<Option<String>> {
+        let near = super::follow::owners(&self.nodes);
+        self.like(role, &called(label), None).into_iter().filter(|i| self.nodes[*i].enabled).map(|i| near[i].clone()).collect()
+    }
     /// The kind and the name of a control.
     pub fn kind_and_name(&self, id: usize) -> Option<(String, String)> { self.index(id).ok().map(|i| (self.nodes[i].role.clone(), self.nodes[i].name.clone())) }
 }

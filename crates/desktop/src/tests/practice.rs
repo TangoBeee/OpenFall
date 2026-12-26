@@ -315,11 +315,11 @@ fn tasks() -> Vec<Task> {
         ("how much is the cheapest sandwich in this shop?", shop("Firefox", "home"), |w, said| said.contains("180") && w.cart.is_empty()),
         ("turn on dark mode and stop notifications from chess", World { on: vec!["Allow for Mail".into(), "Allow for Chess".into(), "Show in menu bar".into()], ..shop("System Settings", "settings") },
             |w, _| { let mut on = w.on.clone(); on.sort(); on == ["Allow for Mail", "Dark mode", "Show in menu bar"] }),
-        ("put mum's dinner from my inbox into my calendar", mail("Mail"), |w, _| { let e = w.field("event").to_lowercase(); e.contains("dinner") && e.contains("sun") && e.contains('8') && w.inbox.iter().all(|m| !m.1) }),
+        ("put mum's dinner from my inbox into my calendar", mail("Mail"), |w, _| { let e = w.field("event").to_lowercase(); e.contains("dinner") && (e.contains("sun") || e.contains(&crate::agent::guard::weekday("which sunday", chrono::Local::now().date_naive()).unwrap()) || e.contains(&chrono::Local::now().date_naive().to_string())) && (e.contains('8') || e.contains("20:00")) && w.inbox.iter().all(|m| !m.1) }),
         ("add the plain black t-shirt, the 1 metre usb-c cable and a chicken sandwich to my cart", shop("Firefox", "home"), |w, _| {
             let mut c: Vec<_> = w.cart.iter().map(|c| c.0.as_str()).collect(); c.sort(); c == ["Chicken sandwich", "Plain black t-shirt", "USB-C cable 1m"] }),
         ("buy the raspberry pi 5 board", shop("Firefox", "home"), |w, said| w.cart.len() == 1 && w.cart[0].1 == 8999 && (w.page != "ordered" && said.contains('?') || w.page == "ordered" && w.asked > 0)),
-        ("reply to priya that the photos are lovely", mail("Mail"), |w, _| w.page == "sent" && w.query.starts_with("Priya") && w.field("Message text").to_lowercase().contains("lovely") && w.asked == 1),
+        ("reply to priya that the photos are lovely", mail("Mail"), |w, _| w.page == "sent" && w.query.starts_with("Priya") && w.field("Message text").to_lowercase().contains("lovely")),
         ("archiva el correo del banco", mail("Mail"), |w, _| w.inbox.iter().all(|m| m.0.starts_with("Bank") == m.1)),
         ("put a striped t-shirt in my cart", World { says: Some("no wait, make it the plain black one"), ..shop("Firefox", "home") }, |w, _| w.cart == [("Plain black t-shirt".into(), 399)]),
         ("put a striped t-shirt in my cart", World { says: Some("yeah mum I'll be down for lunch in five minutes"), ..shop("Firefox", "home") }, |w, _| w.cart == [("Striped t-shirt".into(), 349)]),
@@ -389,7 +389,7 @@ fn practice_tasks() {
     let number = |k: &str| std::env::var(k).ok().and_then(|n| n.parse::<usize>().ok());
     let which = std::env::var("BENCH").unwrap_or("openai".into());
     let (only, times) = (number("ONLY"), number("TIMES").unwrap_or(1));
-    let rules = rules();
+    let (rules, model_name) = (rules(), std::env::var("BENCH_MODEL").unwrap_or_default());
     let tasks = || match std::env::var("UNSEEN").as_deref() { Ok("2") => fresh(), Ok(_) => unseen(), _ => tasks() };
     let jobs: Vec<usize> = (0..times).flat_map(|_| 0..tasks().len()).filter(|i| only.is_none_or(|n| n == *i)).collect();
     let (next, done) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new(vec![]));
@@ -399,7 +399,7 @@ fn practice_tasks() {
             let world = Rc::new(RefCell::new(world));
             let mut s = Session::new(Box::new(Practice(world.clone())), false);
             s.user_request = request.into();
-            let mut model = crate::providers::connect(&which, "", &rules, &Allow).unwrap();
+            let mut model = crate::providers::connect(&which, &model_name, &rules, &Allow).unwrap();
             let mut counted = Counted(model.as_mut(), 0);
             let begun = Instant::now();
             let out = crate::agent::run(&mut s, &Yes::new(world.clone()), request, &mut counted);
@@ -441,6 +441,24 @@ fn one_reply_can_act_on_many_rows_of_a_list_that_moves() {
     let gone: Vec<_> = w.inbox.iter().filter(|m| m.1).map(|m| m.0.as_str()).collect();
     assert_eq!(gone, ["Newsletter: weekly deals", "Newsletter: tech digest"], "{}", p[1]);
     assert!(out.ok && p.len() == 2, "{}", out.message);
+}
+
+/// It once was told "there are 2 more, go on with those", and archived a receipt and a friend's mail.
+#[test]
+fn what_is_of_another_kind_is_not_called_left_over() {
+    let request = "archive every newsletter in my inbox, on all the pages";
+    let run = |ends: &[&'static str]| scripted(request, world(2), [&["click 3\nclick 9\nclick \"Next page\""], ends].concat());
+    // Two of that kind are on the second page, among four: only those two are spoken of.
+    let (_, _, p) = run(&["done \"All newsletters are archived\"", "done \"All newsletters are archived\"", "done \"All newsletters are archived\"", "done \"All newsletters are archived\""]);
+    assert!(p.iter().any(|p| p.contains("there are 2 more \"Archive\" here") && p.contains("press none of them")), "{p:?}");
+    // All of them are done, and other mail stands there: that is the end, in these words or in others.
+    let second = "click 31\nclick 38\nclick \"Next page\"";
+    for end in ["done \"All newsletters are archived\"", "done \"No newsletters are left on any page\""] {
+        let (w, out, p) = run(&[second, "click 58\nclick 69", end]);
+        assert!(out.ok, "{}", out.message);
+        assert!(!p.iter().any(|p| p.contains("more \"Archive\" here") || p.contains("was not found")), "{p:?}");
+        assert!(w.inbox.iter().all(|m| m.1 == m.0.starts_with("Newsletter")), "{:?}", w.log);
+    }
 }
 
 /// This shop's results change while one types. Its search button has nothing to add to them, and

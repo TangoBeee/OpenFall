@@ -836,6 +836,11 @@ pub fn gave_up(text: &str) -> bool {
     ["can't ", "cannot ", "couldn't ", "could not ", "unable to", "wasn't able", "not able to", "not shown", "not visible", "not available", "isn't shown", "is not on", "isn't on", "aren't ", "no results", "zero results", "no match", "not found", "don't see", "do not see", "doesn't show", "does not show", "not listed", "not on this", "so i can "].iter().any(|k| t.contains(k))
 }
 
+/// Does this say that the others were seen, and not touched on purpose? "Two are left" is no such word.
+pub fn left_others(text: &str) -> bool {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "leaving" | "untouched" | "except" | "excluded"))
+}
+
 /// Does this answer say that there is nothing like it? True only once all of it was looked at.
 pub fn none(text: &str) -> bool {
     let t = format!(" {}", own(text).trim_start());

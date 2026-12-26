@@ -64,8 +64,8 @@ pub struct Each {
     missed: usize,
     /// How much had been sent, ordered or approved before.
     deeds: usize,
-    /// The same button, pressed for one thing after the other.
-    pressed: Vec<(String, String, usize)>,
+    /// The same button, pressed for one thing after the other: its kind, its name, and what it stood beside.
+    pressed: Vec<(String, String, Vec<String>)>,
     /// What does not fit on the one in front.
     snag: Option<String>,
     /// How many were left when the end was refused, and what was told last.
@@ -110,6 +110,16 @@ const AT_ONCE: &[&str] = &["star", "like", "follow", "unfollow", "subscribe", "u
 /// it said of it when it judged it. `fine`: it said yes. `rash`: it pressed the button before it had said
 /// anything, and that was held back. `begged`: how often it was told that its yes was not followed by a deed.
 struct One { name: String, to: String, opened: bool, deeds: usize, by_code: bool, held: bool, unfit: bool, hidden: bool, said: bool, twice: bool, passed: bool, why: String, fine: bool, rash: bool, begged: u8, pressed: bool }
+/// The words of a text without their endings for more than one, in small letters.
+fn stems(text: &str) -> Vec<String> {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 3).map(|w| w.strip_suffix('s').unwrap_or(w).to_owned()).collect()
+}
+/// What the request calls them that stood beside every one of these.
+fn common(request: &str, beside: &[String]) -> Vec<String> {
+    let all: Vec<_> = beside.iter().filter(|b| !b.is_empty()).map(|b| stems(b)).collect();
+    if all.len() < 2 { return vec![]; }
+    stems(request).into_iter().filter(|w| all.iter().all(|b| b.contains(w))).collect()
+}
 impl One { fn new(name: String, to: String) -> One { One { name, to, opened: false, deeds: 0, by_code: false, held: false, unfit: false, hidden: false, said: false, twice: false, passed: false, why: String::new(), fine: false, rash: false, begged: 0, pressed: false } } }
 fn same(a: &str, b: &str) -> bool { leads_to(a, b) && leads_to(b, a) }
 fn short(to: &str) -> &str { to.trim_start_matches("https://") }
@@ -524,7 +534,8 @@ impl Each {
             if let Some((role, name)) = session.kind_and_name(*id).filter(|(role, name)| role == "button" && !name.trim().is_empty()) {
                 let low = name.to_lowercase();
                 self.names = !session.covered() && low.split(|c: char| !c.is_alphanumeric()).any(|w| AT_ONCE.contains(&w) && self.words.contains(&w));
-                match self.pressed.iter_mut().find(|p| (&p.0, &p.1) == (&role, &name)) { Some(p) => p.2 += 1, None => self.pressed.push((role, name, 1)) }
+                let beside = session.told_beside(*id).unwrap_or_default();
+                match self.pressed.iter_mut().find(|p| (&p.0, &p.1) == (&role, &name)) { Some(p) => p.2.push(beside), None => self.pressed.push((role, name, vec![beside])) }
             }
         }
     }
@@ -843,9 +854,16 @@ impl Each {
         // Or it pressed "Accept" for one after the other on one page, and there is one more. Where each has
         // a page of its own, one that was left out has such a button as well.
         if !self.several() || self.all.len() > 1 { return None; }
-        let more = self.pressed.iter().filter(|p| p.2 > 1).find_map(|(role, name, _)| Some((name.clone(), session.more_like(name, role))).filter(|m| m.1 > 0))?;
+        let more = self.pressed.iter().filter(|p| p.2.len() > 1).find_map(|(role, name, beside)| {
+            let kind = common(&self.request, beside);
+            // "Every newsletter", and each one that was archived says so: the rent receipt beneath them is none.
+            let left = session.more_like(name, role).iter().filter(|b| kind.is_empty() || b.as_ref().is_none_or(|b| kind.iter().any(|k| stems(b).contains(k)))).count();
+            (left > 0).then(|| (name.clone(), left))
+        })?;
         self.pressed.clear();
-        Some(format!("(done ignored: the request means all of them, and there {} more {:?} here. Go on with those the request means. If it means none of these, call done again.)", if more.1 == 1 { "is one".into() } else { format!("are {}", more.1) }, clip(&more.0, 40)))
+        // Its own words say that it saw them and left them.
+        if guard::left_others(text) { return None; }
+        Some(format!("(before this counts: {} more {:?} here. Does the request mean one of them, do that now. If not, press none of them and call done again.)", if more.1 == 1 { "there is one".into() } else { format!("there are {}", more.1) }, clip(&more.0, 40)))
     }
     /// What the person is told about those that were not done after all, where the answer does not say.
     pub fn rest(&self, text: &str) -> Option<String> {
@@ -865,6 +883,8 @@ impl Each {
         let all: Vec<String> = [left, out, noted].into_iter().flatten().collect();
         (!all.is_empty()).then(|| all.join(". "))
     }
+    /// Was the same button pressed for one after the other? Then "no more of them" is how it ends.
+    pub fn one_by_one(&self) -> bool { self.pressed.iter().any(|p| p.2.len() > 1) }
     /// Was it done on any of them?
     pub fn did(&self) -> bool { self.all.iter().any(|o| o.deeds > 0) }
     /// Were all of them opened that are meant, and is none left?

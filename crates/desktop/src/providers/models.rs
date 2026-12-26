@@ -3,10 +3,10 @@ use serde_json::{json, Value};
 use std::{env, fs, path::PathBuf};
 pub fn list() -> Vec<String> { cached().map(|b| parse(&b)).unwrap_or_default() }
 /// The first one offered whose description says this.
-pub fn said_of(what: &str) -> Option<String> { described(&cached()?, what) }
-/// The one that is taken when the person picks none: the quick one for everyday work. On the same 17 jobs, one
-/// after the other, it needed 11 seconds each and the one that is described as made for computers 18, both with
-/// the same ones right.
+fn said_of(what: &str) -> Option<String> { described(&cached()?, what) }
+/// The one that is taken when the person picks none: the quick one for everyday work. Asked in turn with the one
+/// that is described as made for computers, it was done two to four times sooner on most jobs, just as right, and it
+/// reads pictures as well.
 pub fn usual() -> Option<String> { said_of("everyday work").or_else(|| said_of("computer use")) }
 fn described(bytes: &[u8], what: &str) -> Option<String> {
     let offered = parse(bytes);

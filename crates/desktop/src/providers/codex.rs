@@ -90,6 +90,10 @@ fn an_older_turn_is_not_the_answer() {
 
 /// Shorter than this is no silence, however quick it is as a rule.
 const LEAST: f64 = 5.;
+/// It has begun, or has thought, and says nothing for so long: then the same is asked beside it.
+const SOON: Duration = Duration::from_millis(2500);
+/// It thinks, and nothing has come of it for so long. It may go on: whoever answers first counts.
+const LONG: Duration = Duration::from_secs(8);
 /// How long to wait for a sign of life when its answers begin after `usual` seconds.
 fn patience(usual: f64, least: f64, asked: usize) -> Duration { Duration::from_secs_f64((usual * 3.).clamp(least, 8.) * if asked == 0 { 1. } else { 1.5 }) }
 #[test]
@@ -98,14 +102,11 @@ fn it_waits_as_long_as_makes_sense() {
     assert!(s(1.2, 0) == 5. && (7. ..8.).contains(&s(2.4, 0)) && s(9., 0) == 8. && s(2.4, 1) > 10. && s(9., 1) <= 12.);
 }
 
-/// The model of the person's plan that is described as made for this. The newest one that is offered comes first
-/// in Codex's list.
-fn made_for_this() -> Option<String> { crate::providers::models::said_of("computer use") }
 /// When a model falls silent it does so for everybody and for half a minute. So for that long another
 /// one of the same plan answers: it has the whole conversation, too.
 const RELIEF: Duration = Duration::from_secs(60);
 fn relief(model: &str) -> Option<(String, String)> {
-    let other = made_for_this().filter(|m| m != model).or_else(|| crate::providers::models::list().into_iter().find(|m| m != model))?;
+    let other = crate::providers::models::usual().filter(|m| m != model).or_else(|| crate::providers::models::list().into_iter().find(|m| m != model))?;
     let effort = crate::providers::models::least_effort(&other)?;
     Some((other, effort))
 }
@@ -372,7 +373,9 @@ impl Codex {
         loop {
             if let Some(until) = busy.take() { heard = heard.max(until); }
             let mut end = heard + if thinks { THINKS } else { wait };
-            let may = twice && !alive && second.is_none() && early < end;
+            // Also after a first sign of life, as long as it has said nothing: its answer follows at once as a rule.
+            let early = if alive { early.max(heard + if thinks { LONG } else { SOON }) } else { early };
+            let may = twice && streamed.is_empty() && final_text.is_none() && second.is_none() && early < end;
             if may { end = early; }
             let msg = match self.maybe_msg(gate, end) {
                 Ok(Some(msg)) => msg,
@@ -585,6 +588,7 @@ while IFS= read -r line; do
       case "$plan" in
         say*) said item/agentMessage/delta "t$n" '"delta":"'"$word"'"'; said item/completed "t$n" '"item":{{"type":"agentMessage","id":"m","text":"'"$word"'"}}'; ended "t$n" completed;;
         late*) said item/agentMessage/delta "t$n" '"delta":"'"$word"'"'; left="$word";;
+        begun*) said item/started "t$n" '"item":{{"type":"agentMessage","id":"m"}}';;
         half*) said item/agentMessage/delta "t$n" '"delta":"'"$word"'"';;
       esac;;
   esac
@@ -657,6 +661,18 @@ done
         let asked: Vec<&str> = log.lines().filter(|l| l.contains("turn/start")).collect();
         assert!(asked[2].contains("second words") && asked[2].contains("image") && asked[2].contains("T2") && asked[3].contains("T2"), "{asked:?}");
         assert!(log.lines().any(|l| l.contains("turn/interrupt") && l.contains("T1")));
+        drop(c);
+        let _ = fs::remove_dir_all(dir);
+    }
+    /// It once began to answer, said nothing more, and was waited for for eight seconds.
+    #[test]
+    fn one_that_only_begins_is_asked_beside_as_well() {
+        let (mut c, dir) = codex("begun", &["say click 1", "begun", "say click 2"]);
+        (c.early, c.least) = (0.15, 8.);
+        assert_eq!(said(&mut c, "first words", false).0.unwrap(), "click 1");
+        let begun = Instant::now();
+        assert_eq!(said(&mut c, "second words", false).0.unwrap(), "click 2");
+        assert!((2400..5000).contains(&begun.elapsed().as_millis()) && c.thread == "T2", "{:?}", begun.elapsed());
         drop(c);
         let _ = fs::remove_dir_all(dir);
     }

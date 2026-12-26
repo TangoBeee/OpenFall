@@ -462,7 +462,7 @@ mod tests {
     #[test]
     fn what_the_person_spoke_of() {
         let home = Path::new("/home/me");
-        let part = |place: &str, said: &str| { let (at, rest) = located(place, home); named(&at, rest.as_deref(), home, said).map(|p| p.display().to_string()) };
+        let part = |place: &str, said: &str| { let (at, rest) = located(place, home); named(&at, rest.as_deref(), home, said).map(|p| p.display().to_string().replace('\\', "/")) };
         assert_eq!(part("~/Desktop/a.txt", "sort the files on my desktop").as_deref(), Some("/home/me/Desktop"));
         assert_eq!(part("~/Documents/Work/essay.docx", "how many words are in my essay?").as_deref(), Some("/home/me/Documents/Work/essay.docx"));
         assert_eq!(part("~/Downloads/invoice*.pdf", "zip the invoices").as_deref(), Some("/home/me/Downloads/invoice*.pdf"));

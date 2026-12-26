@@ -71,7 +71,10 @@ jobs:
         shell: bash
         run: $(command -v python3 || command -v python) scripts/version.py set "$VERSION"
       - name: Test
-        run: cargo test --locked --workspace --no-fail-fast
+        run: cargo test --locked --workspace --no-fail-fast -- --skip engine::live --skip tests::board
+      # What has to happen at the right moment: one at a time, for these computers are small.
+      - name: Test what is a matter of time
+        run: cargo test --locked -p openfall --bin openfall -- --test-threads=1 engine::live tests::board
 
       - if: runner.os == 'macOS'
         name: Build the disk image

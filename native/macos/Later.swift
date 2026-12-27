@@ -62,7 +62,9 @@ extension Composer {
     }
     unhide()
     if due.remind {
+      #if !CHECK_UI
       NSSound(named: "Glass")?.play()
+      #endif
       let late = due.late > 120 ? " (this was for \(due.when))" : ""
       reply("⏰ " + due.text + late, for: 60)
       return
@@ -105,7 +107,7 @@ extension Composer {
     menu.autoenablesItems = false
     for due in all.prefix(20) {
       let item = add(menu, "\(due.when) · \(String(due.text.prefix(50)))", #selector(cancelLater(_:)), String(due.id))
-      item.toolTip = "Click to cancel it"
+      item.toolTip = "Cancel this reminder or task"
     }
     return menu
   }

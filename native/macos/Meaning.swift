@@ -83,6 +83,8 @@ extension Ear {
     var sure: Double?
     /// What the task is about: the request, as it was said.
     var about = ""
+    var playing = false
+    var recent: Bool { !running && !aside && !playing && since < 90 && (sure ?? 0) >= Moment.clear }
     /// How long after an exchange a sentence may be about it.
     static let attention = 45.0
     var near: Bool { works || first || called || since < Moment.attention }
@@ -100,11 +102,11 @@ extension Ear {
     /// like talk between people, and it is what they most want to be heard. The agent finds out whether it was for it.
     func remark(_ words: [String]) -> Bool {
       // Remarks that were left alone make it look as if people were talking here: that must not silence the next one.
-      guard works, !aside, sure ?? 1 >= (busy ? 0.85 : 0.8), (3...60).contains(words.count) else { return false }
+      guard works || recent, !aside, sure ?? 1 >= (busy ? 0.85 : 0.8), (3...60).contains(words.count) else { return false }
       let points: Set<String> = ["it's", "its", "that's", "you", "your", "you're", "our", "we", "we're", "my", "not", "don't", "isn't", "doesn't", "didn't", "wrong", "why", "instead", "should", "can", "could", "please", "now", "close", "leave", "exit", "stop", "play", "just", "try", "skip", "no", "let's"]
       guard words.contains(where: points.contains) else { return false }
       func root(_ w: String) -> String { String(w.prefix(4)) }
-      let doing: Set<String> = ["clic", "draw", "gues", "type", "typi", "scro", "curs", "mous", "butt", "scre", "pres", "drag", "pain", "colo", "answ", "game", "turn", "clos", "exit", "play", "word", "lett", "hint", "roun", "skip", "spel", "pict", "wind", "page"]
+      let doing: Set<String> = ["clic", "draw", "gues", "type", "typi", "scro", "curs", "mous", "butt", "scre", "pres", "drag", "pain", "colo", "answ", "turn", "clos", "exit", "play", "word", "lett", "hint", "roun", "skip", "spel", "pict", "wind", "page"]
       let small: Set<String> = ["that", "this", "with", "have", "from", "what", "then", "them", "they", "when", "some", "your", "plea", "just", "like", "keep", "open", "make", "want", "will", "ther", "tell", "abou", "it's"]
       let said = Set(words.filter { $0.count > 3 }.map(root))
       return !said.isDisjoint(with: doing) || !said.subtracting(small).isDisjoint(with: Ear.words(about).filter { $0.count > 3 }.map(root))
@@ -174,7 +176,11 @@ extension Ear {
     // "Hello?": who has just been working with it wants to know whether it hears them.
     if greetings.contains(plain), moment.together, moment.sure ?? 1 >= 0.55 { return .request(rest) }
     if all.count == 1, all[0].allSatisfy(\.isASCII) { return moment.near && alone.contains(all[0]) ? .request(rest) : .ignore }
-    if likely(rest, near: moment.near) >= moment.limit(rest) { return .request(rest) }
+    let score = likely(rest, near: moment.near)
+    // Context alone should not turn ordinary conversation into a command.
+    if score < 0.75, moment.since < 90 || moment.running && !moment.stands,
+       likely(rest) < 0.1, likely(rest, near: true) < 0.75, !moment.remark(all) { return .ignore }
+    if score >= moment.limit(rest) { return .request(rest) }
     // During a task most of what is said is about that. What is more likely for it than not, though it was heard badly, and
     // what was heard well and may be for it, goes to the agent as something in doubt: people who talk beside it change nothing.
     if moment.running, !moment.stands, !Set(all).isSubset(of: polite) {
@@ -206,8 +212,13 @@ extension Ear {
     }
   }
   /// Left alone as talk in the room, but it may have been meant for Openfall.
-  static func perhaps(_ text: String, _ moment: Moment) -> Bool {
-    !moment.aside && moment.sure ?? 1 >= Moment.clear && words(text).count >= 4 && !talk(text)
+  static func perhaps(_ text: String, _ moment: Moment, minimum: Double = 0.33) -> Bool {
+    guard minimum.isFinite, !moment.aside, !moment.playing, !moment.busy, moment.sure ?? 0 >= Moment.clear else { return false }
+    let said = words(text)
+    guard said.count > 1, !named(text), !talk(text), let first = said.first,
+      verbs.contains(first) || ["where", "when", "how", "what", "which", "why"].contains(first) else { return false }
+    let score = likely(text, near: moment.near)
+    return score >= minimum && score < min(0.60, moment.limit(text)) && meaning(text, moment) == .ignore
   }
   /// Plainly said to someone else. One word, or a request it did not hear well, is no sign of that.
   static func talk(_ text: String) -> Bool {
@@ -258,5 +269,51 @@ extension Ear {
       // It is sure of the words: another hearing counts only when it has the name or a "stop" in it.
       moment.sure ?? 0 < Moment.clear || worth(better) >= 2 else { return (said, others) }
     return (better, [said] + others.filter { $0 != better })
+  }
+}
+
+/// Only a whole answer belongs to the short question on the island.
+struct ListeningCues {
+  private var declined = 0
+  private var until = -Double.infinity
+  mutating func decline(_ now: Double) {
+    declined = now < until ? declined + 1 : 1
+    until = now + 600
+  }
+  mutating func addressed() { declined = 0 }
+  func minimum(_ now: Double) -> Double {
+    if now >= until || declined == 0 { return 0.33 }
+    return declined == 1 ? 0.48 : .infinity
+  }
+  private var last = -Double.infinity
+  private var recent: [String: Double] = [:]
+  mutating func take(_ text: String, _ now: Double, muted: Bool = false, aside: Bool = false, playing: Bool = false, delay: Double = 0) -> Bool {
+    guard delay <= 0.5, !muted, !aside, !playing, now - last >= 10 else { return false }
+    recent = recent.filter { now - $0.value < 90 }
+    let key = Ear.words(text).joined(separator: " ")
+    guard recent[key] == nil else { return false }
+    recent[key] = now
+    last = now
+    return true
+  }
+  static func audible(_ text: String, clear: Bool) -> Bool {
+    guard clear, !Ear.talk(text) else { return false }
+    let words = Ear.words(Ear.bare(text))
+    return words.count >= 3 || words.first.map(Ear.verbs.contains) == true || Ear.likely(text, near: true) >= 0.45
+  }
+  static let lifetime = 6.0
+  enum Reply { case take, leave, wait, other }
+  static func reply(_ text: String, to kept: String, age: Double, sure: Double?, others: [String] = []) -> Reply {
+    guard age < lifetime, let yes = answer(text, to: kept) else { return .other }
+    guard sure ?? (Ear.named(text) ? 1 : 0) >= Ear.Moment.clear else { return .wait }
+    return yes && !others.contains(where: { answer($0, to: kept) == false }) ? .take : .leave
+  }
+  private static func answer(_ text: String, to kept: String) -> Bool? {
+    let words = Answer.words(Ear.bare(text)), line = words.joined(separator: " ")
+    if words.isEmpty { return Ear.named(text) ? true : nil }
+    if Answer.nos.contains(line) { return false }
+    if words == Answer.words(Ear.bare(kept)) { return true }
+    if words.count <= 3 && (Answer.yeses.contains(line) || ["ok", "okay", "sure"].contains(line)) { return true }
+    return nil
   }
 }

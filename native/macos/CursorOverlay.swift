@@ -8,6 +8,7 @@ final class CursorOverlay: @unchecked Sendable {
   private let lock = NSLock()
   private var process: Process?
   private var input: FileHandle?
+  private var receipts = [String: DispatchSemaphore]()
   private var onStop: (() -> Void)?
 
   var alive: Bool { lock.lock(); defer { lock.unlock() }; return process?.isRunning == true }
@@ -35,6 +36,7 @@ final class CursorOverlay: @unchecked Sendable {
       while let nl = buffer.firstIndex(of: 10) {
         let line = String(decoding: buffer[buffer.startIndex..<nl], as: UTF8.self)
         buffer.removeSubrange(buffer.startIndex...nl)
+        if line.hasPrefix("marked ") { self?.marked(String(line.dropFirst(7))) }
         if line.trimmingCharacters(in: .whitespaces) == "stop" {
           DispatchQueue.main.async { self?.stopHandler()?() }
         }
@@ -54,6 +56,25 @@ final class CursorOverlay: @unchecked Sendable {
     return onStop
   }
 
+  private func marked(_ id: String) {
+    lock.lock(); defer { lock.unlock() }
+    receipts.removeValue(forKey: id)?.signal()
+  }
+  // Called on the pipe reader, never on the main thread.
+  func draw(_ json: String) -> Bool {
+    guard var event = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return false }
+    let id = UUID().uuidString, ready = DispatchSemaphore(value: 0)
+    event["receipt"] = id
+    guard let data = try? JSONSerialization.data(withJSONObject: event) else { return false }
+    lock.lock()
+    guard input != nil, process?.isRunning == true else { lock.unlock(); return false }
+    receipts[id] = ready
+    writeLocked(String(decoding: data, as: UTF8.self))
+    lock.unlock()
+    if ready.wait(timeout: .now() + 0.75) == .success { return true }
+    marked(id)
+    return false
+  }
   /// Forward one JSON event line.
   func send(_ json: String) {
     lock.lock(); defer { lock.unlock() }

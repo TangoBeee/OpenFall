@@ -162,6 +162,8 @@ struct Asking {
   var since = Double.infinity
   /// How often it was asked.
   var times = 1
+  /// A yes already on its way may belong to “For me?”.
+  var offerUntil = -Double.infinity
 }
 
 extension Composer {
@@ -170,7 +172,9 @@ extension Composer {
   /// A step needs the person's word: the question is shown, and spoken when they talk with Openfall.
   func wonder(_ json: String) {
     guard let v = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any], let n = v["n"] as? Int, let question = v["question"] as? String else { return }
-    asking = Asking(n: n, question: question)
+    let until = offered ? max(heardAt + ListeningCues.lifetime, now + 2) : now - lastOfferEnd <= 2 ? now + 2 : -Double.infinity
+    leaveOffer()
+    asking = Asking(n: n, question: question, offerUntil: until)
     // They can type it as well.
     field.isEnabled = true
     field.stringValue = ""
@@ -276,12 +280,16 @@ extension Composer {
     field.stringValue = ""
     switch Answer.of(text, q.question) {
     case .unclear?: break
-    case let answer?: decide(answer)
+    case let answer?: decide(answer, typed: true)
     case nil: add(text, []); settled(q.n)
     }
   }
-  private func decide(_ answer: Answer) {
+  private func decide(_ answer: Answer, typed: Bool = false) {
     guard let q = asking else { return }
+    if !typed && answer != .no && now < q.offerUntil {
+      again()
+      return
+    }
     tell(answer == .no ? "no \(q.n)" : "yes \(q.n)" + (answer == .all ? " all" : ""))
     log("the question was answered")
     settled(q.n)

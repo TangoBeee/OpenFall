@@ -888,13 +888,13 @@ final class Overlay: NSObject, NSApplicationDelegate {
 
   // A window spanning separate Spaces may be clipped to one screen. Give this
   // mark its own panel wholly on the target screen, independent of the cursor.
-  func locate(_ shape: [String: Any]) {
+  func locate(_ shape: [String: Any]) -> Bool {
     let menus = menusUnderMark(shape)
     guard let r = screenRect(shape["rect"]),
-          let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: r.midX, y: r.midY)) }) else { cancelMenus(menus); return }
+          let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: r.midX, y: r.midY)) }) else { cancelMenus(menus); return false }
     let plate = stage.note(shape["text"] as? String ?? "", color: inkDefault, bottomLeft: .zero)
     let (ring, label) = markFrames(r, plate.bounds.size, screen.frame)
-    guard !ring.isNull else { cancelMenus(menus); return }
+    guard !ring.isNull else { cancelMenus(menus); return false }
     let frame = ring.union(label).insetBy(dx: -4, dy: -4).integral.intersection(screen.frame)
     let panel = layerPanel(frame)
     let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
@@ -918,6 +918,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
       panel.orderOut(nil)
       self.mark = nil
     }
+    return panel.isVisible
   }
 
   func applicationDidFinishLaunching(_ n: Notification) {
@@ -1027,9 +1028,14 @@ final class Overlay: NSObject, NSApplicationDelegate {
       badgesUntil = rects.isEmpty ? .distantPast : Date().addingTimeInterval(20)
       stage.badges(rects)
     case "draw":
-      var drew = false
+      var drew = false, located = false
+      let count = stage.sketches.sublayers?.count ?? 0
       for shape in e["shapes"] as? [[String: Any]] ?? [] {
-        if shape["locate"] as? Bool == true { locate(shape) } else { stage.draw([shape]); drew = true }
+        if shape["locate"] as? Bool == true { located = locate(shape) || located } else { stage.draw([shape]); drew = true }
+      }
+      if let receipt = e["receipt"] as? String, located || (stage.sketches.sublayers?.count ?? 0) > count {
+        print("marked " + receipt)
+        fflush(stdout)
       }
       if drew {
         if let w = e["window"] as? [Double], w.count == 4 { sketchWindow = w }

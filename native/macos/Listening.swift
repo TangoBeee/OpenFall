@@ -21,6 +21,7 @@ extension Composer {
   }
   func listenOff(_ why: String) {
     guard listening else { return }
+    leaveOffer()
     listening = false
     log("off: " + why)
     tend()
@@ -148,7 +149,7 @@ extension Composer {
     // While a task is stopping, it is as if it had just ended.
     let stopping = run != nil && cancelled
     return Ear.Moment(running: run != nil && !stopping, stands: stands, since: stopping ? 0 : now - max(lastExchange, clickedAt), asked: asked, first: now - clickedAt < 15, called: now - calledAt < 6, busy: busy,
-                      aside: sounds.call || busy && !song.isEmpty && ear?.cancelling == false, about: task)
+                      aside: sounds.call || busy && !song.isEmpty && ear?.cancelling == false, about: task + " " + question, playing: !song.isEmpty || !sounds.aloud.isEmpty)
   }
   /// When listening went on and off, and why; for each sentence only how many words it had and how
   /// much it sounded like a request. Never the words.
@@ -186,7 +187,7 @@ extension Composer {
   }
   /// What the bar shows when no task runs.
   func rest() {
-    (heardAt, offered) = (0, false)
+    (heardAt, offered, perhaps) = (0, false, nil)
     let aside = listening && moment.aside
     if !aside { told = "" }
     placeholder(!listening ? Self.idle : trouble ?? (aside ? Self.byName : Self.hearing))
@@ -247,6 +248,10 @@ extension Composer {
       tell("hold")
     }
     let moment = self.moment
+    if offered {
+      guard Ear.meaning(text, moment) == .stop else { return }
+      leaveOffer()
+    }
     // Whoever is at work with it may be about to ask for something: the agent gets ready while they speak.
     if run == nil, warm == nil, moment.together || Ear.named(text) { prewarm() }
     let meaning = Ear.meaning(text, moment)
@@ -301,7 +306,7 @@ extension Composer {
   /// The voice paused as it does at the end of a sentence. Until that is certain the waiting engine
   /// thinks about it already, and does nothing.
   func mayBeAll(_ text: String, sure: Double? = nil) {
-    guard selection == nil, captureID == nil, live == nil, run == nil, browserTarget == nil, let ear, ear.sureOfEnd, sure ?? 1 >= Ear.Moment.clear,
+    guard !offered, selection == nil, captureID == nil, live == nil, run == nil, browserTarget == nil, let ear, ear.sureOfEnd, sure ?? 1 >= Ear.Moment.clear,
       case .request(let words) = Ear.meaning(text, moment), Ear.words(words).count >= 3, !Ear.unfinished(text, 1), !Ear.bareOpen(text),
       warmable.contains(agent), surelyMine(text, words) else { return }
     if warm == nil { prewarm() }
@@ -314,23 +319,44 @@ extension Composer {
   static func oneLine(_ s: String) -> String { oneLine(s, 400) }
   static func oneLine(_ s: String, _ most: Int) -> String { String(s.split(whereSeparator: { $0.isNewline }).joined(separator: " ").prefix(most)) }
   /// A finished sentence, the other ways it was written down, and how sure recognition was of it.
-  func heard(_ said: String, also others: [String] = [], sure: Double? = nil) {
+  func heard(_ said: String, also others: [String] = [], sure: Double? = nil, fromOffer: Bool = false) {
     dropCheck()
     guard selection == nil, captureID == nil, live == nil else { return }
     defer { held = false }
     // To end auto mode one hearing of it is enough, whoever may be meant.
     if auto, ([said] + others).contains(where: { Self.autoWish($0) == false }) { if held { tell("go") }; if run == nil { rest() }; _ = switches("auto mode off"); return }
+    if offered, let p = perhaps {
+      if moment.busy || moment.aside || moment.playing || asking != nil {
+        leaveOffer()
+        if !Ear.named(said), ListeningCues.reply(said, to: p.said, age: 0, sure: sure) == .take {
+          if held { tell("go") }
+          return
+        }
+      } else {
+        switch ListeningCues.reply(said, to: p.said, age: now - p.at, sure: sure, others: others) {
+        case .wait: if held { tell("go") }; return
+        case .take: _ = takesUp(voice: true); return
+        case .leave: if held { tell("go") }; leaveOffer(declined: true); return
+        case .other: leaveOffer(declined: true)
+        }
+      }
+    }
     if answered(said, others, sure) {
       if held { tell("go") }
       return
     }
     var moment = self.moment
     moment.sure = sure
-    let (text, rest) = Ear.best(said, others, moment), meaning = Ear.meaning(text, moment)
+    let (text, rest) = fromOffer ? (said, others) : Ear.best(said, others, moment)
+    let meaning = fromOffer ? Ear.Meaning.request(Ear.bare(text)) : Ear.meaning(text, moment)
+    if !fromOffer && Ear.named(text) { cues.addressed() }
     log("heard \(Ear.words(text).count) words, \(String(format: "%.2f", Ear.likely(Ear.bare(text), near: moment.near)))"
       + (sure.map { String(format: ", %.2f clear", $0) } ?? "") + ": " + (meaning == .ignore ? "left alone" : meaning == .unclear ? "not understood" : "taken")
       + (moment.running ? ", during a task" : "") + (moment.aside ? ", only its name counts" : ""))
-    if meaning != .ignore { stayAwake() }
+    if meaning != .ignore {
+      stayAwake()
+      if !away && !settingUp { unhide() }
+    }
     if heardAt > 0, run == nil { self.rest() }
     // What was begun on its first words was not for Openfall after all.
     if fed, run == nil { if case .request = meaning {} else { dropWarm() } }
@@ -338,12 +364,19 @@ extension Composer {
     case .ignore:
       if Ear.talk(text) || moment.sure ?? 1 < 0.55 && Ear.words(text).count > 2 { talk = talk.suffix(9) + [now] }
       if held { tell("go") }
-      // Its name takes it up after all, and so does a click: it was heard, and it is not taken for granted.
-      if run == nil || watches, Ear.perhaps(text, moment) { perhaps = (said, others, now); offer(Ear.bare(text)) }
+      // Give them a moment to say it was for us.
+      if run == nil || watches, currentAgent?.route != "mcp", !typing, field.stringValue.isEmpty,
+        Ear.perhaps(text, moment, minimum: cues.minimum(now)) {
+        perhaps = (text, rest, now)
+        offer(Ear.bare(text), clear: true)
+      }
     case .unclear:
       // They can say it once more just like that.
       if moment.first { clickedAt = now }
-      placeholder("I didn’t catch that. Say it again?")
+      let missed = "I didn’t catch that. Say it again?"
+      if typing || !field.stringValue.isEmpty { show(missed) }
+      placeholder(missed)
+      cue(text)
       let at = now
       heardAt = at
       DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
@@ -354,18 +387,11 @@ extension Composer {
       let at = now
       if !moment.aside { clickedAt = at }
       calledAt = at
-      let again = perhaps.flatMap { (run == nil || watches) && at - $0.at < 15 ? $0 : nil }
-      // Called during a task: it waits a moment for what comes next.
-      if run != nil, !cancelled, again == nil { tell("hold") }
+      if run != nil, !cancelled { tell("hold") }
       if run == nil || !cancelled { placeholder("Yes?") }
-      if let p = again {
-        perhaps = nil
-        heard(p.said, also: p.others)
-      } else {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
-          guard let self, self.calledAt == at else { return }
-          if self.run == nil { self.rest() } else if !self.cancelled { self.placeholder(self.progress) }
-        }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+        guard let self, self.calledAt == at else { return }
+        if self.run == nil { self.rest() } else if !self.cancelled { self.placeholder(self.progress) }
       }
     case .sleep:
       listenOff("asked to")
@@ -373,10 +399,17 @@ extension Composer {
       Bubble.announce("Stopped listening.")
     case .stop: if !cancelled { stopRun() }
     case .request(let words):
-      if switches(words) { if held { tell("go") }; clickedAt = -100; calledAt = -100; return }
+      // Even a very short task or a dismissal by the model gets a visible acknowledgement.
+      defer {
+        if run != nil && !cancelled && asking == nil && mentionedAt < now - Self.mention {
+          mention(doubted || unsure ? Self.quoted(words) : "Working…")
+        }
+      }
+      if !fromOffer && switches(words) { log("handled by auto switch"); if held { tell("go") }; clickedAt = -100; calledAt = -100; return }
       // The agent sees the screen and decides; it does nothing about what was not for it. Who has just
       // clicked the microphone or said the name talks with Openfall.
-      unsure = doubts(text, words, moment)
+      unsure = fromOffer || doubts(text, words, moment)
+      if !unsure { cues.addressed() }
       clickedAt = -100
       calledAt = -100
       perhaps = nil
@@ -384,7 +417,10 @@ extension Composer {
       let also = Ear.different(line, rest.map(Ear.bare))
       if run == nil {
         // They are writing: talk in the room does not wipe that away.
-        if unsure, typing || !field.stringValue.isEmpty { unsure = false; self.perhaps = (said, others, now); offer(line); return }
+        if unsure, typing || !field.stringValue.isEmpty || currentAgent?.route == "mcp" {
+          missed("speech blocked", typing || !field.stringValue.isEmpty ? "Finish typing first." : "Say Openfall first.")
+          return
+        }
         startedAt = now
         // It began to think about the first words as a request. Now nobody knows whether it is one.
         if unsure, fed { dropWarm() }
@@ -392,7 +428,7 @@ extension Composer {
         sendRequest(line, spoken: true)
         return
       }
-      let perhaps = unsure && !Ear.stepsIn(words)
+      let perhaps = fromOffer || unsure && !Ear.stepsIn(words)
       if perhaps, Ear.talk(words) { talk = talk.suffix(9) + [now] }
       add(line, also, perhaps: perhaps)
       // They see that they were heard. Whether it was meant for the task is found out by the agent.
@@ -402,21 +438,49 @@ extension Composer {
   }
   /// A sentence as it stands on the island.
   static func quoted(_ text: String, _ most: Int = 30) -> String { "“" + (text.count > most ? text.prefix(most - 1).trimmingCharacters(in: .whitespaces) + "…" : text) + "”" }
-  /// It was heard, and left alone because it may have been said to someone else. A click takes it up.
-  private func offer(_ text: String) {
+  func cue(_ text: String) {
+    #if CHECK_UI
+    let delay = 0.0
+    #else
+    let delay = SoundUse.late
+    #endif
+    guard !away, !speaker.on, cues.take(text, now, muted: SoundUse.muted, aside: moment.aside, playing: moment.playing, delay: delay) else { return }
+    #if CHECK_UI
+    testCues += 1
+    #else
+    guard let pop = NSSound(named: "Pop") else { return }
+    pop.volume = 0.16
+    ear?.skipCue(until: now + 0.27 + delay)
+    pop.play()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { pop.stop() }
+    #endif
+  }
+  func offer(_ text: String, clear: Bool) {
+    guard asking == nil else { perhaps = nil; return }
     let at = now
     (heardAt, offered) = (at, true)
-    placeholder(Self.quoted(text, 26) + " For me? Click")
-    DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
-      guard let self, self.heardAt == at else { return }
-      if self.run == nil { self.rest() } else { (self.heardAt, self.offered) = (0, false); self.placeholder(self.progress) }
+    let prompt = Self.quoted(text, 26) + " For me?"
+    if typing || !field.stringValue.isEmpty { show(prompt) }
+    placeholder(prompt)
+    if ListeningCues.audible(text, clear: clear) { cue(text) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + ListeningCues.lifetime) { [weak self] in
+      if let self, self.heardAt == at { self.leaveOffer(declined: true) }
     }
   }
-  /// A click on the island while it asks that. False when it does not.
-  func takesUp() -> Bool {
-    guard offered, let p = perhaps, run == nil || watches, listening else { return false }
-    (offered, perhaps, clickedAt, heardAt) = (false, nil, now, run == nil ? heardAt : 0)
-    heard(p.said, also: p.others)
+  func leaveOffer(declined: Bool = false) {
+    guard offered else { return }
+    if declined { cues.decline(now) }
+    (offered, perhaps, heardAt) = (false, nil, 0)
+    if notice.text.hasSuffix(" For me?") { notice.close() }
+    if run == nil { rest() } else if asking == nil { placeholder(progress) }
+  }
+  func takesUp(voice: Bool = false) -> Bool {
+    guard offered, let p = perhaps, asking == nil, run == nil || watches, listening else { return false }
+    let expired = now - p.at >= ListeningCues.lifetime
+    leaveOffer(declined: expired)
+    guard !expired else { return false }
+    if !voice { clickedAt = now }
+    heard(p.said, also: p.others, fromOffer: voice)
     return true
   }
   /// Goes on with the running task, or comes after it when that is stopping.

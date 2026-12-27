@@ -473,7 +473,7 @@ extension Composer {
   /// A task, a picture of the screen or a live conversation is under way.
   var works: Bool { run != nil || captureID != nil || live != nil }
   /// Most things are done before anybody could read what they were.
-  static let short = 2.0
+  static let short = 0.85
   /// What it does now, or what it has to say while it waits. Resting and listening need no words, nor
   /// does a task that has only begun.
   var line: String {
@@ -529,7 +529,7 @@ extension Composer {
     if panel.isKeyWindow { panel.resignKey() }
     layout()
   }
-  @objc func pressMark() { if typing { stopTyping() } else if !takesUp() { startTyping() } }
+  @objc func pressMark() { if !takesUp() { if typing { stopTyping() } else { startTyping() } } }
   /// The person went on somewhere else: an empty field closes, a half-written request stays.
   func windowDidResignKey(_ notification: Notification) {
     if notification.object as? NSWindow === panel, field.stringValue.isEmpty, !recording { stopTyping() }

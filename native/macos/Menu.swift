@@ -369,7 +369,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     let voice = row("Keep listening","waveform",#selector(toggleVoiceMode))
     voice.isEnabled = !locked && selection == nil
     voice.state = voiceMode ? .on : .off
-    voice.toolTip = "Click the microphone once and keep talking; click again to stop. Speech becomes text on this Mac, and only requests go to the selected agent."
+    voice.toolTip = "With the microphone on, keep talking. Say “stop listening” to end. Speech becomes text on this Mac, and only requests go to the selected agent."
     let mode = row("Auto mode","bolt",#selector(toggleAuto))
     (mode.state, mode.isEnabled) = (self.auto ? .on : .off, warmable.contains(agent))
     mode.toolTip = mode.isEnabled ? "Never asks, also not before it pays, sends or deletes what you told it to" : "Not with this agent: it asks as ever"
@@ -444,7 +444,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     voiceMode.toggle()
     UserDefaults.standard.set(voiceMode,forKey:"openfall.autoVoice")
     if !voiceMode { listenOff("not wanted all the time") }
-    show(voiceMode ? "The microphone stays on until you click it again" : "Voice fills the field; press Return to send")
+    show(voiceMode ? "Say “stop listening” to turn off the microphone" : "Voice fills the field; press Return to send")
   }
   @objc func resumeSetup(){dragHelp?.stop(); accessPanel?.orderFrontRegardless()}
   @objc func resetTarget(){

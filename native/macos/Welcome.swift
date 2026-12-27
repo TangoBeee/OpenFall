@@ -707,10 +707,17 @@ extension Composer: NSWindowDelegate {
   #endif
   @objc func welcome() { touring = true; present(.hello) }
   /// Only the permissions, unless one is on the way through all of it.
-  @objc func setupAccess() { touring = touring && accessPanel != nil; present(.access) }
+  @discardableResult @objc func setupAccess() -> Bool {
+    guard canPresent else { return false }
+    touring = touring && accessPanel != nil
+    present(.access)
+    return true
+  }
+
+  private var canPresent: Bool { run == nil && captureID == nil && !recording && selection == nil && dragHelp == nil }
 
   func present(_ next: Step) {
-    guard run == nil, captureID == nil, !recording, selection == nil, dragHelp == nil else { return }
+    guard canPresent else { return }
     // Before the last page there is no island, nor anything it said.
     if next != .trial, panel.isVisible { vanish(); notice.close(); bubble.tuck() }
     let fresh = accessPanel == nil, window = accessPanel ?? setupWindow(), guide = window.contentView as! Guide
@@ -789,7 +796,10 @@ extension Composer: NSWindowDelegate {
     page.add(words("Say it or type it, and I do it on your Mac,\nin any app, while you watch.", 15, .regular, 0.68, wide: page.wide, center: true), gap: 9)
   }
   private func access(_ page: Page) {
-    if touring { page.head("Let me see and click", "macOS asks you about each one. I need the first two.\nThe other two are for talking with me.") }
+    if let neededAccess {
+      let name = neededAccess == "Accessibility" ? "Accessibility" : "Screen Recording"
+      page.head(name + " is off", "System Settings → Privacy & Security → " + name + "\n" + (afterAccess == nil ? "Turn on Openfall and try again." : "Turn on Openfall and I’ll try again."))
+    } else if touring { page.head("Let me see and click", "macOS asks you about each one. I need the first two.\nThe other two are for talking with me.") }
     else if missingAccess { page.head("Let me back in", "An update can make macOS forget these.\nI need the first two to work.") }
     else { page.head("What I may do", "I need the first two to work.\nThe other two are for talking with me.") }
     page.permits = [
@@ -826,7 +836,7 @@ extension Composer: NSWindowDelegate {
   }
   private func trial(_ page: Page) {
     let keys = ["Option-Space": "⌥ Space", "Control-Space": "⌃ Space", "Option-Space or Control-Space": "⌥ Space", "Control-Option-Space": "⌃⌥ Space", "Shift-Option-Space": "⇧⌥ Space"][shortcut.name]
-    page.head("I’m up there now", (keys.map { "Press \($0) and type" } ?? "Click me and type") + ", or click my microphone and talk.\nTry one of these:")
+    page.head("I’m up there now", (keys.map { "Press \($0) and type" } ?? "Type in the bar") + ", or talk with the microphone on.\nTry one of these:")
     for (i, (icon, request)) in [("percent", "What is 18% of 2450?"), ("plus.forwardslash.minus", "Open Calculator"), ("alarm", "Remind me in 2 minutes to drink water")].enumerated() {
       page.trials.append(Trial(icon, request, page.wide, self, #selector(tryOut(_:))))
       page.add(page.trials[i], gap: i == 0 ? 18 : 8)
@@ -836,7 +846,7 @@ extension Composer: NSWindowDelegate {
     flip.set(self.auto)
     onAuto = { [weak self, weak flip] in if let self { flip?.set(self.auto) } }
     page.card([flip], gap: 18)
-    page.add(words("To stop me say “stop”, click my button, or press Escape twice.", 11.5, .regular, 0.45, wide: 420, center: true), gap: 16)
+    page.add(words("Say “stop” or press Escape twice to stop me.", 11.5, .regular, 0.45, wide: 420, center: true), gap: 16)
   }
 
   private var page: Page? { (accessPanel?.contentView as? Guide)?.page }
@@ -851,6 +861,18 @@ extension Composer: NSWindowDelegate {
       guard permit.set(row.2) else { continue }
       news += 1
       gained = gained || was == false
+    }
+    if let pending = afterAccess, pending.until <= Date() {
+      (neededAccess, afterAccess) = (nil, nil)
+      log("request: permission wait expired")
+      present(.access)
+      return news
+    }
+    if !touring, let key = neededAccess, let resume = afterAccess?.resume, rows.contains(where: { $0.1 == key && $0.2 }), !away, run == nil {
+      afterAccess = nil
+      finishAccess()
+      resume()
+      return news
     }
     if gained { guide.cheer() }
     let ready = guide.page.permits.prefix(2).allSatisfy { $0.on == true }
@@ -899,6 +921,8 @@ extension Composer: NSWindowDelegate {
   }
   /// The window goes, and with it what was still to do in it.
   func endSetup() {
+    if afterAccess != nil { log("request: permission panel closed") }
+    (neededAccess, afterAccess) = (nil, nil)
     accessTimer?.invalidate()
     (accessTimer, tried, onAuto) = (nil, nil, {})
     if let window = accessPanel {

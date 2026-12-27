@@ -34,7 +34,7 @@ extension Composer {
   func offerAuto() {
     guard warmable.contains(agent) else { show("\(currentAgent?.name ?? "This agent") cannot use auto mode"); return }
     guard !auto else { show("Auto mode is on. Say “auto mode off” to end it"); return }
-    guard !offers else { return }
+    guard !offers else { show("Waiting for your choice."); return }
     offers = true
     // Whoever called this goes on first: it may be the microphone, or the menu that closes.
     DispatchQueue.main.async { [self] in
@@ -57,7 +57,7 @@ extension Composer {
       let yes = Self.warns(alert)
       offers = false
       giveBack()
-      if yes { setAuto(true) }
+      if yes { setAuto(true) } else { show("Auto mode stays off.") }
       onAuto()
     }
   }

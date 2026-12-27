@@ -113,7 +113,37 @@ func checkSentences() {
 }
 
 /// Who a sentence is for.
+func checkListeningCues() {
+  let kept = "find a purple lantern"
+  func reply(_ said: String, _ age: Double = 1, _ sure: Double = 0.97, _ others: [String] = []) -> ListeningCues.Reply {
+    ListeningCues.reply(said, to: kept, age: age, sure: sure, others: others)
+  }
+  for yes in ["Yes!", "yeah", "yes please", "sí", "oui", "Openfall", "Find a purple lantern."] {
+    precondition(reply(yes, 5.9) == .take, yes)
+  }
+  precondition(reply("no") == .leave && reply("yes", 1, 0.95, ["no"]) == .leave)
+  precondition(reply("yes", 1, 0.32) == .wait && reply("yes", 6) == .other)
+  precondition(reply("yes we left it there") == .other && reply("open the blue folder") == .other)
+  precondition(ListeningCues.reply("yes", to: kept, age: 1, sure: nil) == .wait)
+  precondition(ListeningCues.audible(kept, clear: true) && !ListeningCues.audible(kept, clear: false))
+  precondition(!ListeningCues.audible("she said it was fine", clear: true))
+  var cues = ListeningCues()
+  precondition(!cues.take(kept, 99, delay: 2.2))
+  let usual = cues.minimum(99)
+  cues.decline(100)
+  precondition(cues.minimum(101) > usual)
+  cues.decline(105)
+  precondition(cues.minimum(704).isInfinite && cues.minimum(705) == usual)
+  cues.addressed()
+  precondition(cues.minimum(110) == usual)
+  precondition(!cues.take(kept, 99, muted: true) && !cues.take(kept, 99, aside: true) && !cues.take(kept, 99, playing: true))
+  precondition(cues.take(kept, 100) && !cues.take("something else", 109.9))
+  precondition(!cues.take("Find a purple lantern!", 110) && cues.take("something else", 110))
+  precondition(!cues.take(kept, 125) && cues.take(kept, 200))
+}
+
 func checkMeaning() {
+  checkListeningCues()
   precondition(Meant.shared.score("open the calendar") != nil, "the model is in the app")
   func check(_ text: String, _ want: Ear.Meaning, running: Bool = false, since: Double = 900, asked: Bool = false, first: Bool = false, busy: Bool = false, aside: Bool = false) {
     let moment = Ear.Moment(running: running, since: since, asked: asked, first: first, busy: busy, aside: aside)
@@ -121,7 +151,15 @@ func checkMeaning() {
     if got != want { print("  \(text): \(got), not \(want); \(Ear.likely(text)) \(Ear.likely(text, near: true))"); failures += 1 }
   }
   var failures = 0
-  func taken(_ all: [String], running: Bool = false, since: Double = 900, busy: Bool = false) { for t in all { check(t, .request(t), running: running, since: since, busy: busy) } }
+  var requests = 0
+  func taken(_ all: [String], running: Bool = false, since: Double = 900, busy: Bool = false) {
+    for t in all {
+      check(t, .request(t), running: running, since: since, busy: busy)
+      let m = Ear.Moment(running: running, since: since, busy: busy, sure: 0.98)
+      precondition(Ear.meaning(t, m) == .request(t) && !Ear.perhaps(t, m), t)
+      requests += 1
+    }
+  }
   func left(_ all: [String], running: Bool = false, since: Double = 900, busy: Bool = false, aside: Bool = false) {
     for t in all { check(t, .ignore, running: running, since: since, busy: busy, aside: aside) }
   }
@@ -165,6 +203,19 @@ func checkMeaning() {
     if gone.count > 4 || gone.contains(where: { Ear.likely($0, near: true) >= 0.75 }) { print("  \(since): \(gone.map { ($0, Ear.likely($0, near: true)) })"); failures += 1 }
   }
   left(talk + film, since: 400)
+  var offered = 0, rooms = 0, takenRoom = 0
+  for m in [Ear.Moment(since: 900, sure: 0.98), .init(since: 17, sure: 0.98), .init(since: 26, sure: 0.98),
+            .init(since: 89, sure: 0.98), .init(running: true, since: 0, sure: 0.98)] {
+    for t in talk + film {
+      rooms += 1
+      var partial = m
+      partial.sure = nil
+      precondition(Ear.meaning(t, partial) == .ignore, t)
+      if Ear.meaning(t, m) != .ignore { takenRoom += 1 }
+      else if Ear.perhaps(t, m) { offered += 1 }
+    }
+  }
+  precondition(offered * 50 <= rooms && takenRoom == 0)
   // What goes on with the task is taken up without its name for some minutes, also where the same words could
   // be for somebody in the room. Not what was heard badly, or with sound from the Mac itself.
   let on = ["ask him how he is doing", "no, delete that one and write a new one", "reply to him also", "make the nose a bit bigger", "why did you stop", "now tell her that I am late", "that's not what I said",
@@ -234,8 +285,21 @@ func checkMeaning() {
   play.sure = 0.5; precondition(Ear.meaning("it's not our turn to draw", play) == .ignore)
   precondition(Ear.meaning("it's not our turn to draw", .init(since: 4000, sure: 0.97)) == .ignore)
 
+  for (since, sure) in [(17.0, 0.99), (26.0, 0.98), (89.0, 0.91)] {
+    var recent = Ear.Moment(since: since, sure: sure, about: "Draw a violet kite")
+    let follow = "that's the wrong violet", room = "she said it was fine"
+    precondition(Ear.meaning(follow, recent) == .request(follow))
+    precondition(Ear.meaning(room, recent) == .ignore && !Ear.perhaps(room, recent))
+    recent.playing = true
+    precondition(!recent.recent && !Ear.perhaps(room, recent))
+    recent.playing = false; recent.aside = true
+    precondition(Ear.meaning(follow, recent) == .ignore && !Ear.perhaps(room, recent))
+    recent.aside = false; recent.since = 91
+    precondition(!recent.recent && !Ear.perhaps(room, recent))
+  }
   // A task that only waits for somebody else, long after it was asked for: as between two tasks. "Stop" ends it.
-  let watch = Ear.Moment(running: true, stands: true, since: 4000)
+  precondition(Ear.meaning("watch out", .init(since: 17, sure: 0.99)) == .ignore)
+  let watch = Ear.Moment(running: true, stands: true, since: 4000, sure: 0.98)
   for (said, want) in [("see you at lunch then", Ear.Meaning.ignore), ("he said it was fine", .ignore), ("the blue one", .ignore), ("we should ask them again tomorrow", .ignore), ("stop", .stop), ("Openfall, stop", .stop),
                        ("stop replying", .request("stop replying")), ("Openfall, tell him I am late", .request("tell him I am late")), ("open youtube", .request("open youtube"))] {
     let got = Ear.meaning(said, watch)
@@ -245,6 +309,10 @@ func checkMeaning() {
   precondition(Ear.meaning("tell him I am late", watch) == .ignore && Ear.perhaps("tell him I am late", watch))
   precondition(Ear.meaning("tell him I am late", .init(running: true, stands: true, since: 20)) == .request("tell him I am late"))
 
+  for m in [Ear.Moment(busy: true, sure: 0.98), .init(aside: true, sure: 0.98), .init(sure: 0.98, playing: true), .init(sure: 0.5)] {
+    precondition(!Ear.perhaps("tell him I am late", m))
+  }
+  precondition(!Ear.perhaps("tell him I am late", watch, minimum: 0.48))
   // Switched off by voice only when that is plainly meant.
   check("stop listening", .sleep)
   check("Openfall, go to sleep", .sleep)
@@ -263,6 +331,7 @@ func checkMeaning() {
   best("Open fall", ["Openfall, stop"], during, "Openfall, stop")
   best("he falls start", ["Hey, open phone, stop.", "fall start"], during, "Hey, open phone, stop.")
   precondition(Ear.stepsIn("no use firefox") && !Ear.stepsIn("the blue one"))
+  print("Requests taken without prompting \(requests), room offers \(offered) of \(rooms), room taken \(takenRoom)")
   precondition(failures == 0, "\(failures) sentences are taken the wrong way")
 }
 
@@ -351,6 +420,12 @@ func checkAnswers() {
 }
 
 func checkListening() {
+  let cue = Room()
+  cue.ear.skipCue(until: cue.time + 0.27)
+  cue.sound(0.2)
+  precondition(cue.ear.sentence().isEmpty)
+  cue.sound(0.2)
+  precondition(!cue.ear.sentence().isEmpty)
   // Three hours of silence. Recognition ends without words every quarter of a minute, as it does.
   var room = Room()
   room.pass(3 * 3600, step: 0.5) { if room.time - 5000 > Double(room.writers.count) * 15 { room.writer.fail() } }
@@ -668,14 +743,13 @@ extension Composer {
     doubted = false
     heard(on, sure: 0.9)
     precondition(testVoiceSubmissions.count == count, "\(testVoiceSubmissions)")
-    // It says so, and a click takes it up.
-    precondition(text == "“ask him how he is doing” For me? Click" && island.form == .open, text)
-    precondition(takesUp() && testVoiceSubmissions.last == on && !unsure && !takesUp(), "\(testVoiceSubmissions)")
-    heard("open the document"); count += 2
+    precondition(!offered && !text.contains("For me?"), text)
+    talk = []
+    heard("open the document"); count += 1
     precondition(testVoiceSubmissions.count == count, "\(testVoiceSubmissions)")
     // What is plainly talk is not asked about.
     time += 400; heard(talks, sure: 0.9)
-    precondition(testVoiceSubmissions.count == count && Ear.talk(talks) == !text.contains("Click"), text)
+    precondition(testVoiceSubmissions.count == count && !text.contains("For me?"), text)
     testVoiceSubmissions = Array(testVoiceSubmissions.prefix(2)); rest(); talk = []
     running(); ended("Done.", 0); show(""); time += 4
     // In a call only its name counts.
@@ -790,17 +864,16 @@ extension Composer {
     heard("see you at lunch then")
     precondition(added.isEmpty)
     // It could be for anybody in the room: it is shown, and a click or the name takes it up.
-    heard("tell him I am late")
-    precondition(added.isEmpty && text.hasSuffix(" For me? Click") && perhaps != nil, text)
+    heard("tell him I am late", sure: 0.98)
+    precondition(added.isEmpty && text.hasSuffix(" For me?") && perhaps != nil, text)
     precondition(takesUp() && added.map(\.line) == ["tell him I am late"] && !added[0].unsure && !cancelled && testTold.last == "more tell him I am late", "\(added) \(testTold)")
     time += 2000
     heard("ask him for the address")
-    if perhaps != nil {
-      heard("Openfall")
-      precondition(added.map(\.line).last == "ask him for the address" && perhaps == nil && testTold.last == "more ask him for the address", "\(added) \(testTold)")
-    }
+    precondition(perhaps == nil, "no confidence and a low score")
+    perhaps = ("find the green folder", [], now)
+    offer("find the green folder", clear: false)
     heardSoFar("stop")
-    precondition(cancelled)
+    precondition(cancelled && !offered)
     ended("Stopped.", 0)
     precondition(!stands && !watches)
     // Said while it is still stopping: talk is left alone, a request comes right after.
@@ -820,6 +893,15 @@ extension Composer {
     precondition(next([]) == ([], false) && next([("open example.org", false)]) == (["open example.org"], false))
     precondition(next([("add a coke", false), ("see you at lunch", true), ("and two pens", false)]) == (["add a coke. and two pens"], false))
     precondition(next([("we could open it", true), ("put it on the table", true)]) == (["put it on the table"], true))
+    precondition(Self.short < 1.5)
+    for code: Int32 in [0, 1, 2, 9] {
+      running(); doubted = true
+      ended("", code)
+      precondition(bubble.isUp && bubble.text.contains("without replying"))
+    }
+    running(); doubted = true
+    ended("Could not connect.", 1)
+    precondition(bubble.text == "Could not connect.")
     // Talk that led to nothing: no words, and the next ones are not about it. An answer is shown.
     show("")
     running(); (doubted, overheard, lastExchange) = (true, true, -1000)
@@ -839,11 +921,11 @@ extension Composer {
       heard("ask him how he is doing", sure: 0.95)
       precondition(testVoiceSubmissions == ["ask him how he is doing"] && unsure == want && asked, "\(after): \(testVoiceSubmissions) \(unsure)")
     }
-    // While they write, talk in the room is only shown.
+    // A draft survives doubtful speech.
     (unsure, testVoiceSubmissions, asked) = (false, [], false)
     field.stringValue = "find a hotel in"
     heard("tell him I am late", sure: 0.95)
-    precondition(testVoiceSubmissions.isEmpty && field.stringValue == "find a hotel in" && !unsure && perhaps != nil, "\(testVoiceSubmissions)")
+    precondition(testVoiceSubmissions.isEmpty && field.stringValue == "find a hotel in" && !unsure && perhaps == nil, "\(testVoiceSubmissions)")
     field.stringValue = ""
     (perhaps, offered, heardAt) = (nil, false, 0)
     // What is plainly for the task settles that the task was meant.
@@ -895,14 +977,55 @@ extension Composer {
     // Perhaps it was for Openfall: its name afterwards takes the sentence up.
     time += 900
     testVoiceSubmissions = []
-    let doubtful = ["is there anything cheaper than that", "I would like something to eat tonight", "can we get a table for two"]
-      .first { Ear.meaning($0, moment) == .ignore && Ear.perhaps($0, moment) }
-    if let doubtful {
-      heard(doubtful)
-      precondition(testVoiceSubmissions.isEmpty && text.hasSuffix(" For me? Click") && perhaps != nil, text)
-      heard("Openfall")
-      precondition(testVoiceSubmissions == [doubtful] && perhaps == nil)
+    talk = []
+    let doubtful = "tell him I am late"
+    heard(doubtful, sure: 0.98)
+    precondition(testVoiceSubmissions.isEmpty && text.hasSuffix(" For me?") && perhaps != nil, text)
+    heard("Openfall")
+    precondition(testVoiceSubmissions == [doubtful] && perhaps == nil)
+    time += 900
+    talk = []; use = SoundUse(); tend()
+    let kept = "tell him I am late"
+    func keep(_ words: String, clear: Bool = true) {
+      perhaps = (words, [], now)
+      offer(words, clear: clear)
     }
+    testVoiceSubmissions = []; testTold = []; testCues = 0; cues = ListeningCues()
+    keep("find the purple lantern in the garden by the gate", clear: false)
+    precondition(text.hasSuffix("…” For me?") && text.count < 40)
+    keep(kept, clear: false)
+    precondition(testCues == 0)
+    keep(kept)
+    precondition(testCues == 1 && text == "“tell him I am late” For me?")
+    heardSoFar("yes")
+    precondition(testVoiceSubmissions.isEmpty)
+    heard("yes", sure: 0.98)
+    precondition(testVoiceSubmissions == [kept] && testTold.isEmpty && !offered && unsure && !moment.first)
+    for yes in ["yes", "ok", "sure"] {
+      keep(kept); talk = [now, now, now]; heard(yes, sure: 0.99)
+      precondition(!offered && testVoiceSubmissions == [kept])
+      talk = []
+    }
+    time += 12
+    keep(kept)
+    heard("no", sure: 0.99)
+    precondition(testCues == 1 && !offered && testVoiceSubmissions == [kept])
+    keep(kept); time += 6.1
+    precondition(!takesUp() && !offered && !text.contains("For me?") && cues.minimum(now).isInfinite)
+    keep(kept); heard(kept, sure: 0.98)
+    precondition(testVoiceSubmissions == [kept, kept] && cues.minimum(now).isInfinite)
+    keep(kept); heard("Openfall, open the blue folder", sure: 0.99)
+    precondition(testVoiceSubmissions.last == "open the blue folder" && !offered && cues.minimum(now).isFinite)
+    if Ear.talk(talks) { keep(talks); leaveOffer(); precondition(testCues == 1) }
+    use.call = true; later(2); cue("a call"); precondition(testCues == 1)
+    use.call = false; use.aloud = [4242]; later(2)
+    precondition(moment.playing)
+    cue("a film"); precondition(testCues == 1)
+    use = SoundUse(); later(2)
+    clickedAt = now
+    heard("muffled fragments", sure: 0.1)
+    precondition(testCues == 2 && text.contains("didn’t catch"))
+    rest(); clickedAt = -100
     checkStandBy(time)
     (Ear.clock, SoundUse.now) = (clock, { use })
     listenOff("checked")
@@ -964,6 +1087,25 @@ extension Composer {
     sendRequest("find a blue pen", spoken: false)
     precondition(run === started[1] && warm == nil && started.count == 2)
     precondition(told(1).hasSuffix("find a blue pen\n"), told(1))
+    let soundsBefore = testCues
+    ended("", 1, untouched: true)
+    precondition(testCues == soundsBefore + 1)
+    precondition(started.count == 3 && run === started[2] && told(2).hasSuffix("find a blue pen\n"))
+    ended("", 1, untouched: true)
+    precondition(run == nil && started.count == 3 && bubble.text.contains("without replying"))
+    if started.last?.isRunning == true { started.last?.terminate() }
+    started.removeLast().waitUntilExit()
+    try? FileManager.default.removeItem(at: heard.removeLast())
+    let engine = Composer.testEngine
+    var attempts = 0
+    Composer.testEngine = { attempts += 1; return nil }
+    sendRequest("   ", spoken: false)
+    precondition(attempts == 0 && notice.isUp)
+    sendRequest("two\nlines", spoken: false)
+    precondition(attempts == 0 && notice.isUp)
+    sendRequest("find a blue pen", spoken: false)
+    precondition(attempts == 2 && run == nil && notice.isUp)
+    Composer.testEngine = engine
     // The others are quick enough to begin with the first words, and nothing is started for talk hours later.
     agent = "openai"
     done()
@@ -1016,6 +1158,24 @@ extension Composer {
     }
     use.call = false; tend()
     precondition(listening && ear != nil && run == nil)
+    perhaps = ("find the red folder", [], now)
+    offer("find the red folder", clear: false)
+    ask()
+    heard("yes", sure: 0.99)
+    check([], true, "a yes for the island cannot allow a purchase")
+    precondition(!offered && perhaps == nil)
+    settled()
+    time += 10
+    offer("find the red folder", clear: false)
+    time += 6
+    leaveOffer(declined: true)
+    ask(spoken: false)
+    speaker.done()
+    time += 0.5
+    heard("yes", sure: 0.99)
+    check([], true, "the transcription finished after the island cleared")
+    settled()
+    time += 3
     // What it was told before the question is not about it.
     ask(spoken: false)
     precondition(text == "Yes or no?" && speaker.on)
@@ -1094,6 +1254,20 @@ extension Composer {
     ask(spoken: false); dismiss(); precondition(asking == nil && !speaker.on && !bubble.isUp); ended("Stopped.", 1); comeBack()
     // The way there: lines of the engine.
     let lines = StderrLines()
+    lines.draw = { _ in false }
+    let mark = Data("\u{1}overlay {\"ev\":\"draw\"}\n".utf8)
+    precondition(lines.add(mark).isEmpty && lines.missedMark)
+    lines.draw = { _ in
+      precondition(lines.add(Data()).isEmpty, "drawing does not hold the reader lock")
+      return true
+    }
+    precondition(lines.add(mark).isEmpty && !lines.missedMark)
+    lines.draw = { _ in preconditionFailure("clear does not draw") }
+    precondition(lines.add(Data("\u{1}overlay {\"ev\":\"clear\"}\n".utf8)).isEmpty && !lines.missedMark)
+    let start = Date()
+    precondition(!CursorOverlay().draw(#"{"ev":"draw"}"#) && Date().timeIntervalSince(start) < 0.5)
+    precondition(lines.add(Data("\u{1}rece".utf8)).isEmpty && !lines.received)
+    precondition(lines.add(Data("ived\n".utf8)).isEmpty && lines.received)
     precondition(lines.add(Data("\u{1}confirm {\"n\":1}\n\u{1}settled 1\nerror\n".utf8)) == ["\u{1}confirm {\"n\":1}", "\u{1}settled 1"])
     testTold = []
     return time
@@ -1716,6 +1890,28 @@ extension Composer {
     finishAccess()
     precondition(panel.isVisible && typing && field.stringValue == "find a blue pen")
     escape()
+    for key in ["Accessibility", "ScreenCapture"] {
+      var resumed = 0
+      precondition(!canResumeAccess(key, untouched: false) && canResumeAccess(key, untouched: true))
+      neededAccess = key
+      afterAccess = (Date().addingTimeInterval(120), { resumed += 1 })
+      setupAccess()
+      renderAccess([("", key, false)])
+      precondition(resumed == 0)
+      renderAccess([("", key, true)])
+      renderAccess([("", key, true)])
+      precondition(resumed == 1 && afterAccess == nil && accessPanel == nil)
+    }
+    neededAccess = "Accessibility"
+    afterAccess = (.distantPast, { preconditionFailure("expired") })
+    setupAccess()
+    renderAccess([("", "Accessibility", true)])
+    precondition(neededAccess == nil && afterAccess == nil)
+    finishAccess()
+    working(); recording = true; spokenRun = true
+    ended("", 77, untouched: true)
+    precondition(neededAccess == nil && afterAccess == nil && bubble.text.contains("Accessibility"))
+    recording = false
     // Closed for good: nothing is on the screen, and nothing comes.
     reply("Which one?", asked: true)
     dismiss()
@@ -1960,9 +2156,9 @@ extension Composer {
     keep("listening, a voice")
     placeholder("I didn’t catch that. Say it again?")
     keep("listening, asks")
-    placeholder(Self.quoted("ask him how he is doing", 26) + " For me? Click")
+    placeholder(Self.quoted("ask him how he is doing", 26) + " For me?")
     keep("heard, and not sure that it was for it")
-    placeholder(Self.quoted("maybe we should take the other one with the red cover", 26) + " For me? Click")
+    placeholder(Self.quoted("maybe we should take the other one with the red cover", 26) + " For me?")
     keep("the same, with a long sentence")
     run = Process()
     mic.turn(.stop, "Stop request")
@@ -2029,7 +2225,7 @@ extension Composer {
     var said: [NSImage] = []
     for (text, site) in replies { reply(text, from: site); said.append(drawn(bubble)) }
     var notes: [NSImage] = []
-    for text in ["Stopped listening.", "The microphone stays on until you click it again"] { show(text); notes.append(drawn(notice)) }
+    for text in ["Stopped listening.", "Say “stop listening” to turn off the microphone"] { show(text); notes.append(drawn(notice)) }
     for dark in [false, true] {
       let size = NSSize(width: 850, height: 470)
       try save("bubbles-" + (dark ? "dark" : "light"), size) {
@@ -2282,6 +2478,9 @@ extension Composer {
     patient { run == nil }
     settle(0.05)
     precondition(step == .access && touring && opened && !panel.isVisible && !notice.isUp && !bubble.isUp && field.stringValue == "type hello" && typing)
+    precondition(afterAccess == nil && !canResumeAccess("Accessibility", untouched: true))
+    renderAccess(rows(["Accessibility", "ScreenCapture"]))
+    precondition(run == nil && step == .access && touring)
     press(guide.next); press(guide.next)
     precondition(step == .trial && panel.isVisible && typing && field.stringValue == "type hello")
     field.stringValue = ""

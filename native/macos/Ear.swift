@@ -135,11 +135,18 @@ final class Ear {
     ending = nil
     last.forEach { $0?.cancel() }
   }
+  private var quietUntil = 0.0
+  func skipCue(until end: Double) {
+    lock.lock()
+    quietUntil = end
+    lock.unlock()
+  }
   /// Sound from the microphone, on its own thread: 16 kHz, one channel.
   func take(_ buffer: AVAudioPCMBuffer) {
     guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
     let new = UnsafeBufferPointer(start: samples, count: Int(buffer.frameLength))
     lock.lock()
+    if now < quietUntil { lock.unlock(); return }
     sound.add(new)
     writing?.add(buffer)
     lock.unlock()

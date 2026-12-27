@@ -30,6 +30,8 @@ struct Overlay {
     steps: Vec<Step>,
     caption: String,
     target: Option<Rect>,
+    sketches: Vec<Value>,
+    locating: bool,
     /// Live control moves the pointer, many times a second: how long the way to the next place takes,
     /// and whether a button is down.
     live: Option<(Duration, bool)>,
@@ -59,6 +61,8 @@ impl Overlay {
             steps: vec![],
             caption: String::new(),
             target: None,
+            sketches: vec![],
+            locating: false,
             live: None,
             from: pos2(200., 200.),
             to: pos2(200., 200.),
@@ -81,11 +85,16 @@ impl Overlay {
     fn apply(&mut self, ctx: &egui::Context, v: Value) {
         self.last = Instant::now();
         let ev = v["ev"].as_str().unwrap_or_default();
-        let window = serde_json::from_value(v["window"].clone()).ok();
+        let mark = &v["shapes"][0];
+        let locate = ev == "draw" && mark["locate"] == true;
+        if ev == "end" && self.locating { return; }
+        self.locating = locate;
+        let window = serde_json::from_value(if locate { mark["rect"].clone() } else { v["window"].clone() }).ok();
         let elsewhere = window != self.window;
         if elsewhere {
             self.badges.clear();
             self.target = None;
+            if !locate { self.sketches.clear(); }
             self.window = window;
         }
         // Asking for the screens takes longer than all the rest: not many times a second.
@@ -134,6 +143,24 @@ impl Overlay {
                 if self.steps.len() > 6 {
                     self.steps.remove(0);
                 }
+            }
+            "draw" if locate => {
+                if let Some(rect) = window.and_then(|r| local(r, self.display, self.scale)) {
+                    self.target = Some(rect);
+                    self.to = rect.center();
+                    self.from = self.to;
+                    self.caption = mark["text"].as_str().unwrap_or_default().to_string();
+                }
+            }
+            "draw" => {
+                if let Some(arr) = v["shapes"].as_array() {
+                    self.sketches.extend(arr.iter().cloned());
+                }
+            }
+            "clear" => {
+                self.sketches.clear();
+                self.target = None;
+                self.locating = false;
             }
             "aim" => {
                 if let Ok(r) = serde_json::from_value(v["rect"].clone()) {
@@ -264,6 +291,8 @@ impl eframe::App for Overlay {
                 Some(v) => self.apply(ctx, v),
                 None => {
                     let mut at = Instant::now() + Duration::from_millis(2900);
+                    if self.locating { at = self.last + Duration::from_secs(6); }
+                    if !self.sketches.is_empty() { at = at.max(self.last + Duration::from_secs(30)); }
                     if !self.badges.is_empty() { at = at.max(self.numbered + Duration::from_secs(20)); }
                     self.closing.get_or_insert(at);
                 }
@@ -278,6 +307,10 @@ impl eframe::App for Overlay {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("overlay")));
         let marks = if self.last.elapsed() > Duration::from_secs(6) { 0. } else { 1. };
 
+        for s in &self.sketches {
+            paint_sketch(&painter, s, self.display, self.scale, fade);
+        }
+
         if let Some(rect) = self.target.filter(|_| marks > 0.) {
             let pulse = 0.5 + 0.5 * (self.moved.elapsed().as_secs_f32() * 4.).sin().abs();
             painter.rect_stroke(rect.expand(4.), 6., Stroke::new(2.5, fade(ACCENT, 0.6 + 0.4 * pulse)), egui::StrokeKind::Outside);
@@ -287,8 +320,10 @@ impl eframe::App for Overlay {
             if !self.caption.is_empty() {
                 let font = FontId::proportional(13.);
                 let galley = painter.layout_no_wrap(self.caption.chars().take(80).collect(), font, fade(INK, 1.));
-                let at = pos2(tip.x + 18., tip.y + 22.);
-                let pill = Rect::from_min_size(at, galley.size() + vec2(18., 10.));
+                let size = galley.size() + vec2(18., 10.);
+                let edge = painter.clip_rect().max - size - vec2(4., 4.);
+                let at = pos2((tip.x + 18.).min(edge.x).max(4.), if tip.y + 22. > edge.y { (tip.y - 22. - size.y).max(4.) } else { tip.y + 22. });
+                let pill = Rect::from_min_size(at, size);
                 painter.rect_filled(pill, 10., fade(Color32::from_rgb(28, 26, 24), 0.92));
                 painter.galley(at + vec2(9., 5.), galley, fade(INK, 1.));
             }
@@ -375,6 +410,109 @@ pub fn run() -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+fn parse_color(v: &Value) -> Color32 {
+    let Some(s) = v.as_str().map(|s| s.trim().to_lowercase()) else { return ACCENT };
+    match s.as_str() {
+        "red" => Color32::from_rgb(255, 59, 48),
+        "blue" => Color32::from_rgb(41, 122, 255),
+        "green" => Color32::from_rgb(46, 204, 89),
+        "yellow" => Color32::from_rgb(255, 214, 10),
+        "orange" => Color32::from_rgb(255, 148, 0),
+        "purple" => Color32::from_rgb(176, 82, 222),
+        "pink" => Color32::from_rgb(255, 105, 180),
+        "gray" | "grey" => Color32::from_rgb(143, 143, 148),
+        "white" => Color32::WHITE,
+        "black" => Color32::from_rgb(13, 13, 15),
+        hex if hex.starts_with('#') && hex.len() == 7 => {
+            let r = u8::from_str_radix(&hex[1..3], 16).ok();
+            let g = u8::from_str_radix(&hex[3..5], 16).ok();
+            let b = u8::from_str_radix(&hex[5..7], 16).ok();
+            r.zip(g).zip(b).map_or(ACCENT, |((r, g), b)| Color32::from_rgb(r, g, b))
+        }
+        _ => ACCENT,
+    }
+}
+
+fn local_pt(v: &Value, display: Option<Rect>, scale: f32) -> Option<Pos2> {
+    let arr = v.as_array()?;
+    let (x, y) = (arr.first()?.as_f64()?, arr.get(1)?.as_f64()?);
+    let origin = display.map_or(Pos2::ZERO, |r| r.min);
+    let p = ((pos2(x as f32, y as f32) - origin) / scale).to_pos2();
+    p.is_finite().then_some(p)
+}
+
+fn paint_label(painter: &egui::Painter, at: Pos2, label: &str, color: Color32, fade: impl Fn(Color32, f32) -> Color32) {
+    if label.is_empty() { return; }
+    let galley = painter.layout_no_wrap(label.chars().take(80).collect(), FontId::proportional(13.), fade(INK, 1.));
+    let size = galley.size() + vec2(14., 8.);
+    let edge = painter.clip_rect().max - size - vec2(4., 4.);
+    let pos = pos2(at.x.min(edge.x).max(4.), at.y.min(edge.y).max(4.));
+    let pill = Rect::from_min_size(pos, size);
+    painter.rect_filled(pill, 6., fade(Color32::from_rgb(28, 26, 24), 0.92));
+    painter.rect_stroke(pill, 6., Stroke::new(1.5, fade(color, 1.)), egui::StrokeKind::Inside);
+    painter.galley(pos + vec2(7., 4.), galley, fade(INK, 1.));
+}
+
+fn paint_sketch(painter: &egui::Painter, s: &Value, display: Option<Rect>, scale: f32, fade: impl Fn(Color32, f32) -> Color32) {
+    let color = parse_color(&s["color"]);
+    let width = s["width"].as_f64().unwrap_or(3.5).clamp(1., 40.) as f32;
+    let stroke = Stroke::new(width, fade(color, 1.));
+    let label = s["text"].as_str().unwrap_or_default();
+    match s["kind"].as_str().unwrap_or_default() {
+        "line" => {
+            if let (Some(a), Some(b)) = (local_pt(&s["from"], display, scale), local_pt(&s["to"], display, scale)) {
+                painter.line_segment([a, b], stroke);
+                paint_label(painter, pos2((a.x + b.x) / 2., a.y.min(b.y) - 26.), label, color, fade);
+            }
+        }
+        "arrow" => {
+            if let (Some(a), Some(b)) = (local_pt(&s["from"], display, scale), local_pt(&s["to"], display, scale)) {
+                let d = (b - a).length();
+                if d > 1. {
+                    let u = (b - a) / d;
+                    let n = vec2(-u.y, u.x);
+                    let len = (width * 3.6).clamp(12., d * 0.6);
+                    let back = b - u * len;
+                    painter.line_segment([a, b - u * (len * 0.7)], stroke);
+                    painter.add(Shape::convex_polygon(vec![b, back + n * (len * 0.58), back - n * (len * 0.58)], fade(color, 1.), Stroke::NONE));
+                    paint_label(painter, pos2(a.x, a.y - 26.), label, color, fade);
+                }
+            }
+        }
+        "rect" => {
+            if let Some(r) = serde_json::from_value::<[f64; 4]>(s["rect"].clone()).ok().and_then(|r| local(r, display, scale)) {
+                painter.rect_stroke(r, 4., stroke, egui::StrokeKind::Middle);
+                paint_label(painter, pos2(r.min.x, r.min.y - 26.), label, color, fade);
+            }
+        }
+        "ellipse" => {
+            if let Some(r) = serde_json::from_value::<[f64; 4]>(s["rect"].clone()).ok().and_then(|r| local(r, display, scale)) {
+                let (c, rx, ry) = (r.center(), r.width() / 2., r.height() / 2.);
+                let pts = (0..32).map(|i| {
+                    let t = std::f32::consts::TAU * i as f32 / 32.;
+                    pos2(c.x + rx * t.cos(), c.y + ry * t.sin())
+                }).collect();
+                painter.add(Shape::closed_line(pts, stroke));
+                paint_label(painter, pos2(r.min.x, r.min.y - 26.), label, color, fade);
+            }
+        }
+        "text" => {
+            if let Some(p) = local_pt(&s["from"], display, scale) {
+                paint_label(painter, p, label, color, fade);
+            }
+        }
+        "path" => {
+            let pts: Vec<Pos2> = s["points"].as_array().into_iter().flatten().filter_map(|p| local_pt(p, display, scale)).collect();
+            if pts.len() >= 2 {
+                let first = pts[0];
+                painter.add(Shape::line(pts, stroke));
+                paint_label(painter, pos2(first.x, first.y - 26.), label, color, fade);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn local([x,y,w,h]: [f64; 4], display: Option<Rect>, scale: f32) -> Option<Rect> {
     let origin = display.map_or(Pos2::ZERO, |r| r.min);
     let at = (pos2(x as f32, y as f32) - origin) / scale;
@@ -437,4 +575,26 @@ fn live_control_moves_the_pointer_itself() {
     tell(&mut o, 500., true);
     o.apply(&ctx, serde_json::json!({"ev":"end","text":"Score 12"}));
     assert!(o.live.is_none() && !o.pressed());
+}
+
+#[test]
+fn draw_clear_and_colors_work_on_non_mac_overlay() {
+    let mut o = Overlay::new(mpsc::channel().1, Duration::from_millis(120));
+    (o.display, o.scale) = (Some(Rect::from_min_size(pos2(0., 0.), vec2(1280., 800.))), 1.);
+    let ctx = egui::Context::default();
+    o.apply(&ctx, serde_json::json!({"ev":"draw","window":[0.,0.,800.,600.],"shapes":[
+        {"kind":"arrow","from":[100.,100.],"to":[200.,200.],"text":"Finish","color":"pink"},
+        {"kind":"line","from":[50.,50.],"to":[150.,50.],"text":"Note","color":"gray"}
+    ]}));
+    assert_eq!(o.sketches.len(), 2);
+    assert_eq!(parse_color(&serde_json::json!("pink")), Color32::from_rgb(255, 105, 180));
+    assert_eq!(parse_color(&serde_json::json!("gray")), Color32::from_rgb(143, 143, 148));
+    // Window moving clears sketches.
+    o.apply(&ctx, serde_json::json!({"ev":"status","window":[20.,0.,800.,600.],"text":"ok"}));
+    assert!(o.sketches.is_empty());
+    // Explicit clear clears sketches.
+    o.apply(&ctx, serde_json::json!({"ev":"draw","window":[20.,0.,800.,600.],"shapes":[{"kind":"rect","rect":[10.,10.,40.,20.]}]}));
+    assert_eq!(o.sketches.len(), 1);
+    o.apply(&ctx, serde_json::json!({"ev":"clear"}));
+    assert!(o.sketches.is_empty());
 }

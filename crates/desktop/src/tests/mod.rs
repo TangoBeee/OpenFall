@@ -171,6 +171,7 @@ mod live;
 mod practice;
 mod tabs;
 mod pointer;
+mod point;
 mod gestures;
 mod guidance;
 mod interfaces;

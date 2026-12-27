@@ -68,6 +68,19 @@ impl Raw {
     }
 }
 
+pub(super) fn visible_names(window: Element, until: Instant, visible: &dyn Fn([f64;4]) -> bool, out: &mut Vec<Node>) {
+    let keys = CFArray::from_CFTypes(&KEYS.map(CFString::new));
+    let mut stack = vec![window];
+    while let Some(el) = stack.pop() {
+        if Instant::now() >= until || out.len() >= crate::engine::session::LIMIT { break; }
+        let Some(raw) = Raw::parse(&el.many(&keys, KEYS.len())) else { continue };
+        if raw.secure { continue; }
+        if !raw.leaf() { stack.extend(el.children()); }
+        if raw.name.is_empty() || !raw.rect.is_some_and(visible) { continue; }
+        out.push(Node { rect: raw.rect, ..Node::new("", raw.kind, &raw.name, "") });
+    }
+}
+
 /// Tells an element from all others of its app.
 fn number(el: &Element) -> usize { unsafe { CFHash(el.0.as_CFTypeRef()) } }
 

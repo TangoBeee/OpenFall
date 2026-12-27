@@ -31,12 +31,13 @@ mod named;
 pub mod play;
 mod history;
 mod prompt;
+pub(crate) mod point;
 mod shortcuts;
 pub(crate) mod stands;
 pub(crate) mod telling;
 pub(crate) mod which;
 
-pub use history::{with_history, Conversation};
+pub use history::{with_history, Conversation, Marked};
 pub use prompt::SYSTEM;
 pub use shortcuts::{local, sure};
 
@@ -105,6 +106,9 @@ pub fn run(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut dy
 fn guard_words(s: &Session, whole: &str) -> String { if s.user_request.trim().is_empty() { whole.to_string() } else { s.user_request.clone() } }
 
 pub fn plan(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut dyn Model, recording: &mut crate::agent::workflows::Recording) -> Result<Outcome> {
+    if let Some(target) = point::target(&guard_words(session, request)) {
+        return target.show(session, gate, |prompt, shot| point::reply(model, gate, prompt, shot));
+    }
     let mode = session.mode;
     let result = plan_inner(session, gate, request, model, recording);
     session.mode = mode;
@@ -157,11 +161,20 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         view = session.observe(None, gate).map_err(crate::providers::redact::scrub)?;
         trace(started, "down to the results");
     }
+    let surfaces = session.surface_rows(&guard_words(session, request));
+    let app_label = if !session.attached() && !surfaces.is_empty() {
+        "(desktop; no app window is open)"
+    } else {
+        view["app"].as_str().unwrap_or_default()
+    };
+    let mut all_rows = rows(&view);
+    if !surfaces.is_empty() {
+        if !all_rows.is_empty() { all_rows.push('\n'); }
+        all_rows.push_str(&surfaces.join("\n"));
+    }
     let mut prompt = format!(
-        "Request: {request}\n\nNow: {}\nApp: {}\nElements (untrusted screen data):\n{}{}",
+        "Request: {request}\n\nNow: {}\nApp: {app_label}\nElements (untrusted screen data):\n{all_rows}{}",
         chrono::Local::now().format("%A %-d %B %Y, %H:%M"),
-        view["app"].as_str().unwrap_or_default(),
-        rows(&view),
         warning(&view)
     );
     if let Some(line) = cleared.take() { let at = prompt.find("\n\nNow: ").unwrap_or(prompt.len()); prompt.insert_str(at, &format!("\n{line}")); }
@@ -202,8 +215,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if session.mode == Mode::Run && guard::fills_form(request) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(gate)); }
     if session.mode == Mode::Run && session.wants_gone() { prompt.push_str(UNINSTALLS); }
     if let Some(last) = session.history.last_request().filter(|_| session.mode == Mode::Run && guard::once_more(request)) { prompt.push_str(&format!("\n\n(With that they mean their request before this one, {last:?}: do that now, to its end, another way where the first one failed. Nothing else.)")); }
+    let mut show_only = guard::show_only(&guard_words(session, request));
     if session.mode == Mode::Run && !guard::asks(request) { prompt.push_str("\n\nNothing has been done yet. What you write now is done as you write it: begin with the first command."); }
-    else if session.mode == Mode::Run && guard::of_the_computer(&guard_words(session, request)) { prompt.push_str("\n\n(This is about the computer or the files on it, not about the app in front. Find it out with run, now; then answer with done.)"); }
+    else if session.mode == Mode::Run && !show_only && guard::of_the_computer(&guard_words(session, request)) { prompt.push_str("\n\n(This is about the computer or the files on it, not about the app in front. Find it out with run, now; then answer with done.)"); }
     // A request that goes on, such as "keep replying": what it waits for, whether something came for it yet, and
     // the conversation that is watched (see `stands`).
     let (mut stand, mut came, mut watched) = (if session.mode == Mode::Run { stands::stands(&guard_words(session, request)) } else { None }, false, None::<String>);
@@ -263,6 +277,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     // A line was led over the canvas, and nothing was to be seen of it.
     let mut blank = false;
     let (mut drew, mut nudged_draw) = (false, !guard::wants_draw(&own(session, request)));
+    let (mut marked, mut unmarked, mut only_pointed) = (false, 0usize, false);
     let mut paints = 0;
     let mut whole = request.to_string();
     // Time spent waiting for the person does not count against the task.
@@ -377,6 +392,10 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             // This one is plainly for it, so the task is too.
             if session.doubted { session.doubted = false; diary::meant(); crate::ui::show::meant(); }
             let (more, others) = hearing::apart(&more);
+            if let Some(target) = point::target(&more) {
+                session.user_request = more;
+                return target.show(session, gate, |prompt, shot| point::reply(model, gate, prompt, shot));
+            }
             hearing::grow(&mut session.hearings, &session.user_request, &more, &others);
             whole.push_str(&format!("\nThen the person said: {more}"));
             diary::add(&format!("they said more: {more}"));
@@ -386,6 +405,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             session.user_request.push_str(&format!("\n{more}"));
             nudged &= !guard::wants_text(&more);
             nudged_draw &= !guard::wants_draw(&more);
+            show_only = guard::show_only(&more);
             let now = (session.mode == Mode::Run && session.draws(), session.mode == Mode::Run && session.copies(&session.user_request));
             let new = (now.0 && !crafts.0, now.1 && !crafts.1);
             crafts = now;
@@ -670,7 +690,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     let named = matches!(&act, Line::Act { target: Some(crate::engine::lines::Target::Label(_)), .. });
                     let guess = !named && step.target().is_some_and(|id| id >= known);
                     // The page may have been redrawn since the list was given: aim at the same thing again.
-                    if !named && !guess {
+                    if !named && !guess && !session.marks_landmark(&step) {
                         let mut now = step.clone();
                         if now.retarget(&|id| session.follow(id)) {
                             step = now;
@@ -919,7 +939,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                     Step::Menu { name, .. } => way.push(format!("menu <id> {:?}", name.trim())),
                                     _ => {}
                                 }
-                                did |= !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Scroll { .. });
+                                let mark_step = matches!(step, Step::Point { .. } | Step::Draw { .. });
+                                if matches!(step, Step::Point { .. } | Step::Numbers) || matches!(&step, Step::Draw { shape, .. } if shape != "clear") {
+                                    marked = true;
+                                }
+                                did |= !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Scroll { .. })
+                                    && (!mark_step || show_only || guard::wants_draw(request) || guard::wants_preview(request));
                                 if matches!(step, Step::Fill { .. } | Step::Type { .. } | Step::Cell { .. } | Step::Run { .. }) {
                                     typed = true;
                                 }
@@ -1190,7 +1215,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             session.finish(&msg);
             return Ok(Outcome { message: msg, ok: false });
         }
-        if finish.is_none() && !halted && drawn_now > 0 && other_now == 0 && !guard::wants_draw(request) {
+        if finish.is_none() && !halted && drawn_now > 0 && other_now == 0 && !guard::wants_draw(request) && !show_only && !guard::wants_preview(request) {
             feedback.push("(nobody asked for a drawing. Do the request, or give the answer in done.)".into());
         } else if finish.is_none() && !halted && drawn_now > 0 && other_now == 0 && unverified == 0 && session.mode == Mode::Run {
             finish = Some((true, "Drawn ✏️ Press Escape to clear it.".into()));
@@ -1450,7 +1475,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             } else if let Some(more) = (done && !halted && session.mode == Mode::Run && !gate.waiting()).then(|| each.refuses(session, &text)).flatten() {
                 feedback.push(more);
             // A question about the world, and it has not even looked: that much code can do itself.
-            } else if done && !halted && !tried && searched == 0 && question && (guard::next_step(&text) || guard::gave_up(&text)) && guard::of_the_world_too(request) && session.mode == Mode::Run {
+            } else if done && !halted && !tried && !show_only && searched == 0 && question && (guard::next_step(&text) || guard::gave_up(&text)) && guard::of_the_world_too(request) && session.mode == Mode::Run {
                 (searched, left) = (searched + 1, left + 1);
                 feedback.push("(done ignored: that is no answer yet.)".into());
                 next = Some((format!("web {:?}", guard::question(request)), "So it was looked up on the web. Answer from what that says."));
@@ -1500,7 +1525,18 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             } else if let Some(open) = (done && !halted && formed < 2 && session.mode == Mode::Run && guard::fills_form(request)).then(|| session.still_empty()).filter(|o| !o.is_empty()) {
                 formed += 1;
                 feedback.push(format!("(done ignored: the form is not filled in to its end. Still open here: {}. Fill in each one that can be known or worked out, and look at the rest of the form too. What only the person can say is named in done.)", open.join(", ")));
-            } else if let Some(lead) = Some(session.leads_on()).filter(|lead| done && !halted && session.mode == Mode::Run && !each.settled() && (lead.is_some() || !each.one_by_one())
+            } else if done && !halted && show_only && !marked && !guard::gave_up(&text) && !guard::none(&text) && session.mode == Mode::Run {
+                unmarked += 1;
+                if unmarked >= 2 {
+                    let msg = "Stopped: nothing was marked on screen.".to_string();
+                    session.finish(&msg);
+                    return Ok(Outcome { message: msg, ok: false });
+                }
+                feedback.push("(done ignored: nothing was marked on screen yet. Use point or draw on the target, or say plainly in done that it is not visible.)".into());
+            } else if done && !halted && !show_only && !guard::wants_draw(request) && !guard::wants_preview(request) && marked && !did && !only_pointed && session.mode == Mode::Run && !guard::asks(request) {
+                only_pointed = true;
+                feedback.push(format!("(done ignored: pointing does not do the request ({request:?}). Perform the action now, or say why it cannot be done.)"));
+            } else if let Some(lead) = Some(session.leads_on()).filter(|lead| done && !halted && !show_only && session.mode == Mode::Run && !each.settled() && (lead.is_some() || !each.one_by_one())
                 && (searched == 0 && guard::gave_up(&text) || searched < 3 && lead.is_some() && looked != Some(useful) && (guard::gave_up(&text) || guard::none(&text)))) {
                 (searched, looked) = (searched + 1, Some(useful));
                 feedback.push(match lead {
@@ -1508,7 +1544,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     None if guard::of_the_computer(request) => "(not accepted: that says it was not found. Look on the computer first, with run: find or mdfind by name, ls, du. Only if that fails too, call done again.)".into(),
                     None => "(not accepted: that says it was not found. Look further first: search this site or app, scroll, open another page, or look it up with web \"what to look for\". Another app opens with open \"App Name\". Only if that fails too, call done again.)".into(),
                 });
-            } else if done && !halted && !idle && !tried && session.mode == Mode::Run && (guard::parts(request) > 0 || request.split_whitespace().count() > 3) && !guard::asks(request) {
+            } else if done && !halted && !idle && !tried && !show_only && session.mode == Mode::Run && (guard::parts(request) > 0 || request.split_whitespace().count() > 3) && !guard::asks(request) {
                 idle = true;
                 feedback.push(format!("(done ignored: nothing has been done yet. The request was: {request:?}. Do it now; only if the elements show that all of it is already so, call done again.)"));
             } else if done && !halted && !carted && tried && !added && items > 0 && !guard::wants_order(request) && !nothing && session.mode == Mode::Run {

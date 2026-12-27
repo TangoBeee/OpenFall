@@ -30,13 +30,118 @@ fn grow(r: [f64; 4], by: f64) -> [f64; 4] {
 }
 
 impl Session {
+    pub(crate) fn landmarks(&self, area: Area) -> Result<Vec<Node>> { self.desk.landmarks(area) }
+
+    pub(crate) fn visible_controls(&mut self, gate: &dyn Gate) -> Result<Vec<Node>> {
+        if !self.attached { self.attach(None, gate)?; }
+        if self.desk.elsewhere() { return Err("Window not visible".into()); }
+        let nodes = self.peek(gate)?;
+        self.adopt(nodes);
+        let mut nodes = self.nodes.iter().filter(|n| n.rect.is_some()).cloned().collect::<Vec<_>>();
+        for n in &mut nodes {
+            if n.name.is_empty() && !n.edit && !risk::secret(n) { n.name.clone_from(&n.value); }
+        }
+        Ok(nodes)
+    }
+
+    pub(crate) fn visible_picture(&mut self) -> Option<Shot> {
+        self.check_instance().ok()?;
+        self.desk.pictured().then(|| self.desk.capture(true).ok()).flatten()
+    }
+
+    pub(crate) fn picture_labels(&mut self, shot: &Shot) -> Vec<Node> {
+        let labels = self.desk.words(shot);
+        let mut out: Vec<_> = sight::unlisted(&labels, &self.nodes, shot.rect).into_iter().filter_map(|l| {
+            let name = format!("{} beside {}", l.text, l.near?.of?);
+            Some(Node { rect: Some(l.rect), ..Node::new("", "seen", &name, "") })
+        }).collect();
+        out.extend(labels.into_iter().map(|(name, r)| Node { rect: Some(r), ..Node::new("", "seen", &name, "") }));
+        out
+    }
+
+    pub(crate) fn point_rows(&self, nodes: &[Node]) -> String {
+        nodes.iter().take(LIMIT).enumerate().map(|(i,n)| self.filtered(i + 1, n)).collect::<Vec<_>>().join("\n")
+    }
+
+    pub(crate) fn still_visible(&self, r: [f64; 4]) -> bool {
+        let [x,y] = center(r);
+        self.check_instance().is_ok() && self.desk.exposed((x,y))
+    }
+
+    /// Read-only desktop surface rows (Dock, menu bar, desktop, windows behind) for showing requests.
+    pub fn surface_rows(&mut self, request: &str) -> Vec<String> {
+        let low = request.to_lowercase();
+        let mut areas = vec![];
+        if low.contains("dock") { areas.push(Area::Dock); }
+        if ["menu bar", "menubar", "status bar", "up top", "at the top", "in the menu", "on the menu"].iter().any(|k| low.contains(k)) {
+            areas.push(Area::Menu);
+        }
+        if low.contains("desktop") { areas.push(Area::Desktop); }
+        if low.contains("window behind") || low.contains("other window") { areas.push(Area::Screen); }
+        if areas.is_empty() && !self.attached && self.show_only() {
+            areas.extend([Area::Desktop, Area::Dock, Area::Menu, Area::Screen]);
+        }
+        if areas.is_empty() { return vec![]; }
+        self.landmarks.clear();
+        let mut out = vec![];
+        for area in areas {
+            let place = match area {
+                Area::Dock => "Dock",
+                Area::Menu => "Menu bar",
+                Area::Desktop => "Desktop",
+                Area::Screen => "other window",
+            };
+            let Ok(nodes) = self.desk.landmarks(area) else { continue };
+            for (i, n) in nodes.into_iter().filter(|n| n.rect.is_some() && !n.name.trim().is_empty()).take(60).enumerate() {
+                let id = self.id_of(&format!("landmark:{place}:{i}:{}:{}", n.role, n.name));
+                out.push(format!("#{id} {} {:?} ({place})", n.role, self.disclosure.mask(&n.name)));
+                self.landmarks.push((id, area, n));
+            }
+        }
+        out
+    }
+
+    pub fn marks_landmark(&self, step: &Step) -> bool {
+        let has = |id: usize| self.landmarks.iter().any(|(i, _, _)| *i == id);
+        match step {
+            Step::Point { id, .. } => has(*id),
+            Step::Draw { a, b, .. } => [a, b].into_iter().flatten().any(|p| matches!(p, Anchor::Id(id) if has(*id))),
+            _ => false,
+        }
+    }
+
+    /// Resolve a fresh screen rect for any markable id: desktop landmark, OCR seen label, or native control.
+    pub(super) fn target_rect(&mut self, id: usize, gate: &dyn Gate) -> Result<([f64; 4], String, String, Option<Area>)> {
+        if let Some((_, area, n)) = self.landmarks.iter().find(|(i, _, _)| *i == id).cloned() {
+            if let Ok(fresh) = self.desk.landmarks(area) {
+                if let Some(hit) = fresh.into_iter().find(|f| f.name == n.name && f.role == n.role && f.rect.is_some()) {
+                    return Ok((hit.rect.unwrap(), hit.name, hit.role, Some(area)));
+                }
+            }
+            let rect = n.rect.ok_or_else(|| format!("#{id} has no screen bounds"))?;
+            return Ok((rect, n.name, n.role, Some(area)));
+        }
+        if let Some(s) = self.seen(id).cloned() {
+            return Ok((s.rect, s.text, "seen".into(), None));
+        }
+        let nodes = self.read(gate)?;
+        self.adopt(nodes);
+        let i = self.index(id)?;
+        let n = &self.nodes[i];
+        let rect = n.rect.ok_or_else(|| format!("#{id} has no screen bounds (no screen position)"))?;
+        Ok((rect, n.name.clone(), n.role.clone(), None))
+    }
+
     /// The screen rect of a drawing anchor. Percent points become a small box.
-    fn anchor_rect(&self, a: Anchor) -> Result<[f64; 4]> {
+    fn anchor_rect(&mut self, a: Anchor, gate: &dyn Gate) -> Result<([f64; 4], Option<(usize, String, String, Option<Area>)>)> {
         match a {
-            Anchor::Id(id) => self.nodes[self.index(id)?].rect.ok_or(format!("#{id} has no screen position")),
+            Anchor::Id(id) => {
+                let (rect, name, role, area) = self.target_rect(id, gate)?;
+                Ok((rect, Some((id, name, role, area))))
+            }
             Anchor::Pct(x, y) => {
                 let w = crate::ui::show::tracked().ok_or("No window to draw on. Name an element instead.")?;
-                Ok([w[0] + w[2] * x / 100. - 1., w[1] + w[3] * y / 100. - 1., 2., 2.])
+                Ok(([w[0] + w[2] * x / 100. - 1., w[1] + w[3] * y / 100. - 1., 2., 2.], None))
             }
         }
     }
@@ -48,13 +153,11 @@ impl Session {
             self.show.clear();
             return Ok(json!({"verified": true, "cleared": true}));
         }
-        if self.nodes.is_empty() {
-            let nodes = self.read(gate)?;
-            self.adopt(nodes);
-        }
-        let first = a.map(|a| self.anchor_rect(a)).transpose()?;
-        let second = b.map(|b| self.anchor_rect(b)).transpose()?;
-        let mut s = match (shape.as_str(), first, second) {
+        let first = a.map(|a| self.anchor_rect(a, gate)).transpose()?;
+        let second = b.map(|b| self.anchor_rect(b, gate)).transpose()?;
+        let first_rect = first.as_ref().map(|(r, _)| *r);
+        let second_rect = second.as_ref().map(|(r, _)| *r);
+        let mut s = match (shape.as_str(), first_rect, second_rect) {
             ("arrow" | "line", Some(p), Some(q)) => json!({"kind": shape, "from": center(p), "to": edge_toward(q, center(p))}),
             // One place: an arrow comes in from the upper left and stops at its edge.
             ("arrow", Some(p), None) => {
@@ -81,6 +184,9 @@ impl Session {
             s["color"] = json!(c);
         }
         self.show.draw(vec![s]);
+        if let Some((rect, Some((id, name, role, area)))) = second.or(first) {
+            self.last_mark = Some(crate::agent::Marked { id: Some(id), name, role, rect, app: self.app_name(), area, at: Instant::now() });
+        }
         Ok(json!({"verified": true, "drawn": shape}))
     }
 }

@@ -248,7 +248,13 @@ pub trait Hands: Send {
 /// not open anything there.
 fn made_up() -> bool { cfg!(test) && ["OPENFALL_LIVE_APP", "OPENFALL_WEB"].iter().all(|k| std::env::var_os(k).is_none()) }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Area { Screen, Dock, Menu, Desktop }
+
 pub trait Desktop {
+    /// Visible places outside the attached window, in global points. Never attach or reveal.
+    fn landmarks(&self, _area: Area) -> Result<Vec<Node>> { Ok(vec![]) }
+    fn exposed(&self, _at: Point) -> bool { !self.elsewhere() }
     /// Eyes and hands of their own for the window that is attached, brought to the front for it.
     fn hands(&mut self) -> Result<Box<dyn Hands>> { Err("Playing live is not available on this system yet.".into()) }
     fn instance(&self) -> Result<Option<crate::platform::Identity>> { Ok(None) }
@@ -667,6 +673,10 @@ pub struct Session {
     nodes: Vec<Node>,
     /// Session id of each node in `nodes`.
     node_ids: Vec<usize>,
+    /// Read-only positioned items on desktop surfaces (Dock, menu bar, desktop, other windows).
+    landmarks: Vec<(usize, Area, Node)>,
+    /// Last pointed or drawn target in this request (in memory only).
+    pub last_mark: Option<crate::agent::Marked>,
     /// What the page calls a dialog lies beside the rest of it, so it is not said to be on top.
     /// What asks for approval still goes by the page's own word.
     docked: bool,
@@ -918,6 +928,8 @@ impl Session {
             figures: HashSet::new(),
             nodes: vec![],
             node_ids: vec![],
+            landmarks: vec![],
+            last_mark: None,
             docked: false,
             last_act: None,
             opened: HashSet::new(),
@@ -1291,7 +1303,9 @@ impl Session {
                     let near = s.near.as_ref().map(|n| format!(" {}", clip(&flat(&self.disclosure.mask(&n.says)), 60))).unwrap_or_default();
                     format!("“{}”{near}", clip(&flat(&self.disclosure.mask(&s.text)), 48))
                 }
-                None => format!("#{id}"),
+                None => self.landmarks.iter().find(|(i, _, _)| *i == id)
+                    .map(|(_, _, n)| format!("“{}”", clip(&flat(&self.disclosure.mask(&n.name)), 48)))
+                    .unwrap_or_else(|| format!("#{id}")),
             },
         }
     }
@@ -1323,6 +1337,11 @@ impl Session {
             .take(6).map(|n| n.name.as_str()).collect::<Vec<_>>();
         crate::engine::disclosure::Disclosure::history(&format!("{}: {}", app.split(" — ").next().unwrap_or_default(), controls.join(", ")))
     }
+    pub fn show_only(&self) -> bool {
+        crate::agent::guard::show_only(&self.user_request)
+            && (!self.draws() || crate::agent::guard::forbids_acting(&self.user_request))
+    }
+    pub fn coaching(&self) -> bool { crate::agent::guard::wants_preview(&self.user_request) }
     /// In a browser showing a page, the browser's own controls (address bar, tabs, toolbar)
     /// are left out of what the model sees: the page is the work, and `goto` and keys cover
     /// the browser. Asking for the address bar or tabs by name keeps them.
@@ -1330,7 +1349,8 @@ impl Session {
         self.attached
             && crate::platform::is_browser(&self.app_name())
             && nodes.iter().any(|n| !n.toolbar)
-            && !["address bar", "url bar", "omnibox", "location bar", "tab", "bookmark"]
+            && !self.show_only()
+            && !["address bar", "url bar", "web address", "omnibox", "location bar", "toolbar", "tab", "bookmark"]
                 .iter().any(|k| self.user_request.to_lowercase().contains(k))
     }
     pub(super) fn hidden(page_only: bool, n: &Node) -> bool {

@@ -4,6 +4,9 @@ use super::*;
 use crate::{cli::run::route, net::navigation::nearest, platform::{exactly, pick_error, rank, Pick}};
 use std::sync::{Arc, Mutex};
 
+#[path = "showing.rs"]
+mod showing;
+
 /// What is installed: no Zoom, Spotify or WhatsApp, and nothing of Google's but the browser.
 fn apps() -> Vec<String> {
     ["Google Chrome", "Firefox", "Notes", "Calendar", "Maps", "Music", "News", "Photos", "Mail", "Messages", "Terminal", "Finder", "App Store",
@@ -758,4 +761,20 @@ fn a_search_field_that_is_out_of_view_is_no_reason_to_ask_a_model() {
         assert_eq!(c.did(), *did, "{said}");
         assert!(asked.is_none() && out.unwrap().message.starts_with("Here is what came up for"), "{said}");
     });
+}
+
+#[test]
+fn pointing_precedes_shortcuts_and_dismissals() {
+    let mut c = Command::new();
+    c.state.borrow_mut().has.extend(["Accept all", "Reject all", "Cookie preferences"]);
+    for text in ["Where is the Save button?", "Just point to Save, don't click it", "Show me the Pricing link",
+        "Point at the Sign in button, not the link", "Point at Save", "Point to Reject all without clicking",
+        "Show me where I'm typing"] {
+        let (result, turns, did) = c.with(text, &["click 1"], false);
+        assert_eq!((result.as_str(), turns, did.as_str()), ("Right here.", 0, ""), "{text}");
+    }
+    let (_, turns, did) = c.with("show me an unfamiliar symbol", &["open \"Flint\"\nclick 1"], false);
+    assert_eq!((turns, did.as_str()), (1, ""));
+    let (said, turns, did) = c.with("point to Save", &["think \"to somebody else\"\nclick 1"], true);
+    assert_eq!((said.as_str(), turns, did.as_str()), (crate::agent::hearing::NOTHING, 1, ""));
 }

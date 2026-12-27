@@ -501,7 +501,7 @@ fn a_find_tells_the_model_what_it_found() {
     let prompts = Rc::new(RefCell::new(vec![]));
     let mut model = Script { replies: vec!["find \"Save\"", "done \"ok\""], prompts: prompts.clone() };
     let mut s = Session::new(Box::<Notes>::default(), true);
-    crate::agent::run(&mut s, &Allow, "where is the save button", &mut model).unwrap();
+    crate::agent::run(&mut s, &Allow, "find Save and tell me whether it is enabled", &mut model).unwrap();
     assert!(prompts.borrow()[1].contains("Found: #2 button \"Save\""), "{}", prompts.borrow()[1]);
 }
 
@@ -1296,4 +1296,17 @@ fn the_resume_is_known_before_the_first_step_and_given_to_the_form() {
     let given = given.borrow().clone();
     std::fs::remove_dir_all(&home).unwrap();
     assert!(given.len() == 1 && std::path::Path::new(&given[0]).ends_with("Asha 2026.pdf"), "{given:?}");
+}
+
+#[test]
+fn pointing_never_lets_a_model_press_the_target() {
+    for request in ["point at Close", "where is the Close button?", "highlight Close", "circle Close", "show me the Close button"] {
+        let prompts = Rc::new(RefCell::new(vec![]));
+        let mut model = Script { replies: vec!["click_at 40 40\ndone \"ok\""], prompts: prompts.clone() };
+        let state = Rc::new(RefCell::new(CanvasState::default()));
+        let mut s = canvas(&state);
+        let out = crate::agent::run(&mut s, &Allow, request, &mut model);
+        assert!(state.borrow().clicks.is_empty() && prompts.borrow().is_empty(), "{request}");
+        assert!(out.unwrap().ok);
+    }
 }

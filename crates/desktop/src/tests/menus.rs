@@ -51,6 +51,7 @@ fn viewer(request: &str) -> (Session, Rc<RefCell<Viewer>>) {
     s.observe(None, &Allow).unwrap();
     (s, app)
 }
+pub(super) fn picture(request: &str) -> Session { viewer(request).0 }
 fn menu(name: &str) -> Step { Step::Menu { id: None, name: name.into() } }
 
 #[test]

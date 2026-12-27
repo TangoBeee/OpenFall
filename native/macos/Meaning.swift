@@ -234,7 +234,7 @@ extension Ear {
     "undo", "redo", "try", "skip", "launch", "start", "draw", "use", "fill", "switch", "move", "read", "reply", "download",
     "get", "give", "tell", "ask", "help", "check", "look", "continue", "do", "bring", "put", "watch", "listen", "call", "email", "message", "text",
     "remind", "translate", "summarize", "summarise", "explain", "compare", "describe", "calculate", "convert", "count", "list", "rename", "sort", "filter",
-    "highlight", "insert", "replace", "edit", "fix", "format", "draft", "compose", "attach", "forward", "share", "post", "upload", "install",
+    "point", "circle", "where", "where's", "highlight", "insert", "replace", "edit", "fix", "format", "draft", "compose", "attach", "forward", "share", "post", "upload", "install",
     "uninstall", "update", "export", "import", "print", "merge", "drag", "resize", "crop", "rotate", "zoom", "archive", "clear", "empty", "pin", "unpin",
     "schedule", "reschedule", "cancel", "reserve", "track", "join", "subscribe", "unsubscribe", "mute", "unmute", "increase", "decrease", "raise", "lower",
     "enable", "disable", "connect", "disconnect", "hide", "minimize", "minimise", "maximize", "maximise", "quit", "restart", "refresh", "reload",

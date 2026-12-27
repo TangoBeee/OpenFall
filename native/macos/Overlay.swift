@@ -44,6 +44,17 @@ func screenRect(_ any: Any?) -> CGRect? {
   guard let r = any as? [Double], r.count == 4, r[2] >= 0, r[3] >= 0 else { return nil }
   return CGRect(x: r[0], y: primaryHeight() - r[1] - r[3], width: r[2], height: r[3])
 }
+// Keep the stroke and the whole label on the display containing the target.
+func markFrames(_ target: CGRect, _ label: CGSize, _ screen: CGRect) -> (CGRect, CGRect) {
+  let safe = screen.insetBy(dx: 4, dy: 4)
+  let ring = target.insetBy(dx: -5, dy: -5).intersection(safe)
+  let above = ring.maxY + 8
+  let y = above + label.height <= safe.maxY ? above : ring.minY - 8 - label.height
+  let plate = CGRect(x: max(safe.minX, min(ring.midX - label.width / 2, safe.maxX - label.width)),
+                     y: max(safe.minY, min(y, safe.maxY - label.height)), width: label.width, height: label.height)
+  return (ring, plate)
+}
+
 func desktopFrame() -> CGRect { NSScreen.screens.reduce(CGRect.null) { $0.union($1.frame) } }
 func backingScale() -> CGFloat { NSScreen.screens.map(\.backingScaleFactor).max() ?? 2 }
 func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(b.x - a.x, b.y - a.y) }
@@ -102,6 +113,7 @@ func parseColor(_ any: Any?) -> CGColor? {
   let named: [String: (Double, Double, Double)] = [
     "red": (1.0, 0.23, 0.19), "blue": (0.16, 0.48, 1.0), "green": (0.18, 0.80, 0.35),
     "yellow": (1.0, 0.84, 0.04), "orange": (1.0, 0.58, 0.0), "purple": (0.69, 0.32, 0.87),
+    "pink": (1.0, 0.41, 0.71), "gray": (0.56, 0.56, 0.58), "grey": (0.56, 0.56, 0.58),
     "white": (1, 1, 1), "black": (0.05, 0.05, 0.06),
   ]
   if let c = named[s] { return CGColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: 1) }
@@ -704,9 +716,11 @@ final class Stage: NSView {
         p.move(to: a)
         p.addLine(to: b)
         add(stroke(p, color, width))
+        if !label.isEmpty { add(note(label, color: s["color"] == nil ? nil : color, bottomLeft: CGPoint(x: (a.x + b.x) / 2, y: max(a.y, b.y) + 6))) }
       case "arrow":
         guard let a = screenPoint(s["from"]), let b = screenPoint(s["to"]), distance(a, b) > 1 else { continue }
         arrow(from: a, to: b, color, width)
+        if !label.isEmpty { add(note(label, color: s["color"] == nil ? nil : color, bottomLeft: CGPoint(x: a.x, y: a.y + 6))) }
       case "rect", "ellipse":
         guard let r = screenRect(s["rect"]) else { continue }
         let p = s["kind"] as? String == "rect"
@@ -723,6 +737,7 @@ final class Stage: NSView {
         let pts = (s["points"] as? [Any] ?? []).compactMap { screenPoint($0) }
         guard pts.count >= 2 else { continue }
         add(stroke(smoothPath(pts), color, width))
+        if !label.isEmpty, let first = pts.first { add(note(label, color: s["color"] == nil ? nil : color, bottomLeft: CGPoint(x: first.x, y: first.y + 6))) }
       default: continue
       }
     }
@@ -807,6 +822,9 @@ final class Panel: NSPanel {
 
 final class Overlay: NSObject, NSApplicationDelegate {
   var panel: Panel!
+  var mark: Panel?
+  var sketchWindow: [Double]?
+  var sketchWatch: Timer?
   var stage: Stage!
   var lastEscape = Date.distantPast
   var ended = false        // "end" received (and nothing since)
@@ -819,10 +837,8 @@ final class Overlay: NSObject, NSApplicationDelegate {
   /// A single Escape clears drawings only when nothing is running.
   var running: Bool { persistent ? taskActive && !inputClosed : !ended && !inputClosed }
 
-  func applicationDidFinishLaunching(_ n: Notification) {
-    signal(SIGPIPE, SIG_IGN)
-    let frame = desktopFrame()
-    panel = Panel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+  func layerPanel(_ frame: CGRect) -> Panel {
+    let panel = Panel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     panel.isOpaque = false
     panel.backgroundColor = .clear
     panel.hasShadow = false
@@ -832,6 +848,45 @@ final class Overlay: NSObject, NSApplicationDelegate {
     // Hidden from screenshots and recordings so models never see it, unless a demo asks.
     panel.sharingType = ProcessInfo.processInfo.environment["OPENFALL_OVERLAY_IN_CAPTURES"] == "1" ? .readOnly : .none
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    return panel
+  }
+
+  // A window spanning separate Spaces may be clipped to one screen. Give this
+  // mark its own panel wholly on the target screen, independent of the cursor.
+  func locate(_ shape: [String: Any]) {
+    guard let r = screenRect(shape["rect"]),
+          let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: r.midX, y: r.midY)) }) else { return }
+    let plate = stage.note(shape["text"] as? String ?? "", color: inkDefault, bottomLeft: .zero)
+    let (ring, label) = markFrames(r, plate.bounds.size, screen.frame)
+    guard !ring.isNull else { return }
+    let frame = ring.union(label).insetBy(dx: -4, dy: -4).integral.intersection(screen.frame)
+    let panel = layerPanel(frame)
+    let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
+    let layer = CALayer()
+    view.layer = layer
+    view.wantsLayer = true
+    panel.contentView = view
+    let box = ring.offsetBy(dx: -frame.minX, dy: -frame.minY)
+    let path = shape["kind"] as? String == "ellipse" ? CGPath(ellipseIn: box, transform: nil)
+      : CGPath(roundedRect: box, cornerWidth: 5, cornerHeight: 5, transform: nil)
+    layer.addSublayer(stage.stroke(path, CGColor(gray: 0, alpha: 0.8), 7))
+    layer.addSublayer(stage.stroke(path, inkDefault, 4))
+    plate.frame = label.offsetBy(dx: -frame.minX, dy: -frame.minY)
+    layer.addSublayer(plate)
+    mark?.orderOut(nil)
+    mark = panel
+    panel.orderFrontRegardless()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self, weak panel] in
+      guard let self, let panel, self.mark === panel else { return }
+      panel.orderOut(nil)
+      self.mark = nil
+    }
+  }
+
+  func applicationDidFinishLaunching(_ n: Notification) {
+    signal(SIGPIPE, SIG_IGN)
+    let frame = desktopFrame()
+    panel = layerPanel(frame)
     stage = Stage(frame: NSRect(origin: .zero, size: frame.size))
     panel.contentView = stage
     fitScreens()
@@ -839,7 +894,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
 
     monitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
       guard let self, e.keyCode == 53 else { return }
-      if !self.running && self.stage.hasSketches {
+      if !self.running && (self.stage.hasSketches || self.mark != nil) {
         self.clearDrawings(broadcast: false)
         return
       }
@@ -935,7 +990,14 @@ final class Overlay: NSObject, NSApplicationDelegate {
       badgesUntil = rects.isEmpty ? .distantPast : Date().addingTimeInterval(20)
       stage.badges(rects)
     case "draw":
-      stage.draw((e["shapes"] as? [Any] ?? []).compactMap { $0 as? [String: Any] })
+      var drew = false
+      for shape in e["shapes"] as? [[String: Any]] ?? [] {
+        if shape["locate"] as? Bool == true { locate(shape) } else { stage.draw([shape]); drew = true }
+      }
+      if drew {
+        if let w = e["window"] as? [Double], w.count == 4 { sketchWindow = w }
+        watchSketchWindow()
+      }
     case "clear":
       clearDrawings(broadcast: true)
     case "end":
@@ -955,7 +1017,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
     inputClosed = true
     taskActive = false
     stage.pointer.hold(false)
-    let wait = max(1.5, badgesUntil.timeIntervalSinceNow)
+    let wait = max(mark == nil ? 1.5 : 6, badgesUntil.timeIntervalSinceNow)
     if !stage.leaving { stage.hide(after: ended ? 1.2 : 0) }
     DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
       guard let self else { return }
@@ -968,7 +1030,34 @@ final class Overlay: NSObject, NSApplicationDelegate {
     }
   }
 
+  func watchSketchWindow() {
+    sketchWatch?.invalidate()
+    guard sketchWindow != nil else { return }
+    sketchWatch = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+      guard let self, self.stage.hasSketches, let w = self.sketchWindow else {
+        self?.sketchWatch?.invalidate()
+        self?.sketchWatch = nil
+        return
+      }
+      let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+      guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return }
+      let stillThere = list.contains { info in
+        guard (info[kCGWindowLayer as String] as? Int ?? 1) == 0,
+              let b = info[kCGWindowBounds as String] as? [String: Any],
+              let x = b["X"] as? Double, let y = b["Y"] as? Double,
+              let bw = b["Width"] as? Double, let bh = b["Height"] as? Double else { return false }
+        return abs(x - w[0]) <= 4 && abs(y - w[1]) <= 4 && abs(bw - w[2]) <= 4 && abs(bh - w[3]) <= 4
+      }
+      if !stillThere { self.clearDrawings(broadcast: false) }
+    }
+  }
+
   func clearDrawings(broadcast: Bool) {
+    sketchWatch?.invalidate()
+    sketchWatch = nil
+    sketchWindow = nil
+    mark?.orderOut(nil)
+    mark = nil
     stage.clearSketches()
     if broadcast {
       DistributedNotificationCenter.default().postNotificationName(clearNote, object: nil, userInfo: nil, deliverImmediately: true)

@@ -242,6 +242,16 @@ fn goes_on(rest: &str, here: &Here) -> bool {
 /// Take the certain leading clauses. With `whole` false the text is still being spoken:
 /// the last clause may be unfinished ("open swig…"), so it is never taken.
 pub fn split(text: &str, whole: bool, names: &dyn Names) -> Split {
+    if super::guard::forbids_acting(text) || super::guard::wants_preview(text) {
+        return Split { done: vec![], rest: text.trim().to_string() };
+    }
+    if !whole {
+        let low = text.to_lowercase();
+        if super::guard::show_only(text) || low.contains("show me ") || low.contains("point ") {
+            return Split { done: vec![], rest: text.trim().to_string() };
+        }
+    }
+    let show = super::guard::show_only(text);
     // Speech so far ends at a word: "open chrome and" has said its separator already.
     let padded;
     let text = if whole { text } else { padded = format!("{} ", text.trim_end()); padded.as_str() };
@@ -253,6 +263,10 @@ pub fn split(text: &str, whole: bool, names: &dyn Names) -> Split {
         browser = Some(name.clone()).filter(|n| names.browser(n));
         out.done.push(Certain::App(name));
         (at, seen) = (from, from);
+    }
+    if show {
+        out.rest = trim_fillers(&text[at.min(text.len())..]).to_string();
+        return out;
     }
     let mut list = None;
     // Something that was not in front when they began to speak is there now.

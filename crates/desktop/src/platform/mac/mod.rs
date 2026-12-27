@@ -272,7 +272,8 @@ impl Native {
         Ok(super::Identity::new(self.pid as u32, started, executable, format!("{}:{key}", win.number)))
     }
 
-    fn attach_pid(&mut self, pid: i32, name: String) -> Result<()> {
+    fn attach_pid(&mut self, pid: i32, name: String) -> Result<()> { self.bind_pid(pid, name, true) }
+    fn bind_pid(&mut self, pid: i32, name: String, restore: bool) -> Result<()> {
         // Its settings and its questions are for the person alone.
         if proc_info(pid).is_ok_and(|(_, path)| path.file_name().is_some_and(|f| is_openfall(&f.to_string_lossy()))) { return Err("Openfall does not operate its own windows. The person does that.".into()); }
         let app = Element::app(pid).ok_or("Cannot reach that app")?;
@@ -298,7 +299,7 @@ impl Native {
             return Ok(());
         }
         // Only window minimized: bring it back before giving up.
-        if self.unminimize() {
+        if restore && self.unminimize() {
             let end = Instant::now() + Duration::from_millis(1200);
             while Instant::now() < end {
                 thread::sleep(Duration::from_millis(80));
@@ -541,4 +542,5 @@ mod shell;
 pub(crate) use shell::run as run_line;
 pub use apps::*;
 
+mod landmarks;
 mod desktop;

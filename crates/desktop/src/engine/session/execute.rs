@@ -14,7 +14,7 @@ impl Session {
     pub fn run(&mut self, step: &Step, gate: &dyn Gate) -> Result<Value> {
         let started = Instant::now();
         self.first_seen = None;
-        if !self.attached && !step.apart() && !matches!(step, Step::Draw { shape, .. } if shape == "clear") {
+        if !self.attached && !step.apart() && !self.marks_landmark(step) && !matches!(step, Step::Draw { shape, .. } if shape == "clear") {
             self.observe(None, gate)?;
         }
         // Whoever drives: an agent of our own, one from outside, a voice.
@@ -151,12 +151,17 @@ impl Session {
             return self.zoom(step, gate);
         }
         if let Step::Point { id, .. } = step {
-            let nodes = self.read(gate)?;
-            self.adopt(nodes);
-            let rect = self.nodes[self.index(*id)?].rect.ok_or("Target has no screen bounds")?;
+            let (rect, name, role, area) = self.target_rect(*id, gate)?;
             self.show.aim(rect, text);
             self.show.pause();
+            self.last_mark = Some(crate::agent::Marked { id: Some(*id), name, role, rect, app: self.app_name(), area, at: Instant::now() });
             return Ok(json!({"verified":true}));
+        }
+        if self.show_only() {
+            return Err("Blocked: the request only asks to show or point, not to act. Use point or draw instead.".into());
+        }
+        if self.mode == Mode::Run && self.coaching() {
+            return Err("Blocked: the request asks to show how or guide, not to act directly. Use mode guide, point, or draw instead.".into());
         }
 
         if !self.demo && self.mode == Mode::Run {

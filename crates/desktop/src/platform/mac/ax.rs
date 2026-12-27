@@ -61,7 +61,10 @@ impl Element {
         (code == 0 && !out.is_null()).then(|| Self(unsafe { CFType::wrap_under_create_rule(out.cast()) }))
     }
     pub(super) fn children(&self) -> Vec<Self> {
-        let Some(array) = self.get("AXChildren").and_then(|v| v.downcast_into::<CFArray>()) else {
+        self.elements("AXChildren")
+    }
+    pub(super) fn elements(&self, name: &str) -> Vec<Self> {
+        let Some(array) = self.get(name).and_then(|v| v.downcast_into::<CFArray>()) else {
             return vec![];
         };
         array

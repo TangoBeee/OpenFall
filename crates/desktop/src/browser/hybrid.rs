@@ -8,7 +8,7 @@
 use super::web::{self, Web};
 use crate::capture::shot::Shot;
 use crate::engine::risk::Gesture;
-use crate::engine::session::{Desktop, Gate, Hands, Node, Op, Result, Truncation};
+use crate::engine::session::{Area, Desktop, Gate, Hands, Node, Op, Result, Truncation};
 use crate::platform::Point;
 use crate::platform::Identity;
 use std::time::Duration;
@@ -38,6 +38,8 @@ impl Hybrid {
 }
 
 impl Desktop for Hybrid {
+    fn landmarks(&self, area: Area) -> Result<Vec<Node>> { self.native.landmarks(area) }
+    fn exposed(&self, at: Point) -> bool { !self.on_web && self.native.exposed(at) }
     fn hands(&mut self) -> Result<Box<dyn Hands>> {
         if self.on_web { return Err("Playing live works in the person's own browser, not in the separate web window".into()) }
         self.native.hands()

@@ -1,6 +1,8 @@
 use super::*;
 
 impl Desktop for Native {
+    fn landmarks(&self, area: crate::engine::session::Area) -> Result<Vec<Node>> { landmarks::read(self, area) }
+    fn exposed(&self, at: Point) -> bool { landmarks::exposed(self.pid, at) }
     fn hands(&mut self) -> Result<Box<dyn crate::engine::session::Hands>> { Ok(Box::new(self.quick()?)) }
     fn default_browser(&self) -> Option<String> { default_browser_os() }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { files::find(want, stop) }
@@ -23,10 +25,10 @@ impl Desktop for Native {
             return self.attach_pid(pid, owner);
         }
         if let Some(pid) = std::env::var("OPENFALL_BROWSER_PID").ok().and_then(|p| p.parse::<i32>().ok()).filter(|p| *p > 0) {
-            return self.attach_pid(pid, String::new());
+            return self.bind_pid(pid, String::new(), false);
         }
         let (pid, name) = Self::in_use().ok_or("No app window to work in. Open an app first.")?;
-        self.attach_pid(pid, name)
+        self.bind_pid(pid, name, false)
     }
     fn moved_on(&self) -> bool {
         if frontmost() != Some(self.pid) && Self::in_use().is_some_and(|(pid, _)| pid != self.pid) { return true; }

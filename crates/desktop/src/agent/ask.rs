@@ -12,6 +12,7 @@ const MOST: usize = 6;
 
 /// May this be answered without a look at the screen?
 pub(crate) fn fits(session: &Session, text: &str) -> bool {
+    if guard::show_only(text) || guard::names_screen_place(text) || guard::wants_preview(text) { return false; }
     session.mode == Mode::Run && (guard::chats(text) || guard::parts(guard::question(text)) == 0
         && (guard::of_the_world(text) || session.history.asked() && guard::asks_on(text)))
 }

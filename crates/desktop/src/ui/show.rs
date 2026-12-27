@@ -150,6 +150,8 @@ impl Show {
     fn on(child: Option<Child>, line: Line, pace: Option<Duration>) -> Self {
         Self { child, line, pace, at: None, flight: Duration::ZERO, lands: None, mirror: false }
     }
+    #[cfg(test)]
+    pub fn recorded(log: Arc<Mutex<Vec<(Instant, Value)>>>) -> Self { Self::on(None, Line { log: Some(log), ..Default::default() }, None) }
     /// The pointer takes its time, but nobody draws it.
     #[cfg(test)]
     pub fn unseen() -> Self { Self::on(None, Line { bar: true, ..Default::default() }, Some(Duration::from_millis(15))) }
@@ -251,7 +253,9 @@ impl Show {
     }
     /// Shapes in global screen points; see engine::session::draw.
     pub fn draw(&mut self, shapes: Vec<Value>) {
-        self.send(json!({"ev":"draw","shapes":shapes}));
+        let mut ev = json!({"ev":"draw","shapes":shapes});
+        if let Some(w) = tracked() { ev["window"] = json!(w); }
+        self.send(ev);
     }
     /// Remove drawings here and in any overlay still showing them.
     pub fn clear(&mut self) {

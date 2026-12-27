@@ -301,6 +301,9 @@ fn pressed(said: &str) -> Option<(String, u8)> {
 /// screen as it is now. The error says what was in doubt. Nothing has been sent then, so the
 /// model can take over.
 pub fn sure(session: &mut Session, gate: &dyn Gate, request: &str) -> Result<Vec<Line>> {
+    if super::guard::show_only(request) || super::guard::wants_preview(request) {
+        return Err(String::new());
+    }
     let (mut doubt, mut read) = (None, false);
     // "Hey, click save now": first as it was said, for a button may be called "Save now".
     for said in super::opening::less_and_less(request) {

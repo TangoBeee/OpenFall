@@ -1243,8 +1243,85 @@ fn what_starts_with_a_search() {
 
 /// Whether the person asked to preview or be coached instead of having it done.
 pub fn wants_preview(request: &str) -> bool {
-    let r = request.to_lowercase();
-    ["dry run", "dry-run", "preview", "guide me", "show me how", "teach me", "walk me through", "don't do it", "dont do it"].iter().any(|k| r.contains(k))
+    let r = request.to_lowercase().replace('’', "'");
+    ["dry run", "dry-run", "preview", "guide me", "show me how", "teach me", "walk me through", "don't do it", "dont do it"]
+        .iter().any(|k| r.contains(k))
+        || (r.contains("how do i ") || r.contains("how can i ")) && (r.contains("show me") || r.contains("guide"))
+}
+
+/// Whether the request explicitly forbids acting ("don't open it", "without clicking", "just point").
+pub fn forbids_acting(request: &str) -> bool {
+    let r = format!(" {} ", request.to_lowercase().replace(['’', '\''], "").replace(['-', ',', '.', '?', '!'], " ").split_whitespace().collect::<Vec<_>>().join(" "));
+    [
+        " dont open ", " do not open ", " dont click ", " do not click ",
+        " dont press it ", " do not press it ", " dont press anything ", " do not press anything ",
+        " dont tap ", " do not tap ", " dont toggle ", " do not toggle ", " dont change ", " do not change ",
+        " dont touch ", " do not touch ", " dont run ", " do not run ", " dont activate ", " do not activate ",
+        " dont launch ", " do not launch ", " dont do it ", " do not do it ",
+        " without clicking ", " without opening ", " without pressing ", " without changing ", " without toggling ", " without touching ",
+        " just point ", " only point ", " just highlight ", " just circle ",
+    ].iter().any(|k| r.contains(k))
+}
+
+/// Whether the request names a surface or location on the screen (Dock, menu bar, desktop, window behind, etc.).
+pub fn names_screen_place(request: &str) -> bool {
+    let r = format!(" {} ", request.to_lowercase().replace(['’', '\''], "").replace(['-', ',', '.', '?', '!'], " ").split_whitespace().collect::<Vec<_>>().join(" "));
+    [
+        " dock ", " menu bar ", " menubar ", " status bar ", " desktop ", " window behind ", " other window ",
+        " on screen ", " on the screen ", " on my screen ", " up top ", " at the top ", " at the bottom ",
+        " in the menu ", " on the menu ", " toolbar ", " game window ", " cookie notice ",
+    ].iter().any(|k| r.contains(k))
+}
+
+/// Whether the request only asks to show, point at, or draw on something without acting on the desktop.
+/// Plain "show me <file/folder/search>" ("show me the latest screenshot", "show me my downloads",
+/// "show me flights to Delhi") stays false unless it forbids acting, names a screen place, or names a UI control.
+pub fn show_only(request: &str) -> bool {
+    if forbids_acting(request) { return true; }
+    let simple = request.to_lowercase().replace(['’', '\''], "").replace(['-', ',', '.', '?', '!'], " ");
+    let simple = simple.split_whitespace().collect::<Vec<_>>().join(" ");
+    let Some(&s) = super::opening::less_and_less(&simple).last() else { return false };
+    if s == "show numbers" || s == "hide numbers" { return false; }
+    const UI: &[&str] = &[
+        " button ", " link ", " icon ", " icons ", " switch ", " toggle ", " checkbox ", " slider ",
+        " field ", " box ", " bar ", " tab ", " menu ", " symbol ", " badge ", " arrow ", " cursor ", " caret ",
+    ];
+    let has_ui = |t: &str| {
+        let padded = format!(" {t} ");
+        UI.iter().any(|w| padded.contains(w))
+    };
+    const EXPLICIT: &[&str] = &[
+        "point ", "highlight ", "circle ", "underline ", "show where ",
+        "draw a circle ", "draw a box ", "draw a rectangle ", "draw a square ", "draw a line ",
+        "draw an arrow ", "draw an oval ", "draw an ellipse ", "put an arrow ", "box ", "which one ",
+    ];
+    let has_explicit = |t: &str| EXPLICIT.iter().any(|p| t.starts_with(p));
+    if has_explicit(s) { return true; }
+    let leading_place = s.starts_with("in ") || s.starts_with("on ");
+    if leading_place && names_screen_place(request) && s.match_indices(' ').any(|(i, _)| has_explicit(&s[i + 1..])) {
+        return true;
+    }
+    for wh in ["where is ", "wheres ", "where are ", "where can i find "] {
+        if let Some(rest) = s.strip_prefix(wh) {
+            if names_screen_place(request) || has_ui(rest) { return true; }
+            let head = rest.split(" and ").next().unwrap_or(rest).trim();
+            if !head.is_empty() && !head.contains(' ') && !matches!(head, "it" | "this" | "that" | "he" | "she" | "they") {
+                return true;
+            }
+            return false;
+        }
+    }
+    let after_show = s.strip_prefix("show me ").or_else(|| {
+        (leading_place && names_screen_place(request))
+            .then(|| s.match_indices(" show me ").next().map(|(i, _)| &s[i + 9..]))
+            .flatten()
+    });
+    let Some(rest) = after_show else { return false };
+    if rest.starts_with("how ") { return false; } // Coaching, handled by wants_preview.
+    if rest.starts_with("where ") || rest == "that again" || rest == "it again" || names_screen_place(request) {
+        return true;
+    }
+    has_ui(rest)
 }
 
 /// Does it name something to press, and not a game to play: "click Play Demo World"?

@@ -161,7 +161,11 @@ impl Session {
         let all = self.desk.commands(false)?;
         let dim = dim(&all);
         let some: Vec<String> = fitting(&all, request, 6).iter().map(|c| format!("{:?}{}", self.disclosure.mask(&c.place()), if !c.enabled && !dim { ", greyed out until it makes sense" } else if c.on { ", on now" } else { "" })).collect();
-        (!some.is_empty()).then(|| format!("(This app's own menu commands that may fit: {}. The quickest way: menu \"its name\" runs one at once.)", some.join("; ")))
+        (!some.is_empty()).then(|| if self.show_only() {
+            format!("(This app's own menu commands that may fit: {}. Do not run them; point at or describe where the menu is instead.)", some.join("; "))
+        } else {
+            format!("(This app's own menu commands that may fit: {}. The quickest way: menu \"its name\" runs one at once.)", some.join("; "))
+        })
     }
 
     /// The command that these words name in full, if it can be chosen now and nothing in the window

@@ -178,10 +178,13 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     for step in &early { agent::diary::add(&format!("begun while they spoke: {}", step.describe())); }
     let outcome = loop {
         let said = text.clone();
-        if open_question.is_none() && early.is_empty() { put_right(&mut session, &mut text); }
+        if open_question.is_none() && early.is_empty() && !agent::guard::show_only(&text) { put_right(&mut session, &mut text); }
         if said != text { agent::diary::add(&format!("put right: {text}")); }
-        let there = place.take();
-        let mut outcome = agent::with_history(&mut session, &text, |s| { if let Some(place) = there { s.user_request = text.clone(); agent::later::go_back(s, gate.as_ref(), place)?; } route(s, gate.as_ref(), &text, warm.take(), &provider, &early, open_question.as_ref(), heard) }).or_else(|e| declined(&mut session, e));
+        let there = place.take().filter(|_| !agent::guard::show_only(&text));
+        let mut outcome = agent::with_history(&mut session, &text, |s| {
+            if let Some(place) = there { s.user_request = text.clone(); agent::later::go_back(s, gate.as_ref(), place)?; }
+            route(s, gate.as_ref(), &text, warm.take(), &provider, &early, open_question.as_ref(), heard)
+        }).or_else(|e| declined(&mut session, e));
         if let Err(e) = gate.hear_out() { if outcome.is_ok() { outcome = Err(e); } }
         // It was another sentence, or it went on after what it was started on was done.
         let changed = gate.speech.lock().unwrap().changed.take();
@@ -276,6 +279,20 @@ pub(crate) type Warm = Option<thread::JoinHandle<session::Result<Box<dyn provide
 pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str, mut warm: Warm, provider: &str, early: &[agent::early::Certain], open: Option<&(String, String)>, heard: bool) -> session::Result<agent::Outcome> {
     session.user_request = text.to_string();
     session.doubted = heard && open.is_none();
+    let show_conflict = !agent::guard::show_only(text) && !agent::guard::wants_preview(text)
+        && session.hearings.iter().any(|h| agent::guard::show_only(h) || agent::guard::wants_preview(h));
+    if !show_conflict && agent::early::split(text, true, session).done.is_empty() {
+        if let Some(target) = agent::point::target(text) {
+            let mut model = None;
+            return target.show(session, gate, |prompt, shot| {
+                if model.is_none() { model = joined(warm.take()).ok(); }
+                match model.as_deref_mut() {
+                    Some(m) => agent::point::reply(m, gate, prompt, shot),
+                    None => Ok(String::new()),
+                }
+            });
+        }
+    }
     // "open chrome", then "go to example.com": the second one still means Chrome.
     session.browser_named = platform::names_browser(text) || open.is_some_and(|(task, _)| platform::names_browser(task))
         || session.history.last_request().is_some_and(platform::names_browser);
@@ -326,7 +343,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     let mut request = text.to_string();
     let mut left = text.to_string();
     // An answer to a plain question may have settled it by now.
-    let plainly = !session.doubted;
+    let plainly = !session.doubted && !show_conflict;
     if !plainly {
     } else if session.mode == session::Mode::Run {
         // Clauses code can do with certainty run now; only the rest waits on a model.

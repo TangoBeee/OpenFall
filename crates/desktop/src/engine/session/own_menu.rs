@@ -141,7 +141,9 @@ impl Session {
         }
         if let Ok(i) = self.index(id) {
             self.bring_into_view(i, gate)?;
-            thing = self.nodes[self.index(id)?].clone();
+            let fresh = &self.nodes[self.index(id)?];
+            thing.check_item(fresh)?;
+            thing = fresh.clone();
         }
         if thing.rect.is_none_or(|r| r[2] <= 1. || r[3] <= 1.) { return Err(format!("{} has no place on the screen. Scroll it into view first.", self.label(id))); }
         // One that is open already may be that of something else.
@@ -151,6 +153,11 @@ impl Session {
             gate.sleep(Duration::from_millis(150))?;
             let now = self.read(gate)?;
             self.adopt(now);
+            if thing.list_item() {
+                let fresh = &self.nodes[self.index(id)?];
+                thing.check_item(fresh)?;
+                thing = fresh.clone();
+            }
         }
         let first = self.nodes.clone();
         self.whose = Some(clip(&flat(thing.name.trim()), 60)).filter(|n| !n.is_empty());

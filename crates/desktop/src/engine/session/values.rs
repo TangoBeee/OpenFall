@@ -78,7 +78,7 @@ pub(super) fn unchosen(n: &Node) -> bool {
     n.role == "combobox" && (matches!(v.as_str(), "none" | "select" | "choose" | "any" | "not selected" | "nothing selected") || ["select ", "choose ", "please select", "please choose", "pick "].iter().any(|k| v.starts_with(k)))
 }
 /// Is it a field to search with, or for whom a message is? What such a one offers is not the same as what was written.
-fn searches(n: &Node) -> bool {
+pub(super) fn searches(n: &Node) -> bool {
     n.name.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "search" | "find" | "to" | "cc" | "bcc" | "recipient" | "recipients" | "ask" | "query"))
 }
 /// Shown to the model as something it can `fill`.

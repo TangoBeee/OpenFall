@@ -89,7 +89,8 @@ impl Session {
         let mut took = Duration::ZERO;
         let typing = match op {
             Op::Type(t) if !nav && expect.is_none() && !t.is_empty() && !t.contains(['\n', '\r']) =>
-                target.or_else(|| before.iter().find(|n| n.focused)).filter(|n| n.edit && !n.toolbar).map(|n| (n, t)),
+                target.or_else(|| before.iter().find(|n| n.focused)).filter(|n| n.edit && !n.toolbar
+                    && n.role != "combobox" && !load::searches(n) && !values::searches(n)).map(|n| (n, t)),
             _ => None,
         };
         let mut round = 0;
@@ -510,8 +511,13 @@ pub(super) fn only_leads(before: &[Node], after: &[Node], pressed: Option<&Node>
 
 fn inserted(old: &str, text: &str, now: &str) -> bool {
     if old.len() + text.len() != now.len() { return false; }
-    if let Some(end) = now.strip_prefix(old) { return end == text; }
-    now.match_indices(text).any(|(i, _)| old.strip_prefix(&now[..i]) == Some(&now[i + text.len()..]))
+    if now.strip_prefix(old) == Some(text) { return true; }
+    // Any insertion starts within the common prefix and leaves a common suffix.
+    // They can overlap, so search once from the earliest possible start.
+    let prefix = old.bytes().zip(now.bytes()).take_while(|(a,b)| a == b).count();
+    let suffix = old.chars().rev().zip(now.chars().rev()).take_while(|(a,b)| a == b).map(|(c,_)| c.len_utf8()).sum::<usize>();
+    let start = old.len() - suffix;
+    start <= prefix && now[start..].find(text).is_some_and(|i| start + i <= prefix)
 }
 
 pub(super) fn same(a: &[Node], b: &[Node]) -> bool {
@@ -625,6 +631,8 @@ mod tests {
 
     #[test]
     fn a_complete_insertion_takes_one_look() {
+        assert!(inserted("ab", "aba", "abaab"));
+        assert!(inserted("abX", "aba", "ababaX"));
         assert!(inserted("aβ", "🍎", "a🍎β"));
         assert!(!inserted("abc", "X", "aXdc"));
         assert!(!inserted("abc", "a", "abc"));

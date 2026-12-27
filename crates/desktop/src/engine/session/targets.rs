@@ -188,7 +188,8 @@ impl Session {
         for (i, n) in self.nodes.iter().enumerate().filter(|(_, n)| n.click || n.edit) {
             let text = norm(&n.name);
             if text == full || text == words { return None; }
-            if n.role == role && text == name { found.push(i); }
+            let fits = n.role == role || matches!((role, n.role.as_str()), ("button", "menubutton" | "popup") | ("checkbox", "switch"));
+            if fits && text == name { found.push(i); }
         }
         if found.len() < 2 { return None; }
         let i = *if number == 0 { found.last()? } else { found.get(number - 1)? };

@@ -215,19 +215,13 @@ impl Session {
         }
         // Resolve the target on a fresh read so ids and handles are current. The step before has just
         // ended with one.
-        let item = item.filter(|n| n.list_item() && matches!(step, Step::Click { .. } | Step::Gesture { .. }));
+        let switch = item.as_ref().filter(|n| matches!(step, Step::Click { .. }) && matches!(n.role.as_str(), "switch" | "checkbox"));
         let before = if self.just_read() { self.nodes.clone() } else { self.read(gate)? };
-        // Whatever changed since the last settled read happened without us: ignore it when settling.
         if !self.nodes.is_empty() {
             super::verify::note_baseline(&self.nodes, &before);
-            // A switch may already have flipped since we decided to press it.
-            if let Step::Click { id, .. } = step {
-                if let Some(was) = self.index(*id).ok().map(|i| &self.nodes[i]).filter(|n| matches!(n.role.as_str(), "switch" | "checkbox")) {
-                    if !before.iter().any(|n| n.key == was.key && n.name == was.name && n.role == was.role && n.enabled && n.value == was.value) {
-                        return Err("The switch changed. Check its state again.".into());
-                    }
-                }
-            }
+        }
+        if let (Step::Click { id, .. }, Some(n)) = (step, switch) {
+            if !before.iter().any(|f| f.key == n.key) { self.remember_switch(*id, n); }
         }
         self.adopt(before.clone());
         // Pages are often drawn anew right after they came: the same things, under other ids.
@@ -256,7 +250,10 @@ impl Session {
         if let Step::Hold { down, key, id } = step {
             return self.hold(*down, key.clone(), *id, text, gate);
         }
-        if let Step::Menu { id: Some(id), name } = step { return self.own_command(*id, name, text, gate); }
+        if let Step::Menu { id: Some(id), name } = step {
+            if let Some(was) = &item { was.check_item(&self.nodes[self.index(*id)?])?; }
+            return self.own_command(*id, name, text, gate);
+        }
         let stall = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -284,8 +281,9 @@ impl Session {
         };
         let node = index.map(|i| self.nodes[i].clone());
         if let (Some(was), Some(now)) = (&item, &node) {
-            if was.role != now.role || was.name != now.name || was.value != now.value {
-                return Err("That list item changed. Look again before pressing it.".into());
+            if matches!(step, Step::Click { .. } | Step::Gesture { .. }) { was.check_item(now)?; }
+            if switch.is_some() && (!now.enabled || !was.same_contents(now)) {
+                return Err("The switch changed. Check its state again.".into());
             }
         }
         let focused = self.nodes.iter().find(|n| n.focused).cloned();
@@ -451,6 +449,7 @@ impl Session {
             let fresh = self.read(gate)?;
             if let (Some(i), Some(n)) = (index, &node) {
                 if !fresh.get(i).is_some_and(|f| f.key == n.key && f.name == n.name && f.role == n.role
+                    && n.check_item(f).is_ok()
                     && (!matches!(n.role.as_str(), "link" | "switch" | "checkbox") || f.value == n.value)) {
                     return Err("The window changed during approval. Nothing was sent.".into());
                 }

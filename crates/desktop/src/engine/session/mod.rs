@@ -1417,6 +1417,7 @@ impl Session {
                 let n = &self.nodes[i];
                 n.role == "text" && !n.click && !n.edit && !n.focused && n.enabled && n.layer.is_none()
                     && !n.toolbar && n.value.is_empty() && !spelled.contains_key(&i)
+                    && !targets::boxy(n) && !values::settable(n)
             };
             for run in keep.chunk_by(|&a, &b| {
                 let (i, j) = (shown[a], shown[b]);

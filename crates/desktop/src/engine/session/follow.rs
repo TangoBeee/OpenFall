@@ -14,6 +14,7 @@ pub(super) struct Told {
     role: String,
     name: String,
     near: Option<String>,
+    row_value: Option<String>,
 }
 
 /// Repeated controls that get told apart, for each name.
@@ -47,6 +48,13 @@ pub(super) fn owners(nodes: &[Node]) -> Vec<Option<String>> {
 }
 
 impl Node {
+    pub(super) fn check_item(&self, now: &Node) -> Result<()> {
+        if self.list_item() && (!now.list_item() || !self.same_contents(now)) {
+            return Err("That list item changed. Look again before pressing it.".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn list_item(&self) -> bool {
         !self.edit && matches!(self.role.as_str(), "row" | "cell" | "treeitem" | "listitem")
     }
@@ -59,7 +67,14 @@ impl Session {
         // While the person has another conversation in front, what was seen of the watched one still counts.
         if !self.strayed() { self.shown.clone_from(&self.nodes); }
         for ((id, n), near) in self.node_ids.iter().zip(&self.nodes).zip(near) {
-            self.told.insert(*id, Told { role: n.role.clone(), name: n.name.clone(), near });
+            self.told.insert(*id, Told { role: n.role.clone(), name: n.name.clone(), near, row_value: n.list_item().then(|| n.value.clone()) });
+        }
+    }
+
+    /// A local switch shortcut has no model turn to remember its unique name.
+    pub(super) fn remember_switch(&mut self, id: usize, n: &Node) {
+        if !self.told.contains_key(&id) && self.nodes.iter().filter(|x| x.role == n.role && x.name == n.name).count() == 1 {
+            self.told.insert(id, Told { role: n.role.clone(), name: n.name.clone(), near: None, row_value: None });
         }
     }
 
@@ -70,8 +85,8 @@ impl Session {
         let Some(told) = self.told.get(&id) else { return (at.is_some() || self.seen(id).is_some()).then_some(id) };
         // Virtual lists reuse handles as they scroll. A row's value can be its only title.
         let row = matches!(told.role.as_str(), "row" | "cell" | "treeitem" | "listitem");
-        let was = row.then(|| self.shown.iter().find(|n| self.ids.get(&n.key) == Some(&id))).flatten().filter(|n| n.list_item());
-        let like = |n: &Node| n.role == told.role && n.name == told.name && was.is_none_or(|w| w.value == n.value);
+        let like = |n: &Node| n.role == told.role && n.name == told.name
+            && told.row_value.as_ref().is_none_or(|v| n.list_item() && *v == n.value);
         let same: Vec<usize> = (0..self.nodes.len()).filter(|&i| like(&self.nodes[i])).collect();
         let still = at.is_some_and(|i| like(&self.nodes[i]));
         if told.near.is_none() {

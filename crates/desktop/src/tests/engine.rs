@@ -251,3 +251,97 @@ fn targets_by_position() {
     assert!(s.find("fifth button", click).is_err());
     assert_eq!(s.find("Delete", click).unwrap(), 3);
 }
+
+// Each read advances the same window by one frame.
+struct Frames(Vec<Vec<Node>>);
+impl Desktop for Frames {
+    fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+    fn app(&self) -> String { "Orchard".into() }
+    fn read(&mut self) -> Result<Vec<Node>> {
+        Ok(if self.0.len() > 1 { self.0.remove(0) } else { self.0[0].clone() })
+    }
+    fn view(&self) -> Option<[f64; 4]> { Some([0.,0.,100.,100.]) }
+    fn reveal(&mut self, _: usize) -> Result<bool> { Ok(true) }
+    fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Err("Reached dispatch".into()) }
+    fn open(&mut self, _: &str) -> Result<()> { panic!() }
+}
+
+fn frames(first: Node, later: Vec<Vec<Node>>) -> Session {
+    let mut s = Session::new(Box::new(Frames(later)), true);
+    s.attach(None, &Allow).unwrap();
+    s.adopt(vec![first]);
+    s.note_told();
+    s
+}
+
+fn fruit(value: &str) -> Node {
+    Node { click: true, rect: Some([10.,10.,20.,20.]), ..Node::new("slot", "row", "Fruit", value) }
+}
+
+#[test]
+fn review_row_during_approval() {
+    let mut s = frames(fruit("Pear"), vec![vec![fruit("Pear")], vec![fruit("Plum")]]);
+    s.approve = Approve::All;
+    let e = s.run(&Step::Click { id: 1, expect: None }, &Allow).unwrap_err();
+    assert!(e.contains("changed during approval"), "{e}");
+}
+
+#[test]
+fn review_older_row() {
+    let mut s = frames(fruit("Pear"), vec![]);
+    s.adopt(vec![]);
+    s.note_told();
+    s.adopt(vec![fruit("Plum")]);
+    assert_eq!(s.follow(1), None);
+}
+
+#[test]
+fn review_row_menu() {
+    for scroll in [false, true] {
+        let mut later = vec![vec![fruit("Plum")]];
+        if scroll { later.insert(0, vec![Node { rect: Some([0.,200.,20.,20.]), ..fruit("Pear") }]); }
+        let mut s = frames(fruit("Pear"), later);
+        let e = s.run(&Step::Menu { id: Some(1), name: "Inspect".into() }, &Allow).unwrap_err();
+        assert!(e.contains("list item changed"), "{scroll}: {e}");
+    }
+}
+
+#[test]
+fn review_role_families() {
+    for (first, role) in [("menubutton","button"), ("popup","button"), ("switch","checkbox")] {
+        let mut s = notes();
+        s.adopt([first,role,role].iter().enumerate().map(|(i,r)| Node { click: true, ..Node::new(i.to_string(), r, "Fruit", "") }).collect());
+        assert_eq!(s.numbered_name(&format!("second Fruit {role}")), Some(s.node_ids[1]));
+    }
+}
+
+#[test]
+fn review_input_box_keeps_its_hint() {
+    let mut s = notes();
+    let mut nodes: Vec<_> = (0..18).map(|i| Node::new(i.to_string(), "text", "Search", "")).collect();
+    nodes[5].rect = Some([10.,10.,30.,20.]);
+    s.adopt(nodes);
+    assert!(s.listed(30).contains(&s.rows()[5]));
+}
+
+#[test]
+fn review_suggestions_arrive_after_echo() {
+    for role in ["searchfield","combobox","textfield"] {
+        let old = Node { edit: true, focused: true, ..Node::new("box", role, "Search", "") };
+        let typed = Node { value: "P".into(), ..old.clone() };
+        let mut s = frames(old.clone(), vec![vec![typed.clone()], vec![typed, fruit("Pear")]]);
+        let (after, _, _) = s.settle(&[old], &Op::Type("P".into()), None, None, false, &Allow).unwrap();
+        assert_eq!(after.len(), 2, "{role}");
+    }
+}
+
+#[test]
+fn review_redrawn_switch() {
+    let toggle = |key, state| Node { click: true, ..Node::new(key, "switch", "Grid", state) };
+    for (state, local) in [("off", false), ("off", true), ("on", false), ("on", true)] {
+        let mut s = frames(toggle("old","off"), vec![vec![toggle("new",state)]]);
+        if local { s.told.clear(); }
+        let e = s.run(&Step::Click { id: 1, expect: None }, &Allow).unwrap_err();
+        assert!(e.contains(if state == "off" { "Reached dispatch" } else { "switch changed" }), "{e}");
+    }
+}

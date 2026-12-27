@@ -1029,7 +1029,10 @@ pub fn question(kind: Kind, step: &Step, sum: Option<&str>) -> String {
     let asks = quote.as_deref().filter(|q| q.ends_with(['?', '？', '؟']));
     // What a command does says it better than its name.
     let what = |start: &str| step.why.strip_prefix(start).map(|r| r.trim_end_matches('.').split(", which").next().unwrap_or_default().trim().to_string()).filter(|r| !r.is_empty());
-    if let Some(files) = what("It writes over ") { return format!("Write over {files}?"); }
+    if let Some(files) = what("It writes over ") {
+        let files = files.trim_end_matches(". This cannot be undone");
+        return format!("Write over {files}? This cannot be undone.");
+    }
     if what("It puts something ").is_some() { return "Put this in the Trash?".into(); }
     if let Some(files) = what("It moves or renames ") { return format!("Move or rename {}?", if files == "files" { "these files" } else { &files }); }
     if let Some(place) = what("It reads what is in ") { return format!("Look into {place} for this?"); }

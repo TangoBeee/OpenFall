@@ -92,7 +92,9 @@ pub(super) fn taken(session: &mut crate::engine::session::Session) -> Result<Opt
         }
     }
     if let Some(told) = session.memory.command_with_ticket(&said, &mut session.ticket)? { return Ok(Some(told)); }
-    session.memory.notice_with_ticket(&said, &mut session.ticket)?;
+    if !session.private_task && !session.memory.notice_with_ticket(&said, &mut session.ticket)? {
+        session.memory.corrected_with_ticket(&said, &mut session.ticket)?;
+    }
     if super::opening::refuses(&said) {
         if let Some((wish, _)) = session.history.last_request().and_then(super::opening::wish) { session.memory.not_that(&wish.name(), &mut session.ticket)?; }
     }

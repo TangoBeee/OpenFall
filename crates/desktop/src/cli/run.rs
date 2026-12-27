@@ -151,7 +151,13 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     };
     drop(input);
     let (keep_out,file_wish) = if !session.starts.fired() && !demo && !heard && mode == session::Mode::Run && place.is_none() && open_question.is_none() && early.is_empty() {
-        (crate::keep_out::wish(&text), platform::file_step::undo::wish(&text))
+        let mut fw = platform::file_step::undo::wish(&text);
+        if matches!(fw, Some(platform::file_step::undo::Wish::UndoMaybe)) {
+            let has = session.last_text_edit.is_none() && session.history.change.is_none()
+                && platform::folder_path("Home").is_some_and(|h| platform::file_step::undo::has_recent(&h));
+            if !has { fw = None; }
+        }
+        (crate::keep_out::wish(&text), fw)
     } else { (None,None) };
     let mut text = agent::early::tidy(&text, &session).to_string();
     if text.is_empty() {
@@ -490,7 +496,12 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
         session.show.end(&said);
         return Ok(agent::Outcome { message: said, ok: true });
     }
-    if plainly && !session.starts.fired() { session.memory.notice_with_ticket(text, &mut session.ticket)?; }
+    if plainly && !session.starts.fired() && !session.private_task {
+        if !session.memory.notice_with_ticket(text, &mut session.ticket)? {
+            let said = session.corrects.as_deref().unwrap_or(text);
+            session.memory.corrected_with_ticket(said, &mut session.ticket)?;
+        }
+    }
     // "No, not that one": what that name was taken for is not it.
     if plainly && agent::opening::refuses(text) {
         if let Some((wish, _)) = session.history.last_request().and_then(agent::opening::wish) { session.memory.not_that(&wish.name(), &mut session.ticket)?; }

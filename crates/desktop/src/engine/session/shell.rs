@@ -86,8 +86,8 @@ impl Session {
                 // For the person's own request it runs at once, but then it changes nothing that is there.
                 if own { None } else { job.change.extend(here.iter().filter(|p| *p != home).cloned()); Some(format!("It uses {what}, which can do many things.")) }
             }
-            else if let Some(what) = &plan.changes { job.change.extend(around(&here)); Some(format!("It uses {what}.")) }
-            else if !old.is_empty() { Some(format!("It writes over {}.", old.join(", "))) }
+            else if let Some(what) = &plan.changes { job.change.extend(around(&here)); Some(format!("It uses {what}. This cannot be undone.")) }
+            else if !old.is_empty() { Some(format!("It writes over {}. This cannot be undone.", old.join(", "))) }
             else if plan.trashes { Some("It puts something in the Trash.".into()) }
             else if plan.moves && !shell::wants_moved(&said) { Some("It moves or renames files.".into()) }
             else if plan.moves && !unnamed.is_empty() { Some(format!("It moves or renames {}, which you did not speak of.", unnamed.join(", "))) }
@@ -293,5 +293,17 @@ mod tests {
         let long = told(&said(&"line of text\n".repeat(900)), Path::new("/Users/me"));
         assert_eq!(told(&said("/Users/me/Desktop/a.txt\n"), Path::new("/Users/me")), "~/Desktop/a.txt");
         assert!(long.chars().count() < 1900 && long.contains("left out") && long.ends_with("line of text"), "{}", long.len());
+    }
+
+    #[test]
+    fn irreversible_file_change_warns_before_running() {
+        let (jobs, gate) = (Rc::new(RefCell::new(vec![])), Ask(Default::default()));
+        let mut s = Session::new(Box::new(Wall(jobs.clone(), said(""), "Files".into())), false);
+        s.user_request = "check my desktop".into();
+        let e = s.run(&Step::Run { line: "rmdir ~/Desktop/empty".into() }, &gate).unwrap_err();
+        assert!(e.starts_with("Not sent") && jobs.borrow().is_empty(), "{e}");
+        s.run(&Step::Run { line: "rmdir ~/Desktop/empty".into() }, &gate).unwrap();
+        let asked = gate.0.borrow();
+        assert!(asked.len() == 1 && asked[0].contains("cannot be undone"), "{asked:?}");
     }
 }

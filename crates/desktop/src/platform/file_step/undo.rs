@@ -4,7 +4,7 @@ use std::{io::{Seek,Write}, time::SystemTime};
 use serde::{Deserialize,Serialize};
 
 pub(super) const UNSAVED: &str = "The file operation finished, but I couldn't save it for undo.";
-const WEEK: u64 = 7*24*60*60;
+const DAY: u64 = 24*60*60;
 const OFF: &str = "File undo is off. Say “turn on file undo” for future file changes. I can't restore text fields this way.";
 const EMPTY: &str = "There are no recent file changes to undo. I can't restore text fields this way.";
 const CHANGED: &str = "The file or folder changed, its old place is taken, or the path isn't safe. Nothing was moved.";
@@ -15,6 +15,36 @@ struct Act {
     old: Option<PathBuf>,
     path: PathBuf,
     entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    trashed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+}
+
+fn current_task() -> Option<String> {
+    std::env::var("OPENFALL_TASK").ok().filter(|s| !s.is_empty())
+}
+
+/// Pick the indices of acts belonging to the meant task, and its name when unclear.
+fn select_acts(acts: &[Act], task: Option<&str>) -> Option<(Vec<usize>, Option<String>)> {
+    if acts.is_empty() { return None; }
+    if let Some(tid) = task {
+        let own: Vec<usize> = acts.iter().enumerate().filter(|(_, a)| a.task.as_deref() == Some(tid)).map(|(i, _)| i).collect();
+        if !own.is_empty() { return Some((own, None)); }
+    }
+    let newest = acts.last()?;
+    let target = newest.task.as_deref();
+    let indices: Vec<usize> = acts.iter().enumerate().filter(|(_, a)| a.task.as_deref() == target).map(|(i, _)| i).collect();
+    let multiple = indices.len() < acts.len();
+    let mismatch = task.is_some() && target != task;
+    let unclear = (multiple || mismatch).then(|| {
+        newest.label.clone().unwrap_or_else(|| {
+            newest.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "latest file change".into())
+        })
+    });
+    Some((indices, unclear))
 }
 
 #[derive(Serialize,Deserialize,PartialEq)]
@@ -25,8 +55,38 @@ struct Entry {
     created: Option<SystemTime>,
 }
 
-fn snapshot(path: &Path,home: &Path,stop: &dyn Fn() -> bool) -> io::Result<Vec<Entry>> {
-    let all = if checked(path,home)? { inventory(path,home,stop)? } else { vec![(PathBuf::new(),false)] };
+fn checked_in_trash(path: &Path, trash_dir: &Path) -> io::Result<bool> {
+    if !path.starts_with(trash_dir) || path == trash_dir { return denied(); }
+    let m = path.symlink_metadata()?;
+    if !(m.is_dir() || m.is_file()) || path.canonicalize()? != path { return denied(); }
+    Ok(m.is_dir())
+}
+
+fn inventory_in_trash(root: &Path, trash_dir: &Path, stop: &dyn Fn() -> bool) -> io::Result<Vec<(PathBuf,bool)>> {
+    let mut pending = vec![PathBuf::new()];
+    let mut all = vec![];
+    while let Some(rel) = pending.pop() {
+        if stop() { return denied(); }
+        let path = root.join(&rel);
+        let dir = checked_in_trash(&path, trash_dir)?;
+        if dir {
+            for entry in fs::read_dir(&path)? {
+                if stop() { return denied(); }
+                pending.push(rel.join(entry?.file_name()));
+            }
+        }
+        all.push((rel, dir));
+    }
+    all.sort_unstable();
+    Ok(all)
+}
+
+fn snapshot(path: &Path,home: &Path,in_trash: bool,stop: &dyn Fn() -> bool) -> io::Result<Vec<Entry>> {
+    let all = if in_trash {
+        let bin = home.join(".Trash");
+        if bin.canonicalize()? != bin { return denied(); }
+        if checked_in_trash(path, &bin)? { inventory_in_trash(path, &bin, stop)? } else { vec![(PathBuf::new(),false)] }
+    } else if checked(path,home)? { inventory(path,home,stop)? } else { vec![(PathBuf::new(),false)] };
     all.into_iter().map(|(name,dir)| {
         if stop() { return denied(); }
         let p = if name.as_os_str().is_empty() { path.to_owned() } else { path.join(&name) };
@@ -92,7 +152,7 @@ impl History {
         let mut acts: Vec<Act> = if switch.trim() == "on" && !body.trim().is_empty() { serde_json::from_str(body)? } else { vec![] };
         let now = files::now();
         let count = acts.len();
-        acts.retain(|a| now.checked_sub(a.when).is_some_and(|age| age < WEEK));
+        acts.retain(|a| now.checked_sub(a.when).is_some_and(|age| age < DAY));
         let mut h = Self { file, acts };
         if count != h.acts.len() || create { h.save()?; }
         Ok(Some(h))
@@ -109,11 +169,19 @@ impl History {
         self.file.sync_all()
     }
 
-    pub(super) fn note(&mut self,home: &Path,path: &Path,old: Option<PathBuf>,folder: bool,stop: &dyn Fn() -> bool) -> io::Result<()> {
-        let entries = snapshot(path,home,stop)?;
+    pub(super) fn note_for(&mut self,home: &Path,path: &Path,old: Option<PathBuf>,folder: bool,trashed: bool,task: Option<String>,label: Option<String>,stop: &dyn Fn() -> bool) -> io::Result<()> {
+        let entries = snapshot(path,home,trashed,stop)?;
         if folder && (entries.len() != 1 || entries[0].size.is_some()) { return denied(); }
-        self.acts.push(Act { when:files::now(), old, path:path.into(), entries });
+        self.acts.push(Act { when:files::now(), old, path:path.into(), entries, trashed, task, label });
         self.save()
+    }
+
+    pub(super) fn note(&mut self,home: &Path,path: &Path,old: Option<PathBuf>,folder: bool,label: Option<String>,stop: &dyn Fn() -> bool) -> io::Result<()> {
+        self.note_for(home,path,old,folder,false,current_task(),label,stop)
+    }
+
+    pub(super) fn note_trash(&mut self,home: &Path,path: &Path,old: PathBuf,label: Option<String>,stop: &dyn Fn() -> bool) -> io::Result<()> {
+        self.note_for(home,path,Some(old),false,true,current_task(),label,stop)
     }
 }
 
@@ -125,22 +193,48 @@ impl Act {
                 && allowed(p,home).is_ok()
                 && p.parent().is_some_and(|d| d.canonicalize().as_deref().ok() == Some(d))
         };
-        if !safe(&self.path) { return false; }
+        if self.trashed {
+            let bin = home.join(".Trash");
+            if bin.canonicalize().ok().as_deref() != Some(bin.as_path()) || self.path.parent() != Some(bin.as_path()) { return false; }
+        } else if !safe(&self.path) { return false; }
         if let Some(old) = &self.old {
             if !safe(old) || !old.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) { return false; }
-        }
+        } else if self.trashed { return false; }
         let stop = || gate.check().is_err() || gate.waiting();
-        snapshot(&self.path,home,&stop).is_ok_and(|entries| entries == self.entries &&
+        snapshot(&self.path,home,self.trashed,&stop).is_ok_and(|entries| entries == self.entries &&
             self.old.as_ref().is_none_or(|old| entries.iter().all(|e| allowed(&old.join(&e.name),home).is_ok())))
     }
 }
 
 #[cfg(any(test,target_os="macos"))]
-fn trash(path: &Path,home: &Path) -> io::Result<()> {
+pub(super) fn trash_to(path: &Path,home: &Path) -> io::Result<PathBuf> {
     let bin = home.join(".Trash");
     if bin.canonicalize()? != bin { return denied(); }
-    exclusive(path,&bin.join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?))
+    let base = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let stem = Path::new(base).file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let ext = Path::new(base).extension().and_then(|s| s.to_str());
+    for n in 0..100u32 {
+        let dest = if n == 0 {
+            bin.join(base)
+        } else if let Some(e) = ext {
+            bin.join(format!("{stem}-{n}.{e}"))
+        } else {
+            bin.join(format!("{stem}-{n}"))
+        };
+        match exclusive(path,&dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
 }
+
+#[cfg(all(not(test),not(target_os="macos")))]
+pub(super) fn trash_to(_path: &Path,_home: &Path) -> io::Result<PathBuf> { denied() }
+
+#[cfg(any(test,target_os="macos"))]
+fn trash(path: &Path,home: &Path) -> io::Result<()> { trash_to(path,home).map(|_| ()) }
 
 #[cfg(all(not(test),target_os="linux"))]
 fn trash(path: &Path,_home: &Path) -> io::Result<()> {
@@ -152,7 +246,11 @@ fn trash(path: &Path,_home: &Path) -> io::Result<()> {
 #[cfg(all(not(test),windows))]
 fn trash(_path: &Path,_home: &Path) -> io::Result<()> { denied() }
 
-pub(crate) enum Wish { On, Off, Forget, Undo, Text }
+pub(crate) fn has_recent(home: &Path) -> bool {
+    home.canonicalize().ok().and_then(|h| History::load(&h,false).ok().flatten()).is_some_and(|h| !h.acts.is_empty())
+}
+
+pub(crate) enum Wish { On, Off, Forget, Undo, UndoMaybe, UndoAll, Text }
 
 pub(crate) fn wish(text: &str) -> Option<Wish> {
     let text = text.trim();
@@ -167,7 +265,9 @@ pub(crate) fn wish(text: &str) -> Option<Wish> {
         "turn on file undo" | "turn file undo on" | "enable file undo" | "file undo on" => Wish::On,
         "turn off file undo" | "turn file undo off" | "disable file undo" | "file undo off" => Wish::Off,
         "forget it" | "forget file history" => Wish::Forget,
+        "undo that" => Wish::UndoMaybe,
         "undo what you did" | "put it back" | "undo the last file change" | "undo my last file change" => Wish::Undo,
+        "undo all of it" | "put all of it back" | "put it all back" | "undo all file changes" | "undo all the file changes" | "undo all" => Wish::UndoAll,
         "undo what you typed" | "undo the text" | "put the text back" | "undo typing" => Wish::Text,
         _ => return None,
     })
@@ -175,12 +275,17 @@ pub(crate) fn wish(text: &str) -> Option<Wish> {
 
 impl Wish {
     pub(crate) fn run(self,home: &Path,gate: &dyn Gate,check: impl Fn() -> Result<()>) -> Result<String> {
+        self.run_for(home, current_task().as_deref(), gate, check)
+    }
+
+    pub(crate) fn run_for(self,home: &Path,task: Option<&str>,gate: &dyn Gate,check: impl Fn() -> Result<()>) -> Result<String> {
         const ERROR: &str = "Couldn't access file undo history.";
         gate.settle()?;
         if gate.waiting() { return Err("Cancelled.".into()); }
         if matches!(self,Self::Text) { return Ok("File undo can't restore text fields.".into()); }
         let home = home.canonicalize().map_err(|_| ERROR)?;
-        if matches!(self,Self::Undo) { check()?; }
+        let is_undo = matches!(self,Self::Undo | Self::UndoMaybe | Self::UndoAll);
+        if is_undo { check()?; }
         if matches!(self,Self::Off | Self::Forget) {
             use std::io::BufRead;
             let Some(file) = History::open(&home,false).map_err(|_| ERROR)? else { return Ok(OFF.into()) };
@@ -196,32 +301,102 @@ impl Wish {
             return Ok("File undo is off and its history is empty.".into());
         }
         let history = History::load(&home,matches!(self,Self::On)).map_err(|_| ERROR)?;
-        let Some(mut h) = history else { return Ok(OFF.into()) };
-        if matches!(self,Self::On) { return Ok("File undo is on for the last 50 file changes, up to seven days.".into()); }
-        let Some(act) = h.acts.pop() else { return Ok(EMPTY.into()) };
+        let Some(h) = history else { return Ok(OFF.into()) };
+        if matches!(self,Self::On) { return Ok("File undo is on for the last 50 file changes, kept for one day.".into()); }
+        let Some((indices, unclear)) = select_acts(&h.acts, task) else { return Ok(EMPTY.into()) };
+        if matches!(self,Self::UndoAll) {
+            let count = indices.len();
+            let planned: Vec<Act> = indices.iter().map(|&i| Act {
+                when: h.acts[i].when,
+                old: h.acts[i].old.clone(),
+                path: h.acts[i].path.clone(),
+                entries: h.acts[i].entries.iter().map(|e| Entry { name: e.name.clone(), size: e.size, modified: e.modified, created: e.created }).collect(),
+                trashed: h.acts[i].trashed,
+                task: h.acts[i].task.clone(),
+                label: h.acts[i].label.clone(),
+            }).collect();
+            drop(h);
+            if !planned.last().unwrap().intact(&home,gate) { return Ok(CHANGED.into()); }
+            let mut summary = if count == 1 {
+                let a = &planned[0];
+                let p = visible(&a.path.to_string_lossy());
+                match &a.old { Some(old) => format!("{p} → {}",visible(&old.to_string_lossy())), None => p }
+            } else {
+                let first = visible(&planned.last().unwrap().path.to_string_lossy());
+                format!("{count} file changes (starting with {first})")
+            };
+            if let Some(name) = &unclear { summary = format!("{summary} [from {name}]"); }
+            let detail = review_detail(summary)?;
+            gate.confirm("Undo all these file changes?",&detail,&detail)?;
+            check()?;
+            let mut h = History::load(&home,false).map_err(|_| ERROR)?.ok_or(CHANGED)?;
+            let Some((live_idx, _)) = select_acts(&h.acts, task) else { return Ok(CHANGED.into()) };
+            if live_idx.len() != planned.len() || live_idx.iter().zip(&planned).any(|(&i, p)| &h.acts[i] != p) { return Ok(CHANGED.into()); }
+            let mut undone = 0usize;
+            for &idx in live_idx.iter().rev() {
+                if !h.acts[idx].intact(&home,gate) {
+                    if undone > 0 { let _ = h.save(); }
+                    return Ok(if undone == 0 { CHANGED.into() } else { format!("Undid {undone} of {count} changes, then stopped: {CHANGED}") });
+                }
+                gate.check()?;
+                if gate.waiting() {
+                    if undone > 0 { let _ = h.save(); }
+                    return Err("Cancelled.".into());
+                }
+                match &h.acts[idx].old {
+                    Some(old) => exclusive(&h.acts[idx].path,old).map_err(|_| "Couldn't safely move it back. Nothing more was moved.")?,
+                    None => trash(&h.acts[idx].path,&home).map_err(|_| "Couldn't safely move it to the Trash.")?,
+                }
+                h.acts.remove(idx);
+                undone += 1;
+            }
+            h.save().map_err(|_| "Undone, but I couldn't update file undo history.")?;
+            return Ok(match unclear {
+                Some(name) => format!("Undid all {undone} file changes ({name})."),
+                None => format!("Undid all {undone} file changes."),
+            });
+        }
+        let idx = *indices.last().unwrap();
+        let act = Act {
+            when: h.acts[idx].when,
+            old: h.acts[idx].old.clone(),
+            path: h.acts[idx].path.clone(),
+            entries: h.acts[idx].entries.iter().map(|e| Entry { name: e.name.clone(), size: e.size, modified: e.modified, created: e.created }).collect(),
+            trashed: h.acts[idx].trashed,
+            task: h.acts[idx].task.clone(),
+            label: h.acts[idx].label.clone(),
+        };
         drop(h);
         if !act.intact(&home,gate) { return Ok(CHANGED.into()); }
         let path = visible(&act.path.to_string_lossy());
-        let (question,detail) = match &act.old {
+        let (question,mut detail) = match &act.old {
+            Some(old) if act.trashed => ("Restore this from the Trash?",format!("{path} → {}",visible(&old.to_string_lossy()))),
             Some(old) => ("Move this back to its old location?",format!("{path} → {}",visible(&old.to_string_lossy()))),
             None => ("Move this to the Trash?",path),
         };
+        if let Some(name) = &unclear { detail = format!("{detail} [from {name}]"); }
         if detail.chars().nth(300).is_some() { return Err("The paths are too long to show for approval.".into()); }
         let detail = review_detail(detail)?;
         gate.confirm(question,&detail,&detail)?;
         // The person or another request may have changed either the files or the history.
         check()?;
         let mut h = History::load(&home,false).map_err(|_| ERROR)?.ok_or(CHANGED)?;
-        if h.acts.last() != Some(&act) || !act.intact(&home,gate) { return Ok(CHANGED.into()); }
+        let Some((live_idx, _)) = select_acts(&h.acts, task) else { return Ok(CHANGED.into()) };
+        let live = *live_idx.last().unwrap();
+        if h.acts.get(live) != Some(&act) || !act.intact(&home,gate) { return Ok(CHANGED.into()); }
         gate.check()?;
         if gate.waiting() { return Err("Cancelled.".into()); }
         match &act.old {
             Some(old) => exclusive(&act.path,old).map_err(|_| "Couldn't safely move it back. Nothing was moved.")?,
             None => trash(&act.path,&home).map_err(|_| "Couldn't safely move it to the Trash.")?,
         }
-        h.acts.pop();
+        h.acts.remove(live);
         h.save().map_err(|_| "Undone, but I couldn't update file undo history.")?;
-        Ok(if act.old.is_some() { "Moved it back." } else { "Moved it to the Trash." }.into())
+        let base = if act.trashed { "Restored it from the Trash" } else if act.old.is_some() { "Moved it back" } else { "Moved it to the Trash" };
+        Ok(match unclear {
+            Some(name) => format!("{base} ({name})."),
+            None => format!("{base}."),
+        })
     }
 }
 
@@ -269,7 +444,7 @@ mod tests {
             let mut log = load();
             assert_eq!(log.acts.len(),50);
             assert!(log.acts[0].path.ends_with("Draft1"));
-            log.acts[0].when -= WEEK;
+            log.acts[0].when -= DAY;
             log.save().unwrap();
         }
         assert_eq!(load().acts.len(),49);
@@ -381,6 +556,64 @@ mod tests {
         std::os::unix::fs::symlink(h.join(".hidden"),h.join("Box")).unwrap();
         assert_eq!(say(&h,"put it back"),CHANGED);
         assert!(h.join("Draft").exists() && !h.join(".hidden/a").exists());
+        fs::remove_dir_all(h).unwrap();
+    }
+
+    #[test]
+    fn file_undo_trash_all_of_it_and_one_day_retention() {
+        let h = sandbox("trash-all");
+        fs::write(h.join("Draft.txt"),"secret body").unwrap();
+        fs::create_dir(h.join("Box")).unwrap();
+        // Trash a file, then restore it with "undo that".
+        step(&h,r#"{"trash":"Draft.txt"}"#);
+        assert!(!h.join("Draft.txt").exists() && h.join(".Trash/Draft.txt").exists());
+        assert!(!fs::read_to_string(h.join(".file-undo")).unwrap().contains("secret body"));
+        assert!(has_recent(&h));
+        say(&h,"undo that");
+        assert_eq!(fs::read(h.join("Draft.txt")).unwrap(),b"secret body");
+        // Multiple changes undone at once with "undo all of it".
+        step(&h,r#"{"rename":["Draft.txt","Renamed.txt"]}"#);
+        step(&h,r#"{"move":["Renamed.txt","Box/Renamed.txt"]}"#);
+        step(&h,r#"{"copy":["Box/Renamed.txt","Copy.txt"]}"#);
+        say(&h,"undo all of it");
+        assert_eq!(fs::read(h.join("Draft.txt")).unwrap(),b"secret body");
+        assert!(!h.join("Box/Renamed.txt").exists() && h.join(".Trash/Copy.txt").exists());
+        // Retention is one day (24h), not seven days.
+        step(&h,r#"{"folder":"OldFolder"}"#);
+        {
+            let mut log = History::load(&h,false).unwrap().unwrap();
+            log.acts[0].when -= 24*60*60;
+            log.save().unwrap();
+        }
+        assert!(History::load(&h,false).unwrap().unwrap().acts.is_empty());
+        fs::remove_dir_all(h).unwrap();
+    }
+
+    #[test]
+    fn file_undo_keeps_concurrent_tasks_separate_and_names_newest_when_unclear() {
+        let h = sandbox("tasks");
+        fs::write(h.join("alpha.txt"),"a").unwrap();
+        fs::write(h.join("beta.txt"),"b").unwrap();
+        fs::create_dir(h.join("DirA")).unwrap();
+        fs::create_dir(h.join("DirB")).unwrap();
+        // Two tasks interleave their file changes.
+        let mut log = History::load(&h,false).unwrap().unwrap();
+        exclusive(&h.join("alpha.txt"),&h.join("DirA/alpha.txt")).unwrap();
+        log.note_for(&h,&h.join("DirA/alpha.txt"),Some(h.join("alpha.txt")),false,false,Some("task-a".into()),Some("move alpha.txt".into()),&|| false).unwrap();
+        exclusive(&h.join("beta.txt"),&h.join("DirB/beta.txt")).unwrap();
+        log.note_for(&h,&h.join("DirB/beta.txt"),Some(h.join("beta.txt")),false,false,Some("task-b".into()),Some("move beta.txt".into()),&|| false).unwrap();
+        drop(log);
+        // Undoing for task-a undoes ONLY task-a, leaving task-b untouched.
+        let msg = Wish::Undo.run_for(&h,Some("task-a"),&Allow,|| Ok(())).unwrap();
+        assert!(h.join("alpha.txt").exists() && h.join("DirB/beta.txt").exists(), "{msg}");
+        // Add another task-a change so two tasks are present again, then undo without a matching task:
+        // unclear -> takes the newest (task-a) and names it.
+        let mut log = History::load(&h,false).unwrap().unwrap();
+        exclusive(&h.join("alpha.txt"),&h.join("DirA/alpha2.txt")).unwrap();
+        log.note_for(&h,&h.join("DirA/alpha2.txt"),Some(h.join("alpha.txt")),false,false,Some("task-a".into()),Some("move alpha2.txt".into()),&|| false).unwrap();
+        drop(log);
+        let msg = Wish::Undo.run_for(&h,Some("task-other"),&Allow,|| Ok(())).unwrap();
+        assert!(msg.contains("move alpha2.txt") && h.join("alpha.txt").exists() && h.join("DirB/beta.txt").exists(), "{msg}");
         fs::remove_dir_all(h).unwrap();
     }
 }

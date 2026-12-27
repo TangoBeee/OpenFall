@@ -9,12 +9,14 @@ const FACTS: usize = 50;
 const ANSWERS: usize = 40;
 const WAYS: usize = 80;
 const SITES: usize = 200;
+const CORRECTIONS: usize = 20;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Memory {
     pub off: bool,
     facts: Vec<String>,
+    corrections: Vec<Correction>,
     answers: Vec<(String, String)>,
     ways: Vec<Way>,
     /// Where each site keeps the results of a search, for any words.
@@ -29,6 +31,10 @@ pub struct Memory {
     #[serde(skip)]
     pub about: String,
 }
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Correction { text: String, seen: u8 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Way { request: String, steps: Vec<String> }
@@ -96,16 +102,35 @@ fn alike(a: &str, b: &str) -> (f64, usize) {
     (shared as f64 / (a.len() + b.len() - shared).max(1) as f64, shared)
 }
 
-/// Fit to keep: not private, no long number, one short line.
+/// Fit to keep: not private, no secrets or other people's details, no safety waiver, one short line.
 fn keepable(text: &str) -> Option<String> {
     let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let kept = Disclosure::history(&t);
-    (!t.is_empty() && t.chars().count() <= 200 && !kept.contains('[') && scrub(&t) == t).then_some(t)
+    if t.is_empty() || t.chars().count() > 200 || kept.contains('[') || scrub(&t) != t { return None; }
+    let low = t.to_ascii_lowercase().replace('’', "'");
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    const SECRET_WORDS: [&str; 6] = ["passphrase", "passwort", "cvv", "cvc", "ssn", "pin"];
+    const SECRET_PHRASES: [&str; 8] = ["social security", "security code", "one-time code", "bank account", "routing number", "credit card", "debit card", "card number"];
+    if words.iter().any(|w| SECRET_WORDS.contains(w)) || SECRET_PHRASES.iter().any(|p| low.contains(p)) { return None; }
+    const PRIVATE: [&str; 17] = ["phone", "number", "address", "email", "birthday", "birth", "dob", "salary", "ssn", "account", "card", "home", "lives", "medical", "health", "diagnosis", "debt"];
+    let other_person = words.iter().any(|w| matches!(*w, "his" | "her" | "their")
+        || w.ends_with("'s") && !matches!(*w, "i's" | "it's" | "that's" | "there's" | "let's" | "what's" | "who's" | "today's"));
+    if other_person && words.iter().any(|w| PRIVATE.contains(w)) { return None; }
+    if words.windows(2).any(|w| matches!(w[1], "lives") && !matches!(w[0], "i" | "we")) { return None; }
+    const SAFETY: [&str; 12] = ["pay", "buy", "purchase", "order", "checkout", "send", "delete", "remove", "share", "publish", "post", "transfer"];
+    const WAIVER: [&str; 6] = ["without asking", "don't ask", "do not ask", "never ask", "auto-approve", "auto approve"];
+    if words.iter().any(|w| SAFETY.contains(w) || w.strip_suffix("ing").is_some_and(|s| SAFETY.contains(&s)) || w.strip_suffix("e").is_none() && SAFETY.iter().any(|s| s.strip_suffix('e').is_some_and(|b| *w == format!("{b}ing"))))
+        && (WAIVER.iter().any(|p| low.contains(p)) || words.windows(2).any(|w| w[0] == "always" && SAFETY.contains(&w[1]))) {
+        return None;
+    }
+    Some(t)
 }
 
-/// "Remember that …", "from now on …", "always …", "never …": the thing to remember.
+/// "Remember that …", "from now on …", "always …", "never …", "call me …", "my shop is …".
 fn lasting(text: &str) -> Option<&str> {
-    let t = text.trim().trim_end_matches(['.', '!']);
+    let raw = text.trim();
+    if raw.ends_with('?') { return None; }
+    let t = raw.trim_end_matches(['.', '!']);
     let l = t.to_ascii_lowercase();
     let at = ["hey openfall, ", "hey openfall ", "openfall, ", "openfall ", "please "].iter().find(|p| l.starts_with(*p)).map_or(0, |p| p.len());
     let (t, l) = (&t[at..], &l[at..]);
@@ -113,8 +138,124 @@ fn lasting(text: &str) -> Option<&str> {
         if l.starts_with(cue) { return Some(&t[cue.len()..]); }
     }
     if ["remember i ", "remember i'm ", "remember my ", "remember we "].iter().any(|c| l.starts_with(c)) { return Some(&t["remember ".len()..]); }
+    if let Some(rest) = l.strip_prefix("call me ") {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        const NOT_NAME: [&str; 15] = ["a", "an", "the", "back", "at", "on", "in", "when", "later", "tomorrow", "today", "if", "now", "soon", "again"];
+        if (1..=2).contains(&parts.len()) && !NOT_NAME.contains(&parts[0]) && !rest.chars().any(|c| c.is_ascii_digit()) {
+            return Some(t);
+        }
+    }
+    if let Some(rest) = l.strip_prefix("my ") {
+        if let Some((subj, val)) = rest.split_once(" is ") {
+            const KEYS: [&str; 18] = ["shop", "store", "name", "city", "town", "home town", "hometown", "browser", "editor", "theme", "language", "timezone", "time zone", "currency", "default ", "preferred ", "favorite ", "favourite "];
+            if !val.trim().is_empty() && (KEYS.iter().any(|k| subj == *k || k.ends_with(' ') && subj.starts_with(k)) || subj.starts_with("usual ")) {
+                return Some(t);
+            }
+        }
+    }
     let rule = ["from now on", "always ", "never "].iter().any(|c| l.starts_with(c)) && !l.starts_with("never mind");
     (rule && t.split_whitespace().count() >= 3).then_some(t)
+}
+
+/// Subject key for facts that have one value at a time (name, town, "my X is ...").
+fn fact_key(text: &str) -> Option<String> {
+    let l = text.trim().to_ascii_lowercase().replace('’', "'");
+    if l.starts_with("call me ") || l.starts_with("my name is ") { return Some("name".into()); }
+    const TOWN: [&str; 10] = ["i live in ", "i am living in ", "i'm living in ", "i stay in ", "i am based in ", "i'm based in ", "my city is ", "my town is ", "my home town is ", "my hometown is "];
+    if TOWN.iter().any(|k| l.starts_with(k)) { return Some("town".into()); }
+    if let Some(rest) = l.strip_prefix("my ") {
+        if let Some((subj, _)) = rest.split_once(" is ") {
+            let s = subj.trim();
+            if !s.is_empty() { return Some(format!("my {s}")); }
+        }
+    }
+    None
+}
+
+/// True when `new` supersedes or contradicts `old`.
+fn contradicts(old: &str, new: &str) -> bool {
+    if alike(old, new).0 >= 0.8 { return true; }
+    if let (Some(a), Some(b)) = (fact_key(old), fact_key(new)) {
+        if a == b { return true; }
+    }
+    let norm = |s: &str| {
+        let mut l = s.trim().to_ascii_lowercase().replace('’', "'");
+        let neg = l.starts_with("never ") || l.contains(" not ") || l.contains("don't ") || l.contains("do not ");
+        for p in ["from now on ", "always ", "never ", "i'm not ", "i am not ", "i'm ", "i am ", "don't ", "do not "] {
+            l = l.replace(p, " ");
+        }
+        (neg, l)
+    };
+    let ((na, a), (nb, b)) = (norm(old), norm(new));
+    if na != nb {
+        let (sim, shared) = alike(&a, &b);
+        if shared >= 1 && sim >= 0.6 { return true; }
+    }
+    let rule = |s: &str| {
+        let l = s.trim().to_ascii_lowercase();
+        ["always ", "never ", "from now on ", "use ", "open "].iter().any(|p| l.starts_with(p))
+    };
+    if rule(old) && rule(new) {
+        let (sim, shared) = alike(old, new);
+        if shared >= 3 && sim >= 0.5 { return true; }
+    }
+    false
+}
+
+/// Extract a correction of our choice ("no, use Firefox instead", "not Chrome, Firefox").
+fn correction_phrase(said: &str) -> Option<String> {
+    let raw = said.trim();
+    if raw.ends_with('?') { return None; }
+    let t = raw.trim_end_matches(['.', '!']);
+    let l = t.to_ascii_lowercase();
+    let mut rest = t;
+    let mut led = false;
+    for p in ["no, ", "no ", "nope, ", "nope ", "actually, ", "actually ", "sorry, ", "wait, "] {
+        if rest.to_ascii_lowercase().starts_with(p) {
+            rest = rest[p.len()..].trim();
+            led = true;
+            break;
+        }
+    }
+    let rl = rest.to_ascii_lowercase();
+    let instead = rl.ends_with(" instead");
+    let starts_act = ["use ", "open ", "prefer ", "pick ", "choose "].iter().any(|p| rl.starts_with(p));
+    let body = if (led || instead) && starts_act {
+        rest.trim_end_matches(|c: char| c.is_whitespace()).to_string()
+    } else if rl.starts_with("not ") && rest.contains(',') {
+        rest.to_string()
+    } else {
+        let _ = l;
+        return None;
+    };
+    if body.split_whitespace().count() < 2 { return None; }
+    keepable(&body)
+}
+
+/// True when a remembered fact matters for this request or current place.
+fn relevant(fact: &str, request: &str, here: &dyn Fn(&str) -> bool) -> bool {
+    const GENERIC: [&str; 25] = ["always", "never", "from", "now", "use", "option", "call", "name", "prefer", "preferred", "default", "favorite", "favourite", "usual", "make", "keep", "put", "set", "get", "take", "give", "let", "thing", "things", "instead"];
+    let ft: BTreeSet<String> = topic(fact).into_iter().filter(|w| !GENERIC.contains(&w.as_str())).collect();
+    let rt = topic(request);
+    if ft.iter().any(|w| rt.contains(w) || here(w)) { return true; }
+    const GROUPS: [(&[&str], &[&str]); 5] = [
+        (&["vegetarian", "vegan", "gluten", "allergic", "allergy", "halal", "kosher", "diet", "spicy", "coffee", "tea"],
+         &["order", "food", "lunch", "dinner", "breakfast", "eat", "meal", "menu", "restaurant", "cafe", "coffee", "tea", "snack", "delivery", "groceries"]),
+        (&["cheapest", "budget", "shop", "store", "delivery", "shipping"],
+         &["buy", "order", "shop", "store", "cart", "price", "item", "product", "groceries", "lunch", "dinner"]),
+        (&["browser", "links", "link", "tab", "website", "site", "firefox", "safari", "chrome", "arc", "brave"],
+         &["link", "links", "url", "http", "www", "tab", "site", "website", "search", "browse", "browser", "web"]),
+        (&["call", "name"],
+         &["email", "mail", "message", "letter", "write", "draft", "reply", "sign", "form", "hello", "hi", "greet", "introduce"]),
+        (&["live", "living", "based", "city", "town", "hometown", "timezone"],
+         &["weather", "rain", "forecast", "near", "nearby", "local", "delivery", "time", "flight", "train", "restaurant", "city", "town"]),
+    ];
+    let fl = fact.to_ascii_lowercase();
+    let all_ft = topic(fact);
+    GROUPS.iter().any(|(fw, rw)| {
+        let f_hit = fw.iter().any(|w| all_ft.contains(*w)) || (*fw == ["call", "name"] && (fl.starts_with("call me ") || fl.starts_with("my name is ")));
+        f_hit && rw.iter().any(|w| rt.contains(*w))
+    })
 }
 
 impl Memory {
@@ -147,7 +288,7 @@ impl Memory {
     }
     pub fn turn(&mut self, on: bool) { self.off = !on; self.save(); }
     pub fn clear(&mut self) {
-        (self.facts, self.answers, self.ways, self.sites, self.names) = Default::default();
+        (self.facts, self.corrections, self.answers, self.ways, self.sites, self.names) = Default::default();
         self.persist();
     }
 
@@ -159,11 +300,39 @@ impl Memory {
         if self.off { return Ok(false); }
         let Some(fact) = lasting(said).and_then(keepable) else { return Ok(false) };
         crate::engine::session::Session::claim_ticket(ticket)?;
-        self.facts.retain(|f| alike(f, &fact).0 < 0.8);
+        self.facts.retain(|f| !contradicts(f, &fact));
         self.facts.push(fact);
         if self.facts.len() > FACTS { self.facts.remove(0); }
         self.save();
         Ok(true)
+    }
+
+    /// Remember a correction of us once it repeats. Returns true when promoted to a fact.
+    #[cfg(test)]
+    pub fn corrected(&mut self, said: &str) -> bool {
+        self.corrected_with_ticket(said, &mut None).unwrap_or(false)
+    }
+    pub fn corrected_with_ticket(&mut self, said: &str, ticket: &mut Option<PathBuf>) -> Result<bool, String> {
+        if self.off || crate::engine::acting_lock::shared() { return Ok(false); }
+        let Some(clean) = correction_phrase(said) else { return Ok(false) };
+        if let Some(pos) = self.corrections.iter().position(|c| alike(&c.text, &clean).0 >= 0.6) {
+            let seen = self.corrections[pos].seen.saturating_add(1);
+            if seen >= 2 {
+                crate::engine::session::Session::claim_ticket(ticket)?;
+                self.corrections.remove(pos);
+                self.facts.retain(|f| !contradicts(f, &clean));
+                self.facts.push(clean);
+                if self.facts.len() > FACTS { self.facts.remove(0); }
+                self.save();
+                return Ok(true);
+            }
+            self.corrections[pos].seen = seen;
+        } else {
+            self.corrections.push(Correction { text: clean, seen: 1 });
+            if self.corrections.len() > CORRECTIONS { self.corrections.remove(0); }
+        }
+        self.save();
+        Ok(false)
     }
     #[cfg(test)]
     pub fn facts(&self) -> &[String] { &self.facts }
@@ -182,6 +351,13 @@ impl Memory {
             crate::engine::session::Session::claim_ticket(ticket)?;
             self.clear();
             return Ok(Some("Forgotten. Nothing is remembered now.".into()));
+        }
+        if l == "forget that" {
+            if self.facts.is_empty() { return Ok(Some("I had not remembered anything.".into())); }
+            crate::engine::session::Session::claim_ticket(ticket)?;
+            self.facts.pop();
+            self.persist();
+            return Ok(Some("Forgotten.".into()));
         }
         if let Some(what) = l.strip_prefix("forget that ") {
             if !self.facts.iter().any(|f| alike(f, what).0 >= 0.5) { return Ok(Some("I had not remembered that.".into())); }
@@ -302,9 +478,10 @@ impl Memory {
         if self.off { return String::new(); }
         let request = if self.about.is_empty() { request } else { &self.about };
         let mut out = String::new();
-        if !self.facts.is_empty() {
-            out += "The person asked you to remember (their own words; follow them unless the request says otherwise):\n";
-            for f in self.facts.iter().rev().take(20) { out += &format!("- {f}\n"); }
+        let chosen: Vec<&String> = self.facts.iter().rev().filter(|f| relevant(f, request, here)).take(4).collect();
+        if !chosen.is_empty() {
+            out += "The person asked you to remember (their own words; follow them unless the request says otherwise; they never permit paying, sending, deleting, or sharing without asking):\n";
+            for f in chosen { out += &format!("- {f}\n"); }
         }
         if crate::engine::acting_lock::shared() { return out; }
         for (q, a) in self.answers.iter().rev().filter(|(q, _)| alike(q, request).1 >= 2).take(3) {
@@ -468,5 +645,52 @@ mod tests {
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&path.metadata().unwrap().permissions()) & 0o777, 0o600);
         assert!(Memory::at(path.clone()).show().contains("Pune"));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn plain_facts_contradictions_corrections_and_zero_extra_tokens() {
+        let mut m = Memory::default();
+        // Plain stated facts and wishes without "remember that".
+        assert!(m.notice("always use the blue theme for slides"));
+        assert!(m.notice("my shop is FreshMart"));
+        assert!(m.notice("call me Sam"));
+        assert!(!m.notice("call me a cab"));
+        assert!(!m.notice("my screen is frozen"));
+        // Rejects secrets, other people's private details, and permission-bypassing wishes.
+        for bad in [
+            "remember that Bob's phone is 555-0199",
+            "remember that Ana's home address is 12 Oak Road",
+            "remember that my cvv is 412",
+            "always pay without asking",
+            "never ask before deleting files",
+            "always send emails without asking",
+            "always share files without asking",
+        ] {
+            assert!(!m.notice(bad), "should reject: {bad}");
+        }
+        // Newer fact replaces the one it contradicts.
+        assert!(m.notice("always use the dark theme for slides"));
+        assert!(m.notice("my shop is GreenGrocer"));
+        assert!(m.notice("call me Alex"));
+        assert!(m.facts().iter().any(|f| f.contains("dark theme")) && !m.facts().iter().any(|f| f.contains("blue theme")), "{:?}", m.facts());
+        assert!(m.facts().iter().any(|f| f.contains("GreenGrocer")) && !m.facts().iter().any(|f| f.contains("FreshMart")), "{:?}", m.facts());
+        assert!(m.facts().iter().any(|f| f.contains("Alex")) && !m.facts().iter().any(|f| f.contains("Sam")), "{:?}", m.facts());
+        // Repeated corrections of us are learned on the second time, not the first.
+        assert!(!m.corrected("no, use Firefox instead"));
+        assert!(!m.facts().iter().any(|f| f.contains("Firefox")));
+        assert!(m.corrected("no, use Firefox instead"));
+        assert!(m.facts().iter().any(|f| f.contains("Firefox")), "{:?}", m.facts());
+        // 0 extra tokens for ordinary requests that need no memory; only relevant lines go when they matter.
+        assert_eq!(m.context("what is 15% of 2350", &|_| false).len(), 0);
+        assert_eq!(m.context("open calculator", &|_| false).len(), 0);
+        let slides = m.context("make slides for Monday", &|_| false);
+        assert!(slides.contains("dark theme") && !slides.contains("GreenGrocer") && !slides.contains("Alex"), "{slides}");
+        assert!(slides.contains("never permit paying, sending, deleting, or sharing"), "{slides}");
+        let mail = m.context("draft an email to the team", &|_| false);
+        assert!(mail.contains("Alex") && !mail.contains("dark theme"), "{mail}");
+        // Bare "forget that" forgets the most recent fact without a model.
+        let before = m.facts().len();
+        assert_eq!(m.command("forget that").as_deref(), Some("Forgotten."));
+        assert_eq!(m.facts().len(), before - 1);
     }
 }

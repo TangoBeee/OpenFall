@@ -6,7 +6,7 @@ use std::{fs::{self, File}, io::{self, Read}, path::{Path,PathBuf}, time::Durati
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
-    Folder(String), Move(String, String), Rename(String, String), Copy(String, String), Find(Search),
+    Folder(String), Move(String, String), Rename(String, String), Copy(String, String), Trash(String), Find(Search),
 }
 
 #[derive(serde::Deserialize)]
@@ -28,7 +28,7 @@ impl Action {
 
     fn args(&self) -> (&str,Option<&str>) {
         match self {
-            Self::Folder(a) => (a,None),
+            Self::Folder(a) | Self::Trash(a) => (a,None),
             Self::Move(a,b) | Self::Rename(a,b) | Self::Copy(a,b) | Self::Find(Search::Plain(a,b) | Search::Ordered { folder: a, query: b, .. }) => (a,Some(b)),
         }
     }
@@ -39,8 +39,9 @@ impl Action {
         p.programs.push("files".into());
         p.places.push(a.into());
         p.moves = matches!(self, Self::Move(..) | Self::Rename(..));
+        p.trashes = matches!(self, Self::Trash(..));
         p.reads = p.moves || matches!(self, Self::Copy(..));
-        if !matches!(self, Self::Find(..)) { p.targets.push(b.unwrap_or(a).into()); }
+        if !matches!(self, Self::Find(..) | Self::Trash(..)) { p.targets.push(b.unwrap_or(a).into()); }
         p
     }
 
@@ -91,6 +92,20 @@ impl Action {
             }).take(limit).collect::<Vec<_>>();
             return Ok(if hits.is_empty() { "No matches found in the search.".into() } else { hits.join("\n") });
         }
+        if matches!(self, Self::Trash(_)) {
+            if from.is_symlink() { return denied(); }
+            let from = from.canonicalize()?;
+            allowed(&from,&home)?;
+            let history = undo::History::load(&home,false)?;
+            if stop() { return denied(); }
+            let label = from.file_name().map(|n| format!("trash {}", n.to_string_lossy()));
+            let dest = undo::trash_to(&from,&home)?;
+            if let Some(mut history) = history {
+                history.note_trash(&home,&dest,from,label,stop)
+                    .map_err(|_| io::Error::other(undo::UNSAVED))?;
+            }
+            return Ok(dest.display().to_string());
+        }
         let dest = path(b.unwrap_or(a))?;
         let parent = dest.parent().ok_or(io::ErrorKind::InvalidInput)?.canonicalize()?;
         let to = parent.join(dest.file_name().ok_or(io::ErrorKind::InvalidInput)?);
@@ -117,7 +132,15 @@ impl Action {
             }
         }
         if let Some(mut history) = history {
-            history.note(&home,&to,old,matches!(self,Self::Folder(_)),stop)
+            let verb = match self {
+                Self::Folder(_) => "make folder",
+                Self::Move(..) => "move",
+                Self::Rename(..) => "rename",
+                Self::Copy(..) => "copy",
+                Self::Trash(_) | Self::Find(_) => "",
+            };
+            let label = to.file_name().map(|n| format!("{verb} {}", n.to_string_lossy()));
+            history.note(&home,&to,old,matches!(self,Self::Folder(_)),label,stop)
                 .map_err(|_| io::Error::other(undo::UNSAVED))?;
         }
         Ok(to.display().to_string())

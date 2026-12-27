@@ -332,13 +332,13 @@ impl Native {
     }
     /// The window to choose a file belongs to another program of the system, which hears nothing of keys that go to
     /// the app alone. So these go where a keyboard's go, and only while the app is in front.
-    pub(super) fn give_path(&mut self, path: &str, gate: &dyn Gate) -> Result<()> {
+    pub(super) fn give_path(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> {
         load_layout();
         let began = Instant::now();
         let press = |desk: &Self, code: u16, flags: u64, text: &[u16]| -> Result<()> {
             if frontmost() != Some(desk.pid) { return Err("Another app came to the front, so the file was not chosen.".into()); }
             gate.check()?;
-            if crate::ui::show::stopped() { return Err("Stopped".into()); }
+            if gate.waiting() || crate::ui::show::stopped() { return Err("Stopped".into()); }
             let theirs = unsafe { CGEventSourceSecondsSinceLastEventType(1, 10) };
             if theirs < began.elapsed().as_secs_f64() && frontmost() == Some(desk.pid) {
                 return Err("You typed at the same time, so the rest was not typed".into());
@@ -357,29 +357,44 @@ impl Native {
             Ok(())
         };
         // "Go to the folder", the path, and Return: once for the path and once for the file.
-        // Hold the acting lock only around each keystroke burst, never across dialog waits.
-        use crate::engine::session::picker_wait;
+        use crate::engine::session::{picker_selected, picker_wait};
         let old = self.read()?.into_iter().filter(|n| n.edit && n.focused).map(|n| n.key).collect::<Vec<_>>();
         {
-            let _turn = crate::engine::acting_lock::focus(false)?;
+            let _turn = self.guard(Input::Keyboard)?;
             press(self, char_code('g').ok_or("No key for g")?, 0x100000 | 0x20000, &[])?;
         }
         let key = picker_wait(self, gate, |nodes| nodes.iter().find(|n| n.focused && n.edit && n.enabled && !n.toolbar && !old.contains(&n.key)
             && !crate::engine::risk::secret(n)).map(|n| n.key.clone()))?;
-        {
-            let _turn = crate::engine::acting_lock::focus(false)?;
-            for c in path.chars() { let mut b = [0; 2]; press(self, 0, 0, c.encode_utf16(&mut b))?; }
+        let mut chars = path.chars().peekable();
+        let mut first = true;
+        while first || chars.peek().is_some() {
+            let _turn = self.guard(Input::Keyboard)?;
+            if !self.read()?.iter().any(|n| n.key == key && n.focused && n.edit && n.enabled) {
+                return Err("File path field lost focus.".into());
+            }
+            if first {
+                press(self, char_code('a').ok_or("No key for a")?, 0x100000, &[])?;
+                press(self, 51, 0, &[])?;
+                first = false;
+            }
+            for c in chars.by_ref().take(16) {
+                let mut b = [0; 2];
+                press(self, 0, 0, c.encode_utf16(&mut b))?;
+            }
         }
-        picker_wait(self, gate, |nodes| nodes.iter().any(|n| n.key == key && n.focused && n.value == path).then_some(()))?;
+        let entered = |nodes: &[Node]| nodes.iter().any(|n| n.key == key && n.focused && n.value == path);
+        picker_wait(self, gate, |nodes| entered(nodes).then_some(()))?;
         {
-            let _turn = crate::engine::acting_lock::focus(false)?;
+            let _turn = self.guard(Input::Keyboard)?;
+            if crate::engine::acting_lock::shared() && !entered(&self.read()?) { return Err("File path changed.".into()); }
             press(self, 36, 0, &[])?;
         }
         let file = std::path::Path::new(path).file_name().and_then(|f| f.to_str()).ok_or("Missing filename")?;
-        picker_wait(self, gate, |nodes| (!nodes.iter().any(|n| n.key == key && n.focused)
-            && nodes.iter().any(|n| n.enabled && n.role == "button" && matches!(n.name.as_str(), "Open" | "Choose" | "Upload" | "Select"))
-            && nodes.iter().any(|n| n.name == file || n.value == file)).then_some(()))?;
-        let _turn = crate::engine::acting_lock::focus(false)?;
+        picker_wait(self, gate, |nodes| picker_selected(nodes, &key, file, had).then_some(()))?;
+        let _turn = self.guard(Input::Keyboard)?;
+        if crate::engine::acting_lock::shared() && !picker_selected(&self.read()?, &key, file, had) {
+            return Err("File selection changed.".into());
+        }
         press(self, 36, 0, &[])
     }
     /// The person's own pointer.

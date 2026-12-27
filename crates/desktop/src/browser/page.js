@@ -234,6 +234,7 @@ globalThis.__openfall = (function () {
       const dlg = c.el.closest('[role=dialog],[role=alertdialog],dialog[open],[aria-modal=true]');
       out.push({
         id, role, name, value: value(c.el, role), edit,
+        selected: c.el.getAttribute("aria-selected") === "true" || c.el.selected === true,
         focused: c.el === focus || (c.el.contains(focus) && edit),
         disabled: c.el.disabled === true || c.el.getAttribute('aria-disabled') === 'true',
         rect: [ox + c.r.left, oy + c.r.top, c.r.width, c.r.height],

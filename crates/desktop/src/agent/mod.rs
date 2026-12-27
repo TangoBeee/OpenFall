@@ -1548,7 +1548,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             }
         }
         if session.editor.is_some() && ending.as_ref().is_some_and(|(done, _)| *done) && !gate.waiting() {
-            if let Some((stop, msg)) = session.editor_end(gate)? {
+            if let Some(end) = session.editor_end(gate)? {
+                use crate::engine::session::EditorEnd;
+                let (stop, msg) = match end {
+                    EditorEnd::Fail(msg) => (true, msg),
+                    EditorEnd::Retry(msg) => (false, msg),
+                };
                 // One retry covers both editor evidence and the tool the person asked for.
                 let missing = guard::missing_from_result(request, &did_so(&log, &feedback), "", bound_tool.as_deref(), tool_used && !switched_away);
                 let msg = if missing.is_empty() { msg } else { format!("{msg} Missing or unconfirmed: {}.", missing.join(", ")) };

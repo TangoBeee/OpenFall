@@ -38,20 +38,43 @@ pub(crate) fn picker_wait<T>(desk: &mut (impl Desktop + ?Sized), gate: &dyn Gate
     }
 }
 
-pub(super) fn choose<D: Desktop + ?Sized>(desk: &mut D, path: &str, gate: &dyn Gate) -> Result<()> {
+pub(crate) fn picker_selected(nodes: &[Node], key: &str, file: &str, had: &HashSet<String>) -> bool {
+    if nodes.iter().any(|n| n.key == key && n.focused) { return false; }
+    let stem = file.rsplit_once('.').map(|(s, _)| s).filter(|s| !s.is_empty());
+    let has_text = |n: &Node, f: &dyn Fn(&str) -> bool| f(n.name.trim()) || f(n.value.trim());
+    let exact = |s: &str| s == file;
+    nodes.iter().any(|btn| {
+        if had.contains(&btn.key) || !btn.enabled || btn.role != "button"
+            || !matches!(btn.name.trim(), "Open" | "Choose" | "Upload" | "Select") { return false; }
+        let dialog: Vec<&Node> = nodes.iter().filter(|n| !had.contains(&n.key) && !n.toolbar && n.layer == btn.layer).collect();
+        let item = |n: &&Node| matches!(n.role.as_str(), "row" | "cell" | "listitem" | "item" | "text");
+        if dialog.iter().any(|n| item(n) && (n.focused || n.selected) && has_text(n, &exact)) { return true; }
+        let Some(st) = stem else { return false };
+        let prefix = format!("{st}.");
+        // Stem-only matches only apply when extensions are hidden and no sibling shares that stem.
+        let stem_matches = |s: &str| s == st;
+        if dialog.iter().any(|n| has_text(n, &|s| s.starts_with(&prefix))) { return false; }
+        let conflicting = dialog.iter().filter(|n| has_text(n, &stem_matches)).count();
+        conflicting == 1 && dialog.iter().any(|n| item(n) && (n.focused || n.selected) && has_text(n, &stem_matches))
+    })
+}
+
+pub(super) fn choose<D: Desktop + ?Sized>(desk: &mut D, path: &str, had: &HashSet<String>, gate: &dyn Gate) -> Result<()> {
     let window = desk.instance()?;
     let check = |desk: &D| {
         gate.check()?;
         if gate.waiting() || !desk.in_front() || desk.instance()? != window { return Err("File selection interrupted.".into()); }
         Ok::<(), String>(())
     };
-    let button = |n: &Node| n.role == "button" && matches!(n.name.trim(), "Choose" | "Select" | "Upload" | "Open");
+    let button = |n: &Node| !had.contains(&n.key) && n.role == "button" && matches!(n.name.trim(), "Choose" | "Select" | "Upload" | "Open");
+    let cancel = |n: &Node| !had.contains(&n.key) && n.role == "button" && n.name.trim() == "Cancel";
     let field = |nodes: &[Node]| {
-        if !nodes.iter().any(button) || !nodes.iter().any(|n| n.role == "button" && n.name == "Cancel") { return None; }
-        let mut fields = nodes.iter().enumerate().filter(|(_,n)| n.edit && n.enabled && !n.toolbar && !risk::secret(n)
-            && matches!(n.name.trim_end_matches([':', ' ']).to_lowercase().as_str(), "file name" | "filename" | "location" | "path"));
-        let (i,n) = fields.next()?;
-        fields.next().is_none().then(|| (i,n.key.clone()))
+        let mut fields = nodes.iter().enumerate().filter(|(_, n)| !had.contains(&n.key) && n.edit && n.enabled && !n.toolbar && !risk::secret(n)
+            && matches!(n.name.trim_end_matches([':', ' ']).to_lowercase().as_str(), "file name" | "filename" | "location" | "path")
+            && nodes.iter().any(|b| button(b) && b.layer == n.layer)
+            && nodes.iter().any(|c| cancel(c) && c.layer == n.layer));
+        let (i, n) = fields.next()?;
+        fields.next().is_none().then(|| (i, n.key.clone()))
     };
     #[cfg(target_os = "linux")]
     if !cfg!(test) {
@@ -72,8 +95,8 @@ pub(super) fn choose<D: Desktop + ?Sized>(desk: &mut D, path: &str, gate: &dyn G
     let open = picker_wait(desk, gate, |nodes| {
         let (i, now) = field(nodes)?;
         if now != key || nodes[i].value != path { return None; }
-        let mut buttons = nodes.iter().enumerate().filter(|(_,n)| button(n) && n.enabled && n.layer == nodes[i].layer);
-        let (i,_) = buttons.next()?;
+        let mut buttons = nodes.iter().enumerate().filter(|(_, n)| button(n) && n.enabled && n.layer == nodes[i].layer);
+        let (i, _) = buttons.next()?;
         buttons.next().is_none().then_some(i)
     })?;
     let _turn = crate::engine::acting_lock::focus(false)?;
@@ -108,17 +131,28 @@ impl Session {
         let begun = Instant::now();
         while !up(self) && begun.elapsed() < Duration::from_secs(4) { gate.sleep(Duration::from_millis(100))?; self.again_now(gate)?; }
         if !up(self) { return Ok(self.outcome(&before, false, Some("No window to choose a file in was seen. Look at the window.".into()))); }
+        let chosen = path.clone();
         let path = path.to_str().filter(|p| !p.contains(char::is_control)).ok_or("Cannot enter this path safely.")?;
         #[cfg(windows)]
         let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+        let dismiss = |s: &mut Self| {
+            for _ in 0..2 {
+                if gate.waiting() || !s.desk.in_front() || s.again_now(gate).is_err() || !up(s) { break; }
+                if s.deliver(None, &Op::Key("escape".into())).is_err() { break; }
+            }
+            if s.desk.in_front() { let _ = s.again_now(gate); }
+        };
         self.input_target(None)?;
-        self.desk.path_for_window(path, gate)?;
+        if let Err(err) = self.desk.path_for_window(path, &had, gate) {
+            dismiss(self);
+            return Err(err);
+        }
+        if let Some(plan) = self.editor.as_mut() { plan.imported(chosen); }
         self.again_now(gate)?;
         let begun = Instant::now();
         while up(self) && begun.elapsed() < Duration::from_secs(3) { gate.sleep(Duration::from_millis(150))?; self.again_now(gate)?; }
         if up(self) {
-            self.deliver(None, &Op::Key("escape".into()))?;
-            self.again_now(gate)?;
+            dismiss(self);
             return Ok(self.outcome(&before, false, Some("The window to choose a file did not take it, check the dialog.".into())));
         }
         // The page shows its name, most of them after a moment.
@@ -152,5 +186,53 @@ mod tests {
         assert!(belongs("my cv.pdf", "Browse", "upload my resume there"));
         assert!(belongs("budget march.xlsx", "Choose file", "upload the march budget"));
         for (f, b, r) in [("passport.pdf", "ATTACH RESUME/CV", "fill the job form"), ("budget.xlsx", "Choose file", "fill the form"), ("id_rsa", "Browse", "fill the form"), ("a.pdf", "Upload", "fill it")] { assert!(!belongs(f, b, r), "{f}"); }
+    }
+
+    #[test]
+    fn picker_selected_accepts_selected_row_and_rejects_ambiguous_stem() {
+        let had: HashSet<String> = ["old".into()].into_iter().collect();
+        let mut open = Node::new("o", "button", "Open", "");
+        open.layer = Some("dialog");
+        let mut bg = Node::new("bg", "text", "Snow.png", "");
+        bg.focused = true; // wrong layer (None)
+        let mut unfocused = Node::new("u", "row", "Snow.png", "");
+        unfocused.layer = Some("dialog");
+        let mut pre = Node::new("old", "row", "Snow.png", "");
+        pre.layer = Some("dialog");
+        pre.focused = true;
+        assert!(!picker_selected(&[open.clone(), bg, unfocused, pre], "k", "Snow.png", &had));
+
+        // macOS NSOpenPanel row with AXSelected (not AXFocused) and unique stem
+        let mut row = Node::new("r", "row", "Snow", "");
+        row.layer = Some("dialog");
+        row.selected = true;
+        assert!(picker_selected(&[open.clone(), row.clone()], "k", "Snow.png", &had));
+
+        // Ambiguous stem (another sibling shares the stem) is refused
+        let mut other = Node::new("r2", "row", "Snow.jpg", "");
+        other.layer = Some("dialog");
+        assert!(!picker_selected(&[open.clone(), row.clone(), other], "k", "Snow.png", &had));
+
+        let mut wrong = row.clone();
+        wrong.value = "Snow.jpg".into();
+        assert!(!picker_selected(&[open.clone(), wrong], "k", "Snow.png", &had));
+
+        // Stem on a non-item dialog node (e.g. button) is refused
+        let mut btn = Node::new("b", "button", "Snow", "");
+        btn.layer = Some("dialog");
+        btn.focused = true;
+        assert!(!picker_selected(&[open.clone(), btn], "k", "Snow.png", &had));
+
+        // Exact match with extension works even alongside same-stem sibling
+        let mut exact = Node::new("r3", "row", "Snow.png", "");
+        exact.layer = Some("dialog");
+        exact.selected = true;
+        let mut sib = Node::new("r4", "row", "Snow.jpg", "");
+        sib.layer = Some("dialog");
+        assert!(picker_selected(&[open.clone(), exact, sib], "k", "Snow.png", &had));
+
+        let mut go_field = Node::new("k", "textfield", "Go", "/home/Snow.png");
+        go_field.focused = true;
+        assert!(!picker_selected(&[open, row, go_field], "k", "Snow.png", &had));
     }
 }

@@ -3,9 +3,9 @@ use super::{rules::*, *};
 use crate::engine::session::{Truncation, MANY};
 use std::collections::HashSet;
 
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 13] = [
     "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPosition", "AXSize", "AXFocused",
-    "AXPlaceholderValue", "AXEnabled", "AXHelp", "AXURL",
+    "AXPlaceholderValue", "AXEnabled", "AXHelp", "AXURL", "AXSelected",
 ];
 const ACTIONABLE: [&str; 17] = [
     "button", "link", "textfield", "textarea", "searchfield", "combobox", "checkbox", "switch", "radio", "tab", "popup",
@@ -21,6 +21,7 @@ struct Raw {
     value: String,
     enabled: bool,
     focused: bool,
+    selected: bool,
     editable: bool,
     secure: bool,
     window_frame: bool,
@@ -57,6 +58,7 @@ impl Raw {
             value,
             enabled: v[9].is_none() || truth(&v[9]),
             focused: truth(&v[7]),
+            selected: truth(&v[12]),
             editable,
         })
     }
@@ -91,6 +93,7 @@ fn node_of(el: &Element, raw: &Raw, web: bool, layer: Option<&'static str>) -> N
     n.click = !raw.editable && !matches!(raw.kind, "text" | "heading" | "image");
     n.edit = raw.editable && (web || el.settable("AXValue"));
     n.focused = raw.focused;
+    n.selected = raw.selected;
     n.enabled = raw.enabled;
     n.layer = layer;
     n.rect = raw.rect;
@@ -393,7 +396,7 @@ impl Native {
         let mut lookups = 0;
         for i in keep {
             let Some((el, web, mut n)) = slots[i].take() else { continue };
-            if n.name.is_empty() && wants_child_name(&n.role) && lookups < 40 && named.elapsed() < Duration::from_millis(300) {
+            if n.name.is_empty() && (wants_child_name(&n.role) || n.selected && matches!(n.role.as_str(), "row" | "cell")) && lookups < 40 && named.elapsed() < Duration::from_millis(300) {
                 lookups += 1;
                 if let Some(s) = descendant_label(&el, 3) {
                     n.name = crate::engine::session::shorten(&s, crate::engine::session::NAME);

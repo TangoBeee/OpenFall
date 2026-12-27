@@ -1238,16 +1238,25 @@ fn beside_only_after_uncertain_local_actions() {
     }
     assert_eq!(calls, 0);
 
+    // Without alternate hearings and with chosen == request, Proof::Actions cannot correct anything, so no check fires.
     let mut c = Command::new();
     let (_, turns, did) = c.with("open Calendar and open Notes", &[], false);
     assert_eq!(turns, 0);
     assert!(did.ends_with("app Notes"));
-    let check = c.session.beside.take().unwrap();
+    assert!(c.session.beside.is_none());
+    let undo_line = crate::engine::lines::parse("menu \"Edit > Undo Typing\"").unwrap().unwrap();
+    assert!(beside::Check::new(&c.session, "undo", "undo", beside::Proof::Actions(vec![], vec![undo_line])).is_none());
+
+    // With alternate hearings, Check::new DOES fire for multi-step local actions.
+    c.session.hearings = vec!["open Calculator and open Notes".into()];
+    let check = beside::Check::new(&c.session, "open Calendar and open Notes", "open Calendar and open Notes",
+        beside::Proof::Actions(vec![crate::agent::early::Certain::App("Calendar".into()), crate::agent::early::Certain::App("Notes".into())], vec![])).unwrap();
     let prompt = check.prompt(&c.session);
     assert!(prompt.to_lowercase().contains("notes") && prompt.contains("Calendar"), "{prompt}");
     assert!(beside::fake(&prompt, "ok").is_none());
     assert!(check.correct(&mut c.session, &Allow, "open Notes").is_none());
     assert_eq!(c.did(), did);
+    c.session.hearings.clear();
     c.with("tell me a story", &["done \"Once upon a time.\""], false);
     assert!(c.session.beside.is_none());
 }
@@ -1268,8 +1277,14 @@ fn named_fields_need_no_model() {
 #[test]
 fn several_words_in_each_field() {
     check(&[("fill in Comment Mira Holt, Note New Delhi, Search the fifth of March", "fill Comment=Mira Holt, fill Note=New Delhi, fill Search=the fifth of March", "")]);
-    left_to_the_model(&["fill in Comment my full name, Note New Delhi", "fill in Comment Mira Holt, Note New Delhi then submit",
-        "fill in Comment Mira Note New Delhi, Search Paris", "fill in Comment Mira Holt, Comment New Delhi"]);
+    left_to_the_model(&[
+        "fill in Comment my full name, Note New Delhi",
+        "fill in Comment Mira Holt, Note New Delhi then submit",
+        "fill in Comment Mira Note New Delhi, Search Paris",
+        "fill in Comment Mira Holt, Comment New Delhi",
+        "fill in Note: with care, Comment: fast",
+        "fill in Comment is Mira Holt, Note New Delhi",
+    ]);
 }
 
 #[test]
@@ -1291,13 +1306,68 @@ fn beside_corrects_only_the_current_setting() {
 }
 
 #[test]
+#[cfg(not(windows))]
+fn beside_reverts_wrong_secondary_hearing_and_skips_repeat() {
+    use crate::cli::run::beside::{self, Check, Proof};
+    let mut c = Command::new();
+    c.state.borrow_mut().sound = "ok";
+    // Wrong choice ran; model picks a hearing from s.hearings -> corrected.
+    c.session.user_request = "toggle dark mode".into();
+    c.session.hearings = vec!["turn on dark mode".into()];
+    let wrong = crate::engine::lines::parse("run setting dark off").unwrap().unwrap();
+    let check = Check::new(&c.session, "toggle dark mode", "turn off dark mode", Proof::Actions(vec![], vec![wrong])).unwrap();
+    let answer = beside::fake(&check.prompt(&c.session), "turn on dark mode").unwrap();
+    assert!(check.correct(&mut c.session, &Allow, &answer).is_some());
+    assert_eq!(c.did(), "setting dark on");
+
+    // Wrong secondary hearing ran (chosen is in s.hearings); model reverts to primary self.request -> corrected!
+    c.session.user_request = "turn off dark mode".into();
+    c.session.hearings = vec!["turn on dark mode".into()];
+    let wrong_secondary = crate::engine::lines::parse("run setting dark on").unwrap().unwrap();
+    let check = Check::new(&c.session, "turn off dark mode", "turn on dark mode", Proof::Actions(vec![], vec![wrong_secondary.clone()])).unwrap();
+    let answer = beside::fake(&check.prompt(&c.session), "turn off dark mode").unwrap();
+    assert!(check.correct(&mut c.session, &Allow, &answer).is_some());
+    assert!(c.did().ends_with("setting dark off"));
+
+    // Model repeats self.chosen (already ran) -> refused as no-op.
+    let check = Check::new(&c.session, "turn off dark mode", "turn on dark mode", Proof::Actions(vec![], vec![wrong_secondary])).unwrap();
+    let answer = beside::fake(&check.prompt(&c.session), "turn on dark mode").unwrap();
+    assert!(check.correct(&mut c.session, &Allow, &answer).is_none());
+}
+
+#[test]
+fn beside_skips_when_focus_moved_on() {
+    use crate::cli::run::beside::{self, Check, Proof};
+    use crate::agent::early::Certain;
+    struct Switchable { front: Rc<RefCell<bool>> }
+    impl Desktop for Switchable {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { "Notes".into() }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
+        fn in_front(&self) -> bool { *self.front.borrow() }
+    }
+    let front = Rc::new(RefCell::new(true));
+    let mut s = Session::new(Box::new(Switchable { front: front.clone() }), false);
+    let request = "open the home folder";
+    s.user_request = request.into();
+    s.hearings = vec!["open the pictures folder".into()];
+    let check = Check::new(&s, request, "open the pictures folder", Proof::Actions(vec![Certain::App("pictures folder".into())], vec![])).unwrap();
+    let answer = beside::fake(&check.prompt(&s), request).unwrap();
+    *front.borrow_mut() = false;
+    assert!(check.correct(&mut s, &Allow, &answer).is_none());
+}
+
+#[test]
 fn beside_corrects_a_folder() {
     use crate::cli::run::beside::{self, Check, Proof};
     use crate::agent::early::Certain;
     let mut c = Command::new();
     let request = "open the home folder";
     c.session.user_request = request.into();
-    let check = Check::new(&c.session, request, request, Proof::Actions(vec![Certain::App("pictures folder".into())], vec![])).unwrap();
+    c.session.hearings = vec!["open the pictures folder".into()];
+    let check = Check::new(&c.session, request, "open the pictures folder", Proof::Actions(vec![Certain::App("pictures folder".into())], vec![])).unwrap();
     let answer = beside::fake(&check.prompt(&c.session), request).unwrap();
     assert!(check.correct(&mut c.session, &Allow, &answer).is_some());
     assert_eq!(c.did(), "folder Home");

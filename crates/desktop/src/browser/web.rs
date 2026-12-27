@@ -572,6 +572,7 @@ impl Web {
             n.edit = r["edit"] == true;
             n.click = role != "text";
             n.focused = r["focused"] == true;
+            n.selected = r["selected"] == true;
             n.enabled = r["disabled"] != true;
             n.layer = (r["layer"] == "dialog").then_some("dialog");
             n.rect = r["rect"].as_array().and_then(|a| {

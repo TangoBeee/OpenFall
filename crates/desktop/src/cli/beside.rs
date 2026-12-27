@@ -59,8 +59,8 @@ impl Check {
                 let exact = files::plainly(name(opened)) == files::plainly(query) && others.is_empty() && !opened.inside;
                 other || !exact
             }
-            Proof::Actions(steps, lines) => other || uncertain(request, steps, lines) || steps.len() + lines.len() > 1 &&
-                !(steps.is_empty() && lines.iter().all(|l| l.verb() == "menu") && agent::words::follow(chosen).is_some()),
+            Proof::Actions(steps, lines) => (other || !s.hearings.is_empty()) && (other || uncertain(request, steps, lines) || steps.len() + lines.len() > 1 &&
+                !(steps.is_empty() && lines.iter().all(|l| l.verb() == "menu") && agent::words::follow(chosen).is_some())),
         };
         needed.then(|| Self { proof, request: request.into(), chosen: chosen.into(), current: s.user_request.clone(), app: s.app() })
     }
@@ -93,7 +93,8 @@ impl Check {
 
     pub(crate) fn correct(self, s: &mut Session, gate: &dyn Gate, answer: &str) -> Option<String> {
         gate.check().ok()?;
-        if gate.waiting() || gate.murmur() || gate.holding() || self.current != s.user_request { return None; }
+        let still_here = |s: &Session| s.still_in_front() && s.app() == self.app;
+        if gate.waiting() || gate.murmur() || gate.holding() || self.current != s.user_request || !still_here(s) { return None; }
         // Model text never becomes a command or the person's authorization.
         match self.proof {
             Proof::File { query, opened, others, .. } => {
@@ -101,43 +102,50 @@ impl Check {
                 if wanted.is_empty() || wanted.eq_ignore_ascii_case(name(&opened)) { return None; }
                 let mut hits = others.into_iter().filter(|f| name(f).eq_ignore_ascii_case(wanted));
                 let file = hits.next()?;
-                if hits.next().is_some() || file.path == opened.path || files::doubtful(&file.path, file.folder, None) { return None; }
+                if hits.next().is_some() || file.path == opened.path || files::doubtful(&file.path, file.folder, None) || !still_here(s) { return None; }
                 let label = s.disclosure.mask(name(&file)).replace(char::is_control, " ");
                 s.picked_file(query, vec![file], "", gate).ok()??;
                 s.history.change = s.history.current.take();
                 Some(format!("Correction: opened {}.", session::clip(&label, 100)))
             }
             Proof::Actions(steps, lines) => {
+                let said = std::iter::once(&self.request).chain(&s.hearings).find(|h| h.eq_ignore_ascii_case(answer))?.clone();
+                if self.chosen != self.request && said.eq_ignore_ascii_case(&self.chosen) {
+                    return None;
+                }
                 if let ([], [line]) = (steps.as_slice(), lines.as_slice()) {
-                    if !self.request.eq_ignore_ascii_case(answer) || s.app() != self.app { return None; }
                     let step = match choice(line)? {
                         Step::Menu { name: old, .. } => {
-                            let name = s.command_called(&self.request, gate)?;
-                            if old.eq_ignore_ascii_case(&name) || old.rsplit(" > ").next()?.eq_ignore_ascii_case(name.rsplit(" > ").next()?) || !s.safe_menu(&name) || s.app() != self.app { return None; }
+                            let name = s.command_called(&said, gate)?;
+                            if old.eq_ignore_ascii_case(&name) || old.rsplit(" > ").next()?.eq_ignore_ascii_case(name.rsplit(" > ").next()?) || !s.safe_menu(&name) || !still_here(s) { return None; }
                             Step::Menu { id: None, name }
                         }
                         Step::Run { line } => {
-                            let want = platform::setting::requested(&self.request)?;
-                            if line == format!("setting {want}") || platform::setting::requested(&s.user_request)? != want { return None; }
+                            let want = platform::setting::requested(&said)?;
+                            if line == format!("setting {want}") { return None; }
+                            if said.eq_ignore_ascii_case(&self.request) && platform::setting::requested(&s.user_request)? != want { return None; }
                             Step::Run { line: format!("setting {want}") }
                         }
                         Step::Open { app: old } => {
-                            let app = s.file_called(&self.request.to_lowercase())?;
+                            let app = s.file_called(&said.to_lowercase())?;
                             if old.eq_ignore_ascii_case(&app) || platform::pages::asked(&app).is_none() { return None; }
                             Step::Open { app }
                         }
                         _ => return None,
                     };
                     gate.check().ok()?;
-                    return (s.run(&step, gate).ok()?["verified"] == true).then(|| "Corrected the choice.".into());
+                    if !still_here(s) { return None; }
+                    let saved = std::mem::replace(&mut s.user_request, said);
+                    let res = s.run(&step, gate);
+                    s.user_request = saved;
+                    return (res.ok()?["verified"] == true).then(|| "Corrected the choice.".into());
                 }
-                let said = std::iter::once(&self.request).chain(&s.hearings).find(|h| h.eq_ignore_ascii_case(answer))?;
-                let split = early::split(said, true, s);
+                let split = early::split(&said, true, s);
                 if !split.rest.is_empty() { return None; }
                 let mut missing = split.done.iter().filter(|step| !steps.iter().any(|old| early::same(old, step)));
                 let step @ Certain::App(app) = missing.next()? else { return None };
                 let folder = app.ends_with(" folder") && platform::home_folder(app).is_some();
-                if missing.next().is_some() || !folder && !s.has_app(app) { return None; }
+                if missing.next().is_some() || !folder && !s.has_app(app) || !still_here(s) { return None; }
                 if folder && steps.iter().any(|old| matches!(old, Certain::App(a) if platform::home_folder(a) == platform::home_folder(app))) { return None; }
                 run_certain(s, gate, step, true).ok()?.ok.then(|| format!("Correction: {}.", step.describe()))
             }

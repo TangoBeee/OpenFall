@@ -444,6 +444,7 @@ impl Native {
                 continue;
             }
             node.focused = bits & FOCUSED != 0;
+            node.selected = bits & SELECTED != 0;
             node.enabled = !(node.click || node.edit) || enabled(all);
             node.layer = within.layer;
             node.toolbar = browser && !within.web;

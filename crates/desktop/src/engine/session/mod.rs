@@ -61,8 +61,9 @@ mod sheet;
 mod shop;
 mod upload;
 #[cfg(target_os = "macos")]
-pub(crate) use upload::picker_wait;
+pub(crate) use upload::{picker_selected, picker_wait};
 mod editor;
+pub(crate) use editor::EditorEnd;
 mod values;
 mod notices;
 mod news;
@@ -103,6 +104,7 @@ pub struct Node {
     pub click: bool,
     pub edit: bool,
     pub focused: bool,
+    pub selected: bool,
     /// Screen rectangle in global top-left points: x, y, w, h.
     pub rect: Option<[f64; 4]>,
     /// False for a control the app greys out.
@@ -116,7 +118,7 @@ pub struct Node {
 impl Default for Node {
     fn default() -> Self {
         Self { key: String::new(), role: String::new(), name: String::new(), value: String::new(),
-            click: false, edit: false, focused: false, rect: None, enabled: true, layer: None, toolbar: false }
+            click: false, edit: false, focused: false, selected: false, rect: None, enabled: true, layer: None, toolbar: false }
     }
 }
 impl Node {
@@ -135,7 +137,7 @@ impl Node {
         !t.is_empty() && (told(&self.name.to_lowercase(), &t) || told(&self.value.to_lowercase(), &t))
     }
     fn same_view(&self, o: &Node) -> bool {
-        self.same_contents(o) && self.focused == o.focused
+        self.same_contents(o) && self.focused == o.focused && self.selected == o.selected
     }
     fn same_contents(&self, o: &Node) -> bool {
         self.name == o.name
@@ -360,7 +362,7 @@ pub trait Desktop {
     /// The person's own resume, the likeliest first, and what stands in that one.
     fn resumes(&self, _stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { vec![] }
     /// The system's window to choose a file is open: tell it where the file is, and take it.
-    fn path_for_window(&mut self, path: &str, gate: &dyn Gate) -> Result<()> { upload::choose(self, path, gate) }
+    fn path_for_window(&mut self, path: &str, had: &HashSet<String>, gate: &dyn Gate) -> Result<()> { upload::choose(self, path, had, gate) }
     /// The system asks whether this app, new here, may be opened: say yes. False while it does not ask.
     fn let_in(&mut self, _app: &str) -> bool { false }
     /// Put the app in this download where apps belong. None: that is done by hand, once it is open.
@@ -1064,6 +1066,9 @@ impl Session {
     /// In one line: a title with a line break in it could pass for a line of Openfall's own.
     pub fn app(&self) -> String {
         flat(&self.desk.app())
+    }
+    pub(crate) fn still_in_front(&self) -> bool {
+        self.desk.in_front() && !self.desk.moved_on()
     }
     pub fn has_app(&self, name: &str) -> bool {
         if crate::platform::the_browser(name) { return self.desk.default_browser().is_some(); }

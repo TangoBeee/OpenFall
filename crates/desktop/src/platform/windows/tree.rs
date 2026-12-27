@@ -351,11 +351,16 @@ impl Native {
                 if let Ok(v) = el.get_pattern::<UIRangeValuePattern>().and_then(|p| p.get_value()) { node.value = v.to_string(); }
             }
             let toggled = || el.get_pattern::<UITogglePattern>().and_then(|p| p.get_toggle_state()).ok().map(|s| match s { ToggleState::On => "1", ToggleState::Off => "0", _ => "2" });
+            let selection = if matches!(kind, ControlType::RadioButton | ControlType::TabItem)
+                || layer == Some("dialog") && yes(&el, UIProperty::IsSelectionItemPatternAvailable) {
+                el.get_pattern::<UISelectionItemPattern>().and_then(|p| p.is_selected()).ok()
+            } else { None };
+            node.selected = selection == Some(true);
             let held = match kind {
                 ControlType::CheckBox => toggled(),
                 // The switches of the system's settings are buttons that say how they stand.
                 ControlType::Button if !browser => toggled().inspect(|_| node.role = "switch".into()),
-                ControlType::RadioButton | ControlType::TabItem => el.get_pattern::<UISelectionItemPattern>().and_then(|p| p.is_selected()).ok().map(|on| if on { "1" } else { "0" }),
+                ControlType::RadioButton | ControlType::TabItem => selection.map(|on| if on { "1" } else { "0" }),
                 _ => None,
             };
             if let Some(held) = held.and_then(|v| crate::platform::held(&node.role, v)) { node.value = held.into(); }

@@ -15,7 +15,7 @@ impl Desktop for Native {
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { Some(Box::new(install::Folders::new())) }
     fn let_in(&mut self, app: &str) -> bool { install::let_in(app) }
     fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { let all = resume::find(stop); all.into_iter().enumerate().map(|(i, p)| { let t = if i == 0 { resume::text(&p, stop) } else { String::new() }; (p, t) }).collect() }
-    fn path_for_window(&mut self, path: &str, gate: &dyn Gate) -> Result<()> { self.give_path(path, gate) }
+    fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.give_path(path, had, gate) }
     fn install(&mut self, file: &std::path::Path, stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { install::install(file, std::path::Path::new("/Applications"), stop) }
     fn command_line(&mut self, job: &crate::engine::shell::Job, stop: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> {
         shell::run(job, &crate::platform::folder_path("Home").ok_or("There is no home folder")?, stop)

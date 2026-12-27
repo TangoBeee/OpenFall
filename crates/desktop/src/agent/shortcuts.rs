@@ -684,7 +684,8 @@ fn field_value(session: &Session, value: &str) -> Option<String> {
     if words.is_empty() || words.len() > 6 { return None; }
     for (i, w) in words.iter().enumerate() {
         if !w.chars().any(char::is_alphanumeric) || matches!(w.to_lowercase().as_str(),
-            "then" | "and" | "or" | "but" | "submit" | "send" | "save" | "click" | "press" | "delete" | "instead" | "not" | "please" | "also" | "next" | "leave" | "blank" | "skip") { return None; }
+            "then" | "and" | "or" | "but" | "submit" | "send" | "save" | "click" | "press" | "delete" | "instead" | "not" | "please" | "also" | "next" | "leave" | "blank" | "skip"
+            | "is" | "are" | "be" | "equals") { return None; }
         if words.len() > 1 && (i+1..=words.len()).any(|j| session.field_label(&words[i..j].join(" "))) { return None; }
     }
     let lower = value.to_lowercase();
@@ -705,7 +706,7 @@ fn fields(session: &Session, rest: &str) -> Option<Vec<Line>> {
     if parts.next().is_some() || last.is_some_and(|s| s.contains(',')) { return None; }
     for part in first.trim_end_matches(',').split(',').chain(last) {
         let part = part.trim();
-        let (label, value, replace) = match part.split_once(" with ") {
+        let (label, value, replace) = match part.split_once(" with ").filter(|(label, _)| !label.contains([':', '=']) && session.field_label(label)) {
             Some((label, value)) => (label, value, true),
             None => {
                 let mut labels = part.match_indices(' ').filter_map(|(i, _)| {

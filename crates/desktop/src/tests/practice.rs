@@ -43,6 +43,7 @@ impl Page<'_> {
         let mut n = Node::new(format!("{}-{role}-{name}-{nth}", self.world.drawn), role, name, value);
         n.click = matches!(role, "button" | "link" | "checkbox" | "radio" | "switch" | "tab");
         n.edit = role == "textfield";
+        n.selected = matches!(role, "radio" | "tab") && value == "selected";
         n.focused = n.edit && self.world.focus == name;
         n.rect = Some([x, self.y, if role == "button" { 90. } else { 260. }, 20.]);
         n.toolbar = name == "Address bar";

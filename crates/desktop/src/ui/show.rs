@@ -207,8 +207,8 @@ impl Show {
         if self.line.watched() { self.line.send(v); }
     }
     pub fn status(&mut self, text: &str) {
-        let text = crate::agent::public_text(text);
-        bar_line(text);
+        let text = plain_step(crate::agent::public_text(text));
+        bar_line(&text);
         self.send(json!({"ev":"status","text":text}));
     }
     /// One-based, in input order. An empty list clears the badges.
@@ -217,7 +217,6 @@ impl Show {
         self.send(badge_event(rects));
     }
     pub fn aim(&mut self, rect: [f64; 4], text: &str) {
-        bar_line(text);
         let rect = spot(rect, std::process::id());
         let to = (rect[0] + rect[2] / 2., rect[1] + rect[3] / 2.);
         // On its way there already.
@@ -279,6 +278,7 @@ impl Show {
         self.send(json!({"ev":"state","state":state}));
     }
     pub fn end(&mut self, text: &str) {
+        reset_live();
         let text = crate::agent::public_text(text);
         self.send(json!({"ev":"end","text":text}));
     }
@@ -468,42 +468,237 @@ pub fn source(site: &str) {
     if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}from {}", site.chars().filter(|c| !c.is_control()).take(60).collect::<String>()); }
 }
 
-/// The few words that the bar shows during a task. What each step does is plain to see on the screen,
-/// and all of it is in the log, so one word is enough: it only changes when the kind of work does,
-/// and never back. Only what the person has to know, or to do, is told as it is.
-fn few(text: &str, before: usize) -> (&str, usize) {
-    const KINDS: [&str; 5] = ["Thinking", "Working", "Typing", "Drawing", "Playing"];
-    let is = |all: &[&str]| all.iter().any(|w| text.starts_with(w));
-    if is(&["Waiting for your"]) { return ("Waiting for you", before); }
-    if is(&["Paused"]) { return ("Paused for you", before); }
-    if is(&["Waiting — ", "Please ", "Preview only"]) { return (text, before); }
-    let kind = if is(&["Playing", "Looking at the game", "Trying the controls", "Working out how to play"]) { 4 }
-        else if is(&["Draw", "Sketch", "Paint", "Colour"]) { 3 }
-        else if is(&["Typing the words"]) { 2 }
-        else { usize::from(!is(&["Thinking", "Using ", "Looking", "Listening", "Continuing"])) };
-    let kind = kind.max(before);
-    (KINDS[kind], kind)
+/// Live task status kept in memory for quiet-stretch ticks and instant "what are you doing?" answers.
+struct LiveStatus {
+    what: String,
+    since: Instant,
+    moved: Instant,
+    seq: u64,
+    last_bar: String,
 }
+impl Default for LiveStatus {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self { what: "Starting".into(), since: now, moved: now, seq: 0, last_bar: String::new() }
+    }
+}
+static LIVE: std::sync::LazyLock<Mutex<LiveStatus>> = std::sync::LazyLock::new(|| Mutex::new(LiveStatus::default()));
+
+/// Reset live status between tasks so stale phase or quiet durations never carry over.
+pub fn reset_live() {
+    *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = LiveStatus::default();
+}
+
+/// Record real progress so stall/status answers know something just moved.
+pub fn note_moved() {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    live.moved = Instant::now();
+}
+
+/// Set the live status phase directly (used by tests and quiet-stretch helpers).
+pub fn set_live(what: &str) {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if live.what != what {
+        live.what = what.to_string();
+        live.since = Instant::now();
+        live.seq = live.seq.wrapping_add(1);
+    }
+}
+
+/// Answer "what are you doing?" / "are you stuck?" at once from live state, without a model.
+pub fn answer_status(said: &str) -> Option<String> {
+    let clean: Vec<String> = said
+        .to_lowercase()
+        .replace('’', "'")
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .map(String::from)
+        .collect();
+    if clean.is_empty() || clean.len() > 10 { return None; }
+    let trimmed: Vec<&str> = clean.iter().map(String::as_str)
+        .skip_while(|w| matches!(*w, "hey" | "hi" | "ok" | "okay" | "openfall" | "wait" | "actually" | "so" | "um" | "uh" | "yo"))
+        .collect();
+    let phrase = trimmed.join(" ");
+    let asks_stuck = matches!(phrase.as_str(), "are you stuck" | "is it stuck" | "you stuck" | "stuck" | "did you freeze" | "are you frozen" | "did it freeze" | "is it frozen" | "are you hung" | "still stuck");
+    let asks_doing = matches!(phrase.as_str(), "what are you doing" | "what are you doing right now" | "what are you doing now" | "what's happening" | "whats happening" | "what is happening" | "what's going on" | "whats going on" | "what is going on" | "what are you up to" | "still working" | "are you still working" | "how is it going" | "how's it going" | "hows it going" | "status" | "what step are you on" | "where are you at");
+    if !asks_stuck && !asks_doing { return None; }
+    if crate::agent::is_private() { return Some("Working in a private window.".into()); }
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let phase_s = live.since.elapsed().as_secs();
+    let quiet_s = live.moved.elapsed().as_secs();
+    let what = live.what.trim_end_matches('.');
+    let what = if what.is_empty() { "Working on your request" } else { what };
+    if asks_stuck {
+        if quiet_s >= 18 {
+            Some(format!("Nothing has moved for {quiet_s}s — trying another way."))
+        } else if phase_s >= 2 {
+            Some(format!("Not stuck — {what} ({phase_s}s)."))
+        } else {
+            Some(format!("Not stuck — {what}."))
+        }
+    } else if phase_s >= 2 {
+        Some(format!("{what} ({phase_s}s)."))
+    } else {
+        Some(format!("{what}."))
+    }
+}
+
+/// Emit a short status line immediately from any thread (for instant status answers during a long wait).
+pub fn say_now(text: &str) {
+    let text = crate::agent::public_text(text);
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_some() && !text.trim().is_empty() {
+        eprintln!("\u{1}status {}", text.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
+    }
+}
+
+/// Guard that ticks elapsed seconds onto the bar during a quiet stretch (long model reply or command).
+/// Fast calls (< 2s) emit nothing extra and finish immediately on drop.
+pub struct Stretch {
+    done: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+impl Drop for Stretch {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        let _ = self.thread.take();
+    }
+}
+
+/// Start a quiet-stretch ticker for `what` (e.g. "Waiting for reply", "Running command in the background").
+pub fn stretch(what: &str) -> Stretch {
+    let private = crate::agent::private_flag();
+    let label = plain_step(what);
+    set_live(&label);
+    let done = Arc::new(AtomicBool::new(false));
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_none() {
+        return Stretch { done, thread: None };
+    }
+    let flag = done.clone();
+    let handle = thread::spawn(move || {
+        let _privacy = crate::agent::Privacy::share(private);
+        let begun = Instant::now();
+        let mut last = 0u64;
+        while !flag.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(200));
+            if flag.load(Ordering::SeqCst) { break; }
+            let secs = begun.elapsed().as_secs();
+            if secs >= 2 && secs >= last + 2 {
+                last = secs;
+                let text = if crate::agent::is_private() { "Working in a private window" } else { &label };
+                eprintln!("\u{1}status {} ({secs}s)", text.chars().filter(|c| !c.is_control()).take(100).collect::<String>());
+            }
+        }
+    });
+    Stretch { done, thread: Some(handle) }
+}
+
+/// Turn a step into a few generic plain words for the island, never leaking raw element or file labels.
+pub fn step_words(step: &crate::engine::session::Step, _described: &str, app: &str) -> String {
+    use crate::engine::session::Step;
+    if crate::agent::is_private() { return "Working in a private window".into(); }
+    let short_app = app.split(" — ").next().unwrap_or(app).trim();
+    let safe_app = |raw: &str| -> Option<String> {
+        let s = raw.trim().trim_matches(['"', '“', '”']);
+        if s.is_empty() || s.chars().count() > 28 || s.contains('@') || s.contains("://") || s.contains('/') || s.contains('\\') || s.contains('\n') { return None; }
+        Some(s.to_string())
+    };
+    match step {
+        Step::Open { app } => format!("Opening {}", safe_app(app).unwrap_or_else(|| "app".into())),
+        Step::Quit { app } => format!("Closing {}", safe_app(app).unwrap_or_else(|| "app".into())),
+        Step::Goto { url, .. } => {
+            let host = crate::net::navigation::normalize_url(url).ok().map(|u| u.host).unwrap_or_default();
+            let host = host.strip_prefix("www.").unwrap_or(&host);
+            if host.is_empty() { "Opening website".into() } else { format!("Opening {host}") }
+        }
+        Step::Click { .. } | Step::Gesture { .. } | Step::ClickAt { .. } | Step::GestureAt { .. } => {
+            if short_app.is_empty() { "Clicking".into() } else { format!("Clicking in {short_app}") }
+        }
+        Step::Fill { .. } | Step::Type { .. } | Step::Cell { .. } => {
+            if short_app.is_empty() { "Typing".into() } else { format!("Typing in {short_app}") }
+        }
+        Step::Menu { .. } => "Choosing menu item".into(),
+        Step::Key { .. } => "Pressing a key".into(),
+        Step::Scroll { .. } => "Scrolling".into(),
+        Step::Focus { .. } => "Selecting field".into(),
+        Step::Look | Step::Zoom(_) | Step::ZoomAt(_) => {
+            if short_app.is_empty() { "Looking at the screen".into() } else { format!("Looking at {short_app}") }
+        }
+        Step::Wait { .. } | Step::Pause { .. } => "Waiting".into(),
+        Step::Find { .. } => "Finding on page".into(),
+        Step::Run { line } => {
+            if line.starts_with("files ") { "Working with files in the background".into() }
+            else { "Running command in the background".into() }
+        }
+        Step::Web { .. } => "Searching the web in the background".into(),
+        Step::Sketch { .. } | Step::Draw { .. } => "Drawing".into(),
+        Step::CopyType => "Typing".into(),
+        Step::Point { .. } => "Pointing".into(),
+        Step::Numbers | Step::Select(_) => "Selecting item".into(),
+        Step::Hold { .. } => "Holding control".into(),
+        Step::TextRange { edit: true } => "Editing text".into(),
+        Step::TextRange { edit: false } => "Reading text".into(),
+    }
+}
+
+/// Convert raw status text into a short plain line for the island, never a bare "Working" or raw UI label.
+pub(crate) fn plain_step(text: &str) -> String {
+    if crate::agent::is_private() { return "Working in a private window".into(); }
+    let t = text.trim();
+    if t.is_empty() { return "Thinking".into(); }
+    if t.starts_with("Waiting for your") { return "Waiting for you".into(); }
+    if t.starts_with("Paused") { return "Paused for you".into(); }
+    if t.starts_with("Waiting — ") || t.starts_with("Please ") || t.starts_with("Preview only") {
+        return t.chars().filter(|c| !c.is_control()).take(120).collect();
+    }
+    if t == "Thinking about the next step" { return "Thinking".into(); }
+    if t.starts_with("Using ") { return "Thinking".into(); }
+    if t == "Working" || t == "Working…" { return "Doing the next step".into(); }
+    if t.starts_with("Looking at the game") || t.starts_with("Trying the controls") || t.starts_with("Working out how to play") {
+        return "Playing".into();
+    }
+    if t.contains(['“', '”', '"']) {
+        let low = t.to_lowercase();
+        if low.starts_with("click") || low.starts_with("double") || low.starts_with("right") { return "Clicking".into(); }
+        if low.starts_with("fill") || low.starts_with("type") { return "Typing".into(); }
+        if low.starts_with("choose") || low.starts_with("menu") { return "Choosing menu item".into(); }
+        if low.starts_with("focus") || low.starts_with("select") { return "Selecting field".into(); }
+        if low.starts_with("wait") { return "Waiting".into(); }
+    }
+    t.chars().filter(|c| !c.is_control()).take(72).collect()
+}
+
+/// Record a status line and report whether it differs from the last emitted bar line.
+pub(crate) fn update_bar_line(text: &str) -> Option<String> {
+    if text.trim().is_empty() { return None; }
+    let line = plain_step(text);
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if live.what != line {
+        live.what = line.clone();
+        live.since = Instant::now();
+        live.seq = live.seq.wrapping_add(1);
+    }
+    if live.last_bar == line { return None; }
+    live.last_bar = line.clone();
+    Some(line)
+}
+
 /// The Mac bar shows one line of progress text. It reads these marked lines from stderr.
 fn bar_line(text: &str) {
-    static KIND: Mutex<usize> = Mutex::new(0);
-    if std::env::var_os("OPENFALL_BAR_STATUS").is_none() || text.trim().is_empty() { return; }
-    let mut kind = KIND.lock().unwrap_or_else(|e| e.into_inner());
-    let (line, now) = few(text, *kind);
-    *kind = now;
+    let Some(line) = update_bar_line(text) else { return };
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_none() { return; }
     eprintln!("\u{1}status {}", line.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
 }
 
 #[test]
-fn the_bar_shows_few_words() {
-    let mut kind = 0;
-    let mut told = vec![];
-    for text in ["Thinking", "Using openai gpt-6-luna", "Looking at the window", "Click “Save”", "Thinking about the next step", "Waiting for the page", "Paused — you're using this window", "Opening Notes", "Drawing", "Looking", "Waiting for your approval", "Thinking"] {
-        let (line, now) = few(text, kind);
-        kind = now;
-        if told.last() != Some(&line) { told.push(line); }
-    }
-    assert_eq!(told, ["Thinking", "Working", "Paused for you", "Working", "Drawing", "Waiting for you", "Drawing"]);
-    assert_eq!(few("Please do the human check, then I'll carry on", 3), ("Please do the human check, then I'll carry on", 3));
-    assert_eq!((few("Looking at the game", 0).0, few("Playing", 1).0, few("Working out how to play", 0).0), ("Playing", "Playing", "Playing"));
+fn the_bar_shows_plain_step_words() {
+    assert_eq!(plain_step("Opening Notes"), "Opening Notes");
+    assert_eq!(plain_step("Waiting for your approval"), "Waiting for you");
+    assert_eq!(plain_step("Paused — you're using this window"), "Paused for you");
+    assert_eq!(plain_step("Please do the human check, then I'll carry on"), "Please do the human check, then I'll carry on");
+    assert_eq!(plain_step("Working…"), "Doing the next step");
+    assert_eq!(plain_step("Looking at the game"), "Playing");
+    set_live("Adding music");
+    assert!(answer_status("What are you doing?").unwrap().contains("Adding music"));
+    assert!(answer_status("Are you stuck?").unwrap().contains("Not stuck"));
+    assert!(answer_status("open safari").is_none());
 }

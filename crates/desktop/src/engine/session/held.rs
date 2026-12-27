@@ -1,7 +1,10 @@
 use super::*;
 
 impl Drop for Session {
-    fn drop(&mut self) { let _ = self.release_all(); }
+    fn drop(&mut self) {
+        self.private.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.release_all();
+    }
 }
 
 impl Session {

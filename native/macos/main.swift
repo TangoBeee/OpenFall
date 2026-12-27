@@ -662,7 +662,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       placeholder(Self.hearing)
     case "heard":
       lastText = text
-      placeholder("Working…")
+      placeholder("Thinking…")
     case "done", "stopped", "error":
       if ev == "done" && v["ok"] as? Bool == true {
       }
@@ -670,7 +670,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       reply(text.isEmpty ? "No response from agent." : Bubble.words(text))
       record(ev == "done" && v["ok"] as? Bool == true ? "Done" : "Stopped or failed")
       started = ProcessInfo.processInfo.systemUptime
-    case "status": placeholder("Working…")
+    case "status": placeholder(text.isEmpty ? "Thinking…" : text)
     default: break
     }
   }

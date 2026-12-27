@@ -191,7 +191,7 @@ impl Session {
     pub(super) fn fixed_tab(&self) -> bool { self.history.browser.as_ref().is_some_and(|p| p.fixed) }
 
     fn hide_place(&mut self) {
-        crate::agent::private_mode(true);
+        self.private.store(true, std::sync::atomic::Ordering::SeqCst);
         self.private_task = true;
         self.memory.off = true;
         crate::agent::diary::private_window();
@@ -781,6 +781,88 @@ mod window_place {
             assert_eq!(out.message,message);
             assert!(!crate::agent::is_private());
         }
+    }
+
+    #[test]
+    fn two_sessions_isolate_privacy_and_clear_on_error_and_panic() {
+        use std::sync::{atomic::Ordering::SeqCst, Arc, Barrier};
+        let ready = Arc::new(Barrier::new(2));
+        let done = Arc::new(Barrier::new(2));
+        let (r1, d1) = (ready.clone(), done.clone());
+        let private_thread = std::thread::spawn(move || {
+            let (mut s, _) = setup();
+            with_history(&mut s, "in a private window", |_| {
+                r1.wait();
+                assert!(crate::agent::is_private());
+                assert_eq!(crate::ui::show::plain_step("Opening Notes"), "Working in a private window");
+                d1.wait();
+                Ok(Outcome { message: "secret".into(), ok: true })
+            }).unwrap();
+            assert!(!crate::agent::is_private());
+            assert!(!s.private_flag().load(SeqCst));
+        });
+        let normal_thread = std::thread::spawn(move || {
+            let (mut s, _) = setup();
+            with_history(&mut s, "open Notes", |_| {
+                ready.wait();
+                assert!(!crate::agent::is_private());
+                assert_eq!(crate::ui::show::plain_step("Opening Notes"), "Opening Notes");
+                done.wait();
+                Ok(Outcome { message: "Opened Notes.".into(), ok: true })
+            }).unwrap();
+            assert!(!crate::agent::is_private());
+        });
+        private_thread.join().unwrap();
+        normal_thread.join().unwrap();
+
+        // Cleared on error.
+        let (mut s, _) = setup();
+        let err = with_history(&mut s, "in a private window", |_| Err("boom".into()));
+        assert!(err.is_err());
+        assert!(!crate::agent::is_private() && !s.private_flag().load(SeqCst));
+
+        // Cleared on panic.
+        let (mut s, _) = setup();
+        let flag = s.private_flag();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = with_history(&mut s, "in a private window", |_| -> Result<Outcome> {
+                assert!(crate::agent::is_private());
+                panic!("simulated panic");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(!crate::agent::is_private() && !flag.load(SeqCst));
+    }
+
+    #[test]
+    fn helper_thread_shares_session_privacy_until_task_ends() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (mut s, _) = setup();
+        let flag = s.private_flag();
+        let outer = crate::agent::Privacy::enter(&s.private, false);
+        let out = with_history(&mut s, "in a private window", |_| {
+            let f = flag.clone();
+            let (seen, reply) = std::thread::spawn(move || {
+                let _watch = crate::agent::Privacy::share(f);
+                (crate::agent::is_private(), crate::ui::show::answer_status("Are you stuck?"))
+            }).join().unwrap();
+            assert!(seen);
+            assert_eq!(reply.as_deref(), Some("Working in a private window."));
+            // Exiting the helper thread must not clear the session's flag.
+            assert!(crate::agent::is_private() && flag.load(SeqCst));
+            Ok(Outcome { message: "secret".into(), ok: true })
+        }).unwrap();
+        assert_eq!(out.message, "I couldn't complete the private task.");
+        // While the outer task guard still covers final message and log writing, privacy stays on.
+        assert!(crate::agent::is_private() && flag.load(SeqCst));
+        assert_eq!(crate::agent::public_text("Stopped: secret"), "Stopped in a private window.");
+        let f = flag.clone();
+        assert!(std::thread::spawn(move || {
+            let _watch = crate::agent::Privacy::share(f);
+            crate::agent::is_private()
+        }).join().unwrap());
+        drop(outer);
+        assert!(!crate::agent::is_private() && !flag.load(SeqCst));
     }
 
     #[test]

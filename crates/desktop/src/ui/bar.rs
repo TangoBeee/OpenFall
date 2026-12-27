@@ -132,7 +132,8 @@ impl Live {
                 let text = v["text"].as_str().unwrap_or_default();
                 let shown = match v["ev"].as_str().unwrap_or_default() {
                     "ready" | "listening" => "Listening…".to_owned(),
-                    "heard" | "status" | "step" => "Working…".to_owned(),
+                    "heard" => "Thinking…".to_owned(),
+                    "status" | "step" => if text.is_empty() { "Thinking…".to_owned() } else { text.to_owned() },
                     "done" | "stopped" | "error" => text.to_owned(),
                     _ => continue,
                 };

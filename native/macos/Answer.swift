@@ -227,7 +227,8 @@ extension Composer {
     guard let q = asking, Answer.interrupts(text, q.question) else { return }
     speaker.stop()
     listenForIt(keeping: 1.2)
-    if !cancelled, Ear.stops.contains(Answer.besides(text, q.question)) { ear?.drop(keeping: 0.2); stopRun() }
+    let extra = Answer.besides(text, q.question)
+    if !cancelled, !Ear.negatedStop(extra), Ear.stops.contains(extra) { ear?.drop(keeping: 0.2); stopRun() }
   }
 
   /// A finished sentence while a question is open. True when it was about that.

@@ -50,6 +50,7 @@ How to work fast and well:
 - A weekday, "tomorrow" or "next week" is counted from the Now line; never ask which one.
 - The request may be in any language; command words stay English.
 - Do every part of the request in order. Do not finish with done until the last part is complete, or you need the user (then ask).
+- The tool, app or website named in the request — or opened by the previous request and still in front — is where the work is done. Never leave it to build the result with shell commands, scripts or another app unless real tries inside it fail; if you must switch, say why in one short sentence with `say` first.
 - After each batch you receive what was verified and what changed. Use it; do not re-check what is already verified.
 - Never claim success without evidence from the results. If something did not work, try a different way once, then ask.
 - When the task is complete, reply with done. 

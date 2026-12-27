@@ -173,6 +173,7 @@ mod tabs;
 mod pointer;
 mod point;
 mod gestures;
+mod discipline;
 mod guidance;
 mod interfaces;
 mod menus;

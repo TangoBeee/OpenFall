@@ -24,7 +24,7 @@ impl Session {
     }
     /// Run one step with risk checks, overlay, dispatch and verification.
     pub fn run(&mut self, step: &Step, gate: &dyn Gate) -> Result<Value> {
-        let _privacy = self.began.is_none().then(|| crate::agent::Privacy::enter(self.private_task));
+        let _privacy = self.began.is_none().then(|| crate::agent::Privacy::enter(&self.private, self.private_task));
         if self.unconfirmed && matches!(step, Step::Run { .. } | Step::Web { .. }) { return Err("Blocked: unconfirmed speech.".into()); }
         // Check before special field setters, web requests and any implicit attachment.
         if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Draw { .. } | Step::Point { .. } | Step::Numbers) {
@@ -42,6 +42,20 @@ impl Session {
         }
         // Whoever drives: an agent of our own, one from outside, a voice.
         if self.for_a_person_only(step) { return Err("Blocked: only the person may do a human check. Tell them, and go on once it is done.".into()); }
+        // Nothing is ever written into a chat or message box unless the request asks to write there (or a game is playing).
+        if self.mode == Mode::Run && !self.user_request.is_empty() && !self.playing {
+            let target = match step {
+                Step::Fill { id, .. } => Some(Some(*id)),
+                Step::Type { id, .. } => Some(*id),
+                _ => None,
+            };
+            if let Some(id) = target {
+                let req = self.all_but_brought();
+                if self.is_chat_box(id) && !crate::agent::guard::to_play(&req) && !crate::agent::guard::asks_to_write_in_chat(&req) {
+                    return Err("Not sent: that is a chat or message box, and the request did not ask to write there.".into());
+                }
+            }
+        }
         if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Web { .. }) { gate.settle()?; }
         if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Find { .. }) { self.claim()?; }
         if self.steps == 0 && self.began.is_none() && !self.placed() && !self.user_request.is_empty() {
@@ -54,6 +68,8 @@ impl Session {
         self.steps += 1;
         let n = self.steps;
         self.show.step(n, &text, "run");
+        let app_now = self.app_name();
+        self.show.status(&crate::ui::show::step_words(step, &text, &app_now));
         self.entered |= self.writes(step);
         if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Find { .. } | Step::Scroll { .. } | Step::Web { .. }) { self.off = None; }
         let pick = match step {
@@ -101,6 +117,7 @@ impl Session {
             Err(_) => ("fail", "failed"),
         };
         self.show.step(n, &text, state);
+        if outcome == "verified" { crate::ui::show::note_moved(); }
         crate::agent::diary::step(logged.as_ref().unwrap_or(&text), &result, started.elapsed());
         let op = match step {
             Step::Gesture { kind, .. } => kind.op(false),
@@ -468,10 +485,7 @@ impl Session {
             self.course(verdict, stakes::Step { why: "", label, of: of.as_deref(), node: subject, screen: &self.nodes, app: &app, text: &words, again })
         };
         let mut aimed = subject.and_then(|n| self.goal(n, matches!(op, Op::Fill(_) | Op::Type(_) | Op::Focus))).map(|(rect, _)| rect);
-        match aimed {
-            Some(rect) => self.show.aim(rect, text),
-            None => self.show.status(text),
-        }
+        if let Some(rect) = aimed { self.show.aim(rect, text); }
         if self.mode != Mode::Run { return self.preview(&before, &course.risk(), gate); }
         // Where much of the window is a picture, that tells what a button did. What moves in it by itself shows
         // while the pointer is on its way.

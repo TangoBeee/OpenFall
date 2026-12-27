@@ -18,6 +18,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     // The bar that started this asks the person itself, and hears what they say to it.
     gate.in_words.store(std::env::var("OPENFALL_ASKS").is_ok_and(|v| v == "voice"), SeqCst);
     let mut session = Session::new(desktop(demo), demo);
+    let _privacy = agent::Privacy::enter(&session.private, false);
     session.mode = mode;
     session.needs_access = std::env::var_os("OPENFALL_NEEDS_ACCESS").is_some();
     session.ticket = std::env::var_os("OPENFALL_CLAIM").map(Into::into);
@@ -139,7 +140,9 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     }
     // From here, closing stdin (Stop in the bar) cancels everything.
     let watcher = gate.clone();
+    let private = session.private_flag();
     thread::spawn(move || {
+        let _privacy = agent::Privacy::share(private);
         let mut input = io::stdin().lock();
         loop {
             let mut line = String::new();
@@ -166,7 +169,16 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             }
             // Everything else about it comes in the same line: see `agent::hearing`.
             let Some(more) = agent::hearing::more(&line) else { break };
-            if !more.is_empty() { watcher.said.lock().unwrap().push(more); }
+            if !more.is_empty() {
+                // "What are you doing?" / "are you stuck?" is answered at once without disturbing the task.
+                let plain = agent::hearing::perhaps(&more).unwrap_or(&more);
+                if let Some(reply) = show::answer_status(plain) {
+                    show::say_now(&reply);
+                    *watcher.hold.lock().unwrap() = None;
+                    continue;
+                }
+                watcher.said.lock().unwrap().push(more);
+            }
             *watcher.hold.lock().unwrap() = None;
         }
         watcher.closed.store(true, SeqCst);
@@ -254,6 +266,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             Ok(())
         }
         Err(e) => {
+            let e = agent::telling::plain_error(&e);
             session.show.end(&format!("Stopped: {e}"));
             if e == NO_ACCESS { eprintln!("{e}"); std::process::exit(77); }
             Err(e)
@@ -367,6 +380,21 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             let message = session.fact(fact, gate)?;
             session.finish("Answered locally.");
             return Ok(agent::Outcome { message, ok: true });
+        }
+    }
+    if plainly && session.mode == session::Mode::Run {
+        if agent::guard::listening_cue(text) {
+            session.asking = true;
+            session.show.end("I'm listening.");
+            show::asks();
+            return Ok(agent::Outcome { message: "I'm listening.".into(), ok: true });
+        }
+        if agent::guard::bare_continue(text) && open.is_none() && session.history.unfinished_task().is_none() && session.history.change.is_none() {
+            let msg = "What would you like me to continue?";
+            session.asking = true;
+            session.show.end(msg);
+            show::asks();
+            return Ok(agent::Outcome { message: msg.into(), ok: true });
         }
     }
     session.memory.about = open.map_or(text, |(task, _)| task).to_string();

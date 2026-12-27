@@ -1,7 +1,7 @@
 use super::*;
 
 pub fn with_history(session: &mut Session, request: &str, run: impl FnOnce(&mut Session) -> Result<Outcome>) -> Result<Outcome> {
-    let _privacy = Privacy::enter(false);
+    let _privacy = Privacy::enter(&session.private, false);
     session.last_mark = None;
     let reset = matches!(request.trim().to_ascii_lowercase().as_str(), "new" | "reset");
     if reset || session.history.last.is_some_and(|t| t.elapsed().as_secs() >= KEPT) {
@@ -22,6 +22,7 @@ pub fn with_history(session: &mut Session, request: &str, run: impl FnOnce(&mut 
     }
     if reset { return Ok(Outcome { message:"Conversation cleared.".into(), ok:true }); }
     (session.entered, session.offhand, session.unseen, session.asking) = (false, false, false, false);
+    session.opened_tool = None;
     session.began = Some(Instant::now());
     session.history.current = None;
     session.history.volume = None;
@@ -112,6 +113,12 @@ pub struct Conversation {
     /// what was typed there is not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     place: Option<String>,
+    /// App or web tool opened by the previous request, while still in front.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool: Option<String>,
+    /// Last unfinished task of Openfall, for a bare "continue" / "go on".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unfinished: Option<String>,
     /// The last request was a question that was answered without the screen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     asked: bool,
@@ -170,6 +177,14 @@ impl Conversation {
     /// Is the site that an earlier request was about still the one in front?
     pub fn still_there(&self, session: &Session) -> bool { self.place.as_ref().is_some_and(|host| session.is_at(host)) }
 
+    /// The tool (app or web site) opened by the previous request, if it is still in front.
+    pub fn tool_in_front(&self, session: &Session) -> Option<String> {
+        self.tool.as_ref().filter(|t| session.at_tool(t)).cloned()
+    }
+
+    /// The last unfinished task of Openfall, if any.
+    pub fn unfinished_task(&self) -> Option<&str> { self.unfinished.as_deref() }
+
     pub fn context(&self) -> String {
         if self.turns.is_empty() { return String::new(); }
         let mut obj = serde_json::json!({"turns":self.turns,"screen":self.screen});
@@ -210,12 +225,22 @@ impl Conversation {
         } else { Disclosure::history(request) };
         // "Try again", twice: the second one means the request too, and not the first "try again".
         let task = if super::guard::once_more(request) { self.last_request().map(String::from).unwrap_or(task) } else { task };
-        self.turns.push((task, outcome));
+        self.turns.push((task.clone(), outcome));
         if self.turns.len() > 4 { self.turns.remove(0); }
         self.badges = session.badge_ticket();
         self.screen = if session.file_answer { String::new() } else { session.screen_summary() };
         let named = crate::net::navigation::named(request).into_iter().find(|host| session.is_at(host));
         if named.is_some() || !self.still_there(session) { self.place = named; }
+        let opened = session.opened_tool.clone()
+            .or_else(|| super::opening::wish(request).and_then(|_| session.current_tool()))
+            .or_else(|| self.tool.clone().filter(|t| session.at_tool(t)));
+        self.tool = opened;
+        let done_ok = result.as_ref().is_ok_and(|o| o.ok && !session.asking && !super::guard::gave_up(&o.message));
+        if done_ok {
+            self.unfinished = None;
+        } else if !super::guard::once_more(request) && !task.trim().is_empty() {
+            self.unfinished = Some(task);
+        }
     }
 
     pub fn save(&self, demo: bool) -> std::io::Result<()> {

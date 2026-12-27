@@ -330,10 +330,14 @@ pub fn serve(mut session: Session) {
         let id = &msg["id"];
         let name = params["name"].as_str().unwrap_or_default();
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
-        let result = call(&mut session, name, &args, control.as_ref());
-        if let Err(e) = &result {
-            session.show.end(&format!("Stopped: {e}"));
-        }
+        let result = {
+            let _privacy = crate::agent::Privacy::enter(&session.private, false);
+            let result = call(&mut session, name, &args, control.as_ref());
+            if let Err(e) = &result {
+                session.show.end(&format!("Stopped: {e}"));
+            }
+            result
+        };
         {
             let mut state = control.status.lock().unwrap();
             state["app"] = if session.attached() { json!(session.disclosure.mask(&session.app())) } else { Value::Null };

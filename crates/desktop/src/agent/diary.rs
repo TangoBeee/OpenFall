@@ -202,6 +202,11 @@ fn with_last(is: impl Fn(&str) -> bool) -> bool {
 /// The task is over. `nothing`: it was talk that was not meant for this, and nothing is kept of it.
 pub(crate) fn end(result: &Result<Outcome>, nothing: bool) {
     let Some(mut t) = NOW.with(|n| n.borrow_mut().take()) else { return };
+    if super::is_private() {
+        if t.held.is_none() { let _ = fs::remove_file(&t.path); }
+        let _ = write(&t.path, "a private window\n");
+        return;
+    }
     if nothing { if t.held.is_none() { let _ = fs::remove_file(&t.path); } return; }
     if let Some(held) = t.held.take() { let _ = write(&t.path, &held); }
     // However long it was, how it ended is told.

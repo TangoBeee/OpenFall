@@ -402,7 +402,7 @@ extension Composer {
       // Even a very short task or a dismissal by the model gets a visible acknowledgement.
       defer {
         if run != nil && !cancelled && asking == nil && mentionedAt < now - Self.mention {
-          mention(doubted || unsure ? Self.quoted(words) : "Working…")
+          mention(doubted || unsure ? Self.quoted(words) : "Starting…")
         }
       }
       if !fromOffer && switches(words) { log("handled by auto switch"); if held { tell("go") }; clickedAt = -100; calledAt = -100; return }

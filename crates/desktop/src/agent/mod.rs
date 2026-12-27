@@ -42,24 +42,47 @@ pub use history::{with_history, Conversation, Marked};
 pub use prompt::SYSTEM;
 pub use shortcuts::{local, sure};
 
-thread_local! { static PRIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-pub(crate) fn private_mode(on: bool) { PRIVATE.set(on); }
-pub(crate) fn is_private() -> bool { PRIVATE.get() }
-pub(crate) struct Privacy(bool);
+thread_local! {
+    static PRIVATE: std::cell::RefCell<std::sync::Arc<std::sync::atomic::AtomicBool>> =
+        std::cell::RefCell::new(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+}
+#[cfg(test)]
+pub(crate) fn private_mode(on: bool) { PRIVATE.with(|p| p.borrow().store(on, std::sync::atomic::Ordering::SeqCst)); }
+pub(crate) fn is_private() -> bool { PRIVATE.with(|p| p.borrow().load(std::sync::atomic::Ordering::SeqCst)) }
+pub(crate) fn private_flag() -> std::sync::Arc<std::sync::atomic::AtomicBool> { PRIVATE.with(|p| p.borrow().clone()) }
+
+pub(crate) struct Privacy {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    previous: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    clear: bool,
+}
 impl Privacy {
-    pub(crate) fn enter(on: bool) -> Self {
-        let previous = is_private();
-        if on { private_mode(true); }
-        Self(previous)
+    /// Bind this thread to a session's private flag. The outermost guard clears it on exit or panic.
+    pub(crate) fn enter(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>, on: bool) -> Self {
+        let previous = PRIVATE.with(|p| p.replace(flag.clone()));
+        let nested = std::sync::Arc::ptr_eq(&previous, flag);
+        if on { flag.store(true, std::sync::atomic::Ordering::SeqCst); }
+        Self { flag: flag.clone(), previous, clear: !nested }
+    }
+    /// Share a session's private flag on a helper thread without clearing it when that thread exits.
+    pub(crate) fn share(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        let previous = PRIVATE.with(|p| p.replace(flag.clone()));
+        Self { flag, previous, clear: false }
     }
 }
-impl Drop for Privacy { fn drop(&mut self) { private_mode(self.0); } }
+impl Drop for Privacy {
+    fn drop(&mut self) {
+        if self.clear { self.flag.store(false, std::sync::atomic::Ordering::SeqCst); }
+        PRIVATE.with(|p| *p.borrow_mut() = self.previous.clone());
+    }
+}
 
 pub(crate) fn public_text(text: &str) -> &str {
     if !is_private() || matches!(text, "" | "Waiting for your approval" | "Thinking" | "Listening" | "Listening…" | "Continuing" |
         "Waiting for the page" | "Waiting for it to finish" | "Waiting for a new message" | "Trying the controls" | "Their move" |
         "Playing" | "Preview only · would require approval" | "Please do the human check, then I'll carry on" |
-        "Paused — you're using this window" | "Looking on screen" | "Looking it up" | "Stopped" | "Done." | stands::TIRED) { text }
+        "Paused — you're using this window" | "Looking on screen" | "Looking it up" | "Working in a private window" |
+        "Working in a private window." | "Stopped" | "Done." | stands::TIRED) { text }
     else if text.starts_with("Question: ") { "A question needs your answer." }
     else if text.starts_with("Stopped: ") { "Stopped in a private window." }
     else { "a private window" }
@@ -141,6 +164,15 @@ pub fn run(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut dy
 fn guard_words(s: &Session, whole: &str) -> String { if s.user_request.trim().is_empty() { whole.to_string() } else { s.user_request.clone() } }
 
 pub fn plan(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut dyn Model, recording: &mut crate::agent::workflows::Recording) -> Result<Outcome> {
+    let own = guard_words(session, request);
+    if session.mode == Mode::Run && !session.doubted {
+        if guard::listening_cue(&own) {
+            return Ok(asked(session, "I'm listening.".into()));
+        }
+        if guard::bare_continue(&own) && session.history.unfinished_task().is_none() && session.history.change.is_none() {
+            return Ok(asked(session, "What would you like me to continue?".into()));
+        }
+    }
     let supplied = session.user_request.is_empty() && (guard::show_only(request) || guard::wants_preview(request));
     if supplied { session.user_request = request.into(); }
     let mode = session.mode;
@@ -266,7 +298,26 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if session.mode == Mode::Run && session.wants_program() { prompt.push_str(INSTALLS); }
     if session.mode == Mode::Run && guard::fills_form(request) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(gate)); }
     if session.mode == Mode::Run && session.wants_gone() { prompt.push_str(UNINSTALLS); }
-    if let Some(last) = session.history.last_request().filter(|_| session.mode == Mode::Run && guard::once_more(request) && session.history.change.is_none()) { prompt.push_str(&format!("\n\n(With that they mean their request before this one, {last:?}: do that now, to its end, another way where the first one failed. Nothing else.)")); }
+    // A tool named in the request, or opened just before when this request belongs in it, is where the work is done.
+    let guard_req = guard_words(session, request);
+    let mut bound_by_request = session.mode == Mode::Run
+        && !guard::wants_shell_task(&guard_req)
+        && !guard::asks(&guard_req)
+        && session.opened_tool.as_ref().is_some_and(|t| session.at_tool(t));
+    let mut bound_tool: Option<String> = if bound_by_request {
+        session.opened_tool.clone()
+    } else if session.mode == Mode::Run {
+        session.history.tool_in_front(session).filter(|t| guard::belongs_in_tool(&guard_req, t))
+    } else { None };
+    if let Some(ref tool) = bound_tool {
+        prompt.push_str(&format!("\n(Stay in {tool:?}: that tool is part of the request. Do the work inside it. Never leave it to build the result with shell commands, scripts or another app unless real tries inside it fail; if you must switch, say why in one short sentence with say \"...\" first.)"));
+    }
+    let (mut tool_tries, mut tool_used, mut switch_announced, mut switched_away, mut honesty_checked) = (0usize, false, false, false, false);
+    if let Some(last) = session.history.unfinished_task().filter(|_| session.mode == Mode::Run && guard::bare_continue(request)) {
+        prompt.push_str(&format!("\n\n(With that they mean Openfall's last unfinished task, {last:?}: continue that task. Never click a 'Continue' menu item or type 'Continue' into the app.)"));
+    } else if let Some(last) = session.history.last_request().filter(|_| session.mode == Mode::Run && guard::once_more(request) && session.history.change.is_none()) {
+        prompt.push_str(&format!("\n\n(With that they mean their request before this one, {last:?}: do that now, to its end, another way where the first one failed. Nothing else.)"));
+    }
     let mut show_only = session.show_only();
     if show_only { prompt.push_str("\nOnly point or draw on visible targets. Do not act. If missing, say so in done."); }
     if session.mode == Mode::Run && !show_only && !guard::asks(request) { prompt.push_str("\n\nNothing has been done yet. What you write now is done as you write it: begin with the first command."); }
@@ -361,6 +412,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     let (mut spoke, mut stands_there) = (false, 0);
     // The last turn, and moment, in which a step changed something.
     let mut worked = (0usize, Instant::now());
+    let mut stalls = 0usize;
     // A model on a small computer may need minutes for one reply: that is no standstill.
     let mut slowest = Duration::ZERO;
     // The steps that did the work, for the next time something like this is asked.
@@ -442,6 +494,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         gate.check()?;
         // The person keeps talking while it works: what they add changes the task at once.
         for more in gate.added() {
+            // "What are you doing?" / "are you stuck?" is answered at once from live state without disturbing the task.
+            let check_text = hearing::perhaps(&more).unwrap_or(&more);
+            if let Some(reply) = crate::ui::show::answer_status(check_text) {
+                session.show.say(&reply);
+                continue;
+            }
             // It may have been meant for someone else: it changes nothing here. The model sees it.
             if let Some(said) = hearing::perhaps(&more) { session.unconfirmed = true; diary::add("heard more, perhaps not meant for it"); prompt = format!("{}\n\n{prompt}", hearing::overheard(said)); continue; }
             // This one is plainly for it, so the task is too.
@@ -532,6 +590,21 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 session.disclosure.mask(&session.app()), listed(session));
             continue;
         }
+        let stall_limit = session.stall_after.max(slowest * 2);
+        if turn > 0 && worked.1.elapsed() >= stall_limit && !gate.waiting() && !guard::wants_wait(request) && stand.is_none() && !session.playing {
+            if stalls == 0 {
+                stalls = 1;
+                worked.1 = Instant::now();
+                session.show.say("Nothing has moved for a while — trying another way.");
+                session.show.status("Trying another way");
+                prompt.push_str("\n(Nothing has moved for a while. Try a different approach now, or if it is stuck for good, call done and say why.)");
+            } else {
+                if verified == 0 && failed > 0 { if let Some(out) = session.script(gate, model, true)? { return Ok(out); } }
+                let msg = format!("Stopped: it looks stuck — nothing has moved. {verified} steps verified. Say “continue” to go on.") + if dead_words > 0 { blind(session) } else { "" };
+                session.finish(&msg);
+                return Ok(Outcome { message: msg, ok: false });
+            }
+        }
         if turn - worked.0 >= STUCK.1 || worked.1.elapsed() > STUCK.0.max(slowest * 4) {
             if verified == 0 && failed > 0 { if let Some(out) = session.script(gate, model, true)? { return Ok(out); } }
             let msg = format!("Stopped: no progress for a while. {verified} steps verified. Say “continue” to go on.") + if dead_words > 0 { blind(session) } else { "" };
@@ -545,7 +618,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         session.show.status(if turn == 0 { "Thinking" } else { "Thinking about the next step" });
         let mut stream = crate::engine::stream_guard::Guard::default();
         let mut feedback: Vec<String> = vec![];
-        let (mut halted, mut waited) = (false, false);
+        let (mut halted, mut waited, mut waited_for) = (false, false, false);
         // It had its word for the thing in front: the rest is for code. Or it said yes, and does it itself.
         let (mut answered, mut agreed) = (false, false);
         // The screen changed under this batch: only label steps may continue.
@@ -651,7 +724,11 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         halted = true;
                     }
                 }
-                Ok(Line::Say(t)) => { session.show.say(&clip(&crate::providers::redact::scrub(&t), 160)); told_them = Some(t); }
+                Ok(Line::Say(t)) => {
+                    session.show.say(&clip(&crate::providers::redact::scrub(&t), 160));
+                    told_them = Some(t);
+                    if bound_tool.is_some() && tool_tries >= 2 { switch_announced = true; }
+                }
                 Ok(Line::Done(t)) => {
                     finish.get_or_insert((true, t));
                 }
@@ -922,6 +999,55 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     }
                     if let Some(there) = crafts.0.then(|| session.on_paper(&step)).flatten() { step = there; }
                     let approach = guard::method(&step);
+                    let mut explicit_switch = false;
+                    if let Some(ref tool) = bound_tool {
+                        let leaving_via_shell = matches!(step, Step::Run { .. })
+                            && !guard::wants_shell_task(request);
+                        let (other_target, named_target) = match &step {
+                            Step::Open { app } => (
+                                !app.eq_ignore_ascii_case(tool) && !session.at_tool(app),
+                                guard::names_target(request, app, false),
+                            ),
+                            Step::Goto { url, .. } => {
+                                let same_site = crate::net::navigation::normalize_url(url).ok().is_some_and(|u| {
+                                    let host = u.host.to_lowercase();
+                                    let host = host.strip_prefix("www.").unwrap_or(&host);
+                                    let t = tool.to_lowercase();
+                                    let t = t.strip_prefix("www.").unwrap_or(&t);
+                                    host == t || host.ends_with(&format!(".{t}"))
+                                }) || url.to_lowercase().contains(&tool.to_lowercase());
+                                (
+                                    session.in_browser() && session.at_tool(tool) && !same_site,
+                                    guard::names_target(request, url, true),
+                                )
+                            }
+                            _ => (false, false),
+                        };
+                        let leaving_via_app = other_target && !named_target;
+                        if other_target && named_target { explicit_switch = true; }
+                        if leaving_via_shell || leaving_via_app {
+                            if tool_tries < 2 {
+                                feedback.push(if leaving_via_shell {
+                                    format!("✗ {label}: refused. {tool:?} is in front and is part of the request — do the work in {tool:?} instead of making it with a shell command or script. Only try another way after real tries in {tool:?} fail.")
+                                } else {
+                                    format!("✗ {label}: refused. {tool:?} is part of the request — do the work in {tool:?} first instead of switching to another tool.")
+                                });
+                                halted = true;
+                                return Ok(());
+                            }
+                            if !switch_announced {
+                                feedback.push(format!("✗ {label}: refused. Before leaving {tool:?} to do this another way, tell the person in one short sentence with say \"...\" why it did not work in {tool:?} and what you will use instead."));
+                                halted = true;
+                                return Ok(());
+                            }
+                            if gate.waiting() {
+                                feedback.push("(stopped before switching: the person spoke)".into());
+                                halted = true;
+                                return Ok(());
+                            }
+                            switched_away = true;
+                        }
+                    }
                     if attempts.exhausted(approach) && !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_)) {
                         method = Some(approach);
                         halted = true;
@@ -954,6 +1080,32 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     session.passing = by_code.get() && each.passes(&step);
                     let deeds = session.deeds;
                     let mut result = session.run(&step, gate);
+                    if explicit_switch && result.is_ok() {
+                        if guard::parts(request) > 1 {
+                            bound_tool = session.opened_tool.clone().or_else(|| session.current_tool());
+                            bound_by_request = bound_tool.is_some();
+                        } else {
+                            bound_tool = None;
+                            bound_by_request = false;
+                        }
+                        (tool_tries, tool_used, switch_announced, switched_away) = (0, false, false, false);
+                    } else if bound_tool.is_none() && matches!(step, Step::Open { .. } | Step::Goto { .. }) && guard::parts(request) > 1 {
+                        if result.is_ok() {
+                            bound_tool = session.opened_tool.clone().or_else(|| session.current_tool());
+                            bound_by_request = bound_tool.is_some();
+                        } else if let Step::Open { app } = &step {
+                            // Slow/failed app launch: do not silently swap to another app without telling the person.
+                            bound_tool = Some(app.clone());
+                            bound_by_request = true;
+                            tool_tries = 2;
+                        }
+                    }
+                    if let Some(ref tool) = bound_tool {
+                        if session.at_tool(tool) && matches!(step, Step::Click { .. } | Step::ClickAt { .. } | Step::Fill { .. } | Step::Type { .. } | Step::Key { .. } | Step::Menu { .. } | Step::Gesture { .. } | Step::GestureAt { .. } | Step::Sketch { .. } | Step::Cell { .. }) {
+                            tool_tries += 1;
+                            if result.as_ref().is_ok_and(|v| v["verified"] == true) { tool_used = true; }
+                        }
+                    }
                     // "Undo", "Clear" and the like: what is there now is not known any more.
                     if picture.is_none() && !looks { there_now.clear(); }
                     // Something came on top of it, and nothing was sent: was it only a notice, the step goes on.
@@ -1017,6 +1169,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                 } else if matches!(&step, Step::Draw { shape, .. } if shape == "clear") { marked = false; }
                                 did |= !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Scroll { .. })
                                     && (!mark_step || show_only || guard::wants_draw(request) || guard::wants_preview(request));
+                                waited_for |= matches!(step, Step::Wait { .. } | Step::Pause { .. });
                                 if matches!(step, Step::Fill { .. } | Step::Type { .. } | Step::Cell { .. } | Step::Run { .. }) {
                                     typed = true;
                                 }
@@ -1166,6 +1319,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             // tried already ("I was not able to"). Most screens speak for themselves.
             model.careful(trouble || long);
             let asked = Instant::now();
+            let _stretch = crate::ui::show::stretch("Waiting for reply");
             let (reply, began) = loop {
                 attempt += 1;
                 let mut got_line = false;
@@ -1372,6 +1526,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // What it began is still going on. A person who is to export something waits until it is exported.
         if !halted && tried && lasting < 3 && !long && session.mode == Mode::Run && !gate.waiting() && ending.as_ref().is_some_and(|(done, _)| *done) {
             if let Some((what, over)) = session.until_over(&going, gate)? {
+                worked.1 = Instant::now();
+                stalls = 0;
                 trace(started, if over { "waited for the end of what it began" } else { "what it began goes on" });
                 // What takes longer is said once.
                 (ending, lasting, changed) = (None, lasting + if over { 1 } else { 3 }, true);
@@ -1650,8 +1806,18 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 let msg = format!("Stopped: {} did not take my lines, so nothing is drawn. Another drawing app or website may work.", clip(&session.app(), 60));
                 session.finish(&msg);
                 return Ok(Outcome { message: msg, ok: false });
+            } else if let Some(missing) = (done && !halted && !honesty_checked && !question && !nothing && !crafts.0 && session.mode == Mode::Run)
+                .then(|| guard::missing_from_result(request, &did_so(&log, &feedback), &text, bound_tool.as_deref().filter(|_| bound_by_request || guard::creates_work(request)), tool_used && !switched_away))
+                .filter(|m| !m.is_empty()) {
+                honesty_checked = true;
+                let where_in = bound_tool.as_deref().map(|t| format!(" in {t:?}")).unwrap_or_default();
+                feedback.push(format!("(before this counts: compare what you made with the request. Not confirmed yet: {}. If you can still add them{where_in}, do that now; otherwise call done again and say plainly what is missing.)", missing.join(", ")));
             } else if done && !halted {
-                recording.verified = session.mode == Mode::Run && unverified == 0 && uncertain_keys == 0;
+                let missing = if !question && !nothing && !crafts.0 && session.mode == Mode::Run {
+                    guard::missing_from_result(request, &did_so(&log, &feedback), &text, bound_tool.as_deref().filter(|_| bound_by_request || guard::creates_work(request)), tool_used && !switched_away)
+                } else { vec![] };
+                let text = if missing.is_empty() { text } else { format!("{} (Missing or unconfirmed: {}.)", text.trim_end(), missing.join(", ")) };
+                recording.verified = session.mode == Mode::Run && unverified == 0 && uncertain_keys == 0 && missing.is_empty();
                 // What did not get there is no example to follow.
                 if session.mode == Mode::Run && !guard::gave_up(&text) && ![guard::undone, guard::pending].iter().any(|f| f(&guard::unheld(&text, request))) && !guard::untouched(&text, request) { session.memory.worked(request, &way); }
                 // It says so against what was seen of its steps: the person has to know before they order
@@ -1702,7 +1868,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 feedback.push(if big { "(done ignored: the screen changed a lot. Look at the new elements first.)" } else { "(done ignored: a step in this batch failed. Look at the results first.)" }.into());
             }
         }
-        if did { worked = (turn, Instant::now()); }
+        if did { worked = (turn, Instant::now()); stalls = 0; }
+        else if waited_for { worked.1 = Instant::now(); }
         if (ran > 0 || method.is_some()) && verified == verified_before && !stale && !did {
             attempts.failed(method.unwrap_or("another place"));
             if attempts.count == 3 {
@@ -1898,7 +2065,7 @@ fn blind(session: &mut Session) -> &'static str {
 
 /// Nothing in front to read (an empty desktop or Space): start from nothing, not an error.
 pub fn no_window(e: &str) -> bool {
-    e.contains("No app window") || e.contains("no open window") || e.contains("No active app") || e.contains("Not attached")
+    e.contains("No app window") || e.contains("no open window") || e.contains("No active app") || e.contains("Not attached") || e.contains("No attached window")
 }
 
 fn rows(v: &Value) -> String {

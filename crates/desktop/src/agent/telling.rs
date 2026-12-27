@@ -34,6 +34,15 @@ pub(super) fn bare(message: &str) -> (&str, bool) {
     (text, sure)
 }
 
+/// Replace internal engine errors ("No attached window", "Not attached") with plain words.
+pub(crate) fn plain_error(e: &str) -> String {
+    if e.contains("No attached window") || e.trim() == "Not attached" {
+        "There is no open window in front right now. Tell me which app or site to open.".into()
+    } else {
+        e.to_string()
+    }
+}
+
 /// How a task ended, as far as the person has to be told.
 #[cfg(any(test, not(target_os = "macos")))]
 #[derive(Debug, PartialEq)]

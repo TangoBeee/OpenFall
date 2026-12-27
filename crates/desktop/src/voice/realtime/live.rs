@@ -123,7 +123,14 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
             let previous = std::mem::replace(&mut session.user_request, request.clone());
             let hearings = std::mem::take(&mut session.hearings);
             let history = request.is_empty().then(|| std::mem::take(&mut session.history));
-            let result = crate::agent::run(session, &voice, &request, rt);
+            let result = {
+                let _privacy = crate::agent::Privacy::enter(&session.private, false);
+                let result = crate::agent::run(session, &voice, &request, rt);
+                if let Err(e) = &result {
+                    if gate.check().is_ok() { session.show.end(e); }
+                }
+                result
+            };
             if let Some(history) = history { session.history = history; }
             session.hearings = hearings;
             session.user_request = previous;
@@ -141,7 +148,6 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
             }
             Err(e) => {
                 gate.check()?;
-                session.show.end(&e);
                 emit(json!({"ev":"stopped","text":e}));
             }
         }

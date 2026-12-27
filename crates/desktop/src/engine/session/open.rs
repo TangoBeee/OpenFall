@@ -93,6 +93,7 @@ impl Session {
         }
         self.show.status(&format!("Opening {name}"));
         self.let_go();
+        self.opened_tool = Some(name.to_string());
         self.desk.open(name)?;
         self.taken_over(Some(name), gate)?;
         self.first_look(None, gate)?;
@@ -159,28 +160,46 @@ impl Session {
     /// The name of the browser they use, when that is what `name` stands for: "the browser".
     fn their_browser(&self, name: &str) -> Option<String> { platform::the_browser(name).then(|| self.desk.default_browser()).flatten() }
 
-    /// Take the window that has just come. An app that starts may put another one in its place a moment
-    /// later, as the settings of a Mac do: that one then, for up to 2 s.
+    /// Take the window that has just come. Slow-starting apps (editors, IDEs) may take many
+    /// seconds to show their first window; wait up to `startup_wait` instead of giving up early.
     fn taken_over(&mut self, app: Option<&str>, gate: &dyn Gate) -> Result<()> {
         let begun = Instant::now();
+        let limit = if app.is_some() { self.startup_wait } else { Duration::from_secs(2) };
+        let mut last_tick = 0u64;
         loop {
             match self.on_attached(gate) {
-                Err(e) if !crate::agent::over(&e) && begun.elapsed() < Duration::from_secs(2) => {
+                Err(e) if !crate::agent::over(&e) && begun.elapsed() < limit => {
+                    let secs = begun.elapsed().as_secs();
+                    if secs >= 2 && secs >= last_tick + 2 {
+                        last_tick = secs;
+                        if let Some(name) = app { self.show.status(&format!("Waiting for {name} to open ({secs}s)")); }
+                    }
                     gate.sleep(Duration::from_millis(40))?;
                     let _ = self.desk.attach(app);
+                }
+                Err(e) if !crate::agent::over(&e) && app.is_some() => {
+                    let name = app.unwrap_or("The app");
+                    return Err(format!("{name} has not shown a window yet."));
                 }
                 done => return done,
             }
         }
     }
 
-    /// The first reading. While an app comes over from another desktop, its window is not the
-    /// same from one moment to the next: look again, as a person would, for up to 2 s.
+    /// The first reading. While an app starts or comes over from another desktop, its window may
+    /// not be ready right away: wait up to `startup_wait` when it was just opened.
     fn arrive(&mut self, gate: &dyn Gate) -> Result<Vec<Node>> {
         let begun = Instant::now();
+        let limit = if self.opened_tool.is_some() { self.startup_wait } else { Duration::from_secs(2) };
+        let mut last_tick = 0u64;
         loop {
             match self.read(gate) {
-                Err(_) if begun.elapsed() < Duration::from_secs(2) => {
+                Err(_) if begun.elapsed() < limit => {
+                    let secs = begun.elapsed().as_secs();
+                    if secs >= 2 && secs >= last_tick + 2 {
+                        last_tick = secs;
+                        if let Some(name) = self.opened_tool.clone() { self.show.status(&format!("Waiting for {name} to open ({secs}s)")); }
+                    }
                     gate.sleep(Duration::from_millis(40))?;
                     let _ = self.desk.rebind();
                     let _ = self.sync_instance();
@@ -307,6 +326,7 @@ impl Session {
         }
         gate.check()?;
         self.show.status(&format!("Opening {}", site.host));
+        self.opened_tool = Some(bare(&site.host).to_owned());
         let began = Instant::now();
         self.let_go();
         if self.placed() {
@@ -541,7 +561,7 @@ impl Session {
             gate.ask("Open this folder?", &visible(folder))?;
         }
         gate.check()?;
-        self.show.status(&format!("Opening {folder}"));
+        self.show.status("Opening folder");
         self.let_go();
         let before = self.title_before(None);
         self.desk.open_folder(folder)?;

@@ -3,7 +3,7 @@ import Foundation
 /// What the words of a sentence mean for Openfall.
 extension Ear {
   static func words(_ text: String) -> [String] {
-    text.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
+    text.replacingOccurrences(of: "’", with: "'").lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
   }
   /// The hearings that differ from the first in more than spelling marks.
   static func different(_ said: String, _ others: [String]) -> [String] {
@@ -135,6 +135,21 @@ extension Ear {
   /// These also begin a sentence ("para mañana …"): they stop only when nothing follows.
   static let halfway: Set<String> = ["para", "pare", "alto", "dur", "halt", "停", "取消", "cancelar", "annuler", "abbrechen", "إلغاء", "취소"]
 
+  /// Words that turn "stop" into its opposite or another noun ("don't stop", "never stop", "bus stop").
+  static let noStop: Set<String> = ["don't", "dont", "not", "never", "until", "till", "bus", "non", "next", "last", "first"]
+  static func negatedStop(_ text: String) -> Bool {
+    let all = words(text)
+    let plain = all.joined(separator: " ")
+    if plain == "never mind" || plain == "nevermind" { return false }
+    // Check negation only on the clause containing the final "stop" (so "don't stop, stop now" still stops).
+    let clauses = text.replacingOccurrences(of: "’", with: "'").lowercased()
+      .split { ".,;!?".contains($0) }
+      .map { words(String($0)) }
+      .filter { !$0.isEmpty }
+    let relevant = clauses.last(where: { $0.contains("stop") }) ?? clauses.last ?? all
+    return !Set(relevant).isDisjoint(with: ["don't", "dont", "not", "never", "until", "till"])
+  }
+
   static func meaning(_ text: String, _ moment: Moment) -> Meaning {
     var rest = text.trimmingCharacters(in: .whitespacesAndNewlines)
     var called = false
@@ -159,9 +174,9 @@ extension Ear {
       if plain.range(of: "^(open|aap|upon|up and|often|top|i) (phone|fone|full|fall|call)$", options: .regularExpression) != nil { return .wake }
       // "Open full stop": the name was lost, the word that counts was not.
       let few = all.count <= (["hey", "he", "ok", "okay"].contains(all[0]) ? 4 : 3)
-      if few, all.last == "stop", all[0] == "open" || !verbs.contains(all[0]), Set(all).isDisjoint(with: ["don't", "not", "never", "bus", "non", "next", "last", "first"]) { return .stop }
+      if few, all.last == "stop", all[0] == "open" || !verbs.contains(all[0]), !negatedStop(rest), Set(all).isDisjoint(with: ["bus", "non", "next", "last", "first"]) { return .stop }
     }
-    if stops.contains(plain) {
+    if plain == "never mind" || plain == "nevermind" || (stops.contains(plain) && !negatedStop(rest) && Set(all).isDisjoint(with: ["bus", "non", "next", "last", "first"])) {
       if moment.running { return .stop }
       // The task it was meant for has just ended. Later it is about something else, like a song.
       return called || moment.since > 3 && moment.near && !moment.aside ? .request(rest) : .ignore

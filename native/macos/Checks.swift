@@ -251,9 +251,11 @@ func checkMeaning() {
   // During a task: stop, corrections and additions, but not everything people say.
   for word in ["stop", "Cancel that", "Openfall stop", "wait, stop"] { check(word, .stop, running: true, since: 0) }
   // The name lost in an accent, and "stop" not. All of these were written down for "Openfall, stop".
-  for said in ["Open full stop", "Often fall stop", "Top full stop", "Open phone stop", "Hey often full stop", "No, stop", "Openfall, stop."] { check(said, .stop, running: true, since: 0) }
+  for said in ["Open full stop", "Often fall stop", "Top full stop", "Open phone stop", "Hey often full stop", "No, stop", "Openfall, stop.", "never mind", "Never mind."] { check(said, .stop, running: true, since: 0) }
   for said in ["Open fall", "Open phone", "Often fall"] { check(said, .wake, running: true, since: 0) }
-  for said in ["don't stop", "type a full stop", "the next stop"] { precondition(Ear.meaning(said, .init(running: true, since: 0)) != .stop, said) }
+  for said in ["don't stop", "Don’t stop", "dont stop", "do not stop", "don't stop until it's done", "never stop", "please don’t stop", "type a full stop", "the next stop"] { precondition(Ear.meaning(said, .init(running: true, since: 0)) != .stop, said) }
+  precondition(!Ear.negatedStop("never mind"), "never mind must not be negated")
+  precondition(!Ear.negatedStop("don't stop, stop now"), "trailing stop clause must not be negated")
   taken(["no the other one", "I wanted the cheaper one", "also add a coke", "not that, the blue one"], running: true, since: 0)
   left(["hmm", "mum is on the phone"], running: true, since: 0)
   // "Stop" said as the task ends was for the task; a little later it is for the song it started.

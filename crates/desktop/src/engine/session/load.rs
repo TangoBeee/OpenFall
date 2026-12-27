@@ -123,12 +123,23 @@ impl Session {
     /// has neither a bar nor a dialog of its own may be anything: that one is not waited for as long.
     pub fn until_over(&mut self, before: &[String], gate: &dyn Gate) -> Result<Option<(String, bool)>> {
         let Some(what) = self.going_on().into_iter().find(|w| !before.contains(w)) else { return Ok(None) };
-        self.show.status("Waiting for it to finish");
+        let label = if what.to_lowercase().contains("export") { "Waiting for the export" }
+            else if what.to_lowercase().contains("render") { "Waiting for render" }
+            else if what.to_lowercase().contains("download") { "Waiting for download" }
+            else if what.to_lowercase().contains("upload") { "Waiting for upload" }
+            else { "Waiting for it to finish" };
+        self.show.status(label);
         let begun = Instant::now();
         // Between two parts of the work there may be nothing for a moment.
         let mut quiet = 0;
+        let mut last_tick = 0u64;
         while quiet < 2 {
             if gate.waiting() { return Ok(Some((what, false))); }
+            let secs = begun.elapsed().as_secs();
+            if secs >= 2 && secs >= last_tick + 2 {
+                last_tick = secs;
+                self.show.status(&format!("{label} ({secs}s)"));
+            }
             gate.sleep(Duration::from_millis(120))?;
             let Ok(now) = self.sync_instance().and_then(|_| self.read(gate)) else { gate.check()?; break };
             let on = now.iter().find(|n| under_way(n) && !before.iter().any(|b| b == n.name.trim()));

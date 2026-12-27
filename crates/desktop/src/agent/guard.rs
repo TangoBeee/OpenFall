@@ -2270,3 +2270,158 @@ fn many_picture_steps() {
         assert!(matches!(loops.check(&Step::Key { keys: "right".into() }, "right", 1, true), Verdict::Fresh));
     }
 }
+
+/// Compare what was done and what `done` claims against the request (tool used, requested length,
+/// requested features after "with ..."). Returns what is still missing or unconfirmed.
+pub fn missing_from_result(request: &str, did: &[String], done_text: &str, bound_tool: Option<&str>, used_tool: bool) -> Vec<String> {
+    let mut missing = vec![];
+    let done_low = done_text.to_lowercase().replace('’', "'");
+    let did_low = did.join("\n").to_lowercase();
+    let honest_gap = |item: &str| {
+        let stem: String = item.chars().take(4).collect();
+        ["missing", "without", "not added", "couldn't", "could not", "unable to", "no ", "instead", "skipped", "outside", "different app", "not in "]
+            .iter().any(|k| done_low.contains(k)) && (stem.len() < 3 || done_low.contains(&stem))
+    };
+    if let Some(tool) = bound_tool.filter(|_| !used_tool) {
+        let tool_low = tool.to_lowercase();
+        let confessed = ["instead", "not in ", "couldn't use", "could not use", "outside", "different app", "did not open", "has not shown", "missing"]
+            .iter().any(|k| done_low.contains(k)) && (done_low.contains(&tool_low) || done_low.contains("tool") || done_low.contains("editor") || done_low.contains("app"));
+        if !confessed {
+            missing.push(format!("made in {tool}"));
+        }
+    }
+    let req_low = request.to_lowercase().replace('’', "'");
+    let creates = creates_work(&req_low);
+    if !creates { return missing; }
+    // Check explicit requested duration (e.g. "15-second", "15 seconds", "2-minute").
+    let tokens: Vec<&str> = req_low.split(|c: char| !c.is_alphanumeric() && c != '-').filter(|t| !t.is_empty()).collect();
+    for i in 0..tokens.len() {
+        let (num, unit) = if let Some((a, b)) = tokens[i].split_once('-') {
+            (a, b)
+        } else if i + 1 < tokens.len() {
+            (tokens[i], tokens[i + 1])
+        } else { continue };
+        if num.chars().all(|c| c.is_ascii_digit()) && !num.is_empty() && matches!(unit, "second" | "seconds" | "sec" | "secs" | "minute" | "minutes" | "min" | "mins") {
+            let short_unit = if unit.starts_with('m') { "minute" } else { "second" };
+            let confirmed_in_did = did_low.contains(num) && (did_low.contains(short_unit) || did_low.contains(&format!("{num}s")));
+            let confirmed_in_done = done_low.contains(num) && (done_low.contains(short_unit) || done_low.contains(&format!("{num}s")) || done_low.contains("sec") || done_low.contains("min"));
+            if !confirmed_in_did && !confirmed_in_done && !honest_gap("length") && !honest_gap("duration") && !honest_gap(short_unit) {
+                missing.push(format!("{num}-{short_unit} length"));
+            }
+            break;
+        }
+    }
+    // Check explicit additions after "with " (e.g. "with music, animations and effects").
+    if !wants_shell_task(request) {
+        if let Some((_, after_with)) = req_low.split_once(" with ") {
+            let cut = after_with.split(['.', '!', '?', ';', '\n']).next().unwrap_or(after_with);
+            let cut = [" that ", " which ", " in ", " on ", " to ", " for ", " from ", " using ", " about "]
+                .iter().filter_map(|sep| cut.find(sep)).min().map_or(cut, |i| &cut[..i]);
+            let stop_words = ["it", "me", "them", "my", "this", "that", "you", "your", "our", "their", "a", "an", "the", "some", "any", "nothing", "no"];
+            for raw in cut.split(',').flat_map(|p| p.split(" and ")) {
+                let mut item = raw.trim();
+                for art in ["a ", "an ", "the ", "some ", "good ", "nice ", "cool "] {
+                    if let Some(rest) = item.strip_prefix(art) { item = rest.trim(); }
+                }
+                let item = item.trim_matches(|c: char| !c.is_alphanumeric() && c != ' ' && c != '-');
+                let wc = item.split_whitespace().count();
+                if item.len() < 3 || wc == 0 || wc > 3 || stop_words.contains(&item) { continue; }
+                let main = item.split_whitespace().last().unwrap_or(item);
+                let stem: String = main.chars().take(4).collect();
+                if stem.len() < 3 { continue; }
+                let in_did = did_low.contains(&stem);
+                let in_done = done_low.contains(&stem);
+                if !in_did && !in_done && !honest_gap(main) {
+                    missing.push(item.to_string());
+                }
+            }
+        }
+    }
+    missing
+}
+
+/// Does the request ask to create, edit, or produce creative work?
+pub fn creates_work(request: &str) -> bool {
+    let low = request.to_lowercase().replace('’', "'");
+    let found = words(&low).any(|w| matches!(w, "create" | "make" | "edit" | "build" | "design" | "generate" | "export" | "render" | "produce" | "compose" | "draw"));
+    found
+}
+
+/// Does this follow-up request belong inside the previously opened `tool`?
+/// When in doubt it is unrelated: file/shell/sum/volume/lookup/other-app requests go on at once.
+pub fn belongs_in_tool(request: &str, tool: &str) -> bool {
+    if wants_shell_task(request) || asks(request) { return false; }
+    let low = request.to_lowercase().replace('’', "'");
+    let tool_low = tool.trim().to_lowercase();
+    let tool_bare = tool_low.strip_prefix("www.").unwrap_or(&tool_low);
+    let tool_stem = tool_bare.split('.').next().unwrap_or(tool_bare);
+    let names_tool = (!tool_low.is_empty() && low.contains(&tool_low))
+        || (tool_stem.len() >= 3 && words(&low).any(|w| w == tool_stem));
+    let trimmed = super::early::trim_fillers(&low);
+    let starts_other = ["open ", "go to ", "visit ", "switch to ", "look up ", "search ", "google "]
+        .iter().any(|p| trimmed.starts_with(p))
+        || super::opening::wish(request).is_some();
+    if starts_other && !names_tool { return false; }
+    if names_tool { return true; }
+    let refers_back = ["in it", "in there", "in this tool", "in this app", "in this editor", "using it", "with it"]
+        .iter().any(|p| low.contains(p));
+    refers_back || creates_work(&low)
+}
+
+/// Did the request explicitly name `target` (an app name or a URL/host) to switch to?
+pub fn names_target(request: &str, target: &str, is_url: bool) -> bool {
+    let req_low = request.to_lowercase().replace('’', "'");
+    let tgt_low = target.trim().to_lowercase();
+    if tgt_low.is_empty() { return false; }
+    if req_low.contains(&tgt_low) { return true; }
+    if is_url {
+        let host = crate::net::navigation::normalize_url(&tgt_low).ok().map(|u| u.host).unwrap_or_else(|| tgt_low.clone());
+        let host = host.strip_prefix("www.").unwrap_or(&host);
+        if !host.is_empty() && req_low.contains(host) { return true; }
+        let skip = ["com", "org", "net", "io", "co", "gov", "edu", "app", "dev", "www", "example"];
+        host.split('.').any(|part| part.len() >= 3 && !skip.contains(&part) && words(&req_low).any(|w| w == part))
+    } else {
+        if crate::platform::is_browser(target) && (crate::platform::names_browser(&req_low) || words(&req_low).any(|w| w == "browser")) {
+            return true;
+        }
+        tgt_low.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3 && !matches!(*w, "app" | "the" | "new" | "mac" | "for"))
+            .any(|w| words(&req_low).any(|rw| rw == w))
+    }
+}
+
+/// "Hey, so listen", "listen up": pure attention-getter with no task yet.
+pub fn listening_cue(request: &str) -> bool {
+    let low = request.to_lowercase().replace('’', "'");
+    let w: Vec<&str> = words(&low)
+        .filter(|w| !matches!(*w, "hey" | "hi" | "hello" | "openfall" | "ok" | "okay" | "so" | "well" | "um" | "uh" | "wait" | "yo" | "please" | "there" | "just" | "actually"))
+        .collect();
+    matches!(w.join(" ").as_str(), "listen" | "listen up" | "listen to me" | "hear me out" | "are you listening")
+}
+
+/// Bare "continue", "go on", "keep going", "resume" with no target of its own.
+pub fn bare_continue(request: &str) -> bool {
+    let low = request.to_lowercase().replace('’', "'");
+    let w: Vec<&str> = words(&low)
+        .filter(|w| !matches!(*w, "hey" | "hi" | "openfall" | "ok" | "okay" | "so" | "please" | "just" | "now" | "can" | "you"))
+        .collect();
+    matches!(w.join(" ").as_str(), "continue" | "go on" | "keep going" | "carry on" | "resume")
+}
+
+/// Did the request explicitly ask for a computer/file/shell task (not creative work inside an open tool)?
+pub fn wants_shell_task(request: &str) -> bool {
+    if asks(request) && of_the_computer(request) { return true; }
+    let low = request.to_lowercase();
+    let explicit = words(&low).any(|w| matches!(w, "folder" | "folders" | "directory" | "disk" | "storage" | "battery" | "volume" | "terminal" | "script" | "shell" | "command" | "trash" | "zip" | "unzip" | "archive" | "desktop" | "downloads" | "documents"));
+    let file_task = words(&low).any(|w| matches!(w, "find" | "locate" | "list" | "newest" | "largest" | "oldest" | "recent" | "rename" | "move" | "delete" | "count"))
+        && words(&low).any(|w| matches!(w, "file" | "files"));
+    explicit || file_task
+}
+
+/// Did the request ask to write, type, send, or reply in a chat or message box?
+pub fn asks_to_write_in_chat(request: &str) -> bool {
+    if wants_text(request) || wants_sent(request) || sends_last(request) || super::stands::stands(request).is_some() { return true; }
+    let low = request.to_lowercase().replace('’', "'");
+    let asked = words(&low).any(|w| matches!(w, "type" | "write" | "send" | "reply" | "respond" | "answer" | "message" | "text" | "chat" | "tell" | "say" | "ask" | "draft" | "comment" | "post" | "dm" | "ping" | "prompt" | "thank" | "greet" | "wish" | "inform" | "congratulate"));
+    asked
+}

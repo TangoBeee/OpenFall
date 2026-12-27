@@ -40,9 +40,29 @@ type Shared = Arc<Mutex<Socket>>;
 
 /// A lone spoken word that means "stop what you're doing".
 pub fn is_stop(heard: &str) -> bool {
-    let t: String = heard.to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect();
-    matches!(t.split_whitespace().collect::<Vec<_>>().join(" ").as_str(),
-        "stop" | "stop stop" | "stop it" | "cancel" | "cancel that" | "wait" | "never mind" | "nevermind" | "hold on" | "abort")
+    let clean = heard.to_lowercase().replace('’', "'");
+    let all: Vec<&str> = clean.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    let phrase = all.join(" ");
+    if matches!(phrase.as_str(), "never mind" | "nevermind") {
+        return true;
+    }
+    // Check negation only on the clause containing the final stop word (so "don't stop, stop now" still stops).
+    let last_clause = clean
+        .split(['.', ',', ';', '!', '?'])
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .next_back()
+        .unwrap_or(&clean);
+    let clause_words: Vec<&str> = last_clause
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let negated = |ws: &[&str]| ws.iter().any(|w| matches!(*w, "don't" | "dont" | "not" | "never" | "until" | "till"));
+    if negated(&clause_words) {
+        return false;
+    }
+    matches!(clause_words.join(" ").as_str(),
+        "stop" | "stop stop" | "stop it" | "stop now" | "cancel" | "cancel that" | "wait" | "never mind" | "nevermind" | "hold on" | "abort")
 }
 
 /// Keep one replaceable screen item, independent of requests and tool outputs.
@@ -525,7 +545,13 @@ mod tests {
     fn stop_words() {
         assert!(super::is_stop("Stop!"));
         assert!(super::is_stop(" cancel that. "));
+        assert!(super::is_stop("never mind"));
+        assert!(super::is_stop("Never mind."));
+        assert!(super::is_stop("don't stop, stop now"));
         assert!(!super::is_stop("stop the timer"));
+        for s in ["Don't stop", "Don’t stop", "dont stop", "do not stop", "don't stop until it's done", "never stop"] {
+            assert!(!super::is_stop(s), "{s}");
+        }
     }
     #[test]
     fn a_step_is_ready_before_the_call_ends() {

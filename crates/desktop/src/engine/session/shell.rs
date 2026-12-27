@@ -125,9 +125,10 @@ impl Session {
             gate.ask("Run this command?", &review_detail(format!("{}\n\n{why}\n\nIt has no internet, and cannot read hidden files or the data of other apps.", visible(line)))?)?;
         }
         gate.check()?;
-        if line.starts_with("files ") { self.show.status("Working with files"); }
-        else { self.show.status(&format!("Running {}", clip(line, 60))); }
+        let bg_label = crate::ui::show::step_words(&Step::Run { line: line.to_string() }, text, "");
+        self.show.status(&bg_label);
         self.show.state("loading");
+        let _tick = crate::ui::show::stretch(&bg_label);
         let ran = self.desk.command_line(&job, &|| gate.check().is_err())?;
         gate.check()?;
         (self.last_act, self.unseen) = (Some(Instant::now()), true);

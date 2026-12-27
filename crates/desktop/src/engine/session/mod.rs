@@ -612,6 +612,7 @@ pub struct Session {
     dragged: Option<measure::Drag>,
     /// The picture right before a press on a button, where only that tells what it did.
     eye: Option<pointer::Eye>,
+    pub(crate) private: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) private_task: bool,
     place_failed: bool,
     pub private_answer: bool,
@@ -778,6 +779,12 @@ pub struct Session {
     pub away_for: Duration,
     /// How long a site may take to answer a link or a search.
     pub load_for: Duration,
+    /// How long an app may take to show its first window after being opened.
+    pub startup_wait: Duration,
+    /// How long with nothing moving before we say so and try another way.
+    pub stall_after: Duration,
+    /// App or site opened by this request (or a step of it), so we keep working in it.
+    pub(crate) opened_tool: Option<String>,
     pub receipts: VecDeque<Value>,
     pub steps: usize,
     /// How many of them did something that is asked about first, or that the person had asked for in
@@ -949,6 +956,7 @@ impl Session {
             #[cfg(feature = "realtime")]
             browser: None,
             mode: Mode::Run,
+            private: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             private_task: false,
             place_failed: false,
             private_answer: false,
@@ -1030,6 +1038,9 @@ impl Session {
             give_way_for: Duration::from_secs(20),
             away_for: Duration::from_secs(30 * 60),
             load_for: Duration::from_secs(8),
+            startup_wait: Duration::from_secs(20),
+            stall_after: Duration::from_secs(20),
+            opened_tool: None,
             receipts: VecDeque::new(),
             steps: 0,
             deeds: 0,
@@ -1051,6 +1062,55 @@ impl Session {
     }
     pub fn attached(&self) -> bool {
         self.attached
+    }
+    /// The app or web site currently in front, as a short tool name (host for a browser page, else app name).
+    pub fn current_tool(&self) -> Option<String> {
+        if !self.attached { return None; }
+        let app = self.app_name();
+        if crate::platform::is_browser(&app) {
+            let url = self.desk.document_url().or_else(|| self.address().map(String::from));
+            if let Some(u) = url.and_then(|u| crate::net::navigation::normalize_url(&u).ok()) {
+                let host = u.host.strip_prefix("www.").unwrap_or(&u.host);
+                if !host.is_empty() { return Some(host.to_string()); }
+            }
+            let title = self.app();
+            return title.split_once(" — ").map(|(_, t)| t.trim().to_string()).filter(|t| !t.is_empty());
+        }
+        (!app.is_empty() && !app.eq_ignore_ascii_case("Finder")).then_some(app)
+    }
+    /// Is `tool` (an app name, web host, or page title) currently in front?
+    pub fn at_tool(&self, tool: &str) -> bool {
+        let t = tool.trim();
+        if t.is_empty() || !self.attached { return false; }
+        let app = self.app_name();
+        if app.eq_ignore_ascii_case(t) { return true; }
+        if self.on_site(t) { return true; }
+        let low = t.to_lowercase();
+        let low_bare = low.strip_prefix("www.").unwrap_or(&low);
+        if let Some(doc) = self.desk.document_url().and_then(|u| crate::net::navigation::normalize_url(&u).ok()) {
+            let host = doc.host.to_lowercase();
+            let host = host.strip_prefix("www.").unwrap_or(&host);
+            if host == low_bare || host.ends_with(&format!(".{low_bare}")) { return true; }
+        }
+        self.app().to_lowercase().contains(&low)
+    }
+    /// Does the target (or focused) editable control look like a chat or message composer box?
+    pub(crate) fn is_chat_box(&self, id: Option<usize>) -> bool {
+        let idx = match id {
+            Some(id) => self.index(id).ok(),
+            None => self.nodes.iter().position(|n| n.edit && n.focused),
+        };
+        let Some(i) = idx else { return false };
+        let node = &self.nodes[i];
+        if !node.edit || node.toolbar || crate::engine::risk::lookup_field(node) { return false; }
+        let app = self.desk.app();
+        if crate::engine::risk::writes_to_people(Some(node), &app) { return true; }
+        let name = node.name.to_lowercase();
+        if ["search", "find", "filter", "address", "url", "location"].iter().any(|k| name.contains(k)) {
+            return false;
+        }
+        ["ask anything", "ask a question", "copilot", "assistant", "composer", "prompt", "conversation", "talk to"]
+            .iter().any(|k| name.contains(k))
     }
     /// Is what goes by this name open now, as its own address or its title says, and nothing in the way of
     /// it: no sign-in, no error, nothing that still loads? `web`: they called it a website.
@@ -1196,6 +1256,7 @@ impl Session {
             message
         }))
     }
+    pub(crate) fn private_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> { self.private.clone() }
     pub(crate) fn fact(&mut self, fact: crate::platform::facts::Fact, gate: &dyn Gate) -> Result<String> {
         gate.check()?;
         self.private_answer = true;

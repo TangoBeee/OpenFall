@@ -174,10 +174,14 @@ impl Target {
 
     fn mark(&self, s: &mut Session, gate: &dyn Gate, r: Rect, window: bool) -> Result<Outcome> {
         gate.settle()?;
+        self.draw_mark(s,r,window,None)
+    }
+
+    fn draw_mark(&self, s: &mut Session, r: Rect, window: bool, menu: Option<u32>) -> Result<Outcome> {
         if !valid(r) || window && !s.still_visible(r) { return end(s, "It's no longer visible.", false); }
         let shape = if self.circle || r[2] < 1.6 * r[3] { "ellipse" } else { "rect" };
         let label = clip(&self.name, 36);
-        s.show.draw(vec![serde_json::json!({"kind":shape, "rect":r, "text":label, "locate":true})]);
+        s.show.draw(vec![serde_json::json!({"kind":shape, "rect":r, "text":label, "locate":true,"menuPid":menu})]);
         let op = if self.circle { "draw" } else { "point" };
         s.receipts.push_front(serde_json::json!({"op": op, "outcome": "verified", "ms": 0}));
         s.receipts.truncate(20);
@@ -229,5 +233,7 @@ pub(super) fn menu(s: &mut Session, gate: &dyn Gate) -> Result<Option<Outcome>> 
     let name = name.strip_suffix(" is").unwrap_or(name).trim_start_matches("the ");
     if name.is_empty() || name.contains(" and ") || guard::forbids_acting(&simple) { return Ok(None); }
     let Some(r) = s.reveal_command(name, gate)? else { return Ok(None) };
-    Target { name: name.into(), area: Some(Area::Menu), circle: false, behind: false }.mark(s, gate, r, false).map(Some)
+    // The gate settled just before opening. Hand the menus to the overlay with their mark.
+    let pid = s.menu_pid();
+    Target { name: name.into(), area: Some(Area::Menu), circle: false, behind: false }.draw_mark(s, r, false, pid).map(Some)
 }

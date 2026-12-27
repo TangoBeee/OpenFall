@@ -181,6 +181,7 @@ impl Native {
         let now = self.live()?;
         if self.win.as_ref() == Some(&now) { return Ok(()); }
         self.title = name(&proxy(self.bus()?, &now, ACCESS)?);
+        self.menus = Default::default();
         self.win = Some(now);
         self.remote = None;
         self.secure = SecureFields::default();
@@ -194,6 +195,7 @@ impl Native {
         self.bus.as_ref().ok_or_else(|| "Attach first".to_string())
     }
     pub(super) fn take(&mut self, bus: Connection, w: Found) -> Result<()> {
+        self.menus = Default::default();
         if self.win.as_ref() != Some(&w.win) {
             self.remote = None;
         }

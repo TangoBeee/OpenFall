@@ -190,6 +190,7 @@ impl Native {
         self.ui()?.element_from_handle(self.hwnd.into()).map_err(err)
     }
     pub(super) fn take(&mut self, ui: UIAutomation, w: Win) {
+        self.menus = Default::default();
         (self.hwnd, self.main, self.pid) = (w.hwnd, w.hwnd, w.pid);
         (self.name, self.title) = (w.name, w.title);
         self.shared = w.exe.eq_ignore_ascii_case("applicationframehost");
@@ -269,6 +270,14 @@ impl Native {
                 stack.push(Branch { el: peer.clone(), alone: false, within: within.clone() })
             }
             let Ok(kind) = el.get_cached_control_type() else { continue };
+            if kind == ControlType::MenuBar && !within.web {
+                let (hwnd,pid) = (self.hwnd,self.pid);
+                self.menus.begin(move || {
+                    if owner(hwnd) != pid { return None; }
+                    let desk = Native { hwnd, pid, api: Some(api().ok()?), ..Default::default() };
+                    Some(desk.menu_items()?.into_iter().map(|(c,_)| c).collect())
+                });
+            }
             let hwnd: isize = el.get_cached_native_window_handle().map(|h| h.into()).unwrap_or(0);
             // Read already, as a window of its own.
             if hwnd != 0 && over.contains(&hwnd) { continue; }

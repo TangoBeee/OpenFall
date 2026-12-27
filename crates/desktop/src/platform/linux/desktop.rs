@@ -1,6 +1,50 @@
 use super::*;
 
+use crate::{engine::session::Command as Choice, platform::menu::native as menus};
+
+impl Native {
+    pub(super) fn menu_items(&self) -> Option<Vec<(Choice,Id)>> {
+        use menus::Part::*;
+        let bus = self.bus().ok()?;
+        let win = self.win.as_ref()?;
+        menus::read(win.clone(), |id| {
+            if id.0 != win.0 { return None; }
+            let p = proxy(bus,id,ACCESS).ok()?;
+            let kind = role(&p);
+            let part = match kind.as_str() {
+                "frame" | "window" | "panel" | "root pane" | "filler" | "layered pane" => Frame,
+                "menu bar" => Bar,
+                "popup menu" => Group,
+                "menu" | "menu item" | "check menu item" | "radio menu item" => {
+                    let bits = states(&p);
+                    Entry(name(&p),enabled(bits),bits[0] & CHECKED != 0,kind == "menu")
+                }
+                _ => return None,
+            };
+            Some((part, p.call("GetChildren", &()).ok()?))
+        })
+    }
+}
+
 impl Desktop for Native {
+    fn in_front(&self) -> bool { self.win.as_ref().and_then(|w| proxy(self.bus().ok()?,w,ACCESS).ok()).is_some_and(|p| state(&p) & ACTIVE != 0) }
+    fn commands(&mut self, fresh: bool) -> Option<Vec<Choice>> {
+        if !fresh { return Some(self.menus.get()); }
+        self.confirm_identity().ok()?;
+        Some(self.menu_items()?.into_iter().map(|(c,_)| c).collect())
+    }
+    fn command(&mut self, path: &[String]) -> Result<bool> {
+        self.confirm_identity()?;
+        let all = self.menu_items().ok_or("The menu is no longer available")?;
+        let Some(item) = menus::unique(all,path)? else { return Ok(false) };
+        self.confirm_identity()?;
+        let bus = self.bus()?;
+        let n = action(bus,&item,16).ok_or("That command has no click action")?;
+        if !proxy(bus,&item,ACTION)?.call::<_,_,bool>("DoAction",&(n,)).map_err(e)? {
+            return Err("The app declined the command".into());
+        }
+        Ok(true)
+    }
     fn command_line(&mut self, job: &crate::engine::shell::Job, stop: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> {
         if let Some(what) = job.line.strip_prefix("setting ") { return crate::platform::setting::run(what,stop); }
         crate::platform::file_step::run(&job.line, &self.home().ok_or("There is no home folder")?, stop)
@@ -85,18 +129,18 @@ impl Desktop for Native {
             Op::Type(text) => {
                 if let Some(i) = index {
                     let h = self.handle(Some(i))?;
-                    let focused = self.focus(&h.id);
-                    if h.edit && !h.direct { focused.and_then(|_| self.wait_for_focus(&h.id))?; }
                     // Insert at the caret when the field supports it: no key events needed.
                     if h.direct && !text.contains('\n') {
                         let caret = proxy(&bus, &h.id, TEXT).ok().and_then(|t| t.get_property::<i32>("CaretOffset").ok());
-                        if let (Some(at), Ok(edit)) = (caret, proxy(&bus, &h.id, EDIT)) {
+                        if let (Some(at @ 0..), Ok(edit)) = (caret, proxy(&bus, &h.id, EDIT)) {
                             let len = length(text, &self.toolkit);
-                            if edit.call::<_, _, bool>("InsertText", &(at.max(0), text.as_str(), len)).unwrap_or(false) {
+                            if edit.call::<_, _, bool>("InsertText", &(at, text.as_str(), len)).unwrap_or(false) {
                                 return Ok(());
                             }
                         }
                     }
+                    let focused = self.focus(&h.id);
+                    if h.edit && !h.direct { focused.and_then(|_| self.wait_for_focus(&h.id))?; }
                 }
                 self.type_text(text)
             }
@@ -280,6 +324,13 @@ impl Native {
             }
             let Ok(p) = proxy(&bus, &id, ACCESS) else { continue };
             let Ok(raw) = p.call::<_, _, String>("GetRoleName", &()) else { continue };
+            if raw == "menu bar" && !within.web {
+                let (bus,win) = (bus.clone(),win.clone());
+                self.menus.begin(move || {
+                    let desk = Native { win: Some(win), bus: Some(bus), ..Default::default() };
+                    Some(desk.menu_items()?.into_iter().map(|(c,_)| c).collect())
+                });
+            }
             if raw.contains("password") {
                 self.secure.record(bounds(&bus, &id, place));
                 continue;

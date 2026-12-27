@@ -1,3 +1,4 @@
+mod menu;
 use crate::engine::session::{Desktop, Node, Op, Result};
 mod appmatch;
 pub(crate) mod setting;
@@ -240,6 +241,7 @@ pub struct Identity {
 }
 
 impl Identity {
+    pub(crate) fn pid(&self) -> u32 { self.pid }
     pub(crate) fn new(pid: u32, started: u64, executable: std::path::PathBuf, window: String) -> Self {
         Self { pid, started, executable, window }
     }

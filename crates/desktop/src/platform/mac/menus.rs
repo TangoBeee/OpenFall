@@ -1,6 +1,7 @@
 //! The commands of an app's own menu bar, read from outside while nobody waits for them, and chosen
 //! without opening a menu, moving the pointer or bringing the app to the front.
 use super::*;
+use crate::platform::menu::whose;
 use crate::engine::session::Command as Choice;
 use std::sync::mpsc;
 
@@ -86,16 +87,7 @@ fn walk(el: &Element, keys: &CFArray<CFString>, above: &[String], out: &mut Vec<
     for child in &within { walk(child, keys, &path, out, begun); }
 }
 
-/// Is this a page, file or window of the person's, and not something the app can do? Such lists stand
-/// in menus of their own, beside a few real commands, which have a shortcut or end in "…".
-fn whose(path: &[String]) -> bool {
-    let Some((title, menus)) = path.split_last() else { return false };
-    let list = |m: &String| {
-        let m = m.to_lowercase();
-        ["history", "bookmark", "favorites", "favourites", "recent", "profiles", "people", "verlauf", "lesezeichen", "historique", "signets", "historial", "marcadores", "cronologia", "preferiti", "histórico", "favoritos"].iter().any(|k| m.contains(k))
-    };
-    menus.iter().any(list) && !title.ends_with('…') && !title.ends_with("...") || title.contains(" — ") || title.chars().count() > 60
-}
+
 
 /// The shortcut of a command as the engine writes one: "cmd+shift+s".
 fn shortcut(letter: Option<&str>, modifiers: Option<i64>, code: Option<i64>) -> String {
@@ -124,9 +116,16 @@ fn at(app: &Element, path: &[String]) -> Option<Element> {
     for (i, title) in path.iter().enumerate() {
         // Between a title and what it opens stands the menu itself.
         let below = if i == 0 { el.children().into_iter().skip(1).collect() } else { el.children().iter().flat_map(Element::children).collect::<Vec<_>>() };
-        el = below.into_iter().find(|c| c.string("AXTitle").is_some_and(|t| t.trim() == title))?;
+        let mut hits = below.into_iter().filter(|c| c.string("AXTitle").is_some_and(|t| t.trim() == title));
+        el = hits.next()?;
+        if hits.next().is_some() { return None; }
     }
     Some(el)
+}
+
+fn reveal(len: usize, mut show: impl FnMut(usize) -> Option<()>) -> Option<()> {
+    for depth in 2..len { show(depth)?; }
+    Some(())
 }
 
 impl Native {
@@ -137,15 +136,30 @@ impl Native {
     }
     // Only a menu bar title can be pressed. Never press a menu entry, even one with children.
     pub(super) fn reveal_title(&mut self, path: &[String]) -> Option<[f64; 4]> {
-        if path.len() != 2 || frontmost() != Some(self.pid) { return None; }
+        if path.len() < 2 || frontmost() != Some(self.pid) { return None; }
         self.confirm_identity().ok()?;
         let app = self.app.as_ref()?;
         let title = at(app, &path[..1])?;
-        if title.string("AXRole")? != "AXMenuBarItem" || at(app, path)?.string("AXRole")? != "AXMenuItem" { return None; }
-        if title.act("AXPress") != 0 { return None; }
-        let item = at(app, path)?;
-        let rect = item.rect()?;
-        (frontmost() == Some(self.pid) && rect[1] > 0. && rect[2] > 0. && rect[3] > 0.).then_some(rect)
+        let menu = |el: &Element| el.children().into_iter().find(|c| c.string("AXRole").as_deref() == Some("AXMenu"));
+        let root = menu(&title)?;
+        if title.string("AXRole")? != "AXMenuBarItem" || title.act("AXPress") != 0 { return None; }
+        let shown = reveal(path.len(), |depth| {
+            if frontmost() != Some(self.pid) { return None; }
+            let item = at(app, &path[..depth])?;
+            if item.string("AXRole")? != "AXMenuItem" { return None; }
+            menu(&item)?;
+            if item.act("AXShowMenu") != 0 { return None; }
+            Some(())
+        }).and_then(|_| {
+            for _ in 0..8 {
+                if frontmost() != Some(self.pid) { break; }
+                if let Some(r) = at(app,path).filter(|el| el.string("AXRole").as_deref() == Some("AXMenuItem")).and_then(|el| el.rect()).filter(|r| r[1] > 0. && r[2] > 0. && r[3] > 0.) { return Some(r); }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            None
+        });
+        if shown.is_none() { root.act("AXCancel"); }
+        shown
     }
     /// Choose it. False where it is greyed out, and so nothing was done.
     pub(super) fn choose(&mut self, path: &[String]) -> Result<bool> {
@@ -210,4 +224,14 @@ fn real_menus() {
         let path: Vec<String> = name.split(" > ").map(|s| s.trim().to_string()).collect();
         println!("{name}: {:?} in {:.1} ms (attached in {} ms)", desk.choose(&path), begun.elapsed().as_secs_f64() * 1000., there.as_millis());
     }
+}
+
+
+#[test]
+fn only_submenus_are_shown_never_the_command() {
+    let mut shown = vec![];
+    reveal(4, |n| { shown.push(n); Some(()) }).unwrap();
+    assert_eq!(shown, [2,3]);
+    assert!(reveal(4, |n| { assert_eq!(n,2); None }).is_none());
+    reveal(2, |_| panic!("no submenu")).unwrap();
 }

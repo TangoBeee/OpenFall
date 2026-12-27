@@ -14,7 +14,7 @@ impl App {
         let v = self.0.borrow();
         let mut bar = command("View > Show Toolbar", "");
         bar.on = v.bar;
-        vec![command("File > Export as PDF…", ""), command("File > Close Window", "cmd+w"), command(&format!("Edit > {}", v.undo), "cmd+z"), command("Edit > Copy", "cmd+c"),
+        vec![command("Tools > Layout > Align Edges", ""), command("File > Export as PDF…", ""), command("File > Close Window", "cmd+w"), command(&format!("Edit > {}", v.undo), "cmd+z"), command("Edit > Copy", "cmd+c"),
             command("Edit > Delete Picture", "cmd+backspace"), bar, command("Tools > Rotate Left", "cmd+l"), command("-Tools > Crop", "cmd+k"), command("Viewer > Quit Viewer", "cmd+q"), command("Viewer > Empty Bin…", "cmd+shift+backspace")]
     }
 }
@@ -181,4 +181,15 @@ fn uncertain_deed_is_not_retried() {
     let result = crate::agent::run(&mut s, &Allow, "", &mut model);
     assert!(result.is_err_and(|e| e.contains("without retrying")));
     assert_eq!(app.borrow().log.len(), 1);
+}
+
+#[test]
+fn point_inside_a_submenu_without_choosing() {
+    let request = "show me where Align Edges is in the menu";
+    let (mut s, app) = viewer(request);
+    let mut model = Script { replies: vec![], prompts: Default::default() };
+    assert!(crate::agent::run(&mut s, &Allow, request, &mut model).unwrap().ok);
+    assert_eq!(app.borrow().revealed, ["Tools","Layout","Align Edges"]);
+    assert!(app.borrow().log.is_empty());
+    assert_eq!(s.last_mark.as_ref().unwrap().rect, [20.,30.,150.,24.]);
 }

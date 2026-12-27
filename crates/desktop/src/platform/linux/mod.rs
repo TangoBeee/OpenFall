@@ -46,6 +46,7 @@ pub fn doctor() -> Result<String> {
 
 #[derive(Default)]
 pub struct Native {
+    menus: super::menu::native::Snapshot,
     pressed: std::collections::HashMap<String, i32>,
     pub(super) bound: Option<super::Identity>,
     remote: Option<portal::Remote>,

@@ -208,6 +208,7 @@ pub fn doctor() -> Result<String> {
 
 #[derive(Default)]
 pub struct Native {
+    menus: super::menu::native::Snapshot,
     pub(super) bound: Option<super::Identity>,
     secure: SecureFields,
     api: Option<UIAutomation>,
@@ -253,6 +254,7 @@ impl Native {
     fn follow(&mut self) {
         let now = self.live();
         if now == self.hwnd { return; }
+        self.menus = Default::default();
         self.hwnd = now;
         if belongs_to(now) == 0 { self.main = now; }
         self.title = self.root().ok().and_then(|r| r.get_name().ok()).map(|t| clean(&t)).unwrap_or_default();

@@ -1,6 +1,50 @@
 use super::*;
 
+use crate::{engine::session::Command as Choice, platform::menu::native as menus};
+
+impl Native {
+    pub(super) fn menu_items(&self) -> Option<Vec<(Choice,UIElement)>> {
+        use menus::Part::*;
+        let walker = self.ui().ok()?.get_control_view_walker().ok()?;
+        menus::read(self.root().ok()?, |el| {
+            let part = match el.get_control_type().ok()? {
+                ControlType::Window | ControlType::Pane | ControlType::Group => Frame,
+                ControlType::MenuBar => Bar,
+                ControlType::Menu => Group,
+                ControlType::MenuItem => {
+                    let branch = el.get_pattern::<UIExpandCollapsePattern>().is_ok_and(|p| !matches!(p.get_state(), Ok(ExpandCollapseState::LeafNode)));
+                    let on = matches!(el.get_pattern::<UITogglePattern>().and_then(|p| p.get_toggle_state()), Ok(ToggleState::On));
+                    Entry(el.get_name().ok()?, el.is_enabled().unwrap_or(false), on, branch)
+                }
+                _ => return None,
+            };
+            let mut below = vec![];
+            let mut next = walker.get_first_child(el).ok();
+            while let Some(child) = next {
+                if below.len() >= 1500 { return None; }
+                next = walker.get_next_sibling(&child).ok();
+                below.push(child);
+            }
+            Some((part,below))
+        })
+    }
+}
+
 impl Desktop for Native {
+    fn in_front(&self) -> bool { (unsafe { GetForegroundWindow() }) == self.hwnd }
+    fn commands(&mut self, fresh: bool) -> Option<Vec<Choice>> {
+        if !fresh { return Some(self.menus.get()); }
+        self.confirm_identity().ok()?;
+        Some(self.menu_items()?.into_iter().map(|(c,_)| c).collect())
+    }
+    fn command(&mut self, path: &[String]) -> Result<bool> {
+        self.confirm_identity()?;
+        let all = self.menu_items().ok_or("The menu is no longer available")?;
+        let Some(item) = menus::unique(all,path)? else { return Ok(false) };
+        self.confirm_identity()?;
+        click(&item)?;
+        Ok(true)
+    }
     fn command_line(&mut self, job: &crate::engine::shell::Job, stop: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> {
         if let Some(what) = job.line.strip_prefix("setting ") { return crate::platform::setting::run(what,stop); }
         crate::platform::file_step::run(&job.line, &self.home().ok_or("There is no home folder")?, stop)
@@ -75,7 +119,16 @@ impl Desktop for Native {
             }
             Op::Type(text) => {
                 if let Some(i) = index {
-                    self.element(Some(i))?.set_focus().map_err(err)?;
+                    let el = self.element(Some(i))?;
+                    // Only an empty field has a known insertion point without focus.
+                    if !text.contains(['\n','\r']) && el.is_password().ok() == Some(false) {
+                        if let Ok(p) = el.get_pattern::<UIValuePattern>() {
+                            if p.is_readonly().ok() == Some(false) && p.get_value().is_ok_and(|v| v.is_empty()) {
+                                return p.set_value(text).map_err(err);
+                            }
+                        }
+                    }
+                    el.set_focus().map_err(err)?;
                 }
                 self.front()?;
                 self.type_text(text)

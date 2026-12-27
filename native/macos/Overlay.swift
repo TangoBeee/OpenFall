@@ -822,7 +822,35 @@ final class Panel: NSPanel {
 
 final class Overlay: NSObject, NSApplicationDelegate {
   var panel: Panel!
-  var mark: Panel?
+  var mark: Panel? {
+    willSet {
+      if mark != nil {
+        for menu in markedMenus { AXUIElementPerformAction(menu, kAXCancelAction as CFString) }
+        markedMenus.removeAll()
+      }
+    }
+  }
+  var markedMenus = [AXUIElement]()
+
+  // Keep the actual menus under the mark. Escape could reach a different window by now.
+  func menusUnderMark(_ shape: [String: Any]) -> [AXUIElement] {
+    guard let pid = shape["menuPid"] as? Int32, let r = shape["rect"] as? [Double], r.count == 4 else { return [] }
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), Float(r[0]+r[2]/2),
+      Float(r[1]+r[3]/2), &hit) == .success, var item = hit else { return [] }
+    var menus = [AXUIElement]()
+    for _ in 0..<16 {
+      var role: CFTypeRef?
+      guard AXUIElementCopyAttributeValue(item, kAXRoleAttribute as CFString, &role) == .success else { break }
+      if role as? String == "AXMenu" { menus.append(item) }
+      if role as? String == "AXMenuBarItem" { break }
+      var parent: CFTypeRef?
+      guard AXUIElementCopyAttributeValue(item, kAXParentAttribute as CFString, &parent) == .success,
+            let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
+      item = parent as! AXUIElement
+    }
+    return menus
+  }
   var sketchWindow: [Double]?
   var sketchWatch: Timer?
   var stage: Stage!
@@ -875,6 +903,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
     layer.addSublayer(plate)
     mark?.orderOut(nil)
     mark = panel
+    markedMenus = menusUnderMark(shape)
     panel.orderFrontRegardless()
     DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self, weak panel] in
       guard let self, let panel, self.mark === panel else { return }

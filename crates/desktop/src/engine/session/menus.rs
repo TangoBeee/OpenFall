@@ -337,8 +337,9 @@ pub(super) mod tests {
 }
 
 impl Session {
+    pub(crate) fn menu_pid(&self) -> Option<u32> { self.instance.as_ref().map(|i| i.pid()) }
     pub(crate) fn reveal_command(&mut self, name: &str, gate: &dyn Gate) -> Result<Option<[f64; 4]>> {
-        let Some(all) = self.desk.commands(false).or_else(|| self.desk.commands(true)) else { return Ok(None) };
+        let Some(all) = self.desk.commands(false).filter(|v| !v.is_empty()).or_else(|| self.desk.commands(true)) else { return Ok(None) };
         let Ok(i) = pick(&all, name) else { return Ok(None) };
         let c = &all[i];
         if c.own || c.path.len() < 2 { return Ok(None); }

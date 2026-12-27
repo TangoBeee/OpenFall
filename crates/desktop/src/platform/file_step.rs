@@ -1,6 +1,6 @@
 use super::{command::Ran, files, Result};
 use crate::engine::shell::Plan;
-use std::{fs::{self, File}, io::{self, Read}, path::Path, time::Duration};
+use std::{fs::{self, File}, io::{self, Read}, path::{Path,PathBuf}, time::Duration};
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -78,10 +78,11 @@ impl Action {
             let from = from.canonicalize()?;
             allowed(&from,&home)?;
             if matches!(self,Self::Rename(..)) && from.parent() != Some(&parent) { return denied(); }
-            if matches!(self,Self::Copy(..)) { duplicate(&from,&to,false,stop)?; }
+            let transfer = |take| if from.is_dir() { tree(&from,&to,&home,take,stop) } else { duplicate(&from,&to,take,stop) };
+            if matches!(self,Self::Copy(..)) { transfer(false)?; }
             else if let Err(e) = exclusive(&from,&to) {
                 if e.kind() != io::ErrorKind::CrossesDevices { return Err(e); }
-                duplicate(&from,&to,true,stop)?;
+                transfer(true)?;
             }
         }
         Ok(to.display().to_string())
@@ -164,6 +165,11 @@ fn duplicate(from: &Path,to: &Path,take: bool,stop: &dyn Fn() -> bool) -> io::Re
         io::Write::write_all(&mut dest,&buf[..n])?;
     }
     dest.sync_all()?;
+    compare(&src,&dest,from,to,take,stop)
+}
+
+fn compare(src: &File,dest: &File,from: &Path,to: &Path,take: bool,stop: &dyn Fn() -> bool) -> io::Result<()> {
+    let mut buf = [0;65536];
     let changed = (src.metadata()?.modified()?,dest.metadata()?.modified()?);
     let (mut a,mut b) = (File::open(from)?,File::open(to)?);
     let mut other = [0;65536];
@@ -175,16 +181,87 @@ fn duplicate(from: &Path,to: &Path,take: bool,stop: &dyn Fn() -> bool) -> io::Re
         if buf[..n] != other[..n] { return denied(); }
     }
     if b.read(&mut other)? != 0 || stop() { return denied(); }
-    if !same_file(&src,from)? || !same_file(&dest,to)? || changed != (src.metadata()?.modified()?,dest.metadata()?.modified()?) { return denied(); }
+    if !same_file(src,from)? || !same_file(dest,to)? || changed != (src.metadata()?.modified()?,dest.metadata()?.modified()?) { return denied(); }
     if take {
         fs::remove_file(from)?;
     }
     Ok(())
 }
 
+// A flat list keeps even a deep tree off the stack. Parents come before children.
+fn inventory(root: &Path, home: &Path, stop: &dyn Fn() -> bool) -> io::Result<Vec<(PathBuf,bool)>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    let device = root.symlink_metadata()?.dev();
+    let mut pending = vec![PathBuf::new()];
+    let mut all = vec![];
+    while let Some(rel) = pending.pop() {
+        if stop() { return denied(); }
+        let path = root.join(&rel);
+        let dir = checked(&path,home)?;
+        #[cfg(unix)]
+        if path.symlink_metadata()?.dev() != device { return denied(); }
+        if dir {
+            for entry in fs::read_dir(&path)? {
+                if stop() { return denied(); }
+                pending.push(rel.join(entry?.file_name()));
+            }
+        }
+        all.push((rel,dir));
+    }
+    all.sort_unstable();
+    Ok(all)
+}
+
+fn checked(path: &Path,home: &Path) -> io::Result<bool> {
+    allowed(path,home)?;
+    let m = path.symlink_metadata()?;
+    if !(m.is_dir() || m.is_file()) || path.canonicalize()? != path { return denied(); }
+    Ok(m.is_dir())
+}
+
+const PARTIAL: &str = "The source was left intact. The destination may contain a partial copy.";
+const CLEANUP: &str = "The whole folder was verified at the destination. Cleanup stopped. Some originals remain at the source.";
+
+fn tree(from: &Path,to: &Path,home: &Path,take: bool,stop: &dyn Fn() -> bool) -> io::Result<()> {
+    if to.starts_with(from) { return denied(); }
+    let all = inventory(from,home,stop)?;
+    for (rel,_) in &all { allowed(&to.join(rel),home)?; }
+    if stop() || !checked(from,home)? || to.parent().is_none_or(|p| p.canonicalize().ok().as_deref() != Some(p)) { return denied(); }
+    fs::create_dir(to)?;
+    let mut removing = false;
+    let result = (|| -> io::Result<()> {
+        for (rel,dir) in all.iter().skip(1) {
+            let (a,b) = (from.join(rel),to.join(rel));
+            if stop() || checked(&a,home)? != *dir || !checked(b.parent().unwrap(),home)? { return denied(); }
+            if *dir { fs::create_dir(&b)?; } else { duplicate(&a,&b,false,stop)?; }
+        }
+        if inventory(from,home,stop)? != all || inventory(to,home,stop)? != all { return denied(); }
+        let verify = |rel: &Path,dir: bool,remove: bool| {
+            let (a,b) = (from.join(rel),to.join(rel));
+            if stop() || checked(&a,home)? != dir || checked(&b,home)? != dir { return denied(); }
+            if !dir { compare(&File::open(&a)?,&File::open(&b)?,&a,&b,remove,stop)?; }
+            else if remove { fs::remove_dir(a)?; }
+            Ok(())
+        };
+        for (rel,dir) in &all { verify(rel,*dir,false)?; }
+        if take {
+            if stop() { return denied(); }
+            removing = true;
+            // Recheck each pair at removal. Never recursively delete a new arrival.
+            for (rel,dir) in all.iter().rev() { verify(rel,*dir,true)?; }
+        }
+        Ok(())
+    })();
+    result.map_err(|_| io::Error::other(if removing { CLEANUP } else { PARTIAL }))
+}
+
 pub fn run(line: &str, home: &Path, stop: &dyn Fn() -> bool) -> Result<Ran> {
     let action = Action::parse(line.strip_prefix("files ").ok_or("Unsupported command.")?)?;
     let out = action.apply(home,stop).map_err(|e| match e.kind() {
+        io::ErrorKind::Other if e.to_string() == PARTIAL => PARTIAL,
+        io::ErrorKind::Other if e.to_string() == CLEANUP => CLEANUP,
         io::ErrorKind::AlreadyExists => "That name already exists. Nothing was overwritten.",
         io::ErrorKind::NotFound => "The file or its folder is missing.",
         _ => "Could not safely finish that file operation. Check the destination before retrying.",
@@ -240,5 +317,49 @@ fn typed_files_stay_inside_and_never_replace() {
     duplicate(&from,&home.join("saved.txt"),true,&|| false).unwrap();
     assert!(!from.exists());
     assert_eq!(fs::read(home.join("saved.txt")).unwrap(),b"one");
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn folders_copy_and_move_only_after_every_file_matches() {
+    let tmp = std::env::temp_dir().join(format!("folder-steps-{}",std::process::id()));
+    fs::create_dir(&tmp).unwrap();
+    let home = tmp.canonicalize().unwrap();
+    let src = home.join("Draft");
+    fs::create_dir_all(src.join("Parts/Empty")).unwrap();
+    fs::write(src.join("one"),"first").unwrap();
+    fs::write(src.join("Parts/two"),"second").unwrap();
+    let copy = |to: &str| Action::Copy("Draft".into(),to.into()).apply(&home,&|| false);
+    assert!(copy("Draft/inside").is_err());
+    copy("Saved").unwrap();
+    assert!(home.join("Saved/Parts/Empty").is_dir());
+    assert!(copy("Saved").is_err());
+    #[cfg(unix)] {
+        std::os::unix::fs::symlink(home.join("Saved"),src.join("alias")).unwrap();
+        assert!(copy("Escape").is_err());
+        assert!(!home.join("Escape").exists());
+        fs::remove_file(src.join("alias")).unwrap();
+    }
+    let dest = home.join("Interrupted");
+    let stopped = tree(&src,&dest,&home,true,&|| dest.join("one").exists()).unwrap_err();
+    assert!(stopped.to_string().contains("source"));
+    let dest = home.join("Changed");
+    let tamper = || {
+        if dest.join("Parts/two").exists() && dest.join("one").exists() { fs::write(dest.join("one"),"other").unwrap(); }
+        false
+    };
+    assert!(tree(&src,&dest,&home,true,&tamper).is_err());
+    assert_eq!(fs::read(src.join("one")).unwrap(),b"first");
+    assert_eq!(fs::read(src.join("Parts/two")).unwrap(),b"second");
+    let saved = home.join("Saved");
+    let half = home.join("Half");
+    let stopped = tree(&saved,&half,&home,true,&|| !saved.join("one").exists()).unwrap_err();
+    assert_eq!(stopped.to_string(),CLEANUP);
+    assert_eq!(fs::read(half.join("one")).unwrap(),b"first");
+    assert_eq!(fs::read(saved.join("Parts/two")).unwrap(),b"second");
+    let dest = home.join("Moved");
+    tree(&src,&dest,&home,true,&|| false).unwrap();
+    assert!(!src.exists() && dest.join("Parts/Empty").is_dir());
+    assert_eq!(fs::read(dest.join("Parts/two")).unwrap(),b"second");
     fs::remove_dir_all(tmp).unwrap();
 }

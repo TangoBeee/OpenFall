@@ -683,6 +683,9 @@ extension Composer: NSWindowDelegate {
   /// Another number shows all of it once more after an update: when there is something new in it.
   private static let seenKey = "openfall.welcome.v2"
 
+  var unfinishedSetup: Bool {
+    setupDefaults.object(forKey: Self.stepKey) != nil || !setupDefaults.bool(forKey: Self.seenKey)
+  }
   func restoreSetup() {
     // macOS starts Openfall anew after some permissions: it goes on where it was.
     if let saved = (setupDefaults.object(forKey: Self.stepKey) as? Int).flatMap(Step.init) {

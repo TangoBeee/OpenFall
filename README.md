@@ -48,7 +48,7 @@ More in [What Openfall does](docs/features.md). What is still missing is in [Cov
 | **Windows** | Run [`Openfall-Windows-Setup.exe`](../../releases/latest), or unpack the `.zip`. Microsoft has not checked it yet: if a warning comes up, choose **More info**, then **Run anyway**. |
 | **Linux** (x86-64) | Make the [`.AppImage`](../../releases/latest) executable and start it, or unpack the `.tar.gz`. |
 
-On the Mac, allow **Accessibility** and **Screen Recording** when it asks. Then press Option-Space and type what you want, or click the microphone. On Linux, desktop accessibility has to be on ([how](docs/guide.md#windows-and-linux)).
+On the Mac, allow **Accessibility** and **Screen Recording** when it asks. Then press Option-Space and speak when it says **Listening**, or start typing. On Linux, desktop accessibility has to be on ([how](docs/guide.md#windows-and-linux)).
 
 The [guide](docs/guide.md) has the rest: choosing a model, keys, use from other agents, and settings.
 

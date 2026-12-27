@@ -31,21 +31,70 @@ fn fire(s: &mut Session, gate: &dyn Gate, task: later::Task, model: &mut dyn Mod
     })
 }
 
-/// Stops the current task when the person starts talking or says "stop".
+const SPEECH_HOLD: Duration = Duration::from_millis(200);
+
+#[derive(Default)]
+struct Interruption {
+    active: bool,
+    task: u64,
+    stopped: bool,
+    onset: Option<(String, Instant)>,
+}
+
+#[derive(Default)]
+pub(super) struct Interruptions(Mutex<Interruption>, std::sync::Condvar);
+impl Interruptions {
+    pub(super) fn active(&self) -> bool { self.0.lock().unwrap().active }
+
+    fn working(&self, active: bool) {
+        let mut state = self.0.lock().unwrap();
+        *state = Interruption { active, task: state.task + u64::from(active), ..Default::default() };
+    }
+
+    pub(super) fn onset(&self, id: &str) -> Option<u64> {
+        let mut state = self.0.lock().unwrap();
+        if !state.active { return None; }
+        state.onset = Some((id.into(), Instant::now() + SPEECH_HOLD));
+        Some(state.task)
+    }
+
+    pub(super) fn understood(&self, id: &str, words: &str, task: Option<u64>) {
+        let mut state = self.0.lock().unwrap();
+        if !state.active || task.is_some_and(|task| task != state.task) { return; }
+        state.stopped |= is_stop(words);
+        if state.onset.as_ref().is_some_and(|(heard, _)| heard == id) { state.onset = None; }
+        self.1.notify_all();
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.0.lock().unwrap().stopped { Err("Interrupted".into()) } else { Ok(()) }
+    }
+
+    fn settle(&self, gate: &dyn Gate) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        loop {
+            gate.check()?;
+            if state.stopped { return Err("Interrupted".into()); }
+            let Some(left) = state.onset.as_ref().and_then(|(_, end)| end.checked_duration_since(Instant::now())) else {
+                return Ok(());
+            };
+            state = self.1.wait_timeout(state, left.min(Duration::from_millis(20))).unwrap().0;
+        }
+    }
+}
+
 struct Voice<'a> {
     inner: &'a dyn Gate,
-    barge: Arc<AtomicBool>,
+    interruptions: Arc<Interruptions>,
 }
 impl Gate for Voice<'_> {
     fn check(&self) -> Result<()> {
         self.inner.check()?;
-        if self.barge.load(SeqCst) {
-            return Err("Interrupted: you started speaking".into());
-        }
-        Ok(())
+        self.interruptions.check()
     }
+    fn settle(&self) -> Result<()> { self.interruptions.settle(self.inner) }
     fn ask(&self, title: &str, detail: &str) -> Result<()> {
-        self.check()?;
+        self.settle()?;
         self.inner.ask(title, detail)
     }
 }
@@ -82,7 +131,7 @@ impl Speech {
             gate.check()?;
             match events.recv_timeout(Duration::from_millis(30)) {
                 Ok(v) if v["type"] == "openfall.closed" => return Err("Realtime disconnected.".into()),
-                Ok(v) if v["type"] == "input_audio_buffer.speech_started" => return Err("Interrupted: you started speaking".into()),
+                Ok(v) if matches!(v["type"].as_str(), Some("input_audio_buffer.speech_started" | "input_audio_buffer.speech_stopped" | "input_audio_buffer.committed")) => {}
                 Ok(v) if !self.observe(&v) => buffered.push_back(v),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Realtime disconnected.".into()),
                 _ => {}
@@ -137,10 +186,7 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
                 session.show.status("Listening…");
                 continue;
             }
-            (None, Some("response.created")) => {
-                rt.server_started = true;
-                String::new()
-            }
+            (None, Some("input_audio_buffer.committed")) => String::new(),
             (None, Some("conversation.item.input_audio_transcription.completed")) => {
                 let heard = ev["transcript"].as_str().unwrap_or_default();
                 session.show.say(&crate::engine::session::clip(heard, 120));
@@ -153,9 +199,8 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
             }
             _ => continue,
         };
-        rt.barge.store(false, SeqCst);
-        rt.busy.store(true, SeqCst);
-        let voice = Voice { inner: gate, barge: rt.barge.clone() };
+        rt.interruptions.working(true);
+        let voice = Voice { inner: gate, interruptions: rt.interruptions.clone() };
         let result = (|| {
             if let Some(task) = due {
                 let mut fresh = Session::new(crate::cli::desktop(false), false);
@@ -163,6 +208,7 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
                 return fire(&mut fresh, &voice, task, rt);
             }
             if typed_request.is_none() {
+                rt.start_spoken_reply()?;
                 request = std::mem::take(&mut speech).resolve(&rt.events, &mut rt.buffered, &voice)?;
                 if is_stop(&request) { return Err("Interrupted".into()); }
             }
@@ -185,10 +231,9 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
             session.user_request = previous;
             result
         })();
-        if rt.server_started { rt.cancel(); }
-        rt.server_started = false;
+        if rt.spoken_reply.take().is_some() { rt.cancel(); }
         rt.buffered.clear();
-        rt.busy.store(false, SeqCst);
+        rt.interruptions.working(false);
         let _ = rt.close_pending("Finished.");
         match result {
             Ok(o) => {
@@ -242,6 +287,7 @@ fn calls_wait_for_the_matching_words() {
         speech.observe(&json!({"type":"input_audio_buffer.committed","item_id":"new"}));
         let (tx, rx) = mpsc::channel();
         tx.send(json!({"type":"response.output_item.done"})).unwrap();
+        tx.send(json!({"type":"input_audio_buffer.speech_started","item_id":"later"})).unwrap();
         for (id, words) in [("old", "send it"), ("new", heard)] {
             tx.send(json!({"type":"conversation.item.input_audio_transcription.completed","item_id":id,"transcript":words})).unwrap();
         }
@@ -249,4 +295,53 @@ fn calls_wait_for_the_matching_words() {
         assert_eq!(speech.resolve(&rx, &mut kept, &Listening).ok(), (!heard.is_empty()).then(|| heard.to_owned()));
         assert_eq!(kept[0]["type"], "response.output_item.done");
     }
+}
+
+#[test]
+fn realtime_negated_stops_release_the_step_and_stop_words_interrupt() {
+    struct Listening;
+    impl Gate for Listening {
+        fn check(&self) -> Result<()> { Ok(()) }
+        fn ask(&self, _: &str, _: &str) -> Result<()> { panic!() }
+    }
+    let interruptions = Arc::new(Interruptions::default());
+    let voice = Voice { inner: &Listening, interruptions: interruptions.clone() };
+    for (words, stops) in [
+        ("don't stop", false), ("no pares", false), ("ne t’arrête pas", false),
+        ("nicht stoppen", false), ("não pare", false), ("मत रोको", false),
+        ("stop", true), ("¡Para!", true), ("arrête", true), ("stopp", true),
+        ("pare", true), ("रुको", true),
+    ] {
+        interruptions.working(true);
+        let onset = Instant::now();
+        let task = interruptions.onset("speech");
+        assert!(task.is_some());
+        assert!(voice.check().is_ok(), "{words}: onset alone interrupted the task");
+        let heard = thread::scope(|scope| {
+            let reading = scope.spawn(|| {
+                thread::sleep(Duration::from_millis(15));
+                let heard = Instant::now();
+                interruptions.understood("speech", words, task);
+                heard
+            });
+            let result = voice.settle();
+            let settled = Instant::now();
+            let heard = reading.join().unwrap();
+            assert_eq!(result.is_err(), stops, "{words}");
+            assert!(settled >= heard, "{words}: the next step did not wait");
+            assert!(settled.duration_since(heard) < SPEECH_HOLD, "{words}: resolution missed its deadline");
+            settled.duration_since(heard)
+        });
+        eprintln!("{words}: onset to settlement {:?}, understood to settlement {heard:?}", onset.elapsed());
+    }
+    interruptions.working(true);
+    let task = interruptions.onset("noise");
+    assert!(task.is_some());
+    let began = Instant::now();
+    assert!(voice.settle().is_ok());
+    assert!(began.elapsed() >= SPEECH_HOLD - Duration::from_millis(5));
+    interruptions.working(false);
+    interruptions.working(true);
+    interruptions.understood("noise", "stop", task);
+    assert!(voice.check().is_ok(), "an earlier task's transcript interrupted the new task");
 }

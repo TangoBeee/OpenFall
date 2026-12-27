@@ -13,7 +13,10 @@ exe="$app/Contents/MacOS"
 mkdir -p "$exe" "$app/Contents/Resources"
 cp native/macos/Info.plist "$app/Contents/"
 version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' crates/desktop/Cargo.toml | head -1)
-bar="native/macos/main.swift native/macos/Menu.swift native/macos/PermissionDrag.swift native/macos/Welcome.swift native/macos/CursorOverlay.swift native/macos/Listening.swift native/macos/Answer.swift native/macos/Ear.swift native/macos/Meaning.swift native/macos/Meant.swift native/macos/Mic.swift native/macos/Hearing.swift native/macos/Turn.swift native/macos/Tasks.swift native/macos/Island.swift native/macos/Motion.swift native/macos/Bubble.swift native/macos/Later.swift native/macos/Automatic.swift native/macos/Auto.swift"
+mkdir -p "$app/Contents/Library/LaunchAgents"
+cp native/macos/org.openfall.shortcut.plist "$app/Contents/Library/LaunchAgents/"
+plutil -insert ShortcutBuild -string "$(uuidgen)" "$app/Contents/Info.plist"
+bar="native/macos/Shortcut.swift native/macos/main.swift native/macos/Menu.swift native/macos/PermissionDrag.swift native/macos/Welcome.swift native/macos/CursorOverlay.swift native/macos/Listening.swift native/macos/Answer.swift native/macos/Ear.swift native/macos/Meaning.swift native/macos/Meant.swift native/macos/Mic.swift native/macos/Hearing.swift native/macos/Turn.swift native/macos/Tasks.swift native/macos/Island.swift native/macos/Motion.swift native/macos/Bubble.swift native/macos/Later.swift native/macos/Automatic.swift native/macos/Auto.swift"
 for arch in $archs; do
   part="$stage/$arch"
   mkdir "$part"
@@ -28,13 +31,15 @@ for arch in $archs; do
   cp "$made/openfall-runner" "$made/openfall" "$part/"
   CARGO_PKG_VERSION=$version rustc --edition 2021 -O --target "$rust" crates/desktop/src/net/local_server.rs -o "$part/openfall-tools"
   swift() { swiftc -module-cache-path "$PWD/build/swift-cache" -target "$arch-apple-macos14.0" -O "$@"; }
+  swift -parse-as-library native/macos/Shortcut.swift native/macos/ShortcutAgent.swift \
+    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker native/macos/ShortcutInfo.plist -o "$part/openfall-shortcut"
   # shellcheck disable=SC2086
   swift $bar -o "$part/OpenfallUI"
   swift -parse-as-library native/macos/Review.swift -o "$part/openfall-review"
   swift native/macos/Overlay.swift -o "$part/openfall-overlay"
 done
 # One program for all of them.
-for bin in openfall openfall-runner openfall-tools OpenfallUI openfall-review openfall-overlay; do
+for bin in openfall openfall-runner openfall-tools OpenfallUI openfall-shortcut openfall-review openfall-overlay; do
   set --
   for arch in $archs; do set -- "$@" "$stage/$arch/$bin"; done
   lipo -create "$@" -output "$exe/$bin"

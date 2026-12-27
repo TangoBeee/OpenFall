@@ -102,9 +102,9 @@ final class Ear {
     // Otherwise the system slows an app down that nobody has looked at for a while.
     awake = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Listening")
     // Both take a moment to load: before the first sentence, not after it.
+    if mic { openMic() }
     _ = finished
     _ = hearAgain
-    if mic { openMic() }
     renewAt = now + renewEvery
     begin()
     let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
@@ -273,7 +273,9 @@ final class Ear {
   }
   /// Follow the room's quiet level down at once and up slowly, an eighth in a second; a voice
   /// stands well above it.
+  private(set) var receivedSound = false
   func hear(_ level: Float, _ seconds: Double) {
+    if level > 0 { receivedSound = true }
     room = min(level, room * Float(1 + seconds / 8) + Float(seconds / 5000))
     let least = max(room * 3, 0.0012), loud = level > least
     busy += ((loud ? 1 : 0) - busy) * min(1, seconds / 15)

@@ -124,7 +124,13 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var recording = false
   var voiceMode = UserDefaults.standard.object(forKey:"openfall.autoVoice") as? Bool ?? true
   /// The person wants Openfall to listen: from one click on the microphone to the next.
-  var listening = false { didSet { setupDefaults.set(listening, forKey: "openfall.listening") } }
+  var shortcutListening = false
+  var listening = false {
+    didSet {
+      if !shortcutListening { setupDefaults.set(listening, forKey: "openfall.listening") }
+      if !listening { shortcutListening = false }
+    }
+  }
   /// The open microphone; closed for a while when nobody is there.
   var ear: Ear?
   var tender: Timer?
@@ -189,6 +195,12 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var testVoiceSubmissions = [String](), testTold = [String]()
   #endif
   let shortcut = SummonShortcut()
+  var shortcutScreen: NSScreen?
+  var shortcutHint = false
+  var agentProblem: String?
+  var leaving = false
+  var readyForShortcut = false
+  var conflictShown = false
   /// What waits for its time: when to look again, where the one that starts now was asked, and who tells.
   var signals: Signals?, suppressUntil = -1000.0
   var timers = false
@@ -200,7 +212,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var leftWatch = false
   lazy var askLater: ([String]) -> String = { [weak self] in self?.engine(["later"] + $0) ?? "" }
   /// Closed from the menu: nothing is on screen and nothing runs, only the shortcut still works.
-  var away = false
+  var away = false, setupOnReturn = false
   var spokenRun: Bool { get { work.spokenRun } set { work.spokenRun = newValue } }
   var cancelled: Bool { get { work.cancelled } set { work.cancelled = newValue } }
   var lastTranscript = ""
@@ -259,7 +271,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
   /// The window that asks about auto mode is open, and who wants to know when the switch changes.
   var offers = false, onAuto: () -> Void = {}
   /// The one line of text. The island shows it when it says something, and the open field while it is empty.
-  func placeholder(_ text: String, filler: Bool = false) {
+  func placeholder(_ text: String, filler: Bool = false, shortcutHint: Bool = false) {
+    self.shortcutHint = shortcutHint
     self.filler = filler
     field.placeholderAttributedString = NSAttributedString(
       string: text,
@@ -270,10 +283,12 @@ final class Composer: NSObject, NSTextFieldDelegate {
     (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.stringValue
   }
   var barScreen: NSScreen? {
+    if let shortcutScreen, NSScreen.screens.contains(shortcutScreen) { return shortcutScreen }
     let id = UserDefaults.standard.string(forKey: "bar-monitor")
     return NSScreen.screens.first { displayID($0) == id } ?? NSScreen.screens.first
   }
   func controlTextDidBeginEditing(_ obj: Notification) {
+    endShortcutListening()
     dropCheck()
     notice.close()
     prewarm()
@@ -291,6 +306,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   }
 
   @objc func submit() {
+    endShortcutListening()
     dropCheck()
     // Whatever goes on: this one is for the bar itself.
     if switches(field.stringValue) {
@@ -976,9 +992,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
     watches = on
     layout()
   }
-  /// Stops everything and puts Openfall away. Quitting would take the shortcut with it, so
-  /// that is a menu item of its own. When it comes back it listens again if it did before.
+  /// A close leaves the menu here.
   @objc func dismiss() {
+    endShortcutListening()
     let home = panel.isVisible ? nest : nil
     vanish(flies: true)
     stopLive()
@@ -995,12 +1011,19 @@ final class Composer: NSObject, NSTextFieldDelegate {
     tend()
     NSApp.setActivationPolicy(.accessory)
   }
-  func comeBack() {
+  func comeBack(summoned: Bool = false) {
     guard away else { return }
     away = false
-    if listening { tend(); rest() } else { listenAgain() }
+    if summoned {
+      // Resume only after checking the switch, permissions and calls.
+      if listening { shortcutListening = true; endShortcutListening() }
+    } else if listening { tend(); rest() }
+    else { listenAgain() }
     NSApp.setActivationPolicy(.regular)
-    if missingAccess { setupAccess() }
+    if setupOnReturn {
+      setupOnReturn = false
+      restoreSetup()
+    } else if missingAccess { setupAccess() }
     // From the island, as soon as that is there.
     DispatchQueue.main.async { [weak self] in if let self, !self.away { self.startPointer() } }
   }
@@ -1008,6 +1031,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     "Stops everything. \(shortcut.name == "Off" ? "This menu" : shortcut.name) brings it back."
   }
   @objc func quit() {
+    leaving = true
     // All of it ends now. Only the bird still has to leave.
     let home = panel.isVisible ? nest : nil
     vanish(flies: true)
@@ -1015,7 +1039,6 @@ final class Composer: NSObject, NSTextFieldDelegate {
     ear?.stop()
     stopLive()
     endSpeech()
-    shortcut.remove()
     show("")
     stopRun()
     CursorOverlay.shared.shutdown(into: home.map(global))
@@ -1173,10 +1196,12 @@ final class Composer: NSObject, NSTextFieldDelegate {
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 #if !CHECK_UI
-for other in NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "") where other != .current {
-  other.terminate()
-  let end = Date().addingTimeInterval(3)
-  while !other.isTerminated && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+// A second copy must not stop work in the first one.
+if let other = NSRunningApplication.runningApplications(withBundleIdentifier: ShortcutAgent.domain).first(where: {
+  $0 != .current && $0.executableURL?.lastPathComponent == "OpenfallUI" && !$0.isTerminated && ($0.isFinishedLaunching || $0.processIdentifier < getpid())
+}), let url = other.bundleURL {
+  NSWorkspace.shared.openApplication(at: url, configuration: .init()) { _, _ in exit(0) }
+  dispatchMain()
 }
 #endif
 let composer = Composer()
@@ -1226,13 +1251,28 @@ composer.installMenu()
     composer.dismiss()
     _ = composer.applicationShouldHandleReopen(app, hasVisibleWindows: false)
     precondition(composer.panel.isVisible, "opening the app again brings it back too")
+    let choice = composer.setupDefaults.object(forKey: "openfall.shortcut")
+    let off = NSMenuItem()
+    off.title = "Off"
+    composer.setShortcut(off)
+    precondition(composer.setupDefaults.string(forKey: "openfall.shortcut") == "Off")
+    composer.setupDefaults.set(choice, forKey: "openfall.shortcut")
     for (name, keys) in SummonShortcut.choices {
       composer.shortcut.name = name
-      composer.shortcut.register()
-      precondition(composer.shortcut.held == keys.count && !composer.shortcut.failed, name)
+      precondition(composer.shortcut.wanted == keys, name)
     }
-    composer.shortcut.remove()
-    print("Closed, came back by shortcut and by opening, every shortcut can be taken")
+    composer.placeholder("Microphone off", shortcutHint: true)
+    composer.shortcutScreen = composer.barScreen
+    composer.hide()
+    composer.togglePanel()
+    precondition(composer.panel.isVisible && composer.shortcutScreen == nil && composer.line.isEmpty)
+    composer.dismiss()
+    composer.setupDefaults.set(Step.access.rawValue, forKey: "openfall.setup.step")
+    composer.setupOnReturn = composer.unfinishedSetup
+    composer.togglePanel()
+    precondition(composer.step == .access && composer.settingUp && !composer.panel.isVisible)
+    composer.endSetup()
+    print("Closed, came back by shortcut and by opening, all shortcut choices match")
     exit(0)
   }
   if CommandLine.arguments.contains("--check-island") {

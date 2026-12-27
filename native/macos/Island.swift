@@ -567,6 +567,8 @@ extension Composer {
     guard panel.isVisible else { return }
     ghost.fold(island.picture(), panel.frame, flies: flies)
     panel.orderOut(nil)
+    shortcutScreen = nil
+    if shortcutHint && !works { rest() }
   }
   /// On the screen again, also for clicks and typing at once. At a start the bird flies in first, from here.
   func unhide(from start: NSPoint? = nil) {

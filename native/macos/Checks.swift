@@ -674,6 +674,18 @@ extension Composer {
 
     listenAgain()
     precondition(!listening && ear == nil, "it does not listen before it is asked to")
+    shortcutListening = true
+    listenOn()
+    precondition(text == ShortcutVoice.starting)
+    ear!.hear(0, 0.1)
+    precondition(text == ShortcutVoice.starting)
+    ear!.hear(0.01, 0.1)
+    precondition(text == Self.hearing)
+    field.stringValue = "ñ"
+    controlTextDidBeginEditing(Notification(name: NSControl.textDidBeginEditingNotification))
+    precondition(!listening && ear == nil && field.stringValue == "ñ")
+    precondition(setupDefaults.object(forKey: "openfall.listening") == nil)
+    field.stringValue = ""
     listenOn()
     precondition(listening && ear != nil && text == "Listening…")
 

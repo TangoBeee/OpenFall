@@ -34,16 +34,39 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   }
   #if !CHECK_UI
   func applicationDidFinishLaunching(_ notification: Notification) {
+    defer {
+      readyForShortcut = true
+      DispatchQueue.main.async { [weak self] in self?.configureAgent() }
+    }
     // Started by the Mac at login: be ready for the shortcut, show nothing.
     let event = NSAppleEventManager.shared().currentAppleEvent
-    if event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem {
+    let login = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+    let summoned = CommandLine.arguments.contains(ShortcutAgent.flag)
+    if login || summoned {
       away = true
+      setupOnReturn = unfinishedSetup
+    }
+    if login {
       NSApp.setActivationPolicy(.accessory)
       return
     }
-    restoreSetup()
-    startPointer()
-    listenAgain()
+    if summoned {
+      guard ShortcutAgent.availableHere else {
+        NSApp.setActivationPolicy(.accessory)
+        if !unfinishedSetup { loadAgents() }
+        return
+      }
+      summon()
+      if !unfinishedSetup {
+        loadAgents()
+        checkUpdate()
+      }
+    } else {
+      restoreSetup()
+      startPointer()
+      listenAgain()
+    }
+    warnShortcut()
   }
   #endif
   func applicationDidChangeScreenParameters(_ notification: Notification) {
@@ -73,10 +96,20 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     let menu = NSMenu()
     menu.delegate = self
     item.menu = menu
+    shortcut.name = setupDefaults.string(forKey: "openfall.shortcut") ?? "Option-Space"
+    shortcut.action = { [weak self] in
+      guard let self, self.readyForShortcut else { return }
+      self.summon()
+    }
+    DistributedNotificationCenter.default().addObserver(self, selector: #selector(takeKeys),
+      name: ShortcutAgent.released, object: String(getpid()), suspensionBehavior: .deliverImmediately)
     shortcut.register()
-    checkUpdate()
+    claimKeys()
     refreshSymbol()
-    loadAgents()
+    if !CommandLine.arguments.contains(ShortcutAgent.flag) || unfinishedSetup {
+      checkUpdate()
+      loadAgents()
+    }
     SCContentSharingPicker.shared.add(self)
     #endif
   }
@@ -277,6 +310,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   }
   @objc func chooseMonitor(_ sender: NSMenuItem) {
     guard let id = sender.representedObject as? String else { return }
+    shortcutScreen = nil
     UserDefaults.standard.set(id, forKey: "bar-monitor")
     layout()
   }
@@ -385,7 +419,14 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     }
     setting("Summon",shortcut.name,"keyboard").submenu = shortcuts
     if shortcut.failed {
-      row("Shortcut unavailable or already in use","exclamationmark.triangle").isEnabled = false
+      row(shortcut.warning,"exclamationmark.triangle").isEnabled = false
+    }
+    row("Shortcut opens the microphone","mic",#selector(toggleShortcutMic)).state = shortcutMic ? .on : .off
+    row("Shortcut works after quitting","keyboard",#selector(toggleAfterQuit)).state = afterQuit ? .on : .off
+    if afterQuit && shortcutService.status == .requiresApproval {
+      row("Shortcut paused in Login Items","exclamationmark.triangle").isEnabled = false
+    } else if let agentProblem {
+      row(agentProblem,"exclamationmark.triangle").isEnabled = false
     }
     let memory = NSMenu()
     memory.autoenablesItems = false
@@ -423,8 +464,11 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   }
   @objc func setShortcut(_ item:NSMenuItem) {
     shortcut.name = item.title
-    UserDefaults.standard.set(shortcut.name,forKey:"openfall.shortcut")
+    setupDefaults.set(shortcut.name, forKey: "openfall.shortcut")
+    conflictShown = false
     shortcut.register()
+    claimKeys()
+    warnShortcut()
   }
   @objc func toggleLogin() {
     let item = SMAppService.mainApp
@@ -438,16 +482,18 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   /// The shortcut shows the island with the field open. Pressed once more, while the person could
   /// type or a task leaves nothing to type into, it puts the island away.
   func summon() {
+    guard !leaving else { return }
     let showing = panel.isVisible
-    comeBack()
+    comeBack(summoned: true)
     if settingUp || dragHelp != nil { resumeSetup(); return }
-    if runningWithoutInput {
-      if showing { hide() } else { unhide() }
-      return
-    }
-    if showing, !field.isEnabled || typing && Self.hasKeyboard(panel) { hide(); return }
+    if ShortcutPress.hides(showing: showing, busy: listening || recording || live != nil || run != nil,
+      editing: !field.isEnabled || typing && Self.hasKeyboard(panel)) { hide(); return }
+    let at = Self.pointer()
+    shortcutScreen = NSScreen.screens.first { $0.frame.contains(at) }
+    if runningWithoutInput { unhide(); return }
     unhide()
     startTyping()
+    listenFromShortcut()
   }
   @objc func toggleVoiceMode() {
     guard !recording,run == nil,selection == nil,captureID == nil else {return}
@@ -612,45 +658,6 @@ extension Composer {
       item.representedObject = key
       settings(item)
     }
-  }
-}
-
-final class SummonShortcut {
-  static let choices: [(String, [Int])] = [
-    ("Option-Space", [optionKey]), ("Control-Space", [controlKey]),
-    ("Option-Space or Control-Space", [optionKey, controlKey]),
-    ("Control-Option-Space", [controlKey | optionKey]), ("Shift-Option-Space", [shiftKey | optionKey]), ("Off", [])]
-  var name = UserDefaults.standard.string(forKey:"openfall.shortcut") ?? "Option-Space"
-  private var keys: [EventHotKeyRef] = []
-  private var handler: EventHandlerRef?
-  private var wanted: [Int] { Self.choices.first { $0.0 == name }?.1 ?? [] }
-  var held: Int { keys.count }
-  var failed: Bool { keys.count < wanted.count }
-
-  func remove() {
-    keys.forEach { UnregisterEventHotKey($0) }
-    keys = []
-    if let handler { RemoveEventHandler(handler); self.handler = nil }
-  }
-  func register() {
-    remove()
-    guard !wanted.isEmpty else { return }
-    var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-    let target = GetApplicationEventTarget()
-    guard InstallEventHandler(target, { _, event, _ in
-      var id = EventHotKeyID()
-      guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
-        nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr, id.signature == 0x4F46414C
-      else { return OSStatus(eventNotHandledErr) }
-      DispatchQueue.main.async { (NSApp.delegate as? Composer)?.summon() }
-      return noErr
-    }, 1, &spec, nil, &handler) == noErr else { return }
-    for (i, flags) in wanted.enumerated() {
-      var key: EventHotKeyRef?
-      let id = EventHotKeyID(signature:0x4F46414C,id:UInt32(i + 1))
-      if RegisterEventHotKey(UInt32(kVK_Space),UInt32(flags),id,target,0,&key) == noErr, let key { keys.append(key) }
-    }
-    if keys.isEmpty { remove() }
   }
 }
 
@@ -825,4 +832,71 @@ extension Composer {
   }
   /// The same point counted from the top of the first screen, as the pointer and the engine do.
   func global(_ p: NSPoint) -> CGPoint { CGPoint(x: p.x, y: (NSScreen.screens.first?.frame.height ?? 0) - p.y) }
+}
+
+extension Composer {
+  var afterQuit: Bool { setupDefaults.object(forKey: ShortcutAgent.enabled) as? Bool ?? true }
+  var shortcutService: SMAppService { .agent(plistName: ShortcutAgent.plist) }
+
+  func claimKeys() {
+    #if !CHECK_UI
+    setupDefaults.synchronize()
+    DistributedNotificationCenter.default().postNotificationName(ShortcutAgent.claim, object: nil, userInfo: nil, deliverImmediately: true)
+    #endif
+  }
+  @objc func takeKeys() {
+    guard !leaving, shortcut.failed else { return }
+    shortcut.register()
+    warnShortcut()
+  }
+  func warnShortcut() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+      guard let self, self.shortcut.failed, !self.conflictShown, self.panel.isVisible else { return }
+      self.conflictShown = true
+      self.show(self.shortcut.warning)
+    }
+  }
+
+  func configureAgent() {
+    #if !CHECK_UI
+    let service = shortcutService
+    agentProblem = nil
+    do {
+      let home = Bundle.main.bundleURL.path
+      let build = Bundle.main.object(forInfoDictionaryKey: "ShortcutBuild") as? String ?? ""
+      let changed = setupDefaults.string(forKey: ShortcutAgent.path) != home || setupDefaults.string(forKey: ShortcutAgent.build) != build
+      let status = service.status
+      switch ShortcutAgent.registration(wanted: afterQuit, approved: status != .requiresApproval,
+        registered: status == .enabled, changed: changed) {
+      case .wait, .keep: return
+      case .remove:
+        try service.unregister()
+        setupDefaults.removeObject(forKey: ShortcutAgent.build)
+        setupDefaults.removeObject(forKey: ShortcutAgent.path)
+        return
+      case .replace: try service.unregister()
+      case .register: break
+      }
+      setupDefaults.set(true, forKey: ShortcutAgent.enabled)
+      setupDefaults.set(home, forKey: ShortcutAgent.path)
+      setupDefaults.set(build, forKey: ShortcutAgent.build)
+      setupDefaults.synchronize()
+      try service.register()
+      claimKeys()
+    } catch {
+      agentProblem = afterQuit ? "Shortcut works until Quit. Use Close to keep it." : "Remove Openfall in Login Items"
+    }
+    #endif
+  }
+  @objc func toggleAfterQuit() {
+    setupDefaults.set(!afterQuit, forKey: ShortcutAgent.enabled)
+    claimKeys()
+    configureAgent()
+  }
+  @objc func toggleShortcutMic() {
+    let enable = !shortcutMic
+    setupDefaults.set(enable, forKey: ShortcutAgent.microphone)
+    if enable && !listening { setupDefaults.removeObject(forKey: "openfall.listening") }
+    if !enable { endShortcutListening() }
+  }
 }

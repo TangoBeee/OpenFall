@@ -8,8 +8,36 @@ import Speech
 extension Composer {
   var now: Double { Ear.clock() }
 
+  var shortcutMic: Bool { setupDefaults.object(forKey: ShortcutAgent.microphone) as? Bool ?? true }
+  func listenFromShortcut() {
+    guard run == nil, live == nil, !recording, selection == nil, captureID == nil, field.stringValue.isEmpty else { return }
+    #if !CHECK_UI
+    let stopped = setupDefaults.object(forKey: "openfall.listening") as? Bool == false
+    if let why = ShortcutVoice.reason(enabled: shortcutMic && voiceMode, stopped: stopped,
+      mic: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+      speech: SFSpeechRecognizer.authorizationStatus() == .authorized,
+      input: Mic.hasInput, busy: ear == nil ? SoundUse.busyForTask : SoundUse.now().call) {
+      placeholder(why, shortcutHint: true)
+      return
+    }
+    if listening { shortcutListening = true; clickedAt = now; tend(); rest(); return }
+    if let why = Ear.impossible { placeholder(why, shortcutHint: true); return }
+    shortcutListening = true
+    beginListening()
+    #endif
+  }
+  func endShortcutListening() {
+    guard shortcutListening else { return }
+    if fed && run == nil { dropWarm() }
+    listening = false
+    tend()
+    if run == nil { rest() }
+  }
   func listenOn() {
     if let why = Ear.impossible { show(why); return }
+    beginListening()
+  }
+  private func beginListening() {
     listening = true
     clickedAt = now
     asked = false
@@ -22,6 +50,8 @@ extension Composer {
   func listenOff(_ why: String) {
     guard listening else { return }
     leaveOffer()
+    if shortcutListening { setupDefaults.set(false, forKey: ShortcutAgent.microphone) }
+    shortcutListening = false
     listening = false
     log("off: " + why)
     tend()
@@ -76,6 +106,13 @@ extension Composer {
       watchers = []
       recentApps = []
     }
+    #if !CHECK_UI
+    if shortcutListening && !ShortcutAgent.availableHere {
+      endShortcutListening()
+      if typing { placeholder("Microphone unavailable", shortcutHint: true) }
+      return
+    }
+    #endif
     let open = listening && !away && live == nil && !recording && Self.attended()
     if open, ear == nil {
       openEar()
@@ -89,6 +126,11 @@ extension Composer {
     if let ear {
       let before = moment.aside
       minePlayback(ear)
+      if shortcutListening && sounds.call {
+        endShortcutListening()
+        if typing { placeholder("Microphone in use", shortcutHint: true) }
+        return
+      }
       if moment.aside != before, run == nil { rest() }
     }
   }
@@ -104,7 +146,11 @@ extension Composer {
     }
     ear.onOpening = { [weak self] in self?.heardSoFar($0 + " and") }
     ear.onSaid = { [weak self] in self?.heard($0, also: $1, sure: $2) }
-    ear.onLevel = { [weak self] in self?.mic.hear($0) }
+    ear.onLevel = { [weak self, weak ear] level in
+      guard let self, let ear, self.ear === ear else { return }
+      if self.shortcutListening, ear.receivedSound, self.field.placeholderAttributedString?.string == ShortcutVoice.starting, self.run == nil { self.rest() }
+      self.mic.hear(level)
+    }
     ear.onTrouble = { [weak self] why in
       guard let self else { return }
       self.trouble = why
@@ -190,7 +236,8 @@ extension Composer {
     (heardAt, offered, perhaps) = (0, false, nil)
     let aside = listening && moment.aside
     if !aside { told = "" }
-    placeholder(!listening ? Self.idle : trouble ?? (aside ? Self.byName : Self.hearing))
+    let ready = !shortcutListening || ear?.receivedSound == true
+    placeholder(!listening ? Self.idle : ShortcutVoice.status(ready: ready, trouble: trouble, active: aside ? Self.byName : Self.hearing))
     mic.turn(listening ? .hears : .mic, listening ? "Stop listening" : "Dictate on this Mac")
     // A call can be long: it is enough to be told once.
     if aside, told.isEmpty {

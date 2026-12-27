@@ -122,6 +122,7 @@ final class Mic {
     return AudioObjectGetPropertyData(device, &at, 0, nil, &size, &rate) == noErr ? rate : 0
   }
   /// The microphone chosen in System Settings.
+  static var hasInput: Bool { chosen != 0 && !SoundUse.list(chosen, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput).isEmpty }
   private static var chosen: AudioObjectID { SoundUse.number(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice) }
   /// The chosen one. But an open microphone in Bluetooth headphones makes all music sound like a
   /// phone call: then the Mac's own, unless that one is `silent`.

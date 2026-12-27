@@ -1,0 +1,104 @@
+import AppKit
+import Carbon
+
+@main final class Agent {
+  let keys = SummonShortcut()
+  let defaults = UserDefaults(suiteName: ShortcutAgent.domain)!
+  let home = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+  var watching: DispatchSourceProcess?
+  var location: DispatchSourceFileSystemObject?
+  var pid: pid_t?
+
+  static func main() {
+    let agent = Agent()
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    agent.start()
+    withExtendedLifetime(agent) { NSApp.run() }
+  }
+
+  func start() {
+    // Events on our bundle directory only. No read or write access.
+    let fd = Darwin.open(home.path, O_EVTONLY)
+    guard fd >= 0 else { exit(0) }
+    let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.delete, .rename, .revoke], queue: .main)
+    source.setEventHandler { exit(0) }
+    source.setCancelHandler { Darwin.close(fd) }
+    source.resume()
+    location = source
+    keys.action = { [weak self] in self?.open() }
+    DistributedNotificationCenter.default().addObserver(self, selector: #selector(refresh),
+      name: ShortcutAgent.claim, object: nil, suspensionBehavior: .deliverImmediately)
+    NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(launched),
+      name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+    NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(terminated),
+      name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+    refresh()
+  }
+
+  @objc func terminated(_ note: Notification) {
+    guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+      pid == app.processIdentifier else { return }
+    reconcile(excluding: app.processIdentifier)
+  }
+
+  @objc func launched(_ note: Notification) {
+    if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+      app.bundleIdentifier == ShortcutAgent.domain { watch(app) }
+  }
+
+  func watch(_ app: NSRunningApplication) {
+    guard app.processIdentifier != getpid() else { return }
+    keys.remove()
+    if pid != app.processIdentifier {
+      watching?.cancel()
+      let id = app.processIdentifier
+      pid = id
+      let source = DispatchSource.makeProcessSource(identifier: id, eventMask: .exit, queue: .main)
+      source.setEventHandler { [weak self] in
+        guard let self, self.pid == id else { return }
+        self.reconcile(excluding: id)
+      }
+      watching = source
+      source.resume()
+    }
+    DistributedNotificationCenter.default().postNotificationName(ShortcutAgent.released,
+      object: String(app.processIdentifier), userInfo: nil, deliverImmediately: true)
+  }
+
+  func valid() -> Bool {
+    defaults.synchronize()
+    return ShortcutAgent.ownsCopy(enabled: defaults.bool(forKey: ShortcutAgent.enabled),
+      registered: defaults.string(forKey: ShortcutAgent.path), location: home.path,
+      identifier: Bundle(url: home)?.bundleIdentifier)
+  }
+
+  @objc func refresh() { reconcile(excluding: nil) }
+
+  func reconcile(excluding departed: pid_t?) {
+    guard valid() else { exit(0) }
+    if let app = NSRunningApplication.runningApplications(withBundleIdentifier: ShortcutAgent.domain).first(where: { $0.processIdentifier != getpid() && $0.processIdentifier != departed && !$0.isTerminated }) {
+      watch(app)
+    } else {
+      watching?.cancel()
+      watching = nil
+      pid = nil
+      keys.name = defaults.string(forKey: "openfall.shortcut") ?? "Option-Space"
+      keys.register()
+    }
+  }
+
+  func open() {
+    guard valid() else { exit(0) }
+    keys.press.opening()
+    let config = NSWorkspace.OpenConfiguration()
+    config.arguments = [ShortcutAgent.flag]
+    config.createsNewApplicationInstance = false
+    config.activates = false
+    NSWorkspace.shared.openApplication(at: home, configuration: config) { app, _ in
+      DispatchQueue.main.async {
+        if let app, !app.isTerminated { self.watch(app) }
+        else { self.refresh() }
+      }
+    }
+  }
+}

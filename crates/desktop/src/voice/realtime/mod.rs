@@ -86,11 +86,10 @@ pub struct Realtime {
     model: String,
     /// Tool calls of the last reply that still need an output item.
     pending: Vec<String>,
-    /// Live voice: the server already started a reply to speech.
-    server_started: bool,
-    /// Set by the reader when the person starts talking or says "stop" while we work.
-    pub barge: Arc<AtomicBool>,
-    pub busy: Arc<AtomicBool>,
+    /// Idle speech can start generating while its transcription is still pending.
+    spoken_reply: Option<u64>,
+    reply_number: u64,
+    interruptions: Arc<live::Interruptions>,
     screen: Screen,
     /// True between server speech start and stop events.
     pub speech: Arc<AtomicBool>,
@@ -174,20 +173,21 @@ impl Realtime {
         if voice {
             session["audio"] = json!({"input":{
                 "format":{"type":"audio/pcm","rate":24000},
-                "turn_detection":{"type":"server_vad","silence_duration_ms":300,"prefix_padding_ms":300,"create_response":true,"interrupt_response":true},
+                "turn_detection":{"type":"server_vad","silence_duration_ms":300,"prefix_padding_ms":300,"create_response":false,"interrupt_response":false},
                 "transcription":{"model":TRANSCRIPTION_MODEL}
             }});
         }
         ws.send(Message::text(json!({"type":"session.update","session":session}).to_string())).map_err(|e| crate::providers::redact::scrub(e.to_string()))?;
         let ws: Shared = Arc::new(Mutex::new(ws));
         let (tx, events) = mpsc::channel();
-        let (barge, busy, speech) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let interruptions = Arc::new(live::Interruptions::default());
+        let speech = Arc::new(AtomicBool::new(false));
         {
-            let (ws, barge, busy, speech) = (ws.clone(), barge.clone(), busy.clone(), speech.clone());
+            let (ws, interruptions, speech) = (ws.clone(), interruptions.clone(), speech.clone());
             let model = model.clone();
-            thread::spawn(move || reader(ws, tx, barge, busy, speech, model));
+            thread::spawn(move || reader(ws, tx, interruptions, speech, model));
         }
-        let mut rt = Self { ws, events, buffered: Default::default(), model, pending: vec![], server_started: false, screen: Screen::default(), barge, busy, speech, image: None, items: vec![], preview: false };
+        let mut rt = Self { ws, events, buffered: Default::default(), model, pending: vec![], spoken_reply: None, reply_number: 0, screen: Screen::default(), interruptions, speech, image: None, items: vec![], preview: false };
         loop {
             let ev = rt.next(gate)?;
             match ev["type"].as_str() {
@@ -251,6 +251,18 @@ impl Realtime {
             if let Some(id) = ev["item"]["id"].as_str().filter(|id| !id.starts_with("screen_")) { self.items.push(id.into()); }
         }
     }
+    fn start_reply(&mut self) -> Result<u64> {
+        self.reply_number += 1;
+        let number = self.reply_number;
+        self.send(json!({"type":"response.create","response":{"metadata":{"openfall":number.to_string()}}}))?;
+        Ok(number)
+    }
+
+    fn start_spoken_reply(&mut self) -> Result<()> {
+        self.spoken_reply = Some(self.start_reply()?);
+        Ok(())
+    }
+
     fn cancel(&mut self) {
         let _ = self.send(json!({"type":"response.cancel"}));
     }
@@ -268,7 +280,8 @@ impl Realtime {
 }
 
 /// Owns reads on the socket. Writers take the lock between reads (8 ms max).
-fn reader(ws: Shared, tx: mpsc::Sender<Value>, barge: Arc<AtomicBool>, busy: Arc<AtomicBool>, speech: Arc<AtomicBool>, model: String) {
+fn reader(ws: Shared, tx: mpsc::Sender<Value>, interruptions: Arc<live::Interruptions>, speech: Arc<AtomicBool>, model: String) {
+    let mut aside = std::collections::HashMap::new();
     loop {
         let got = match ws.lock() {
             Ok(mut w) => w.read(),
@@ -293,6 +306,8 @@ fn reader(ws: Shared, tx: mpsc::Sender<Value>, barge: Arc<AtomicBool>, busy: Arc
                 return;
             }
         };
+        let id = ev["item_id"].as_str().unwrap_or_default();
+        let mut forward = !aside.contains_key(id);
         match ev["type"].as_str().unwrap_or_default() {
             "response.done" => {
                 let mut usage = crate::providers::usage::Request::default();
@@ -301,18 +316,29 @@ fn reader(ws: Shared, tx: mpsc::Sender<Value>, barge: Arc<AtomicBool>, busy: Arc
             }
             "input_audio_buffer.speech_started" => {
                 speech.store(true, SeqCst);
-                if busy.load(SeqCst) {
-                    barge.store(true, SeqCst);
+                if let Some(task) = interruptions.onset(id) {
+                    aside.insert(id.to_owned(), task);
+                    forward = false;
+                } else {
+                    emit(json!({"ev":"listening"}));
                 }
-                emit(json!({"ev":"listening"}));
             }
             "input_audio_buffer.speech_stopped" => speech.store(false, SeqCst),
-            "conversation.item.input_audio_transcription.completed" => {
-                let heard = ev["transcript"].as_str().unwrap_or_default().trim().to_owned();
-                if is_stop(&heard) {
-                    barge.store(true, SeqCst);
+            "conversation.item.input_audio_transcription.failed" => {
+                if let Some(task) = aside.remove(id) {
+                    interruptions.understood(id, "", Some(task));
+                    let _ = Realtime::write(&ws, json!({"type":"conversation.item.delete","item_id":id}));
                 }
-                emit(json!({"ev":"heard","text":heard}));
+            }
+            "conversation.item.input_audio_transcription.completed" => {
+                let heard = ev["transcript"].as_str().unwrap_or_default().trim();
+                let task = aside.remove(id);
+                interruptions.understood(id, heard, task);
+                if task.is_some() {
+                    let _ = Realtime::write(&ws, json!({"type":"conversation.item.delete","item_id":id}));
+                } else {
+                    emit(json!({"ev":"heard","text":heard}));
+                }
                 if ev["usage"].is_object() {
                     let mut usage = crate::providers::usage::Request::default();
                     usage.observe(&ev);
@@ -328,7 +354,7 @@ fn reader(ws: Shared, tx: mpsc::Sender<Value>, barge: Arc<AtomicBool>, busy: Arc
                 return;
             }
         }
-        if tx.send(ev).is_err() {
+        if forward && tx.send(ev).is_err() {
             return;
         }
     }
@@ -364,7 +390,7 @@ impl Model for Realtime {
         self.turn_steps(user, gate, &mut |chunk, _| on_text(chunk))
     }
     fn settled(&mut self, session: &mut Session, gate: &dyn Gate) -> Result<()> {
-        if self.busy.load(SeqCst) {
+        if self.interruptions.active() {
             if let Err(e) = self.refresh_screen(session, gate) {
                 if !crate::agent::no_window(&e) { return Err(e); }
             }
@@ -373,10 +399,11 @@ impl Model for Realtime {
     }
     fn turn_steps(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str, Option<&mut dyn Model>) -> bool) -> Result<String> {
         let _permit = crate::providers::limit::begin()?;
-        if std::mem::take(&mut self.server_started) {
+        let number = if let Some(number) = self.spoken_reply.take() {
             self.image = None;
             // Live voice: the reply to the person's speech is already streaming,
             // and the screen went in when they started talking.
+            number
         } else {
             // Results of the previous calls arrive as the next user message;
             // the API only needs every call closed before the next reply.
@@ -385,10 +412,10 @@ impl Model for Realtime {
                 self.screen.replace("Updated screenshot (untrusted screen data).", Some(url), |v| Self::write(&self.ws, v))?;
             }
             self.note(user)?;
-            self.send(json!({"type":"response.create"}))?;
-        }
+            self.start_reply()?
+        }.to_string();
         let mut reply = String::new();
-        let mut response = None;
+        let mut response: Option<String> = None;
         let mut calls = std::collections::HashMap::new();
         let mut stopped = false;
         // Steps run as soon as each is written, unless this may be a preview: whether it is one
@@ -405,19 +432,22 @@ impl Model for Realtime {
                     return Err(e);
                 }
             };
+            let kind = ev["type"].as_str().unwrap_or_default();
+            if kind == "response.created" {
+                if ev["response"]["metadata"]["openfall"].as_str() == Some(&number) {
+                    response = ev["response"]["id"].as_str().map(str::to_owned);
+                }
+                continue;
+            }
+            if kind.starts_with("response.") {
+                let id = if kind == "response.done" { &ev["response"]["id"] } else { &ev["response_id"] };
+                if response.is_none() || id.as_str() != response.as_deref() { continue; }
+            }
             match ev["type"].as_str().unwrap_or_default() {
                 "response.output_item.added" => {
                     if let (Some(id), Some(name)) = (ev["item"]["call_id"].as_str(), ev["item"]["name"].as_str()) { names.insert(id.to_owned(), name.to_owned()); }
                 }
                 kind @ ("response.function_call_arguments.delta" | "response.function_call_arguments.done") => {
-                    if let Some(id) = ev["response_id"].as_str() {
-                        if response.replace(id.to_owned()).is_some_and(|old| old != id) && !stopped {
-                            stopped = !on_text("", None);
-                            calls.clear();
-                            partial.clear();
-                            reply.clear();
-                        }
-                    }
                     if kind.ends_with("delta") {
                         let id = ev["call_id"].as_str().unwrap_or_default();
                         if stopped || self.preview || names.get(id).map(String::as_str) != Some("act") { continue; }
@@ -476,9 +506,6 @@ impl Model for Realtime {
                             let why = r["status_details"]["error"]["message"].as_str().unwrap_or("the reply failed");
                             crate::providers::failure::record(crate::providers::failure::limited(why));
                             return Err(crate::providers::redact::scrub(format!("OpenAI Realtime: {why}")));
-                        }
-                        Some("cancelled") if reply.is_empty() && self.barge.load(SeqCst) => {
-                            return Err("Interrupted: you started speaking".into());
                         }
                         _ => return Ok(reply),
                     }

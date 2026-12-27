@@ -172,6 +172,31 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     engine(["memory", item.state == .on ? "off" : "on"])
     show(item.state == .on ? "Memory is off, and the log is empty" : "Memory is on. It stays on this Mac.")
   }
+  @objc func toggleExtension(_ item: NSMenuItem) {
+    if item.state == .on {
+      engine(["extension", "off"])
+      show("Browser extension is off.")
+      return
+    }
+    let code = engine(["extension", "on"])
+    guard !code.isEmpty else { show("Could not enable the browser extension."); return }
+    let alert = NSAlert()
+    alert.messageText = "Browser extension enabled"
+    alert.informativeText = "Open the Openfall extension popup in your browser and enter this one-time pairing code:\n\n\(code)"
+    alert.addButton(withTitle: "Close")
+    NSApp.activate(ignoringOtherApps: true)
+    alert.runModal()
+  }
+  @objc func pairExtension() {
+    let code = engine(["extension", "pair"])
+    guard !code.isEmpty else { show("Enable the browser extension first."); return }
+    let alert = NSAlert()
+    alert.messageText = "One-time pairing code"
+    alert.informativeText = "Enter this one-time code in the Openfall browser extension popup:\n\n\(code)"
+    alert.addButton(withTitle: "Close")
+    NSApp.activate(ignoringOtherApps: true)
+    alert.runModal()
+  }
   @objc func showMemory() {
     let alert = NSAlert()
     alert.messageText = "What Openfall remembers"
@@ -441,6 +466,13 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     add(memory,"What Openfall remembers…",#selector(showMemory))
     add(memory,"What Openfall did lately…",#selector(showLog)).isEnabled = remembers
     row("Memory","brain").submenu = memory
+    let ext = NSMenu()
+    ext.autoenablesItems = false
+    let extStatus = engine(["extension","status"])
+    let extOn = extStatus.hasPrefix("on")
+    add(ext,"Enable browser extension",#selector(toggleExtension)).state = extOn ? .on : .off
+    add(ext,"New pairing code…",#selector(pairExtension)).isEnabled = extOn
+    row("Browser extension","puzzlepiece.extension").submenu = ext
     let later = waiting()
     if !later.isEmpty { row("Later (\(later.count))","alarm").submenu = laterMenu(later) }
     let permissions = NSMenu()

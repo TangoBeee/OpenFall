@@ -222,6 +222,7 @@ impl Desktop for Guard<'_> {
     fn text_format(&mut self, field: &FocusedText, range: std::ops::Range<usize>) -> Result<crate::engine::session::TextFormat> { self.here()?; self.inner.text_format(field, range) }
     fn replace_selection(&mut self, field: &FocusedText, with: &str, method: crate::engine::session::Replacement) -> Result<bool> { self.here()?; self.inner.replace_selection(field, with, method) }
     fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> { self.here()?; self.inner.replace_text_range(before, range, with) }
+    fn upload_file(&mut self, index: usize, path: &std::path::Path) -> Result<bool> { self.here()?; self.inner.upload_file(index, path) }
 }
 
 #[test]

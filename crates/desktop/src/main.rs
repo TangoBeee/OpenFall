@@ -31,6 +31,7 @@ const USAGE: &str = concat!("Openfall ", env!("CARGO_PKG_VERSION"), " — let yo
   openfall dictate                       speak once; prints the text (needs whisper.cpp)
   openfall workflow list|show|run|save|forget   saved tasks with parameters
   openfall browser open https://…        open a page in Openfall's own browser profile
+  openfall extension [status|on|off|pair]  optional browser extension bridge (off by default)
   openfall live [--model M] [--demo] [--events] [--mic]
                                          voice session (OpenAI Realtime); stdin: JSON lines with audio or text;
                                          --mic listens to the default microphone (Windows, Linux)
@@ -68,6 +69,8 @@ fn run() -> Result<(), String> {
         Some("models") => cli::models::list(),
         #[cfg(feature = "realtime")]
         Some("browser") => cli::browser::command(&args[1..])?,
+        #[cfg(feature = "realtime")]
+        Some("extension") => cli::extension::command(&args[1..])?,
         Some("notes") => cli::notes::command(&args[1..])?,
         Some("memory") => cli::memory::command(&args[1..])?,
         Some("later") => cli::memory::later(&args[1..])?,

@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Openfall",
+  "version": "0.3.0",
+  "description": "Optional local bridge so Openfall can work in one background tab while you use another.",
+  "permissions": [
+    "nativeMessaging",
+    "scripting",
+    "activeTab",
+    "storage"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Openfall"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "openfall@openfall.org",
+      "strict_min_version": "121.0"
+    }
+  }
+}

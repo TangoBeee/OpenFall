@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Openfall</title>
+  <style>
+    body { font: 13px/1.4 -apple-system, system-ui, sans-serif; margin: 12px; width: 260px; color: #111; }
+    h1 { font-size: 14px; margin: 0 0 8px; }
+    .row { margin: 8px 0; }
+    input { width: 100%; box-sizing: border-box; padding: 6px; font: inherit; }
+    button { margin-top: 6px; padding: 6px 10px; font: inherit; cursor: pointer; }
+    .muted { color: #555; font-size: 12px; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <h1>Openfall</h1>
+  <div id="status" class="row">Checking…</div>
+  <div id="ext-id" class="row muted"></div>
+  <div id="pair-box" class="row">
+    <input id="code" type="text" placeholder="One-time pairing code" autocomplete="off">
+    <button id="pair-btn" type="button">Pair</button>
+  </div>
+  <div class="row">
+    <button id="grant-btn" type="button">Grant access to this site</button>
+    <button id="take-back-btn" type="button" hidden>Take back tab</button>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

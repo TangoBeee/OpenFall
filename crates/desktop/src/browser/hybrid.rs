@@ -5,6 +5,7 @@
 //! instead (`web`), read straight from the page. Browsers only allow that kind of control on
 //! a profile of its own, so the person has to sign in there once per site. The agent, its
 //! safety rules and its checks are the same for both; only reading and acting differ.
+use super::ext::Ext;
 use super::web::{self, Web};
 use crate::capture::shot::Shot;
 use crate::engine::risk::Gesture;
@@ -17,62 +18,85 @@ pub struct Hybrid {
     native: Box<dyn Desktop>,
     web: Option<Web>,
     on_web: bool,
+    ext: Option<Ext>,
+    on_ext: bool,
 }
 
 impl Hybrid {
     pub fn new(native: Box<dyn Desktop>) -> Self {
-        Self { native, web: None, on_web: false }
+        Self { native, web: None, on_web: false, ext: None, on_ext: false }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_ext(native: Box<dyn Desktop>, ext: Ext) -> Self {
+        Self { native, web: None, on_web: false, ext: Some(ext), on_ext: false }
     }
     fn enabled() -> bool {
         matches!(std::env::var("OPENFALL_WEB").as_deref(), Ok("on" | "1" | "true"))
     }
+    fn in_browser(&self) -> bool { self.on_web || self.on_ext }
     /// The web window, when it is the one in use.
     fn page(&mut self) -> Option<&mut Web> {
         if self.on_web { self.web.as_mut() } else { None }
+    }
+    fn ext_page(&mut self) -> Option<&mut Ext> {
+        if self.on_ext { self.ext.as_mut() } else { None }
+    }
+    fn drop_if_lost(&mut self) {
+        if self.ext.as_ref().is_some_and(|e| e.lost_reason().is_some()) {
+            self.on_ext = false;
+            self.ext = None;
+        }
     }
     fn is_web_app(&mut self, name: &str) -> bool {
         let n = name.trim().to_lowercase();
         let n = n.split(" — ").next().unwrap_or(&n).to_string();
         self.web.as_mut().is_some_and(|w| w.name.to_lowercase() == n && w.alive())
     }
+    fn is_ext_app(&self, name: &str) -> bool {
+        self.ext.as_ref().is_some_and(|e| e.alive() && e.matches_browser(name))
+    }
 }
 
 impl Desktop for Hybrid {
-    fn document_url(&self) -> Option<String> { if self.on_web { None } else { self.native.document_url() } }
+    fn document_url(&self) -> Option<String> {
+        if self.on_ext { self.ext.as_ref().and_then(Ext::url) }
+        else if self.on_web { None }
+        else { self.native.document_url() }
+    }
     fn landmarks(&self, area: Area) -> Result<Vec<Node>> { self.native.landmarks(area) }
-    fn exposed(&self, at: Point) -> bool { !self.on_web && self.native.exposed(at) }
+    fn exposed(&self, at: Point) -> bool { !self.in_browser() && self.native.exposed(at) }
     fn hands(&mut self) -> Result<Box<dyn Hands>> {
-        if self.on_web { return Err("Playing live works in the person's own browser, not in the separate web window".into()) }
+        if self.in_browser() { return Err("Playing live works in the person's own browser, not in the separate web window".into()) }
         self.native.hands()
     }
     fn view(&self) -> Option<[f64; 4]> {
-        if self.on_web { None } else { self.native.view() }
+        if self.in_browser() { None } else { self.native.view() }
     }
     fn bounds(&mut self) -> Option<[f64; 4]> {
-        if self.on_web { None } else { self.native.bounds() }
+        if self.in_browser() { None } else { self.native.bounds() }
     }
     fn place(&mut self, index: usize) -> Option<Option<[f64; 4]>> {
-        if self.on_web { None } else { self.native.place(index) }
+        if self.in_browser() { None } else { self.native.place(index) }
     }
-    fn pointer_position(&self) -> Option<(f64, f64)> { if self.on_web { None } else { self.native.pointer_position() } }
-    fn reveal_command(&mut self, path: &[String]) -> Option<[f64; 4]> { if self.on_web { None } else { self.native.reveal_command(path) } }
+    fn pointer_position(&self) -> Option<(f64, f64)> { if self.in_browser() { None } else { self.native.pointer_position() } }
+    fn reveal_command(&mut self, path: &[String]) -> Option<[f64; 4]> { if self.in_browser() { None } else { self.native.reveal_command(path) } }
     fn evidence(&self, copy: bool) -> crate::engine::session::Evidence {
-        if self.on_web && !copy { Default::default() } else { self.native.evidence(copy) }
+        if self.in_browser() && !copy { Default::default() } else { self.native.evidence(copy) }
     }
     fn commands(&mut self, fresh: bool) -> Option<Vec<crate::engine::session::Command>> {
-        if self.on_web { None } else { self.native.commands(fresh) }
+        if self.in_browser() { None } else { self.native.commands(fresh) }
     }
     fn command(&mut self, path: &[String]) -> Result<bool> {
-        if self.on_web { Err("Not in the separate web window".into()) } else { self.native.command(path) }
+        if self.in_browser() { Err("Not in the separate web window".into()) } else { self.native.command(path) }
     }
     fn adjust(&mut self, index: usize, to: f64) -> Result<()> {
-        if self.on_web { Err("Not in the separate web window".into()) } else { self.native.adjust(index, to) }
+        if self.in_browser() { Err("Not in the separate web window".into()) } else { self.native.adjust(index, to) }
     }
     fn reveal(&mut self, index: usize) -> Result<bool> {
-        if self.on_web { Ok(false) } else { self.native.reveal(index) }
+        if self.in_browser() { Ok(false) } else { self.native.reveal(index) }
     }
     fn boxes(&mut self) -> Result<Option<Vec<(Node, Vec<usize>)>>> {
-        if self.on_web { Ok(None) } else { self.native.boxes() }
+        if self.in_browser() { Ok(None) } else { self.native.boxes() }
     }
     fn default_browser(&self) -> Option<String> {
         self.native.default_browser()
@@ -109,72 +133,107 @@ impl Desktop for Hybrid {
     fn install(&mut self, file: &std::path::Path, stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { self.native.install(file, stop) }
     fn show(&mut self, what: &str) -> Result<()> {
         self.on_web = false;
+        self.on_ext = false;
         self.native.show(what)
     }
     fn instance(&self) -> Result<Option<Identity>> {
-        if self.on_web { Ok(None) } else { self.native.instance() }
+        if self.in_browser() { Ok(None) } else { self.native.instance() }
     }
     fn capture_rgb(&mut self) -> Result<(crate::capture::shot::Rgb, [f64; 4])> {
-        if self.on_web { return Err("Native close-ups unavailable".into()) }
+        if self.in_browser() { return Err("Native close-ups unavailable".into()) }
         self.native.capture_rgb()
     }
     fn held_key(&mut self, key: &str, down: bool) -> Result<()> {
-        if self.on_web { return Err("Held keys are not used on web pages; use key".into()) }
+        if self.in_browser() { return Err("Held keys are not used on web pages; use key".into()) }
         self.native.held_key(key, down)
     }
     fn held_mouse(&mut self, at: Option<Point>) -> Result<()> {
-        if self.on_web { return Err("Hold and drag are not available on web pages yet".into()) }
+        if self.in_browser() { return Err("Hold and drag are not available on web pages yet".into()) }
         self.native.held_mouse(at)
     }
     fn attach(&mut self, app: Option<&str>) -> Result<()> {
         match app {
+            Some(a) if self.is_ext_app(a) => {
+                self.on_ext = true;
+                self.on_web = false;
+                Ok(())
+            }
             Some(a) if self.is_web_app(a) => {
                 self.on_web = true;
+                self.on_ext = false;
                 Ok(())
             }
             Some(a) => {
                 self.on_web = false;
+                self.on_ext = false;
                 self.native.attach(Some(a))
             }
-            // "The app in front": while working in the web window, that is still it.
+            // "The app in front": while working in the extension tab or web window, keep it.
+            None if self.on_ext && self.ext.as_ref().is_some_and(Ext::alive) => Ok(()),
             None if self.on_web && self.web.as_mut().is_some_and(Web::alive) => Ok(()),
             None => {
                 self.on_web = false;
+                self.on_ext = false;
                 self.native.attach(None)
             }
         }
     }
     fn app(&self) -> String {
+        if self.on_ext {
+            if let Some(e) = &self.ext { return e.app(); }
+        }
         match (&self.web, self.on_web) {
             (Some(w), true) => w.app(),
             _ => self.native.app(),
         }
     }
     fn read(&mut self) -> Result<Vec<Node>> {
+        if self.on_ext {
+            let res = self.ext.as_mut().ok_or("Browser extension disconnected")?.read();
+            self.drop_if_lost();
+            return res;
+        }
         match self.page() {
             Some(w) => w.read(),
             None => self.native.read(),
         }
     }
     fn truncation(&self) -> Truncation {
-        if self.on_web { Truncation::default() } else { self.native.truncation() }
+        if self.in_browser() { Truncation::default() } else { self.native.truncation() }
     }
     fn rebind(&mut self) -> Result<()> {
-        if self.on_web { Ok(()) } else { self.native.rebind() }
+        if self.in_browser() { Ok(()) } else { self.native.rebind() }
     }
     fn perform(&mut self, index: Option<usize>, op: &Op) -> Result<()> {
+        if self.on_ext {
+            let close_key = matches!(op, Op::Key(k) if matches!(k.to_lowercase().replace(' ', "").as_str(), "cmd+w" | "ctrl+w" | "command+w"));
+            let res = if close_key {
+                self.ext.as_mut().ok_or("Browser extension disconnected")?.close_own_tab()
+            } else {
+                self.ext.as_mut().ok_or("Browser extension disconnected")?.perform(index, op)
+            };
+            self.drop_if_lost();
+            return res;
+        }
         match self.page() {
             Some(w) => w.perform(index, op),
             None => self.native.perform(index, op),
         }
     }
     fn open(&mut self, name: &str) -> Result<()> {
+        if self.is_ext_app(name) {
+            self.on_ext = true;
+            self.on_web = false;
+            return Ok(());
+        }
         if self.is_web_app(name) {
             self.on_web = true;
+            self.on_ext = false;
             if let Some(w) = self.web.as_mut() { w.front() }
             return Ok(());
         }
         self.on_web = false;
+        self.on_ext = false;
         self.native.open(name)
     }
     fn came_up(&self, since: std::time::SystemTime) -> Option<(String, bool)> { self.native.came_up(since) }
@@ -185,6 +244,28 @@ impl Desktop for Hybrid {
         self.native.resolve(name)
     }
     fn open_url(&mut self, url: &str, app: Option<&str>) -> Result<()> {
+        // Extension lane: chosen automatically when connected, never required.
+        if !self.ext.as_ref().is_some_and(Ext::alive) {
+            self.ext = Ext::connect();
+            if self.ext.is_none() { self.on_ext = false; }
+        }
+        if let Some(ext) = self.ext.as_mut() {
+            if app.is_none_or(|a| ext.matches_browser(a)) {
+                match ext.open_url(url) {
+                    Ok(()) => {
+                        self.on_ext = true;
+                        self.on_web = false;
+                        return Ok(());
+                    }
+                    Err(e) if ext.lost_reason().is_none() => return Err(e),
+                    Err(_) => {
+                        // Extension went away: fall back to the normal way.
+                        self.on_ext = false;
+                        self.ext = None;
+                    }
+                }
+            }
+        }
         if Self::enabled() {
             // The named browser when it is Chromium; with no name, the web window in use or
             // an installed Chromium browser.
@@ -200,27 +281,35 @@ impl Desktop for Hybrid {
                     self.web = Some(Web::open(&b, url)?);
                 }
                 self.on_web = true;
+                self.on_ext = false;
                 return Ok(());
             }
         }
         self.on_web = false;
+        self.on_ext = false;
         self.native.open_url(url, app)
     }
     fn open_folder(&mut self, folder: &str) -> Result<()> {
         self.on_web = false;
+        self.on_ext = false;
         self.native.open_folder(folder)
     }
     fn find(&mut self, text: &str) -> Result<Vec<Node>> {
+        if self.on_ext {
+            let res = self.ext.as_mut().ok_or("Browser extension disconnected")?.find(text);
+            self.drop_if_lost();
+            return res;
+        }
         match self.page() {
             Some(w) => w.find(text),
             None => self.native.find(text),
         }
     }
     fn bring(&mut self, want: &dyn Fn(&Node) -> bool, nth: usize) -> Result<Option<bool>> {
-        if self.page().is_some() { Ok(None) } else { self.native.bring(want, nth) }
+        if self.in_browser() { Ok(None) } else { self.native.bring(want, nth) }
     }
     fn every(&mut self, want: &dyn Fn(&Node) -> bool, most: usize) -> Result<(Vec<Node>, bool)> {
-        if self.page().is_none() { return self.native.every(want, most); }
+        if !self.in_browser() { return self.native.every(want, most); }
         let mut hits = self.read()?;
         hits.retain(|n| want(n));
         hits.truncate(most);
@@ -231,65 +320,89 @@ impl Desktop for Hybrid {
         self.native.user_idle()
     }
     fn sees(&mut self) -> bool {
+        if self.on_ext { return true; }
         !self.on_web && self.native.sees()
     }
-    fn pictured(&mut self) -> bool { !self.on_web && self.native.pictured() }
+    fn pictured(&mut self) -> bool {
+        if self.on_ext { return true; }
+        !self.on_web && self.native.pictured()
+    }
     fn words(&mut self, shot: &Shot) -> Vec<(String, [f64; 4])> {
         self.native.words(shot)
     }
     fn capture(&mut self, full: bool) -> Result<Shot> {
+        if self.on_ext {
+            let res = self.ext.as_mut().ok_or("Browser extension disconnected")?.capture();
+            self.drop_if_lost();
+            return res;
+        }
         if self.on_web { return Err("Use the listed page elements; screenshots are not needed for web pages.".into()) }
         self.native.capture(full)
     }
     fn click_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> {
+        if self.on_ext { return Err("Use the listed page elements in the browser extension tab.".into()); }
         match self.page() {
             Some(w) => w.click_at(x, y),
             None => self.native.click_at(x, y, borrow),
         }
     }
     fn own_mouse(&self) -> Option<bool> {
-        if self.on_web { Some(true) } else { self.native.own_mouse() }
+        if self.in_browser() { Some(true) } else { self.native.own_mouse() }
     }
-    fn own_drag(&self) -> bool { self.on_web || self.native.own_drag() }
-    fn knock(&mut self, at: Point) -> Result<bool> { if self.on_web { Ok(false) } else { self.native.knock(at) } }
+    fn own_drag(&self) -> bool { self.in_browser() || self.native.own_drag() }
+    fn knock(&mut self, at: Point) -> Result<bool> { if self.in_browser() { Ok(false) } else { self.native.knock(at) } }
     fn soft_breaks(&mut self, on: bool) { if let Some(w) = self.web.as_mut() { w.soft = on; } self.native.soft_breaks(on) }
     fn lend(&mut self, real: bool) {
         self.native.lend(real)
     }
-    fn private_after_close(&mut self, old: &crate::platform::Identity) -> crate::engine::session::Result<()> { if self.on_web { return Err("No native browser window.".into()); } self.native.private_after_close(old) }
-    fn gecko(&self) -> bool { !self.on_web && self.native.gecko() }
-    fn private_focus(&self) -> Result<Option<Box<dyn std::any::Any>>> { if self.on_web { Ok(None) } else { self.native.private_focus() } }
-    fn in_front(&self) -> bool { self.on_web || self.native.in_front() }
-    fn moved_on(&self) -> bool { !self.on_web && self.native.moved_on() }
+    fn private_after_close(&mut self, old: &crate::platform::Identity) -> crate::engine::session::Result<()> { if self.in_browser() { return Err("No native browser window.".into()); } self.native.private_after_close(old) }
+    fn gecko(&self) -> bool { !self.in_browser() && self.native.gecko() }
+    fn private_focus(&self) -> Result<Option<Box<dyn std::any::Any>>> { if self.in_browser() { Ok(None) } else { self.native.private_focus() } }
+    fn in_front(&self) -> bool { self.in_browser() || self.native.in_front() }
+    fn moved_on(&self) -> bool { !self.in_browser() && self.native.moved_on() }
     fn elsewhere(&self) -> bool {
-        !self.on_web && self.native.elsewhere()
+        !self.in_browser() && self.native.elsewhere()
     }
     fn gesture(&mut self, kind: Gesture, from: Point, to: Option<Point>, gate: &dyn Gate) -> Result<()> {
-        if self.on_web { return Err("Drag gestures are not available on web pages yet".into()) }
+        if self.in_browser() { return Err("Drag gestures are not available on web pages yet".into()) }
         self.native.gesture(kind, from, to, gate)
     }
     fn hit(&mut self, x: f64, y: f64) -> Option<Node> {
-        if self.on_web { None } else { self.native.hit(x, y) }
+        if self.in_browser() { None } else { self.native.hit(x, y) }
     }
     fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
-        if self.on_web { self.page()?.focused_range().map(|s| s.0) } else { self.native.focused_text() }
+        if self.on_ext { None }
+        else if self.on_web { self.page()?.focused_range().map(|s| s.0) }
+        else { self.native.focused_text() }
     }
     fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
+        if self.on_ext { return Err("Range text selection unavailable in extension tab".into()); }
         if self.on_web { return self.page().ok_or("Page gone")?.select_range(before,range); }
         self.native.set_text_range(before, range)
     }
     fn text_format(&mut self, field: &FocusedText, range: std::ops::Range<usize>) -> Result<TextFormat> {
+        if self.on_ext { return Err("Text formatting unavailable in extension tab".into()); }
         if !self.on_web { return self.native.text_format(field,range); }
         self.page().and_then(Web::focused_range).filter(|(f,_)| f == field).map(|(_,style)| style).ok_or("Page selection changed.".into())
     }
     fn replace_selection(&mut self, field: &FocusedText, with: &str, method: Replacement) -> Result<bool> {
+        if self.on_ext { return Ok(false); }
         if !self.on_web { return self.native.replace_selection(field,with,method); }
         if method != Replacement::Page { return Ok(false); }
         self.page().ok_or("Page gone")?.insert_selection(field,with)
     }
     fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
-        if self.on_web { return Err("Range text editing unavailable in separate web window".into()); }
+        if self.in_browser() { return Err("Range text editing unavailable in separate web window".into()); }
         self.native.replace_text_range(before, range, with)
+    }
+    fn upload_file(&mut self, index: usize, path: &std::path::Path) -> Result<bool> {
+        if self.on_ext {
+            let res = self.ext_page().ok_or("Browser extension disconnected")?.upload(index, path).map(|()| true);
+            self.drop_if_lost();
+            return res;
+        }
+        if self.on_web { return Ok(false); }
+        self.native.upload_file(index, path)
     }
 }
 
@@ -343,6 +456,60 @@ mod tests {
         desk.on_web = true;
         assert!(desk.hands().err().unwrap().contains("separate web window") && desk.view().is_none());
         assert_eq!((desk.bounds(), desk.reveal(7), desk.place(7)), (None, Ok(false), None));
+    }
+    #[test]
+    fn hybrid_uses_connected_extension_and_falls_back_on_loss() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let native_opens = Arc::new(AtomicUsize::new(0));
+        struct NativeStub(Arc<AtomicUsize>);
+        impl Desktop for NativeStub {
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn app(&self) -> String { "Native Browser".into() }
+            fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
+            fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+            fn open_url(&mut self, _: &str, _: Option<&str>) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/hybrid-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (core, _handle) = crate::browser::ext::tests::fake_bridge(&dir, |cmd, out| {
+            let op = cmd["op"].as_str().unwrap();
+            match op {
+                "open_tab" => Some(serde_json::json!({"ok": true, "data": {"tab": 9, "url": cmd["url"], "title": "Portal"}})),
+                "wait" => Some(serde_json::json!({"ok": true, "data": {}})),
+                "snap" => Some(serde_json::json!({"ok": true, "data": {"title": "Portal", "url": "https://portal.example/", "rows": [{"id": 1, "role": "button", "name": "Submit"}]}})),
+                "click" => {
+                    // Simulate tab closed mid-action.
+                    crate::browser::bridge::write_native(out, &serde_json::json!({"v":1,"type":"event","event":"tab_closed","tab":9})).unwrap();
+                    Some(serde_json::json!({"ok": true, "data": {}}))
+                }
+                _ => None,
+            }
+        });
+        let ext = Ext::from_core(core.clone()).unwrap();
+        let mut desk = Hybrid::with_ext(Box::new(NativeStub(native_opens.clone())), ext);
+        desk.open_url("https://portal.example/", None).unwrap();
+        assert_eq!(native_opens.load(Ordering::SeqCst), 0);
+        assert_eq!(desk.app(), "Firefox — Portal");
+        assert_eq!(desk.document_url().as_deref(), Some("https://portal.example/"));
+        assert!(desk.in_front() && !desk.moved_on() && !desk.elsewhere());
+        let nodes = desk.read().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "Submit");
+        // Tab closes during click: Hybrid reports it and drops extension mode.
+        let err = desk.perform(Some(0), &Op::Click).unwrap_err();
+        assert!(err.contains("closed"), "{err}");
+        assert!(!desk.on_ext && desk.ext.is_none());
+        // Next open_url falls back to native automatically.
+        desk.open_url("https://portal.example/", None).unwrap();
+        assert_eq!(native_opens.load(Ordering::SeqCst), 1);
+        core.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
     /// The whole agent path (session, safety checks, verification, settling) through the
     /// web lane, headless and in a throwaway profile. Opens example.com, so it needs the

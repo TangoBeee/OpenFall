@@ -14,6 +14,8 @@ pub(crate) mod watch;
 pub(crate) mod live;
 #[cfg(feature = "realtime")]
 pub(crate) mod browser;
+#[cfg(feature = "realtime")]
+pub(crate) mod extension;
 
 use crate::{platform, engine::session::Desktop};
 

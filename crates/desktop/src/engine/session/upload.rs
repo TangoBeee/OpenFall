@@ -125,6 +125,17 @@ impl Session {
         let resume = self.resumes.iter().any(|r| r.canonicalize().is_ok_and(|r| r == path)) && !words(&n.name).iter().any(|w| matches!(w.as_str(), "cover" | "photo" | "picture" | "image"));
         if !resume && !belongs(&name, &n.name, &self.user_request) && !belongs(&name, &n.name, &self.all_said()) { return Err(format!("Not given: neither the request nor this button speaks of a file like {name:?}. Take the one that is asked for.")); }
         let before = self.nodes.clone();
+        // Extension lane: give the already-validated file directly to the page control without an OS picker.
+        if self.desk.upload_file(self.index(id)?, &path)? {
+            if let Some(plan) = self.editor.as_mut() { plan.imported(path.clone()); }
+            self.again_now(gate)?;
+            let stem = name.rsplit_once('.').map_or(name.as_str(), |s| s.0).chars().take(12).collect::<String>().to_lowercase();
+            let shows = |s: &Self| s.nodes.iter().any(|x| !x.toolbar && (x.name.to_lowercase().contains(&stem) || x.value.to_lowercase().contains(&stem)));
+            let begun = Instant::now();
+            while !shows(self) && begun.elapsed() < Duration::from_secs(5) { gate.sleep(Duration::from_millis(200))?; self.again_now(gate)?; }
+            let ok = shows(self);
+            return Ok(self.outcome(&before, ok, (!ok).then(|| "The file was given; the page does not show its name yet. Look at it before you go on.".into())));
+        }
         let had: HashSet<String> = before.iter().map(|x| x.key.clone()).collect();
         self.run(&Step::Click { id, expect: None }, gate)?;
         // The computer's own window: it has a button to open and one to cancel, and both are new.

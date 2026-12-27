@@ -535,6 +535,11 @@ pub trait Desktop {
     fn replace_text_range(&mut self, _before: &crate::engine::session::FocusedText, _range: std::ops::Range<usize>, _with: &str) -> Result<()> {
         Err("Range text editing unavailable".into())
     }
+    /// Directly attach an already-validated file to a page file control (extension lane).
+    /// Returns `Ok(false)` when the OS file picker should be used instead.
+    fn upload_file(&mut self, _index: usize, _path: &std::path::Path) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 pub trait Gate {

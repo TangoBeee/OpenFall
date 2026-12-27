@@ -74,6 +74,8 @@ struct Bar {
     pulling: bool,
     updates: bool,
     checks: bool,
+    #[cfg(feature = "realtime")]
+    ext: bool,
     /// Auto mode: nothing is asked. Whether it is on, and whether the one question before it is open.
     auto: bool,
     offers: bool,
@@ -374,6 +376,23 @@ impl Bar {
             self.drop_check();
             if let Some(mut w) = self.warm.take() { let _ = w.child.kill(); }
         }
+        #[cfg(feature = "realtime")]
+        if ui.checkbox(&mut self.ext, "Browser extension (optional)").changed() {
+            let targets = crate::browser::bridge::default_targets();
+            let res = crate::browser::bridge::state_dir().and_then(|dir| {
+                if self.ext {
+                    let exe = std::env::current_exe().map_err(|_| "Cannot locate openfall".to_string())?;
+                    let code = crate::browser::bridge::enable(&dir, &targets, &exe, &[])?;
+                    self.result = format!("Extension enabled. One-time pairing code: {code}");
+                    Ok(())
+                } else {
+                    crate::browser::bridge::disable(&dir, &targets)?;
+                    self.result = "Browser extension is off.".into();
+                    Ok(())
+                }
+            });
+            if res.is_err() { self.ext = !self.ext; }
+        }
         if ui.checkbox(&mut self.updates, "Check for updates daily").changed() {
             if preference("updates-off", !self.updates).is_err() {
                 self.updates = !self.updates;
@@ -575,6 +594,8 @@ pub fn run(review: bool) -> Result<(), String> {
                 task: None,
                 checking: None,
                 checks: !review && dir.is_some_and(|d| !d.join("checks-off").exists()),
+                #[cfg(feature = "realtime")]
+                ext: crate::browser::bridge::state_dir().ok().is_some_and(|d| crate::browser::bridge::status(&d) != crate::browser::bridge::Status::Off),
                 stop: None,
                 warm: None,
                 edit: Default::default(),

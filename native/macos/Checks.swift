@@ -1884,8 +1884,8 @@ extension Composer {
     }
     precondition(!open(getpid()) && open(getpid()) && !open(getpid()), "a click in the Dock hides it, and shows it again")
     precondition(open(1) && open(1), "opened from elsewhere it stays")
-    menuNeedsUpdate(statusItem!.menu!)
-    func has(_ title: String) -> Bool { statusItem!.menu!.items.contains { $0.title == title } }
+    menuNeedsUpdate(checkMenu)
+    func has(_ title: String) -> Bool { checkMenu.items.contains { $0.title == title } }
     precondition(has("Hide Openfall") && has("Close Openfall") && has("Quit Openfall"))
 
     // One can see that it hears: the bars follow a voice and stand still without one.
@@ -2336,8 +2336,30 @@ extension Composer {
 }
 
 extension Composer {
+  private func checkRunner() -> URL {
+    guard let executable = Bundle.main.executableURL else { fatalError("Check bundle has no executable") }
+    return executable.deletingLastPathComponent().appendingPathComponent("openfall-runner")
+  }
+  private func installRunner(_ script: String, at runner: URL) {
+    do {
+      try script.write(to: runner, atomically: true, encoding: .utf8)
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runner.path)
+    } catch { fatalError("Could not install the check runner (error \((error as NSError).code))") }
+  }
+
   /// What was asked for a later time, with an engine that is only a list here.
   func checkLater() {
+    let names = ["a.part", "b.CRDOWNLOAD", "c.download", "d.tmp", "note", ".note.part", "final"]
+    precondition(Signals.complete(names, suffix: "") == ["final"])
+    var arrivals = Signals.Arrivals(seen: [1])
+    let one = Signals.Stamp(size: 1, seconds: 1, nanos: 0)
+    let two = Signals.Stamp(size: 2, seconds: 1, nanos: 0)
+    let three = Signals.Stamp(size: 2, seconds: 1, nanos: 1)
+    precondition(arrivals.scan([1: one, 2: one], at: 0).isEmpty)
+    precondition(arrivals.scan([1: two, 2: two], at: 2).isEmpty)
+    precondition(arrivals.scan([2: three], at: 4).isEmpty)
+    precondition(arrivals.scan([2: three], at: 6) == [2])
+    precondition(arrivals.scan([2: three], at: 8).isEmpty)
     setupDefaults.removeObject(forKey: "openfall.automatic")
     askLater = { precondition($0 == ["timers"]); return "[]" }
     resetAutomatic()
@@ -2361,6 +2383,13 @@ extension Composer {
     func add(_ id: Int, _ text: String, ago: Double, remind: Bool = false, place: [String: Any]? = nil) {
       list.append(["id": id, "at": (Date().timeIntervalSince1970 - ago).rounded(), "when": "6:42 PM", "text": text, "remind": remind, "late": ago, "place": place ?? NSNull()])
     }
+    let audio = SoundUse.now
+    defer { SoundUse.now = audio }
+    SoundUse.now = { SoundUse() }
+    for option: NSApplication.PresentationOptions in [.hideDock, .hideMenuBar, .fullScreen] {
+      precondition(Self.presenting(option, captured: false))
+    }
+    precondition(Self.presenting([], captured: true) && !Self.presenting([], captured: false))
     let before = (Self.attended, agents, agent)
     defer { (Self.attended, agents, agent) = before }
     Self.attended = { true }
@@ -2370,6 +2399,24 @@ extension Composer {
     testVoiceSubmissions = []
     planLater()
     precondition(laterTimer == nil, "nothing waits, so nothing looks")
+    let row = Due(["id": 9, "at": 0.0, "text": "open Ink", "event": ["kind": "open", "name": "Quill"]])!
+    signals?.update([row], self)
+    for _ in 0..<15 { signals?.send("open", "Quill") }
+    precondition(signals?.pending.count == 1)
+    suppressUntil = now + 3
+    startLater()
+    precondition(signals?.pending.count == 1 && laterTimer!.fireDate.timeIntervalSinceNow > 2)
+    signals?.expire(Date().timeIntervalSince1970 + 60)
+    suppressUntil = -1000
+    signals?.fired(row)
+    signals?.send("open", "Quill")
+    precondition(signals?.pending.isEmpty == true)
+    signals?.send("quit", "Quill")
+    signals?.send("open", "Quill")
+    precondition(signals?.pending.count == 1)
+    wokeLater()
+    precondition(signals?.pending.isEmpty == true && suppressUntil > now)
+    suppressUntil = -1000
     add(1, "send hi to Ana", ago: -3600)
     planLater()
     precondition(laterTimer!.fireDate.timeIntervalSinceNow < 301, "the clock may be set meanwhile")
@@ -2383,13 +2430,19 @@ extension Composer {
     // Somebody types, or the screen is locked: it waits, and is not crossed off.
     field.stringValue = "op"; startLater(); field.stringValue = ""
     Self.attended = { false }; startLater(); Self.attended = { true }
-    precondition(testVoiceSubmissions.isEmpty && list.count == 1 && laterTimer != nil)
+    precondition(laterTimer == nil)
+    SoundUse.now = { SoundUse(call: true) }
+    startLater()
+    precondition(testVoiceSubmissions.isEmpty && list.count == 1 && laterTimer == nil)
+    SoundUse.now = { SoundUse() }
+    planLater()
+    precondition(laterTimer != nil)
     startLater()
     precondition(testVoiceSubmissions.count == 1 && testVoiceSubmissions[0].contains("Slack") && testVoiceSubmissions[0].hasSuffix("send this to Ana") && list.isEmpty)
 
     add(3, "call mum", ago: 4000, remind: true)
     startLater()
-    precondition(bubble.isUp && testVoiceSubmissions.count == 1 && !asked, "a reminder is told, however late")
+    precondition(bubble.isUp && bubble.text.contains("6:42 PM") && testVoiceSubmissions.count == 1 && !asked, "a reminder is told, however late")
     add(4, "open the news", ago: 4000)
     startLater()
     precondition(testVoiceSubmissions.count == 1 && asked && task == "open the news" && list.isEmpty, "too late: they are asked")
@@ -2422,6 +2475,10 @@ extension Composer {
   /// The window of the first start comes back where it was, and shows what is allowed as that changes.
   /// The window of the first start, pressed through like a person would.
   func checkWelcome() {
+    let attended = Self.attended, audio = SoundUse.now
+    defer { Self.attended = attended; SoundUse.now = audio }
+    Self.attended = { true }
+    SoundUse.now = { SoundUse() }
     var guide: Guide { accessPanel!.contentView as! Guide }
     var opened: Bool { accessPanel?.isVisible == true }
     func press(_ button: NSButton) { button.performClick(nil); settle(0.05) }
@@ -2430,8 +2487,8 @@ extension Composer {
     func label(_ button: NSButton) -> String { button.accessibilityLabel() ?? "" }
     let local = ai("local", "Direct commands only")
     // An engine for these checks: it says how a request ends, after a moment.
-    let runner = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("openfall-runner"), paper = runner.path + ".asked"
-    try! """
+    let runner = checkRunner(), paper = runner.path + ".asked"
+    installRunner("""
       #!/bin/sh
       while IFS= read -r line; do
         case "$line" in
@@ -2440,8 +2497,7 @@ extension Composer {
           "type"*) echo "$line" >> '\(paper)'; echo "Enable Accessibility for desktop control." >&2; exit 77;;
         esac
       done
-      """.write(to: runner, atomically: true, encoding: .utf8)
-    try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runner.path)
+      """, at: runner)
     // It is started the way the real one is.
     Composer.testEngine = nil
     let before = UserDefaults.standard.string(forKey: "openfall.agent")
@@ -2652,7 +2708,7 @@ extension Composer {
     }
 
     func typed(_ text: String) { startTyping(); field.stringValue = text; submit(); settle(0.05) }
-    func row() -> NSMenuItem { menuNeedsUpdate(statusItem!.menu!); return statusItem!.menu!.items.first { $0.title == "Auto mode" }! }
+    func row() -> NSMenuItem { menuNeedsUpdate(checkMenu); return checkMenu.items.first { $0.title == "Auto mode" }! }
     func quiet() { testTold = []; show(""); bubble.close() }
     // Typed, said and in the menu it only opens the window. Escape is Cancel, and no key is Turn On.
     unhide()
@@ -2678,20 +2734,20 @@ extension Composer {
     precondition(windows.count == 4 && notice.text.contains("Auto mode is on") && testTold.isEmpty, "it is on already")
 
     // The first thing that each engine hears. Not one that only looks at a picture, nor an agent that comes from outside.
-    let runner = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("openfall-runner"), paper = runner.path + ".heard"
-    try! "#!/bin/sh\nexec cat > '\(paper)'\n".write(to: runner, atomically: true, encoding: .utf8)
-    try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runner.path)
+    let runner = checkRunner(), paper = runner.path + ".heard"
+    installRunner("#!/bin/sh\nexec cat > '\(paper)'\n", at: runner)
     func hears(_ picture: Data? = nil, _ then: (Pipe) -> Void = { _ in }) -> String {
       Composer.testEngine = nil
       defer { Composer.testEngine = { nil } }
-      let (p, input, dir) = spawn(picture)!
+      guard let (p, input, dir) = spawn(picture) else { fatalError("Auto check could not start the check runner") }
       warm = (p, input, agent + "|" + model, dir)
       then(input)
       warm = nil
       Self.write("hello", to: input)
       try? input.fileHandleForWriting.close()
       p.waitUntilExit()
-      return try! String(contentsOfFile: paper, encoding: .utf8)
+      guard p.terminationStatus == 0, let heard = try? String(contentsOfFile: paper, encoding: .utf8) else { fatalError("Auto check runner did not record its input") }
+      return heard
     }
     precondition(hears() == "\u{1}auto on\nhello\n" && hears(Data()) == "hello\n")
     agent = "agy"

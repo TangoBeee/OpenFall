@@ -525,7 +525,9 @@ extension Composer {
     layout()
     _ = ghost.panel
   }
-  /// Opens the field with the cursor in it. While a task runs there is nothing to type into.
+  // The field stays enabled for a second request by clicking the body of the island.
+  var runningWithoutInput: Bool { run != nil && asking == nil && !typing && field.stringValue.isEmpty }
+  /// Opens the field with the cursor in it.
   func startTyping() {
     guard field.isEnabled else { return }
     typing = true
@@ -545,7 +547,7 @@ extension Composer {
     if panel.isKeyWindow { panel.resignKey() }
     layout()
   }
-  @objc func pressMark() { if !takesUp() { if typing { stopTyping() } else { startTyping() } } }
+  @objc func pressMark() { if !takesUp() && !runningWithoutInput { if typing { stopTyping() } else { startTyping() } } }
   /// The person went on somewhere else: an empty field closes, a half-written request stays.
   func windowDidResignKey(_ notification: Notification) {
     if notification.object as? NSWindow === panel, field.stringValue.isEmpty, !recording { stopTyping() }

@@ -80,6 +80,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var accessPanel: NSPanel?
   var accessTimer: Timer?
   var dragHelp: PermissionDrag?
+  #if CHECK_UI
+  let checkMenu = NSMenu()
+  #endif
   var statusItem: NSStatusItem?
   var browserTarget: NSRunningApplication?
   var selection: SCContentFilter?
@@ -191,6 +194,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var timers = false
   var laterFile = ""
   var laterTimer: Timer?
+  var stopCallWatch: (() -> Void)?
   var laterPlace = "", laterStarts = false
   /// A watch over a chat was ended for a task whose time had come.
   var leftWatch = false
@@ -234,6 +238,11 @@ final class Composer: NSObject, NSTextFieldDelegate {
     mic.turn(.mic, "Dictate on this Mac")
     rehearse()
     #if !CHECK_UI
+    let center = NSWorkspace.shared.notificationCenter
+    for note in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+      center.addObserver(forName: note, object: nil, queue: .main) { [weak self] _ in self?.wokeLater() }
+    }
+    DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in self?.wokeLater() }
     resetAutomatic()
     #endif
   }
@@ -1269,7 +1278,7 @@ composer.installMenu()
     print("Finished setup stayed closed")
     exit(0)
   }
-  let menu = composer.statusItem!.menu!
+  let menu = composer.checkMenu
   composer.menuNeedsUpdate(menu)
   precondition(composer.agents.contains { $0.id == "local" && $0.available })
   print(menu.items.map { $0.title })

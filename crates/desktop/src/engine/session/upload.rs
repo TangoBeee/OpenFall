@@ -38,6 +38,7 @@ pub(crate) fn picker_wait<T>(desk: &mut (impl Desktop + ?Sized), gate: &dyn Gate
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn picker_selected(nodes: &[Node], key: &str, file: &str, had: &HashSet<String>) -> bool {
     if nodes.iter().any(|n| n.key == key && n.focused) { return false; }
     let stem = file.rsplit_once('.').map(|(s, _)| s).filter(|s| !s.is_empty());

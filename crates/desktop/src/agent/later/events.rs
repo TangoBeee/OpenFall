@@ -30,17 +30,16 @@ impl Later {
         let _lock = crate::engine::acting_lock::transaction("later.lock")?;
         self.read();
         let mut changed = false;
-        self.all.retain_mut(|t| {
+        for t in &mut self.all {
             if let Some(p) = t.place.as_mut().filter(|p| p.url.is_some() || !p.window.starts_with('#')) {
                 *p = signature(p.app.clone(), &p.window, p.url.as_deref());
                 changed = true;
             }
-            if t.timer() || t.event.is_some() || t.at > now.timestamp() { return true; }
-            changed = true;
-            let Some(e) = t.every else { return false };
-            t.at = next(t.at, e, now);
-            true
-        });
+            if let Some(e) = t.every.filter(|_| t.event.is_none() && t.at <= now.timestamp()) {
+                changed = true;
+                t.at = next(t.at, e, now);
+            }
+        }
         if changed { self.save()?; }
         Ok(())
     }
@@ -80,19 +79,36 @@ impl Later {
         let _lock = crate::engine::acting_lock::transaction("later.lock")?;
         self.read();
         let n = self.all.len();
-        self.all.retain(|t| name.is_some_and(|s| !t.event.as_ref().is_some_and(|e| e.name.eq_ignore_ascii_case(s) || e.words.eq_ignore_ascii_case(s))));
+        self.all.retain(|t| name.is_some_and(|s| !t.event.as_ref().is_some_and(|e| e.name.eq_ignore_ascii_case(s) || e.words.eq_ignore_ascii_case(s)
+            || e.kind == s || s == "charger" && matches!(e.kind.as_str(), "power" | "battery"))));
         if n == self.all.len() { return Ok("Nothing like that is waiting.".into()); }
         self.save()?;
         Ok("Stopped watching.".into())
     }
 }
 
+pub fn disabled_watch(text: &str) -> bool {
+    let text = text.trim();
+    if !matches!(text.as_bytes().first().map(u8::to_ascii_lowercase), Some(b'w' | b't' | b'n' | b'l')) { return false; }
+    let starts = |p: &str| text.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p));
+    if !starts("when ") && !starts("whenever ") && !starts("watch ") && !NOTIFY.iter().any(|p| starts(p)) { return false; }
+    // An explicit request for a page or window notification also needs the switch.
+    NOTIFY.iter().any(|p| starts(p) && matches!(text[p.len()..].split_whitespace().nth(1), Some("page" | "window")))
+        || parse(text.trim_end_matches(['.', '?', '!'])).is_some()
+}
+
 pub fn event_words(text: &str) -> bool {
     let text = text.trim_start();
+    if text.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b" when ")) && parse(text.trim_end_matches(['.', '?', '!'])).is_some() { return true; }
     if !text.as_bytes().first().is_some_and(|b| b"wtlnsphocigj".contains(&b.to_ascii_lowercase())) { return false; }
     let text = trim_fillers(text);
     ["when ", "whenever ", "tell me when ", "notify me when ", "let me know when ", "watch ", "stop watching ", "what are you watching", "stop all of them"].iter()
         .any(|p| text.get(..p.len()).is_some_and(|t| t.eq_ignore_ascii_case(p)))
+}
+
+fn app_name(name: &str) -> bool {
+    simple(name) && !name.contains([',', '?']) && !matches!(name.to_ascii_lowercase().split_whitespace().next(),
+        Some("the" | "a" | "an" | "my" | "our" | "your" | "this" | "that" | "i" | "you" | "door" | "store" | "it"))
 }
 
 fn condition(words: &str) -> Option<Event> {
@@ -101,7 +117,7 @@ fn condition(words: &str) -> Option<Event> {
     for (end, kind) in [(" opens","open"), (" launches","open"), (" quits","quit"), (" closes","quit")] {
         if low.ends_with(end) {
             e.name = words.get(..words.len()-end.len())?.trim().to_owned();
-            if e.name.is_empty() || e.name.contains(['/', ',']) { return None; }
+            if !app_name(&e.name) { return None; }
             e.kind = kind.into();
             return Some(e);
         }
@@ -120,7 +136,7 @@ fn condition(words: &str) -> Option<Event> {
         }
     }
     e.kind = match low.as_str() {
-        "i plug in my charger" | "power connects" | "my charger connects" => "power",
+        "i connect my charger" | "i plug in my charger" | "power connects" | "my charger connects" => "power",
         "i unplug my charger" | "power disconnects" | "my charger disconnects" => "battery",
         "a display connects" | "i connect a display" => "display",
         "a display disconnects" | "i disconnect a display" => "undisplay",
@@ -131,45 +147,69 @@ fn condition(words: &str) -> Option<Event> {
     Some(e)
 }
 
+const NOTIFY: &[&str] = &["tell me when ", "notify me when ", "let me know when "];
+
 fn parse(text: &str) -> Option<(Event, String, bool)> {
     let low = text.to_ascii_lowercase();
-    for p in ["tell me when ", "notify me when ", "let me know when "] {
+    for &p in NOTIFY {
         if low.starts_with(p) {
             let words = &text[p.len()..];
             return Some((condition(words)?, words.to_owned(), true));
         }
+    }
+    if let Some(rest) = low.strip_prefix("watch ") {
+        let Some(i) = rest.find(',').or_else(|| rest.find(" and ")).or_else(|| rest.find(" move ")) else {
+            let folder = crate::platform::home_folder(rest)?;
+            if matches!(folder, "Home" | "Movies" | "Music" | "Pictures") && !rest.ends_with(" folder") { return None; }
+            let event = condition(&format!("a new file arrives in {folder}"))?;
+            return Some((event, "tell me".into(), true));
+        };
+        let folder = text[6..6+i].trim();
+        let action = text[6+i..].trim_start_matches([',', ' ']);
+        let action = if action.to_ascii_lowercase().starts_with("and ") { &action[4..] } else { action };
+        if !simple(folder) || destination(action).is_none() && !notice(action) { return None; }
+        return Some((condition(&format!("a new file arrives in {folder}"))?, action.into(), notice(action)));
+    }
+    if let Some(i) = low.rfind(" when ") {
+        let action = text[..i].trim_end_matches([' ', ',']);
+        if orders(action) { return Some((condition(&text[i+6..])?, action.into(), notice(action))); }
     }
     let rest = &text[if low.starts_with("whenever ") { 9 } else if low.starts_with("when ") { 5 } else { return None }..];
     for (i, _) in rest.match_indices([',', ' ']) {
         let action = rest[i..].trim_start_matches([',', ' ']);
         if action.is_empty() { continue; }
         if let Some(e) = condition(rest[..i].trim()) {
-            if !rest[i..].starts_with(',') && !orders(action) { continue; }
-            return Some((e, action.to_string(), matches!(action.to_ascii_lowercase().as_str(), "tell me" | "notify me")));
+            if !orders(action) && !notice(action) { continue; }
+            return Some((e, action.to_string(), notice(action)));
         }
     }
     None
 }
 
+fn notice(action: &str) -> bool { matches!(action.to_ascii_lowercase().as_str(), "tell me" | "notify me" | "let me know") }
+
 // Only a classification. The model cannot supply an action, a name or a path.
 fn classified(text: &str, ask: impl FnOnce(&str) -> Option<String>) -> Option<(Event, String, bool)> {
     let (phrase, action) = text.split_once(',')?;
     let action = action.trim();
-    if action.is_empty() || phrase.contains("page") || phrase.contains("window") { return None; }
+    let low = phrase.to_ascii_lowercase();
+    if !low.starts_with("when ") && !low.starts_with("whenever ") || !orders(action) && !notice(action)
+        || low.split_whitespace().any(|w| matches!(w, "page" | "window" | "door" | "store")) { return None; }
     let choices = "power (charger attached), battery (charger removed), display (added), undisplay (removed), online, offline, open or quit (app)";
     let response = ask(&format!("Classify only this desktop trigger as {choices}, or none. Return only the kind, followed for open/quit by a space and the exact app name from the trigger. Trigger: {phrase:?}"))?;
     let (kind, name) = response.trim().split_once(' ').unwrap_or((response.trim(), ""));
     match kind {
-        "open" | "quit" if simple(name) && phrase.contains(name) => {}
+        "open" | "quit" if app_name(name) && format!(" {phrase} ").contains(&format!(" {name} ")) => {}
         "power" | "battery" | "display" | "undisplay" | "online" | "offline" if name.is_empty() => {}
         _ => return None,
     }
     let words = phrase.split_once(' ')?.1.to_string();
     let e = Event { kind: kind.into(), name: name.into(), suffix: String::new(), words };
-    Some((e, action.into(), matches!(action, "tell me" | "notify me")))
+    Some((e, action.into(), notice(action)))
 }
 
 pub fn control(s: &mut Session, text: &str, classify: impl FnOnce(&str) -> Option<String>) -> Result<Option<String>, String> {
+    if s.starts == Starts::Off { return Ok(disabled_watch(text).then(|| OFF.into())); }
     if !event_words(text) { return Ok(None); }
     let text = trim_fillers(text).trim_end_matches(['.', '?', '!']);
     let low = text.to_ascii_lowercase();
@@ -177,12 +217,13 @@ pub fn control(s: &mut Session, text: &str, classify: impl FnOnce(&str) -> Optio
     let all = low == "stop all of them" || low == "stop watching everything";
     let stop = low.strip_prefix("stop watching ").map(|v| v.strip_prefix("my ").unwrap_or(v));
     let parsed = parse(text);
-    if !list && !all && stop.is_none() && parsed.is_none() && !(low.contains(" when ") || low.starts_with("whenever ") || low.starts_with("when ") && low.contains(',')) { return Ok(None); }
     if !s.starts.on() { return Ok(Some(OFF.into())); }
     if list { s.later.read(); return Ok(Some(s.later.show(Local::now()))); }
     if all || stop.is_some() { s.claim()?; return s.later.stop(if all { None } else { stop }).map(Some); }
-    if s.private_task || s.private_place() || text.chars().count() > LONG || text.contains(char::is_control) { return Err("I can’t keep that watch.".into()); }
-    let Some((e, action, remind)) = parsed.or_else(|| classified(text, classify)) else { return Ok(Some("I can’t watch for that change yet.".into())); };
+    if s.private_task || s.private_place() || text.chars().count() > LONG || text.contains(char::is_control) {
+        return if parsed.is_some() { Err("I can’t keep that watch.".into()) } else { Ok(None) };
+    }
+    let Some((e, action, remind)) = parsed.or_else(|| classified(text, classify)) else { return Ok(None); };
     if e.kind == "file" && (!simple(&e.name) || !remind && destination(&action).is_none()) {
         return Ok(Some("I can only notify you or move new files to a folder in Home.".into()));
     }
@@ -200,9 +241,9 @@ pub fn control(s: &mut Session, text: &str, classify: impl FnOnce(&str) -> Optio
 }
 
 fn destination(action: &str) -> Option<&str> {
-    let prefix = "move it to ";
+    let prefix = ["move it to ", "move them to ", "move to "].into_iter().find(|p| action.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))?;
     let name = action.get(prefix.len()..)?.trim();
-    (action.get(..prefix.len())?.eq_ignore_ascii_case(prefix) && simple(name)).then_some(name)
+    simple(name).then_some(name)
 }
 fn simple(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', ':']) && !name.contains(char::is_control)
@@ -253,6 +294,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinary_talk_and_standing_orders() {
+        for text in ["when the door opens, I'll come in", "tell me when the store closes", "when Quill opens, I'll go", "whenever you are ready", "when I open the door, open Notes", "watch a movie"] {
+            assert!(parse(text).is_none(), "{text}");
+        }
+        assert!(parse("watch Downloads").unwrap().2);
+        for text in ["when I connect my charger open Notes", "open Notes when Quill opens", "watch Downloads, move them to Bills", "watch Downloads and move to Bills"] {
+            assert!(event_words(text) && parse(text).is_some(), "{text}");
+        }
+        for action in ["move it to Bills", "move to Bills", "move them to Bills"] { assert_eq!(destination(action), Some("Bills")); }
+        assert!(classified("when Quill starts up, Tell me", |_| Some("open Quill".into())).unwrap().2);
+    }
+
+    #[test]
     fn only_edges() {
         for (words, kind) in [
             ("when Quill opens open Notes", "open"), ("when Quill quits, open Notes", "quit"),
@@ -289,11 +343,17 @@ mod tests {
         let daily = plan("every day at 9 open Quill", now).unwrap();
         l.keep(daily, None, now).unwrap();
         l.keep(plan("in 5 hours open Quill", now).unwrap(), None, now).unwrap();
+        l.keep(plan("remind me in 1 hour to call mum", now).unwrap(), None, now).unwrap();
         let e = condition("Quill opens").unwrap();
         l.insert(Plan { when: When { at: now, every: None }, text: "open Notes".into(), remind: false }, None, now, Some(e), false).unwrap();
         let id = l.all()[0].id;
         let now = now + Duration::days(4);
         l.resume(now).unwrap();
+        // Overdue one-shot reminders survive restart and are delivered late.
+        let late_reminder = l.take(now).unwrap();
+        assert!(late_reminder.remind && late_reminder.text == "call mum" && now.timestamp() - late_reminder.at > 86400);
+        let missed = l.take(now).unwrap();
+        assert!(!missed.remind && missed.text == "open Quill" && now.timestamp() - missed.at > 86400);
         assert!(l.take(now).is_none());
         assert_eq!(l.all().len(), 2);
         for _ in 0..LIMIT { assert!(!l.claim_due(now, Some(id)).unwrap().remind); }

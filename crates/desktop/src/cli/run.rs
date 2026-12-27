@@ -95,7 +95,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         if let Some(all) = line.strip_prefix("\u{1}pause ") {
             let mut ways = all.trim().split('\u{1f}');
             let said = ways.next().unwrap_or_default().to_string();
-            if said.is_empty() || !early_live || provider == "local" || needs_final(&said) { continue; }
+            if said.is_empty() || !early_live || provider == "local" || needs_final(&said, session.starts.on()) { continue; }
             also = Some(ways.map(str::to_string).collect());
             *gate.speech.lock().unwrap() = mcp::Speech::start(&said, true);
             break said;
@@ -103,7 +103,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         let begins = line.strip_prefix("\u{1}begin ");
         let Some(partial) = begins.or(line.strip_prefix("\u{1}early ")) else { break line.trim().to_owned() };
         // "After 5 hours open …": nothing of that is for now.
-        early_live &= !agent::later::mentions(partial) && !needs_final(partial);
+        early_live &= !agent::later::mentions(partial) && !needs_final(partial, session.starts.on());
         if !early_live {
             continue;
         }
@@ -395,7 +395,12 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     let first = text;
     let text = chosen.as_deref().unwrap_or(text);
     let plainly = !session.unconfirmed && !showing && !conflict;
-    if plain && !conflict && !session.demo && early.is_empty() && agent::later::event_words(text) {
+    let watch = plain && !conflict && !session.demo && early.is_empty();
+    if watch && !session.starts.on() && agent::later::disabled_watch(text) {
+        session.finish(agent::later::OFF);
+        return Ok(agent::Outcome { message: agent::later::OFF.into(), ok: true });
+    }
+    if watch && session.starts.on() && agent::later::event_words(text) {
         gate.settle()?;
         if gate.waiting() { return Err("The request changed.".into()); }
         if let Some(message) = agent::later::control(session, text, |prompt| {
@@ -455,6 +460,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             gate.settle()?;
             if !gate.waiting() {
                 if !session.starts.allows(session.spoken, &plan) { session.finish(agent::later::OFF); return Ok(agent::Outcome { message: agent::later::OFF.into(), ok: true }); }
+                if session.private_task || session.private_place() { return Err("Private work cannot be scheduled.".into()); }
                 let place = agent::later::here(session);
                 session.claim()?;
                 let said = session.later.requested(plan, Some(place), Local::now(), session.spoken)?;
@@ -795,15 +801,17 @@ mod tests {
 }
 
 // Local wishes bypass the agent. A pause must never settle which wish it was.
-fn needs_final(text: &str) -> bool {
-    agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
+fn needs_final(text: &str, automatic: bool) -> bool {
+    automatic && agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
 }
 
 #[test]
 fn local_wishes_wait_for_the_final_words() {
-    assert!(needs_final("never touch Fern"));
-    assert!(needs_final("turn on file undo"));
-    assert!(!needs_final("open Fern"));
+    for text in ["watch a video", "when is lunch", "open Notes when Quill opens"] { assert!(!needs_final(text, false)); }
+    assert!(needs_final("open Notes when Quill opens", true));
+    assert!(needs_final("never touch Fern", false));
+    assert!(needs_final("turn on file undo", false));
+    assert!(!needs_final("open Fern", false));
 }
 
 // A warm engine may have started on a pause and exited before it got the final line.

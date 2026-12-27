@@ -262,6 +262,43 @@ struct SoundUse: Equatable {
   /// Another program records: a call, a meeting, a voice note.
   var call = false
 
+  private static var inputs: [AudioObjectID] {
+    list(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDevices).filter {
+      !list($0, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput).isEmpty
+    }
+  }
+
+  static var busyForTask: Bool {
+    #if !CHECK_UI
+    // Older systems cannot distinguish our own input from another recorder.
+    // Defer automatic work conservatively without muting normal voice requests.
+    if #unavailable(macOS 14.2) {
+      return inputs.contains { number($0, kAudioDevicePropertyDeviceIsRunningSomewhere) != 0 }
+    }
+    #endif
+    return now().call
+  }
+
+  static func watchCall(_ changed: @escaping () -> Void) -> () -> Void {
+    var remove = [() -> Void]()
+    func watch(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) {
+      var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+      let listener: AudioObjectPropertyListenerBlock = { _, _ in changed() }
+      if AudioObjectAddPropertyListenerBlock(id, &address, .main, listener) == noErr {
+        remove.append { AudioObjectRemovePropertyListenerBlock(id, &address, .main, listener) }
+      }
+    }
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    if #available(macOS 14.2, *) {
+      watch(system, kAudioHardwarePropertyProcessObjectList)
+      for id in list(system, kAudioHardwarePropertyProcessObjectList) { watch(id, kAudioProcessPropertyIsRunningInput) }
+    } else {
+      watch(system, kAudioHardwarePropertyDevices)
+      for id in inputs { watch(id, kAudioDevicePropertyDeviceIsRunningSomewhere) }
+    }
+    return { for cancel in remove { cancel() } }
+  }
+
   static var now = read
   private static func read() -> SoundUse {
     var use = SoundUse()

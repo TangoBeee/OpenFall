@@ -126,7 +126,7 @@ impl Session {
 
     /// What is to be done with a step that the rules say this of.
     pub(super) fn course(&self, risk: Risk, step: stakes::Step) -> Course {
-        let risk = if self.starts.fired() && risk == Risk::Safe && risk::folded(step.label) == "share" {
+        let risk = if self.starts.fired() && risk == Risk::Safe && risk::words(&risk::folded(step.label)).starts_with(" share ") {
             Risk::Ask("It shares this with others".into())
         } else { risk };
         if self.unconfirmed && matches!(risk, Risk::Ask(_)) { return Course::Block("Unconfirmed speech.".into()); }

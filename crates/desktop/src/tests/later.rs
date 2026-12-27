@@ -63,6 +63,26 @@ fn what_is_for_later_is_kept_and_not_done() {
 }
 
 #[test]
+fn private_timed_tasks_are_not_kept() {
+    for private_window in [false, true] {
+        let mut s = Session::new(Box::new(Chat::default()), false);
+        s.starts = crate::agent::later::Starts::On;
+        if private_window {
+            s.begin_place("new private window");
+            assert!(s.private_place());
+        } else {
+            s.private_task = true;
+        }
+        let direct = route(&mut s, &Allow, "after 5 hours open Notes", None, "openai", &[], None, false);
+        assert!(direct.is_err() && s.later.all().is_empty());
+        let warm = Some(std::thread::spawn(|| Ok(Box::new(Says("later \"after 5 hours\" \"send hi to Ana\"\n")) as Box<dyn crate::providers::Model + Send>)));
+        let planned = route(&mut s, &Allow, "send hi to Ana after 5 hours", warm, "openai", &[], None, false);
+        assert!(planned.is_err_and(|e| e.contains("Private work")));
+        assert!(s.later.all().is_empty());
+    }
+}
+
+#[test]
 #[ignore = "talks to a real model"]
 fn later_by_a_model() {
     let cases = [("send hi to Ana after 5 hours", true), ("tell Ana I will be there in 5 minutes", false), ("message Ana happy birthday at midnight", true), ("tell Ana to come at 5 pm", false), ("in the evening at 7 write Ana that dinner is ready", true),
@@ -97,6 +117,9 @@ fn automatic_steps_have_no_prior_yes() {
         "run // Chat: Sky // message Sky: hello // button Send // textarea Message to Sky = hello",
         "run // Mail: Inbox // delete that email // button Delete",
         "run // Files: Project // share the project // button Share",
+        "run // Files: Project // share the project // button Share link",
+        "run // Files: Project // share the project // button Share file",
+        "run // Files: Project // share the project // button Share with...",
     ] {
         let (mut s, step, ..) = set(&cases(line)[0], false);
         s.starts = crate::agent::later::Starts::Fired;
@@ -104,6 +127,13 @@ fn automatic_steps_have_no_prior_yes() {
         assert!(!s.alone());
         let result = s.run(&step, &Silent);
         assert!(result.as_ref().is_err_and(|e| e.contains(crate::mcp::SILENT)), "{line} {result:?}");
+    }
+    let (mut s, step, ..) = set(&cases("run // Charts // show market share // button Market share")[0], false);
+    s.starts = crate::agent::later::Starts::Fired;
+    assert!(s.run(&step, &Silent).unwrap_err().contains(super::approve::PRESSED));
+    for label in ["Share", "Share link"] {
+        let (mut s, step, ..) = set(&cases(&format!("run // Files: Project // open the share menu // button {label}"))[0], false);
+        assert!(s.run(&step, &Silent).unwrap_err().contains(super::approve::PRESSED));
     }
 }
 
@@ -120,6 +150,8 @@ fn watches_share_the_clock_and_can_be_stopped() {
     say("stop watching my downloads");
     let list = say("What are you watching?");
     assert!(list.contains("Quill") && !list.contains("Bills"));
+    say("when I connect my charger open Notes");
+    assert!(say("stop watching charger").contains("Stopped"));
     say("stop all of them");
     assert!(s.later.all().is_empty());
 }
@@ -130,7 +162,14 @@ fn classify_only_the_trigger() {
     let mut s = Session::new(Box::new(Chat::default()), false);
     s.starts = Starts::On;
     let text = "when Quill starts up, open Notes";
-    control(&mut s, text, |_| Some("open Other".into())).unwrap();
+    assert!(control(&mut s, text, |_| Some("open Other".into())).unwrap().is_none());
+    for mode in [Starts::On, Starts::Off] {
+        s.starts = mode;
+        for sentence in ["when I open the door, open Notes", "whenever you are ready", "tell me when the store closes"] {
+            assert!(control(&mut s, sentence, |_| None).unwrap().is_none());
+        }
+    }
+    s.starts = Starts::On;
     assert!(s.later.all().is_empty());
     control(&mut s, text, |prompt| {
         assert!(!prompt.contains("open Notes"));

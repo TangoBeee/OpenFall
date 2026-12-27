@@ -678,6 +678,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 gate.settle()?;
                 session.claim()?;
                 if !session.starts.on() && (session.demo || !plan.as_ref().is_ok_and(|p| session.starts.allows(session.spoken, p))) { kept = Some(later::OFF.into()); halted = true; return Ok(()); }
+                if session.private_task || session.private_place() { return Err("Private work cannot be scheduled.".into()); }
                 match plan.and_then(|mut plan| { let (more, place) = (later::more_than(&plan, request), later::here(session)); if let Some(own) = if more { None } else { later::without_time(request, &plan.when) } { plan.text = own; } session.later.requested(plan, Some(place), chrono::Local::now(), session.spoken).map(|told| (told, more)) }) {
                     Ok((told, more)) => {
                         (useful, did) = (useful + 1, true);

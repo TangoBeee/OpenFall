@@ -64,18 +64,21 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     SCContentSharingPicker.shared.isActive = false
   }
   func installMenu() {
+    #if CHECK_UI
+    checkMenu.delegate = self
+    loadAgents()
+    #else
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     statusItem = item
     let menu = NSMenu()
     menu.delegate = self
     item.menu = menu
-    #if !CHECK_UI
     shortcut.register()
     checkUpdate()
-    #endif
     refreshSymbol()
     loadAgents()
     SCContentSharingPicker.shared.add(self)
+    #endif
   }
   func refreshSymbol() {
     guard let button = statusItem?.button else { return }
@@ -438,6 +441,10 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     let showing = panel.isVisible
     comeBack()
     if settingUp || dragHelp != nil { resumeSetup(); return }
+    if runningWithoutInput {
+      if showing { hide() } else { unhide() }
+      return
+    }
     if showing, !field.isEnabled || typing && Self.hasKeyboard(panel) { hide(); return }
     unhide()
     startTyping()

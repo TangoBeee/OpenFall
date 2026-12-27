@@ -1,6 +1,9 @@
 // Compile with -D CHECK_UI Later.swift Automatic.swift. No app, windows, defaults or real event sources.
 import AppKit
 
+struct SoundUse {
+  static var busyForTask = false
+}
 final class Work { var automatic = false }
 final class Composer: NSObject {
   class Settings {
@@ -18,6 +21,7 @@ final class Composer: NSObject {
   var run: Int?, live: Int?, captureID: Int?, asking: Int?, dragHelp: Int?, browserTarget: Int?, selection: Int?
   var heardAt = 0, agent = "test", warmable = ["test"], away = false, listening = false
   var autoWorks = false, task = "", question = "", asked = false, lastExchange = 0.0, unsure = false, hearings = [String]()
+  var stopCallWatch: (() -> Void)?
   var timers = false, due = false
   var reads = 0, launches = [String]()
   static func oneLine(_ s: String, _ n: Int) -> String { s }
@@ -70,6 +74,11 @@ final class Composer: NSObject {
     c.due = true
     c.resetAutomatic()
     precondition(c.signals == nil && c.laterTimer != nil)
+    SoundUse.busyForTask = true
+    c.startLater()
+    precondition(c.launches.isEmpty && c.laterTimer == nil)
+    SoundUse.busyForTask = false
+    c.planLater()
     c.startLater()
     c.startLater()
     precondition(c.launches == ["open Slate"] && !c.timers)
@@ -97,7 +106,12 @@ final class Composer: NSObject {
     c.startLater()
     c.startLater()
     precondition(c.launches == ["open Notes"] && c.laterTimer == nil)
+    c.now += 120
     events.send("open", "Quill")
+    precondition(events.pending.isEmpty)
+    events.send("quit", "Quill")
+    events.send("open", "Quill")
+    precondition(events.pending.count == 1)
     c.toggleAutomatic()
     events.send("open", "Quill")
     off()

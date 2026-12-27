@@ -39,19 +39,46 @@ extension Composer {
     typingAgo >= 3 && !call && !fullScreen
   }
 
+  static func presenting(_ options: NSApplication.PresentationOptions, captured: Bool) -> Bool {
+    captured || !options.intersection([.fullScreen, .hideMenuBar, .hideDock]).isEmpty
+  }
+
   var quietForTask: Bool {
     #if CHECK_UI
     return true
     #else
     return Self.quiet(CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown),
-                      call: SoundUse.now().call, fullScreen: NSApp.currentSystemPresentationOptions.contains(.fullScreen))
+                      call: false, fullScreen: Self.presenting(NSApp.currentSystemPresentationOptions, captured: NSScreen.screens.contains {
+                        guard let id = $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 else { return false }
+                        return CGDisplayIsInMirrorSet(id) != 0
+                      }))
     #endif
   }
 }
 
 // One set of subscriptions for the current list. No event payload becomes a request.
 final class Signals {
-  struct Hit: Equatable { let id: Int; var inode: UInt64 = 0 }
+  struct Stamp: Equatable {
+    let size, seconds, nanos: Int64
+  }
+  struct Hit: Equatable {
+    let id: Int
+    var inode: UInt64 = 0
+    var stamp: Stamp?
+    var at = Date().timeIntervalSince1970
+  }
+  private var current = [Int: (UInt64) -> Stamp?]()
+  private var disarmed = Set<Int>()
+  private weak var owner: Composer?
+  func fired(_ row: Composer.Due) {
+    if row.kind == "open" || row.kind == "quit" { disarmed.insert(row.id) }
+  }
+  func expire(_ time: Double) {
+    pending.removeAll { time < $0.at || time - $0.at > 30 }
+  }
+  func valid(_ hit: Hit) -> Bool {
+    hit.inode == 0 || current[hit.id]?(hit.inode) == hit.stamp
+  }
   var pending = [Hit]()
   private var rows = [Composer.Due]()
   private var remove = [() -> Void]()
@@ -61,22 +88,28 @@ final class Signals {
   deinit { for cancel in remove { cancel() } }
 
   func update(_ all: [Composer.Due], _ owner: Composer) {
+    self.owner = owner
     let next = all.filter { !$0.kind.isEmpty && !$0.paused }
     pending.removeAll { hit in !next.contains { $0.id == hit.id } }
     guard rows.map(\.id) != next.map(\.id) else { return }
     rows = next
+    current.removeAll()
+    disarmed.formIntersection(rows.map(\.id))
     generation += 1
     for cancel in remove { cancel() }
     remove = []
     receive = { [weak owner, weak self] hit in
       guard let owner, let self, owner.signals === self, !owner.running.contains(where: { $0.automatic }),
-        !owner.laterStarts, owner.now >= owner.suppressUntil, self.pending.filter({ $0.id == hit.id }).count < 13 else { return }
+        !owner.laterStarts, owner.now >= owner.suppressUntil, !self.disarmed.contains(hit.id),
+        !self.pending.contains(where: { $0.id == hit.id && $0.inode == hit.inode }) else { return }
+      // No more can start before the hits expire, even with three seconds between runs.
+      guard self.pending.count < 10 else { return }
       self.pending.append(hit)
-      owner.wakeLater(in: 0.2)
+      if self.pending.count == 1 { owner.wakeLater(in: 0.2) }
     }
     #if !CHECK_UI
     let kinds = Set(rows.map(\.kind))
-    for (kind, note) in [("open", NSWorkspace.didLaunchApplicationNotification), ("quit", NSWorkspace.didTerminateApplicationNotification)] where kinds.contains(kind) {
+    for (kind, note) in [("open", NSWorkspace.didLaunchApplicationNotification), ("quit", NSWorkspace.didTerminateApplicationNotification)] where !kinds.isDisjoint(with: ["open", "quit"]) {
       observe(NSWorkspace.shared.notificationCenter, note) { [weak self] n in
         guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, let name = app.localizedName else { return }
         self?.send(kind, name)
@@ -121,7 +154,12 @@ final class Signals {
   }
 
   func send(_ kind: String, _ name: String = "") {
-    for row in rows where row.kind == kind && row.name.caseInsensitiveCompare(name) == .orderedSame { receive(Hit(id: row.id)) }
+    guard let owner, !owner.running.contains(where: { $0.automatic }), !owner.laterStarts, owner.now >= owner.suppressUntil else { return }
+    for row in rows where row.name.caseInsensitiveCompare(name) == .orderedSame {
+      if row.kind == kind { receive(Hit(id: row.id)) }
+      // Another launch needs an intervening quit, and conversely.
+      else if kind == "open" && row.kind == "quit" || kind == "quit" && row.kind == "open" { disarmed.remove(row.id) }
+    }
   }
 
   private static func onPower() -> Bool {
@@ -134,33 +172,80 @@ final class Signals {
     remove.append { center.removeObserver(observer) }
   }
 
-  // Only remember identities, never names or contents. An existing file changing size isn't an arrival.
+  static func complete(_ names: [String], suffix: String) -> [String] {
+    let partial = ["part", "crdownload", "download", "tmp"]
+    let twins = Set(names.compactMap { name -> String? in
+      guard partial.contains((name as NSString).pathExtension.lowercased()) else { return nil }
+      return (name as NSString).deletingPathExtension.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    })
+    return names.filter {
+      let ext = ($0 as NSString).pathExtension.lowercased()
+      return !$0.hasPrefix(".") && !partial.contains(ext) && !twins.contains($0.lowercased()) && (suffix.isEmpty || ext == suffix)
+    }
+  }
+
+  struct Arrivals {
+    var seen: Set<UInt64>
+    var settling = [UInt64: (Stamp, Double)]()
+    mutating func scan(_ files: [UInt64: Stamp], at time: Double) -> [UInt64] {
+      var ready = [UInt64]()
+      seen.formIntersection(files.keys)
+      settling = settling.filter { files[$0.key] != nil }
+      for (id, stamp) in files where !seen.contains(id) {
+        if let (last, since) = settling[id], last == stamp {
+          guard time - since >= 2 else { continue }
+          seen.insert(id)
+          settling[id] = nil
+          ready.append(id)
+        } else { settling[id] = (stamp, time) }
+      }
+      return ready
+    }
+  }
+
+  // Only remember identities and metadata. Directory notifications need not accompany writes.
   private func folder(_ row: Composer.Due) -> Bool {
     guard !row.name.isEmpty, !row.name.hasPrefix("."), !row.name.contains("/") else { return false }
     let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(row.name)
     let fd = open(url.path, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     guard fd >= 0 else { return false }
-    func identities() -> Set<UInt64>? {
+    func identities() -> [UInt64: Stamp]? {
       var old = stat(), current = stat()
       guard fstat(fd, &old) == 0, lstat(url.path, &current) == 0, old.st_dev == current.st_dev, old.st_ino == current.st_ino,
         let names = try? FileManager.default.contentsOfDirectory(atPath: url.path) else { return nil }
-      var ids = Set<UInt64>()
-      for name in names where !name.hasPrefix(".") && (row.suffix.isEmpty || (name as NSString).pathExtension.lowercased() == row.suffix) {
+      var ids = [UInt64: Stamp]()
+      for name in Self.complete(names, suffix: row.suffix) {
         var info = stat()
-        if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFREG { ids.insert(info.st_ino) }
+        if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFREG {
+          ids[info.st_ino] = Stamp(size: info.st_size, seconds: Int64(info.st_mtimespec.tv_sec), nanos: Int64(info.st_mtimespec.tv_nsec))
+        }
       }
       return ids
     }
-    guard var seen = identities() else { close(fd); return false }
+    guard let initial = identities() else { close(fd); return false }
+    current[row.id] = { identities()?[$0] }
+    var arrivals = Arrivals(seen: Set(initial.keys))
     let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
-    source.setEventHandler { [weak self, generation] in
-      guard let self, generation == self.generation, let now = identities() else { return }
-      let arrivals = now.subtracting(seen)
-      seen = now
-      for id in arrivals.prefix(13) { self.receive(Hit(id: row.id, inode: id)) }
+    let timer = DispatchSource.makeTimerSource(queue: .main)
+    func scan(_ tick: Bool, _ signals: Signals) {
+      guard let files = identities() else { return }
+      let idle = arrivals.settling.isEmpty
+      for id in arrivals.scan(files, at: ProcessInfo.processInfo.systemUptime) {
+        signals.receive(Hit(id: row.id, inode: id, stamp: files[id]))
+      }
+      if !arrivals.settling.isEmpty && (idle || tick) { timer.schedule(deadline: .now() + 2) }
     }
+    source.setEventHandler { [weak self, generation] in
+      guard let self, generation == self.generation else { return }
+      scan(false, self)
+    }
+    timer.setEventHandler { [weak self, generation] in
+      guard let self, generation == self.generation else { return }
+      scan(true, self)
+    }
+    timer.resume()
     source.setCancelHandler { close(fd) }
-    remove.append { source.cancel() }
+    remove.append { timer.cancel(); source.cancel() }
     source.resume()
     return true
   }

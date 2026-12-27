@@ -27,10 +27,15 @@ extension Composer {
     guard clockEnabled, let all = try? JSONSerialization.jsonObject(with: Data(askLater([automatic ? "list" : "timers"]).utf8)) as? [[String: Any]] else { return [] }
     return all.compactMap(Due.init)
   }
-  /// Look again when the next one is due. Called at the start, after each task, and when the Mac wakes.
+  func wokeLater() {
+    suppressUntil = now + 3
+    signals?.pending.removeAll()
+    planLater()
+  }
   func planLater() {
     laterTimer?.invalidate()
     laterTimer = nil
+    stopCallWatch?(); stopCallWatch = nil
     guard clockEnabled else { return }
     let all = waiting()
     if !automatic { timers = !all.isEmpty }
@@ -50,13 +55,31 @@ extension Composer {
   }
   /// Nothing else is going on, and somebody could see it: a locked screen can be neither read nor used. A watch over
   /// a chat is nothing that has to be waited for: it can take hours.
-  var freeForLater: Bool {
+  var freeForLater: Bool { Self.attended() && !SoundUse.busyForTask && idleForLater }
+  private var idleForLater: Bool {
     (running.isEmpty && run == nil || running.count == 1 && running.first === work && watches && !work.automatic) && live == nil && captureID == nil && asking == nil && !recording && !settingUp && dragHelp == nil
-      && field.stringValue.isEmpty && heardAt == 0 && Self.attended() && quietForTask && browserTarget == nil && selection == nil && warmable.contains(agent)
+      && field.stringValue.isEmpty && heardAt == 0 && quietForTask && browserTarget == nil && selection == nil && warmable.contains(agent)
   }
   func startLater() {
     guard clockEnabled else { return }
-    guard freeForLater else { wakeLater(in: 3); return }
+    laterTimer?.invalidate()
+    laterTimer = nil
+    guard Self.attended() else { return }
+    if SoundUse.busyForTask {
+      #if !CHECK_UI
+      if stopCallWatch == nil {
+        stopCallWatch = SoundUse.watchCall { [weak self] in self?.planLater() }
+        if !SoundUse.busyForTask { planLater() }
+      }
+      #endif
+      return
+    }
+    signals?.expire(Date().timeIntervalSince1970)
+    if signals?.pending.isEmpty == false, now < suppressUntil { wakeLater(in: suppressUntil - now); return }
+    guard idleForLater else { wakeLater(in: 3); return }
+    if let signals {
+      while let hit = signals.pending.first, !signals.valid(hit) { signals.pending.removeFirst() }
+    }
     let hit = signals?.pending.first
     let due = waiting().filter { row in
       !row.paused && (hit.map { row.id == $0.id } ?? (row.kind.isEmpty && row.at <= Date().timeIntervalSince1970))
@@ -75,6 +98,10 @@ extension Composer {
     if let hit, due.kind == "file", !due.remind {
       guard hit.inode != 0, let data = try? JSONSerialization.data(withJSONObject: [due.name, due.suffix, String(hit.inode)]) else { show("Couldn’t identify the new file."); planLater(); return }
       laterFile = " " + String(decoding: data, as: UTF8.self)
+    }
+    if hit != nil {
+      suppressUntil = now + 3
+      if !due.remind { signals?.fired(due) }
     }
     begin(due)
     laterFile = ""

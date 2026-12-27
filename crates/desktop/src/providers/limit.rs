@@ -4,7 +4,7 @@ use crate::engine::session::Result;
 use std::{fs, io::{self, BufRead, BufReader}, path::Path, sync::Mutex};
 
 const FILE: &str = "daily-limit-usd";
-const STOP: &str = "Daily API spending limit reached. New API calls stop until midnight UTC.";
+const STOP: &str = "Daily API spending limit reached. New API calls stop until local midnight.";
 const UNKNOWN: &str = "Provider reported no cost. The daily limit cannot include that call.";
 const NEAR: &str = "At least 80% of the daily API spending limit has been used.";
 static NOTICE: Mutex<Option<&'static str>> = Mutex::new(None);
@@ -33,7 +33,7 @@ pub fn command(words: &str, gate: &dyn crate::engine::session::Gate) -> Option<R
         let dir = super::config_dir().ok_or("No settings directory")?;
         fs::create_dir_all(&dir).and_then(|_| fs::write(dir.join(FILE), if value == 0. { "off".into() } else { value.to_string() }))
             .map_err(|_| "Could not save the spending limit.")?;
-        Ok(if value == 0. { "Daily spending limit off.".into() } else { format!("Daily API limit set to ${value} UTC. Only reported costs count.") })
+        Ok(if value == 0. { "Daily spending limit off.".into() } else { format!("Daily API limit set to ${value} per local day. Only reported costs count.") })
     })())
 }
 
@@ -60,6 +60,27 @@ fn status(dir: &Path, day: u64) -> io::Result<Option<&'static str>> {
         }
     }
     Ok(Some(if total >= limit { STOP } else if total >= limit * 0.8 { NEAR } else { "" }))
+}
+
+// Hold through usage::record. A streaming callback may itself need a model, so never wait.
+static ACTIVE: Mutex<()> = Mutex::new(());
+type Permit = Option<std::sync::MutexGuard<'static, ()>>;
+
+fn reserve(dir: &Path) -> Result<Permit> {
+    let fail = "Cannot verify the daily API spending limit.";
+    match fs::read_to_string(dir.join(FILE)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(v) if amount(v.trim()) == Some(0.) => return Ok(None),
+        Err(_) => return Err(fail.into()),
+        _ => {}
+    }
+    let permit = ACTIVE.try_lock().map_err(|_| "Waiting for the previous API call's cost. Try again shortly.")?;
+    if status(dir, super::usage::day()).map_err(|_| fail)? == Some(STOP) { return Err(STOP.into()); }
+    Ok(Some(permit))
+}
+
+pub fn begin() -> Result<Permit> {
+    match super::config_dir() { Some(dir) => reserve(&dir), None => Ok(None) }
 }
 
 pub fn check() -> Result<()> { inspect(false) }
@@ -96,6 +117,11 @@ fn only_reported_dollars_stop_calls() {
     assert_eq!(parse("turn off the daily spending limit"),Some(0.));
     assert_eq!(parse("set daily spending limit to $4 and send it"),None);
     assert_eq!(amount("5 and pay"),None);
+    let permit = reserve(&dir).unwrap().unwrap();
+    std::thread::scope(|scope| assert!(scope.spawn(|| reserve(&dir).is_err()).join().unwrap()));
+    put(super::usage::day(), Some(1.));
+    drop(permit);
+    assert_eq!(reserve(&dir).unwrap_err(), STOP);
     fs::remove_file(dir.join(FILE)).unwrap();
     fs::remove_file(dir.join("usage.jsonl")).unwrap();
     fs::remove_dir(dir).unwrap();

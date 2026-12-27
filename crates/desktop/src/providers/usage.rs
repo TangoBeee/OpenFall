@@ -7,7 +7,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     path::Path,
-    time::SystemTime,
 };
 
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
@@ -124,7 +123,17 @@ pub fn record(model: &str, mut request: Request) {
     let _ = super::limit::inspect(missing);
 }
 
-pub(super) fn day() -> u64 { SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs() / 86400 }
+fn local_day(now: chrono::NaiveDate) -> u64 {
+    (now - chrono::NaiveDate::default()).num_days().max(0) as u64
+}
+pub(super) fn day() -> u64 { local_day(chrono::Local::now().date_naive()) }
+
+#[test]
+fn midnight_follows_local_date() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:01:00+05:30").unwrap();
+    assert_eq!(local_day(now.date_naive()), local_day(now.naive_utc().date()) + 1);
+    assert_eq!(date(local_day(now.date_naive())), "2026-01-02");
+}
 
 pub(super) fn append(dir: &Path, day: u64, request: Request) -> io::Result<()> {
     fs::create_dir_all(dir)?;
@@ -192,7 +201,7 @@ pub fn print() -> Result<()> {
         Err(e) => return Err(e.to_string()),
     };
     let days = totals(BufReader::new(file)).map_err(|_| "Cannot read usage records")?;
-    println!("UTC day     requests  input  output  cached (included)  estimated USD  unpriced requests");
+    println!("Local day     requests  input  output  cached (included)  estimated USD  unpriced requests");
     for (day, t) in days {
         println!(
             "{}  {}  {}  {}  {}  {:.8}  {}",

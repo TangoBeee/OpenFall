@@ -15,6 +15,7 @@ point #id "why" (highlight only); zoom #id or zoom_at x y w h (crop; use its pix
 hold key shift or hold mouse #id; release key shift or release mouse (pair in one batch)
 focus <id>
 open "App Name"                      (launch or switch app; you then get its elements. Also a file or folder of theirs, by its name: open "budget.xlsx", open "latest screenshot", open "<its name> folder"; or a page of the computer's settings: open "bluetooth settings")
+run files {"folder":"~/Notes"}   or   run files {"move":["~/a","~/Notes/a"]}   (also rename or copy, full new path; find takes [folder,query])
 wait "text"   or   wait "Loading" gone 5   or   wait 2   (wait 2 = two seconds)
 wait new                             (until somebody else sends something new in this chat or list, for hours if need be: for "keep replying", "when she answers". You are then told what came)
 goto "site.com"   or   goto "site.com" in "Browser"   (open a web address; also open_url "https://...". To do something in an app that runs in the browser go to the app itself, not to the page that sells it: "app.slack.com", "dashboard.stripe.com", "discord.com/app")

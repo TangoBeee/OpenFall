@@ -1,6 +1,10 @@
 use super::*;
 
 impl Desktop for Native {
+    fn command_line(&mut self, job: &crate::engine::shell::Job, stop: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> {
+        if let Some(what) = job.line.strip_prefix("setting ") { return crate::platform::setting::run(what,stop); }
+        crate::platform::file_step::run(&job.line, &self.home().ok_or("There is no home folder")?, stop)
+    }
     fn hands(&mut self) -> Result<Box<dyn crate::engine::session::Hands>> { Ok(Box::new(self.quick()?)) }
     fn view(&self) -> Option<[f64; 4]> { self.page }
     fn soft_breaks(&mut self, on: bool) { self.soft = on; }

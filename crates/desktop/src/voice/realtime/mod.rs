@@ -373,7 +373,7 @@ impl Model for Realtime {
         Ok(())
     }
     fn turn_steps(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str, Option<&mut dyn Model>) -> bool) -> Result<String> {
-        crate::providers::limit::check()?;
+        let _permit = crate::providers::limit::begin()?;
         if std::mem::take(&mut self.server_started) {
             self.image = None;
             // Live voice: the reply to the person's speech is already streaming,

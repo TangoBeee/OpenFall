@@ -112,6 +112,7 @@ impl Step {
             Step::Cell { at, .. } => format!("Fill the cell {}", clip(at, 12)),
             Step::Menu { id: None, name } => format!("Choose {}", clip(name.trim(), 60)),
             Step::Menu { id: Some(id), name } => format!("{} {}", clip(name.trim(), 60), label(*id)),
+            Step::Run { line } if line.starts_with("files ") => "Work with files".into(),
             Step::Run { line } => format!("Run {}", clip(line.trim(), 80)),
             Step::Web { what } => format!("Look up {}", clip(what.trim(), 80)),
             Step::Look => "Look at the window".into(),

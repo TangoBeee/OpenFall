@@ -198,7 +198,7 @@ pub fn path(name: &str) -> Option<PathBuf> {
 }
 
 /// Out of the way of a person's own things, or inside something that is one thing to them.
-fn hidden(rest: &Path) -> bool {
+pub(super) fn hidden(rest: &Path) -> bool {
     let all: Vec<String> = rest.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     // What the person keeps in the cloud lies there as well.
     let cloud = all.starts_with(&["Library".into(), "Mobile Documents".into()]) || all.starts_with(&["Library".into(), "CloudStorage".into()]);
@@ -313,6 +313,9 @@ pub fn on_top(want: &Want, stop: &dyn Fn() -> bool) -> Vec<Found> {
 }
 /// Look through these folders by hand, the nearest first and so deep, for as long as this at most.
 pub fn walk(roots: &[PathBuf], want: &Want, most_deep: u8, most: Duration, stop: &dyn Fn() -> bool) -> Vec<Found> {
+    walk_if(roots,want,most_deep,most,stop,&|_| true)
+}
+pub(super) fn walk_if(roots: &[PathBuf], want: &Want, most_deep: u8, most: Duration, stop: &dyn Fn() -> bool, allow: &dyn Fn(&Path) -> bool) -> Vec<Found> {
     let (begun, mut out, mut seen) = (Instant::now(), vec![], 0u32);
     let mut todo: VecDeque<(PathBuf, u8)> = roots.iter().map(|r| (r.clone(), 0)).collect();
     while let Some((dir, deep)) = todo.pop_front() {
@@ -322,6 +325,7 @@ pub fn walk(roots: &[PathBuf], want: &Want, most_deep: u8, most: Duration, stop:
             let (name, Ok(kind)) = (e.file_name(), e.file_type()) else { continue };
             if hidden(Path::new(&name)) { continue; }
             let path = e.path();
+            if !allow(&path) { continue; }
             if fit(want, &path, kind.is_dir()).is_some() { out.extend(at(path.clone())); }
             if kind.is_dir() && deep < most_deep && !known_ending(&ending_of(&path)) { todo.push_back((path, deep + 1)); }
         }

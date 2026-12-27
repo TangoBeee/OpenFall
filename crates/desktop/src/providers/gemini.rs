@@ -96,6 +96,7 @@ impl Model for Gemini {
     }
 
     fn turn(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
+        let _permit = super::limit::begin()?;
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
             self.model

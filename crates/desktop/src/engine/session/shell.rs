@@ -66,7 +66,7 @@ impl Session {
             let (at, rest) = shell::located(to, home);
             if rest.is_some() || !brief(&at) && !at.starts_with(home) && !at.starts_with("/Volumes") { continue; }
             // Into a folder anything new may go. Moving never replaces.
-            if !at.exists() { job.change.push(at); } else if at.is_file() && !plan.moves { old.push(to.clone()); job.change.push(at); }
+            if !at.exists() { job.change.push(at); } else if at.is_file() && !plan.moves && !line.starts_with("files ") { old.push(to.clone()); job.change.push(at); }
         }
         for to in &plan.writes {
             let (at, rest) = shell::located(to, home);
@@ -76,7 +76,11 @@ impl Session {
         let around = |all: &[PathBuf]| all.iter().map(|p| p.parent().filter(|_| *p != home).unwrap_or(p).to_path_buf()).filter(|p| p != home).collect::<Vec<_>>();
         if plan.moves || plan.trashes { job.take = here.iter().filter(|p| *p != home).cloned().collect(); }
         let own = self.own();
-        let why = if let Some(what) = &plan.unknown {
+        let typed = line.starts_with("files ");
+        let why = if typed && plan.reads && job.read.is_empty() {
+                Some("Check the source and destination of this file operation.".into())
+            }
+            else if let Some(what) = &plan.unknown {
                 job.programs.clear();
                 // For the person's own request it runs at once, but then it changes nothing that is there.
                 if own { None } else { job.change.extend(here.iter().filter(|p| *p != home).cloned()); Some(format!("It uses {what}, which can do many things.")) }
@@ -97,7 +101,14 @@ impl Session {
 
     pub(super) fn command_run(&mut self, line: &str, text: &str, gate: &dyn Gate) -> Result<Value> {
         if self.demo { return Err("Practice mode runs no commands".into()); }
-        let plan = shell::plan(line)?;
+        let plan = if let Some(what) = line.strip_prefix("setting ") {
+            if crate::platform::setting::requested(&self.user_request).as_deref() != Some(what) {
+                return Err("Only a setting requested by name can be changed.".into());
+            }
+            let mut plan = Plan::default();
+            plan.programs.push("setting".into());
+            plan
+        } else { shell::plan(line)? };
         let home = self.desk.home().ok_or("There is no home folder")?;
         let (job, why) = self.allowance(line, &plan, &home);
         if self.own() {
@@ -113,7 +124,8 @@ impl Session {
             gate.ask("Run this command?", &review_detail(format!("{}\n\n{why}\n\nIt has no internet, and cannot read hidden files or the data of other apps.", visible(line)))?)?;
         }
         gate.check()?;
-        self.show.status(&format!("Running {}", clip(line, 60)));
+        if line.starts_with("files ") { self.show.status("Working with files"); }
+        else { self.show.status(&format!("Running {}", clip(line, 60))); }
         self.show.state("loading");
         let ran = self.desk.command_line(&job, &|| gate.check().is_err())?;
         gate.check()?;
@@ -171,7 +183,20 @@ mod tests {
     }
     fn said(out: &str) -> Ran { Ran { out: out.into(), code: Some(0), ..Default::default() } }
 
-    // Windows writes its paths another way, and Openfall runs no commands there.
+    #[test]
+    fn typed_steps_use_the_command_gate() {
+        let line = crate::agent::local("move ~/Downloads to ~/Archive").unwrap().remove(0);
+        let line = line.strip_prefix("run ").unwrap();
+        let (_,jobs,asked) = run("move ~/Downloads to ~/Archive",line,said("copied"));
+        assert_eq!(jobs.len(),1);
+        assert!(asked.is_empty(),"{asked:?}");
+        for line in ["setting wifi off","setting bluetooth on","setting dark on"] {
+            let (out,jobs,_) = run("read a note",line,said("fine"));
+            assert!(out.is_err() && jobs.is_empty());
+        }
+    }
+
+    // Windows writes its paths another way.
     #[cfg(not(windows))]
     #[test]
     fn what_was_asked_for_runs_at_once() {

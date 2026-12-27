@@ -740,6 +740,29 @@ fn press_risk(enter: bool, node: Option<&Node>, screen: &[Node], app: &str) -> R
     found.unwrap_or(Risk::Safe)
 }
 
+pub(crate) const RADIO: &str = "This may disconnect Wi-Fi or Bluetooth";
+fn disconnects(op: &Op, n: &Node) -> bool {
+    if !matches!(n.role.as_str(), "switch" | "checkbox" | "toggle" | "button") { return false; }
+    let name = n.name.to_ascii_lowercase().replace(['-', '‑', ' '], "");
+    let off = matches!(name.as_str(), "turnoffwifi" | "turnoffbluetooth" | "disablewifi" | "disablebluetooth");
+    if !off && !matches!(name.as_str(), "wifi" | "bluetooth") { return false; }
+    match op {
+        Op::Fill(t) => matches!(t.to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no"),
+        Op::Click | Op::Key(_) if matches!(op,Op::Click) || matches!(op,Op::Key(k) if matches!(k.as_str(),"space"|"enter"|"return")) =>
+            off || !matches!(n.value.to_ascii_lowercase().as_str(),"off" | "false" | "0" | "no") && (n.role != "button" || !n.value.is_empty()),
+        _ => false,
+    }
+}
+
+#[test]
+fn radio_off_requires_consent() {
+    let n = Node::new("a","switch","Wi-Fi","on");
+    for op in [Op::Click,Op::Fill("off".into()),Op::Key("space".into())] {
+        assert_eq!(assess(&op,Some(&n),&[],"",false), Risk::Ask(RADIO.into()));
+    }
+    assert!(!disconnects(&Op::Click,&Node::new("b","switch","Bluetooth","off")));
+}
+
 pub fn assess(op: &Op, node: Option<&Node>, screen: &[Node], app: &str, screen_flagged: bool) -> Risk {
     let app_l = app.to_lowercase();
     let app_name = app_l.split(" — ").next().unwrap_or(&app_l);
@@ -786,6 +809,7 @@ pub fn assess(op: &Op, node: Option<&Node>, screen: &[Node], app: &str, screen_f
         _ => risk,
     };
     match risk {
+        Risk::Safe if node.is_some_and(|n| disconnects(op,n)) => Risk::Ask(RADIO.into()),
         // Instruction-like text on screen: be strict about anything that changes state.
         Risk::Safe if screen_flagged && !matches!(op, Op::Scroll(_) | Op::Focus) => {
             Risk::Ask("The screen contains text that tries to instruct the AI. Check this step is what you asked for".into())
@@ -1043,6 +1067,7 @@ pub fn spares(request: &str, n: &Node, of: Option<&str>) -> bool {
 /// named, or concerns a whole account always asks. Only the person's own words count. On the page
 /// of the cart itself nothing is lost by taking a thing out, in whatever language it was asked for.
 pub fn asked_for(n: &Node, app: &str, screen: &[Node], request: &str, hearings: &[String]) -> bool {
+    if disconnects(&Op::Click,n) { return false; }
     let calls = control_act(n).is_some_and(|a| a.why == "starts a call");
     heard(request, hearings, |said| covers(n, app, screen, said)) && (!calls || hearings.iter().all(|h| covers(n, app, screen, h)))
 }

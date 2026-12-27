@@ -195,6 +195,7 @@ impl Model for OpenAi {
         self.vision
     }
     fn turn(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
+        let _permit = if self.headers.is_empty() { None } else { super::limit::begin()? };
         let old = |h: &mut [Value]| strip_images(h, "image_url", json!({"type":"text","text":"(earlier screenshot removed)"}));
         #[cfg(feature = "realtime")]
         let kept = self.socket.as_mut().is_some_and(|s| s.keeps_pictures());

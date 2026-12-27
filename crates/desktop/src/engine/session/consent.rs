@@ -130,7 +130,7 @@ impl Session {
         // In a menu of its own only the menu knows whose it is.
         let step = stakes::Step { why: &why, of: step.of.or(self.whose.as_deref()), ..step };
         let label = clip(step.label, 120);
-        if !self.own() { return Course::Ask(Question { kind: None, alone: false, words: question(&why).into(), about: String::new(), label, sum: None, why: why.clone() }); }
+        if why == risk::RADIO || !self.own() { return Course::Ask(Question { kind: None, alone: false, words: question(&why).into(), about: String::new(), label, sum: None, why: why.clone() }); }
         let (said, flagged) = (self.their_words(), self.ordered());
         // The answer in a game that they asked to have played belongs to the game.
         if !flagged && step.node.is_some_and(|n| self.hands_in(n)) { return Course::Go; }

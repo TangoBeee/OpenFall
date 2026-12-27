@@ -317,6 +317,7 @@ pub fn plan(line: &str) -> Result<Plan, String> {
     if line.trim().is_empty() { return Err("There is no command to run.".into()); }
     if line.chars().count() > 2000 || line.chars().any(|c| c.is_control() && c != '\n' && c != '\t') { return Err("That command is too long, or has signs in it that cannot be shown.".into()); }
     let mut plan = Plan::default();
+    if let Some(s) = line.strip_prefix("files ") { return Ok(crate::platform::file_step::Action::parse(s)?.plan()); }
     plan.line(line)?;
     for list in [&mut plan.places, &mut plan.targets, &mut plan.writes] { let mut seen = std::collections::HashSet::new(); list.retain(|p| seen.insert(p.clone())); }
     if plan.programs.is_empty() && plan.unknown.is_none() { return Err("There is no command in that.".into()); }

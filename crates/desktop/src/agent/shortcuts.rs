@@ -239,6 +239,20 @@ pub fn local(request: &str) -> Option<Vec<String>> {
     if super::guard::show_only(request) || super::guard::wants_preview(request) { return None; }
     let r = plain(request);
     let l = r.to_lowercase();
+    if let Some((verb,args)) = r.split_once(' ') {
+        let op = match verb.to_ascii_lowercase().as_str() {
+            "move" | "rename" | "copy" => Some(verb.to_ascii_lowercase()),
+            "mkdir" => Some("folder".into()),
+            _ => None,
+        };
+        if let Some(op) = op {
+            let path = |s: &str| s.starts_with("~/") && !s.contains(char::is_whitespace);
+            let value = if op == "folder" && path(args) { Some(serde_json::json!(args)) }
+                else if op != "folder" { args.split_once(" to ").filter(|(a,b)| path(a) && path(b)).map(|(a,b)| serde_json::json!([a,b])) }
+                else { None };
+            if let Some(value) = value { return Some(vec![format!("run files {}", serde_json::json!({(op): value}))]); }
+        }
+    }
     if matches!(l.as_str(), "number" | "numbers" | "show numbers") { return Some(vec!["numbers".into()]); }
     if let Ok(n) = l.strip_prefix("click ").unwrap_or(&l).parse::<usize>() {
         return Some(vec![format!("select_number {n}")]);
@@ -375,6 +389,11 @@ fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut boo
                 if let Some(id) = session.named_switch(name) {
                     return Ok(vec![Line::Act { verb: "fill".into(), target: Some(Target::Id(id)), text: Some(state.into()), expect: None, extra: vec![] }]);
                 }
+            }
+        }
+        if !session.demo && session.user_request.trim().eq_ignore_ascii_case(request.trim()) {
+            if let Some(what) = crate::platform::setting::requested(request) {
+                return commands(&[format!("run setting {what}")]);
             }
         }
         // "Compose", "skip ad", "sign in": a button or a link of just that name. "Yes" and "OK" answer a question

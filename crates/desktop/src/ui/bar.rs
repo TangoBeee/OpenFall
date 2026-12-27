@@ -91,10 +91,11 @@ struct Bar {
     result: String,
     /// Since when the tick is there that says it is done.
     ticked: Option<Instant>,
-    task: Option<mpsc::Receiver<(End, bool)>>,
-    checking: Option<mpsc::Receiver<(End, bool)>>,
+    task: Option<mpsc::Receiver<(End, bool, Option<String>)>>,
+    checking: Option<mpsc::Receiver<(End, bool, Option<String>)>>,
     stop: Option<mpsc::Sender<Tell>>,
     warm: Option<Warm>,
+    edit: Option<(Instant,String)>,
     live: Option<Live>,
     listening: Option<mpsc::Receiver<Result<String, String>>>,
     place_bar: bool,
@@ -426,36 +427,43 @@ impl Bar {
         let warm = self.warm.take().filter(|w| w.key == key && w.born.elapsed() < Duration::from_secs(110));
         let inside = self.inside();
         let checks = self.checks && inside;
+        let edit = self.edit.take().filter(|_| inside);
         let (text, auto) = (std::mem::take(&mut self.draft), self.auto && inside);
         std::thread::spawn(move || {
-            let exec = || -> io::Result<Option<End>> {
+            let exec = || -> io::Result<Option<(End,Option<String>)>> {
                 let (mut child, mut input) = match warm {
                     Some(w) => (w.child, w.input),
                     None => spawn(&key.0, &key.1, auto, checks)?,
                 };
+                if let Some((_,data)) = edit.filter(|(until,_)| *until > Instant::now()) {
+                    writeln!(input, "\u{1}edit {data}")?;
+                }
                 writeln!(input, "{}", text.replace(['\r', '\n'], " "))?;
                 input.flush()?;
-                let events = checks.then(|| {
+                let events = {
                     let err = child.stderr.take().unwrap();
                     let updates = tx.clone();
                     std::thread::spawn(move || {
                         let mut rest = String::new();
+                        let mut proof = None;
                         let mut shown = false;
                         for line in io::BufReader::new(err).lines().map_while(Result::ok) {
                             let words = |mark: &str| line.strip_prefix(mark).and_then(|v| serde_json::from_str::<String>(v).ok());
-                            if let Some(message) = words("\u{1}beside ") {
+                            if let Some(data) = line.strip_prefix("\u{1}edit ") {
+                                proof = Some(data.to_owned());
+                            } else if let Some(message) = words("\u{1}beside ") {
                                 shown = true;
-                                let _ = updates.send((end(true, false, &message, &rest), true));
+                                let _ = updates.send((end(true, false, &message, &rest), true, proof.take()));
                             } else if let Some(message) = words("\u{1}corrected ").filter(|_| shown) {
-                                let _ = updates.send((End::Words(message), false));
+                                let _ = updates.send((End::Words(message), false, None));
                             } else if !line.starts_with('\u{1}') || line == "\u{1}tick" || line.starts_with("\u{1}from ") || line == "\u{1}nothing" {
                                 rest.push_str(&line);
                                 rest.push('\n');
                             }
                         }
-                        (shown, rest)
+                        (shown, rest, proof)
                     })
-                });
+                };
                 let waiter = std::thread::spawn(move || child.wait_with_output());
                 let mut stopped = false;
                 while !waiter.is_finished() {
@@ -468,14 +476,12 @@ impl Bar {
                 // Closing the runner's input is the stop signal.
                 drop(input);
                 let output = waiter.join().map_err(|_| io::Error::other("Runner closed"))??;
-                let err = match events.map(|e| e.join()) {
-                    Some(Ok((true, _))) => return Ok(None),
-                    Some(Ok((false, err))) => err,
-                    _ => String::from_utf8_lossy(&output.stderr).into_owned(),
-                };
-                Ok(Some(end(output.status.success(), stopped, &String::from_utf8_lossy(&output.stdout), &err)))
+                let (shown, err, proof) = events.join().map_err(|_| io::Error::other("Runner closed"))?;
+                if shown { return Ok(None); }
+                let proof = proof.filter(|_| output.status.success() && !stopped);
+                Ok(Some((end(output.status.success(), stopped, &String::from_utf8_lossy(&output.stdout), &err), proof)))
             };
-            if let Some(done) = exec().unwrap_or_else(|e| Some(End::Words(e.to_string()))) { let _ = tx.send((done, false)); }
+            if let Some((done,proof)) = exec().unwrap_or_else(|e| Some((End::Words(e.to_string()),None))) { let _ = tx.send((done, false, proof)); }
         });
     }
 }
@@ -571,6 +577,7 @@ pub fn run(review: bool) -> Result<(), String> {
                 checks: !review && dir.is_some_and(|d| !d.join("checks-off").exists()),
                 stop: None,
                 warm: None,
+                edit: Default::default(),
                 live: None,
                 listening: None,
                 place_bar: !review,

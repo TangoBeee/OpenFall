@@ -919,6 +919,27 @@ impl Session {
         Ok(())
     }
 
+    fn rich_replace(&mut self, before: &FocusedText, range: std::ops::Range<usize>, with: &str, gate: &dyn Gate) -> Result<FocusedText> {
+        self.desk.set_text_range(before, range.clone())?;
+        let selected = FocusedText { range: range.clone(), ..before.clone() };
+        let expected = format!("{}{}{}", &before.text[..range.start], with, &before.text[range.end..]);
+        let inserted = range.start..range.start + with.len();
+        for method in [Replacement::Selected, Replacement::Typing, Replacement::Page] {
+            gate.check()?;
+            self.input_target(None)?;
+            if self.focused_text().as_ref() != Some(&selected) { return Err("Selection changed.".into()); }
+            if !self.desk.replace_selection(&selected, with, method)? { continue; }
+            let began = Instant::now();
+            loop {
+                let after = self.focused_text().filter(|f| f.field == before.field).ok_or("Focus moved.")?;
+                if after.text == expected && (after.range == inserted || after.range == (inserted.end..inserted.end)) { return Ok(after); }
+                if began.elapsed() >= Duration::from_millis(120) { return Err("Could not verify the edited text.".into()); }
+                std::thread::sleep(Duration::from_millis(6));
+            }
+        }
+        Err("Cannot replace this selection.".into())
+    }
+
     /// Select or replace a byte range in the focused non-password field, leaving the rest and its formatting intact.
     fn text_range(&mut self, before_ft: FocusedText, range: std::ops::Range<usize>, replace: Option<&str>, undo: bool, label: &str, gate: &dyn Gate) -> Result<Value> {
         if self.nodes.iter().any(|n| n.focused && n.role == "securefield") {
@@ -935,7 +956,6 @@ impl Session {
         }
         let before_nodes = self.nodes.clone();
         if let Some(with) = replace {
-            if !before_ft.plain_edit { return Err("Formatting cannot be verified.".into()); }
             let bar = self.nodes.iter().find(|n| n.focused && n.edit).cloned();
             let verdict = self.with_held(risk::assess(&Op::Type(with.into()), bar.as_ref(), &self.nodes, &self.desk.app(), self.ordered() && !(self.own() && self.said_that(with))));
             if self.mode != Mode::Run { return self.preview(&before_nodes, &verdict, gate); }
@@ -944,15 +964,30 @@ impl Session {
             gate.check()?;
             if self.focused_text().as_ref() != Some(&before_ft) { return Err("The focused text changed.".into()); }
             self.input_target(None)?;
-            self.last_text_edit = None;
-            self.desk.replace_text_range(&before_ft, start..end, with)?;
+            let correcting = self.last_text_edit.take().filter(|e| e.range == range && e.inserted == before_ft.text[range.clone()]
+                && crate::agent::shortcuts::follows_edit(&self.user_request));
             let expected = format!("{}{}{}", &before_ft.text[..start], with, &before_ft.text[end..]);
             let inserted = start..start + with.len();
-            let verified = self.desk.focused_text().is_some_and(|after| !after.secure && after.field == before_ft.field
-                && after.text == expected && (after.range == inserted || after.range == (inserted.end..inserted.end)));
+            let verified = if before_ft.plain_edit {
+                self.desk.replace_text_range(&before_ft, start..end, with)?;
+                self.desk.focused_text().is_some_and(|after| !after.secure && after.field == before_ft.field
+                    && after.text == expected && (after.range == inserted || after.range == (inserted.end..inserted.end)))
+            } else {
+                let format = self.desk.text_format(&before_ft, range.clone())?;
+                let after = self.rich_replace(&before_ft, range.clone(), with, gate)?;
+                if self.desk.text_format(&after, inserted.clone()).as_ref() != Ok(&format) {
+                    // Invert just the proven range. An app-wide Undo could affect somebody else's work.
+                    let restored = self.rich_replace(&after, inserted, &before_ft.text[range.clone()], gate)?;
+                    if self.desk.text_format(&restored, range).as_ref() != Ok(&format) {
+                        return Err("Restored the text but couldn't verify its formatting.".into());
+                    }
+                    return Err("Formatting changed. Restored the original text.".into());
+                }
+                true
+            };
             if verified && !undo && !self.private_task && expected != before_ft.text {
-                self.last_text_edit = Some(LastTextEdit { app: self.app(), field: before_ft.field, after: expected,
-                    range: inserted, original: before_ft.text[start..end].into() });
+                self.last_text_edit = self.remember_edit(&before_ft.text[start..end], with, inserted, &expected);
+                if let (Some(edit), Some(previous)) = (&mut self.last_text_edit, correcting) { edit.find = previous.find; }
             }
             return Ok(json!({"verified": verified, "note": if verified { "Text updated." } else { "Read-back did not match expected text." }}));
         }

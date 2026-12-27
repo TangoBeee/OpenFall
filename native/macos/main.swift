@@ -105,13 +105,14 @@ final class Composer: NSObject, NSTextFieldDelegate {
     try? checking?.input.fileHandleForWriting.close()
     checking = nil
   }
-  func checkEvent(_ status: String, from process: Process) -> Bool {
+  func checkEvent(_ status: String, from process: Process, edit: () -> String? = { nil }) -> Bool {
     let parts = status.split(separator: " ", maxSplits: 1)
     guard parts.count == 2, parts[0] == "\u{1}beside" || parts[0] == "\u{1}corrected",
       let words = try? JSONDecoder().decode(String.self, from: Data(parts[1].utf8)) else { return false }
     if parts[0] == "\u{1}beside" {
       if run === process, !cancelled, let input = pipe {
         checking = (process, input)
+        if !work.automatic { work.rememberEdit(edit()) }
         ended(words, 0)
       }
     } else if checking?.process === process, run == nil {
@@ -454,7 +455,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
           let previous = self.work
           if let job = self.running.first(where: { $0.run === process }) { self.work = job }
           defer { if previous.run != nil { self.work = previous } }
-          guard !self.checkEvent(status, from: process), self.run === process, !self.cancelled else { return }
+          guard !self.checkEvent(status, from: process, edit: { collected.takeEdit() }), self.run === process, !self.cancelled else { return }
           if status.hasPrefix("\u{1}took ") {
             self.added.removeFirst(min(self.added.count, Int(status.dropFirst(6)) ?? 0))
             return
@@ -524,7 +525,10 @@ final class Composer: NSObject, NSTextFieldDelegate {
       }
       guard let job = self.running.first(where: { $0.run === process }) else { return }
       self.work = job
-      if self.sentEarly && !collected.received && !self.cancelled {
+      let incomplete = self.sentEarly && !collected.received && !self.cancelled
+      if code == 0 && !job.cancelled && !job.automatic && !incomplete { job.rememberEdit(collected.takeEdit()) }
+      else { job.rememberEdit(nil) }
+      if incomplete {
         self.log("request: ended before final line")
         self.writeFailed = true
         self.ended(code == 0 ? "Agent stopped before the sentence ended." : message, code == 0 ? 1 : code, untouched: untouched)
@@ -937,6 +941,10 @@ final class Composer: NSObject, NSTextFieldDelegate {
       return
     }
     do {
+      if let edit = work.edit, !laterStarts, snapshot == nil, warmable.contains(agent), !sentEarly {
+        try input.fileHandleForWriting.write(contentsOf: Data(("\u{1}edit " + edit + "\n").utf8))
+      }
+      work.rememberEdit(nil)
       if laterStarts {
         try input.fileHandleForWriting.write(contentsOf: Data(("\u{1}fired" + laterFile + "\n").utf8))
       }
@@ -1381,8 +1389,10 @@ final class StderrLines: @unchecked Sendable {
   var draw: (String) -> Bool = { CursorOverlay.shared.draw($0) }
   private var pending = Data()
   private var rest = Data()
+  private var edit: String?
   private var done = false
   private var waiters: [CheckedContinuation<Data, Never>] = []
+  func takeEdit() -> String? { lock.lock(); defer { lock.unlock() }; defer { edit = nil }; return edit }
   func add(_ chunk: Data) -> [String] {
     lock.lock(); defer { lock.unlock() }
     pending.append(chunk)
@@ -1408,6 +1418,7 @@ final class StderrLines: @unchecked Sendable {
         }
       } else if line.first == 1, let text = String(data: line.dropFirst(), encoding: .utf8) {
         if text == "received" { received = true }
+        else if text.hasPrefix("edit ") { edit = String(text.dropFirst(5)) }
         else { statuses.append("\u{1}" + text) }
       } else {
         rest.append(line); rest.append(10)
@@ -1417,7 +1428,8 @@ final class StderrLines: @unchecked Sendable {
   }
   func finish() {
     lock.lock()
-    rest.append(pending); pending.removeAll(); done = true
+    if pending.first != 1 { rest.append(pending) }
+    pending.removeAll(); done = true
     let w = waiters; waiters.removeAll(); let r = rest
     lock.unlock()
     w.forEach { $0.resume(returning: r) }

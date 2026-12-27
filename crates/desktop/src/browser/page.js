@@ -330,6 +330,31 @@ globalThis.__openfall = (function () {
         el.dispatchEvent(new Event('change', { bubbles: true }));
         return { ok: true };
       }
+      case 'range': {
+        const el = deepActive();
+        if (!el || el.disabled || el.readOnly || kind(el)[0] === 'securefield' ||
+            getComputedStyle(el).webkitTextSecurity !== 'none') return null;
+        const id = idOf(el);
+        if (a.select && id !== a.id) return null;
+        if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+          if (el.selectionStart == null) return null;
+          if (a.select) el.setSelectionRange(...a.select);
+          return { id, text: el.value, start: el.selectionStart, end: el.selectionEnd, style: '' };
+        }
+        if (!el.isContentEditable) return null;
+        // One unambiguous run. Never flatten a rich document to set its value.
+        let node = el;
+        while (node.childNodes.length === 1) node = node.firstChild;
+        if (node.nodeType !== Node.TEXT_NODE || node.data !== el.innerText) return null;
+        const sel = document.getSelection();
+        if (!sel || sel.rangeCount !== 1) return null;
+        if (a.select) sel.setBaseAndExtent(node, a.select[0], node, a.select[1]);
+        const r = sel.getRangeAt(0);
+        if (r.startContainer !== node || r.endContainer !== node) return null;
+        const css = getComputedStyle(node.parentElement);
+        const style = [css.font, css.color, css.backgroundColor, css.textDecoration, css.verticalAlign, css.letterSpacing].join('|');
+        return { id, text: node.data, start: r.startOffset, end: r.endOffset, style };
+      }
       case 'value': {
         const el = a.id ? get(a.id) : deepActive();
         if (!el) return { gone: true };

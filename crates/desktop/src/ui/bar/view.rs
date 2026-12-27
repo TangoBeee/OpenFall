@@ -3,6 +3,7 @@ use super::*;
 impl eframe::App for Bar {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
+        if self.edit.as_ref().is_some_and(|(until,_)| *until <= Instant::now()) { self.edit = None; }
         let summoned = self.summon.pressed();
         if summoned {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -83,7 +84,16 @@ impl eframe::App for Bar {
                 }
                 let update = self.task.as_ref().or(self.checking.as_ref()).map(|rx| rx.try_recv());
                 if matches!(update, Some(Err(mpsc::TryRecvError::Disconnected))) { self.drop_check(); }
-                if let Some(Ok((end, checking))) = update {
+                if let Some(Ok((end, checking, proof))) = update {
+                    if self.task.is_some() && self.stop.is_some() {
+                        self.edit = proof.and_then(|data| {
+                            let expires = data.split_once(' ')?.0.parse::<u64>().ok()?;
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+                            let remaining = Duration::from_millis(expires).checked_sub(now)?.min(Duration::from_secs(180));
+                            ctx.request_repaint_after(remaining);
+                            Some((Instant::now() + remaining, data))
+                        });
+                    }
                     self.checking = self.task.take().filter(|_| checking);
                     if !checking { self.stop = None; }
                     self.ticked = (end == End::Tick).then(Instant::now);

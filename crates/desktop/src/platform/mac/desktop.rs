@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::session::{FocusedText, Replacement, TextFormat};
 
 impl Desktop for Native {
     fn document_url(&self) -> Option<String> { self.window()?.string("AXDocument") }
@@ -84,6 +85,30 @@ impl Desktop for Native {
     fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
         let _turn = self.guard(input::Input::Keyboard)?;
         self.select_range(before, range, None)
+    }
+    fn text_format(&mut self, field: &FocusedText, range: std::ops::Range<usize>) -> Result<TextFormat> {
+        if self.focused_text().as_ref() != Some(field) { return Err("Focus moved.".into()); }
+        let el = self.cursor_in().ok_or("Focus moved.")?;
+        if unsafe { CFHash(el.0.as_CFTypeRef()) } != field.field { return Err("Focus moved.".into()); }
+        el.format_at(&field.text, range)
+    }
+    fn replace_selection(&mut self, field: &FocusedText, with: &str, method: Replacement) -> Result<bool> {
+        let _turn = self.guard(input::Input::Keyboard)?;
+        let el = self.cursor_in().ok_or("Focus moved.")?;
+        if self.focused_text_state().as_ref() != Some(field) || unsafe { CFHash(el.0.as_CFTypeRef()) } != field.field {
+            return Err("Selection changed.".into());
+        }
+        match method {
+            Replacement::Selected => {
+                if !el.settable("AXSelectedText") { return Ok(false); }
+                Ok(el.set("AXSelectedText", &CFString::new(with).as_CFType()) == 0)
+            }
+            Replacement::Typing if !with.is_empty() && !with.contains(char::is_control) => {
+                self.type_text(with)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
     fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
         let _turn = self.guard(input::Input::Keyboard)?;

@@ -272,12 +272,31 @@ pub struct FocusedText {
     pub plain_edit: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct LastTextEdit {
-    pub(crate) app: String,
-    pub(crate) field: usize,
-    pub(crate) after: String,
+    window: u64,
+    field: u64,
+    after: u64,
+    left: String,
+    right: String,
     pub(crate) range: std::ops::Range<usize>,
     pub(crate) original: String,
+    pub(crate) inserted: String,
+    pub(crate) find: String,
+    at: std::time::SystemTime,
+    #[serde(skip)]
+    imported: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Replacement { Selected, Typing, Page }
+
+#[derive(PartialEq)]
+pub enum TextFormat {
+    #[cfg(target_os = "macos")]
+    Attributes(core_foundation::base::CFType),
+    Style(String),
+    Unavailable,
 }
 
 pub trait Desktop {
@@ -506,6 +525,11 @@ pub trait Desktop {
     fn set_text_range(&mut self, _before: &crate::engine::session::FocusedText, _range: std::ops::Range<usize>) -> Result<()> {
         Err("Text range selection unavailable".into())
     }
+    fn text_format(&mut self, _field: &FocusedText, _range: std::ops::Range<usize>) -> Result<TextFormat> {
+        Err("Cannot check formatting.".into())
+    }
+    /// False means this method sent nothing. Never retry after uncertain delivery.
+    fn replace_selection(&mut self, _field: &FocusedText, _with: &str, _method: Replacement) -> Result<bool> { Ok(false) }
     /// Replace only a byte range in the currently focused text field, leaving surrounding text and formatting intact.
     fn replace_text_range(&mut self, _before: &crate::engine::session::FocusedText, _range: std::ops::Range<usize>, _with: &str) -> Result<()> {
         Err("Range text editing unavailable".into())

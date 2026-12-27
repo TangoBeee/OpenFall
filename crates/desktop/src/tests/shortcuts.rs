@@ -39,6 +39,7 @@ struct State { app: String, site: String, focus: &'static str, filled: Vec<(Stri
     /// Focused text field content, selection range, and whether rich-text formatting stayed intact.
     text: Option<crate::engine::session::FocusedText>,
     formatting_kept: bool,
+    rich: &'static str,
     /// Tabs exposed by the window itself, and which one is currently selected.
     exposes_tabs: bool,
     tabs: Vec<String>,
@@ -71,7 +72,7 @@ impl Desktop for Computer {
         Ok(())
     }
     fn instance(&self) -> Result<Option<crate::platform::Identity>> {
-        Ok(self.0.borrow().exposes_tabs.then(|| crate::platform::Identity::new(1,1,"Leaf".into(),"1".into())))
+        Ok((self.0.borrow().exposes_tabs || self.0.borrow().text.is_some()).then(|| crate::platform::Identity::new(1,1,"Leaf".into(),"1".into())))
     }
     fn app(&self) -> String { let s = self.0.borrow(); format!("{} — {}", s.app, s.titled.iter().find(|t| s.site.starts_with(t.0)).map_or(s.site.as_str(), |t| t.1)) }
     fn open(&mut self, name: &str) -> Result<()> {
@@ -179,6 +180,22 @@ impl Desktop for Computer {
         ft.range = range.clone();
         s.log.push(format!("select_range {}..{}", range.start, range.end));
         Ok(())
+    }
+    fn text_format(&mut self, _: &FocusedText, _: std::ops::Range<usize>) -> Result<TextFormat> {
+        let s = self.0.borrow();
+        if s.rich.is_empty() { return Err("Unsupported".into()); }
+        Ok(TextFormat::Style(s.formatting_kept.to_string()))
+    }
+    fn replace_selection(&mut self, field: &FocusedText, with: &str, method: Replacement) -> Result<bool> {
+        let mut s = self.0.borrow_mut();
+        let path = match method { Replacement::Selected => "selected", Replacement::Typing => "typing", Replacement::Page => "page" };
+        s.log.push(format!("attempt {path}"));
+        if s.rich == "moved" { s.text.as_mut().unwrap().field += 1; return Ok(false); }
+        if s.rich == "changed" { s.formatting_kept = !s.formatting_kept; }
+        else if s.rich != path { return Ok(false); }
+        drop(s);
+        self.replace_text_range(field,field.range.clone(),with)?;
+        Ok(true)
     }
     fn replace_text_range(&mut self, _before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
         let mut s = self.0.borrow_mut();
@@ -1433,4 +1450,122 @@ fn beside_corrects_a_folder() {
     let answer = beside::fake(&check.prompt(&c.session), request).unwrap();
     assert!(check.correct(&mut c.session, &Allow, &answer).is_some());
     assert_eq!(c.did(), "folder Home");
+}
+
+#[test]
+fn follow_verified_word_edit() {
+    let mut c = Command::new();
+    c.state.borrow_mut().text = Some(crate::engine::session::FocusedText {
+        field: 1, text: "Tuesday\nTuesday".into(), range: 0..0, secure: false, plain_edit: true,
+    });
+    for (command, expected) in [
+        ("change first Tuesday to Friday", "Friday\nTuesday"),
+        ("no, Thursday", "Thursday\nTuesday"),
+        ("I meant Friday", "Friday\nTuesday"),
+        ("do the same in the next paragraph", "Friday\nFriday"),
+        ("undo that", "Friday\nTuesday"),
+    ] {
+        let (out, asked) = c.ask(command);
+        assert!(asked.is_none() && out.unwrap().ok, "{command} {:?}", asked.as_ref().map(|a| a.chars().take(90).collect::<String>()));
+        assert_eq!(c.state.borrow().text.as_ref().unwrap().text, expected);
+    }
+}
+
+#[test]
+fn edit_across_processes() {
+    use std::{io::Write, process::Stdio};
+    let mut c = Command::new();
+    let child = std::env::var_os("OPENFALL_EDIT_FIXTURE").is_some();
+    c.state.borrow_mut().text = Some(crate::engine::session::FocusedText {
+        field: if child { 99 } else { 7 }, text: if child { "# Blue\nGreen" } else { "# Blue\nBlue" }.into(),
+        range: 7..11, secure: false, plain_edit: true,
+    });
+    if child {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        c.session.last_text_edit = LastTextEdit::unpack(line.strip_prefix("\u{1}edit ").unwrap());
+        assert!(c.session.last_text_edit.is_some());
+        let (result,asked) = c.ask("also in the title");
+        assert!(asked.is_none() && result.unwrap().ok);
+        assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "# Green\nGreen");
+        return;
+    }
+    assert!(c.ask("change Blue to Green").1.is_none());
+    let proof = c.session.last_text_edit.as_ref().unwrap().pack().unwrap();
+    assert!(!proof.contains("Blue"));
+    let mut next = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact",std::thread::current().name().unwrap()]).env("OPENFALL_EDIT_FIXTURE","1")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    writeln!(next.stdin.take().unwrap(),"\u{1}edit {proof}").unwrap();
+    let out = next.wait_with_output().unwrap();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),"{}",String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn edit_requires_fresh_unique_public_field() {
+    let mut c = Command::new();
+    c.state.borrow_mut().text = Some(crate::engine::session::FocusedText {
+        field: 7, text: "Blue".into(), range: 0..4, secure: false, plain_edit: true,
+    });
+    assert!(c.ask("change Blue to Green").1.is_none());
+    let ft = c.state.borrow().text.clone().unwrap();
+    assert!(c.session.verified_edit(&ft).is_some());
+    let i = c.session.nodes.iter().position(|n| n.focused).unwrap();
+    let mut duplicate = c.session.nodes[i].clone();
+    duplicate.focused = false;
+    c.session.nodes.push(duplicate);
+    assert!(c.session.verified_edit(&ft).is_none());
+    c.session.nodes.pop();
+    c.session.private_task = true;
+    assert!(c.session.remember_edit("Blue","Green",0..5,"Green").is_none());
+    c.session.private_task = false;
+    c.session.nodes[i].role = "securefield".into();
+    assert!(c.session.remember_edit("Blue","Green",0..5,"Green").is_none());
+    c.session.nodes[i].role = "textfield".into();
+    c.state.borrow_mut().app = "Browser — Private Window".into();
+    assert!(c.session.remember_edit("Blue","Green",0..5,"Green").is_none());
+    c.state.borrow_mut().app = "Paper".into();
+    c.session.last_text_edit.as_mut().unwrap().at -= std::time::Duration::from_secs(180);
+    assert!(c.session.verified_edit(&ft).is_none());
+    assert!(c.session.last_text_edit.as_ref().unwrap().pack().is_none());
+}
+
+#[test]
+fn follow_falls_back_when_text_changed_and_plain_stays_fast() {
+    let mut c = Command::new();
+    c.state.borrow_mut().text = Some(crate::engine::session::FocusedText {
+        field: 7, text: "Tuesday".into(), range: 0..0, secure: false, plain_edit: true,
+    });
+    assert!(c.ask("change Tuesday to Friday").1.is_none());
+    assert!(!c.state.borrow().log.iter().any(|s| s.starts_with("attempt")));
+    // Someone else edited the field: follow-ups and undo must not touch it.
+    c.state.borrow_mut().text.as_mut().unwrap().text = "Manual".into();
+    let (_, asked) = c.ask("undo that");
+    assert!(asked.is_some());
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Manual");
+    let (_, asked) = c.ask("no, Thursday");
+    assert!(asked.is_some());
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Manual");
+}
+
+#[test]
+fn rich_edit_keeps_style_or_restores_the_selection() {
+    for path in ["selected", "typing", "page", "changed", "moved"] {
+        let mut c = Command::new();
+        {
+            let mut s = c.state.borrow_mut();
+            s.rich = path;
+            s.text = Some(crate::engine::session::FocusedText {
+                field: 3, text: "🌱 Blue".into(), range: 0..0, secure: false, plain_edit: false,
+            });
+        }
+        let (out, asked) = c.ask("change Blue to Green");
+        let s = c.state.borrow();
+        let success = !matches!(path, "changed" | "moved");
+        assert_eq!(asked.is_none(),success,"{path}");
+        if success { assert!(out.unwrap().ok); }
+        assert_eq!(s.text.as_ref().unwrap().text, if success { "🌱 Green" } else { "🌱 Blue" });
+        assert_eq!(s.formatting_kept, false);
+        assert_eq!(s.log.iter().filter(|s| s.starts_with("attempt")).count(), match path { "typing" | "changed" => 2, "page" => 3, _ => 1 });
+    }
 }

@@ -8,7 +8,7 @@
 use super::web::{self, Web};
 use crate::capture::shot::Shot;
 use crate::engine::risk::Gesture;
-use crate::engine::session::{Area, Desktop, Gate, Hands, Node, Op, Result, Truncation};
+use crate::engine::session::{Area, Desktop, FocusedText, Replacement, TextFormat, Gate, Hands, Node, Op, Result, Truncation};
 use crate::platform::Point;
 use crate::platform::Identity;
 use std::time::Duration;
@@ -272,11 +272,20 @@ impl Desktop for Hybrid {
         if self.on_web { None } else { self.native.hit(x, y) }
     }
     fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
-        if self.on_web { None } else { self.native.focused_text() }
+        if self.on_web { self.page()?.focused_range().map(|s| s.0) } else { self.native.focused_text() }
     }
     fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
-        if self.on_web { return Err("Text range selection unavailable in separate web window".into()); }
+        if self.on_web { return self.page().ok_or("Page gone")?.select_range(before,range); }
         self.native.set_text_range(before, range)
+    }
+    fn text_format(&mut self, field: &FocusedText, range: std::ops::Range<usize>) -> Result<TextFormat> {
+        if !self.on_web { return self.native.text_format(field,range); }
+        self.page().and_then(Web::focused_range).filter(|(f,_)| f == field).map(|(_,style)| style).ok_or("Page selection changed.".into())
+    }
+    fn replace_selection(&mut self, field: &FocusedText, with: &str, method: Replacement) -> Result<bool> {
+        if !self.on_web { return self.native.replace_selection(field,with,method); }
+        if method != Replacement::Page { return Ok(false); }
+        self.page().ok_or("Page gone")?.insert_selection(field,with)
     }
     fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
         if self.on_web { return Err("Range text editing unavailable in separate web window".into()); }

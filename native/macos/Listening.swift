@@ -320,6 +320,7 @@ extension Composer {
       if let w = warm, w.process.isRunning, words.utf8.count <= 4000, !words.contains(where: { $0.isNewline }), !doubts(text, words, moment) {
         // With another thing to do behind it, the first one is begun as well where that takes a model.
         let begins = words.range(of: " and | then |, ", options: .regularExpression) != nil && surelyMine(text, words)
+        if !fed { tellEdit(w.input) }
         if begins { tellPlaces(w.input) }
         try? w.input.fileHandleForWriting.write(contentsOf: Data(("\u{1}" + (begins ? "begin " : "early ") + words + "\n").utf8))
         (begun, fed) = (begun || begins, true)
@@ -348,6 +349,9 @@ extension Composer {
   private func surelyMine(_ text: String, _ words: String) -> Bool {
     !asked && (Ear.named(text) || Ear.likely(words, near: moment.first) >= 0.75)
   }
+  private func tellEdit(_ input: Pipe) {
+    if let edit = work.edit { try? input.fileHandleForWriting.write(contentsOf: Data(("\u{1}edit " + edit + "\n").utf8)) }
+  }
   private func tellPlaces(_ input: Pipe) {
     guard !begun, recentApps.count > 1 else { return }
     try? input.fileHandleForWriting.write(contentsOf: Data(("\u{1}seen " + recentApps.joined(separator: " > ") + "\n").utf8))
@@ -360,6 +364,7 @@ extension Composer {
       warmable.contains(agent), surelyMine(text, words) else { return }
     if warm == nil { prewarm() }
     guard let w = warm, w.process.isRunning, words.utf8.count <= 4000, !words.contains(where: { $0.isNewline }) else { return }
+    if !fed { tellEdit(w.input) }
     tellPlaces(w.input)
     let also = Ear.different(words, [Ear.bare(ear.text)]).map(Self.oneLine)
     try? w.input.fileHandleForWriting.write(contentsOf: Data(("\u{1}pause " + ([words] + also).joined(separator: "\u{1f}") + "\n").utf8))

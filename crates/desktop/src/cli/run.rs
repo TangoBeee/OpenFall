@@ -78,6 +78,12 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             _ => {}
         }
         got.store(true, SeqCst);
+        if let Some(data) = line.strip_prefix("\u{1}edit ") {
+            if !demo && platform::from_the_bar() && mode == session::Mode::Run {
+                session.last_text_edit = session::LastTextEdit::unpack(data);
+            }
+            continue;
+        }
         if let Some(apps) = line.strip_prefix("\u{1}seen ") {
             session.recent_apps = apps.chars().filter(|c| !c.is_control()).take(200).collect();
             continue;
@@ -278,6 +284,11 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     if !disabled && !session.starts.fired() && session.history.save(demo).is_err() { eprintln!("Could not update conversation history."); }
     match outcome {
         Ok(o) => {
+            if o.ok && !demo && !session.private_task && !session.starts.fired() {
+                if let Some(data) = session.last_text_edit.as_ref().and_then(session::LastTextEdit::pack).filter(|_| platform::from_the_bar()) {
+                    eprintln!("\u{1}edit {data}");
+                }
+            }
             if session.tick { show::tick(); }
             if session.overheard { show::nothing(); }
             if let Some(note) = providers::limit::notice() { println!("{note}"); }
@@ -309,6 +320,7 @@ fn switched(gate: &mcp::Control, line: &str) -> bool {
 
 /// "Akta, not actor": that is the request before it once more, with the word put right that was misheard.
 pub(crate) fn put_right(session: &mut Session, text: &mut String) {
+    if session.last_text_edit.is_some() && agent::shortcuts::follows_edit(text) { return; }
     // What was kept of it may be cut short, or have something left out.
     let Some(before) = session.history.last_request().filter(|b| b.chars().count() < 240 && !b.contains('[')).map(str::to_string) else { return };
     let Some(right) = agent::hearing::corrected(text, &before) else { return };
@@ -483,7 +495,8 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     if plainly && agent::opening::refuses(text) {
         if let Some((wish, _)) = session.history.last_request().and_then(agent::opening::wish) { session.memory.not_that(&wish.name(), &mut session.ticket)?; }
     }
-    if !conflict && !showing && open.is_none() && provider != "local" && agent::ask::fits(session, text) {
+    if !conflict && !showing && open.is_none() && provider != "local" && agent::ask::fits(session, text)
+        && !(session.last_text_edit.is_some() && agent::shortcuts::follows_edit(text)) {
         let found = agent::ask::ahead(session, gate, text, heard).map_err(providers::redact::scrub)?;
         let mut model = match ready.take() { Some(m) => m, None => joined(warm.take())? };
         if let Some(done) = agent::ask::run(session, gate, text, heard, found, model.as_mut()).map_err(providers::redact::scrub)? { return Ok(done); }

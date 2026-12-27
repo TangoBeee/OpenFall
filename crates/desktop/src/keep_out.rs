@@ -219,6 +219,8 @@ impl Desktop for Guard<'_> {
     fn hit(&mut self, x: f64, y: f64) -> Option<Node> { self.here().ok()?; self.inner.hit(x, y) }
     fn focused_text(&mut self) -> Option<FocusedText> { self.here().ok()?; self.inner.focused_text() }
     fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> { self.here()?; self.inner.set_text_range(before, range) }
+    fn text_format(&mut self, field: &FocusedText, range: std::ops::Range<usize>) -> Result<crate::engine::session::TextFormat> { self.here()?; self.inner.text_format(field, range) }
+    fn replace_selection(&mut self, field: &FocusedText, with: &str, method: crate::engine::session::Replacement) -> Result<bool> { self.here()?; self.inner.replace_selection(field, with, method) }
     fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> { self.here()?; self.inner.replace_text_range(before, range, with) }
 }
 
@@ -233,13 +235,18 @@ fn keep_out_before_read_or_input() {
         fn read(&mut self) -> Result<Vec<Node>> { panic!("read protected window") }
         fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { panic!("acted there") }
         fn open_url(&mut self, _: &str, _: Option<&str>) -> Result<()> { panic!("opened protected site") }
+        fn text_format(&mut self, _: &FocusedText, _: std::ops::Range<usize>) -> Result<crate::engine::session::TextFormat> { panic!("read protected format") }
+        fn replace_selection(&mut self, _: &FocusedText, _: &str, _: crate::engine::session::Replacement) -> Result<bool> { panic!("edited protected text") }
     }
     let rules = Rules::parse("Paper\nvault.example");
     let mut d = Guard { inner: Box::new(Paper), rules: &rules };
+    let ft = FocusedText { field: 1, text: "Blue".into(), range: 0..4, secure: false, plain_edit: false };
     assert!(d.attach(None).is_err());
     assert!(d.open("Paper").is_err());
     assert_eq!(d.open("Quill").unwrap_err(), BLOCKED);
     assert!(d.read().is_err());
+    assert!(d.text_format(&ft, 0..4).is_err());
+    assert!(d.replace_selection(&ft, "Green", crate::engine::session::Replacement::Selected).is_err());
     assert!(d.perform(None, &Op::Type("test".into())).is_err());
     assert!(d.perform(None, &Op::Key("return".into())).is_err());
     assert!(d.open_url("https://inbox.vault.example/", Some("Leaf")).is_err());

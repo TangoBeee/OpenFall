@@ -9,7 +9,7 @@
 //! The page is read by `page.js` in an isolated world and acted on with the protocol's
 //! own input events: trusted clicks and typing that need no real pointer, cannot be
 //! blocked by another window on top, and work while the window is in the background.
-use crate::engine::session::{Node, Op, Result};
+use crate::engine::session::{FocusedText, Node, Op, Result, TextFormat};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -519,6 +519,42 @@ impl Web {
         self.call("Input.dispatchKeyEvent", down)?;
         self.call("Input.dispatchKeyEvent", json!({"type":"keyUp","key":key,"code":code,"windowsVirtualKeyCode":vk,"nativeVirtualKeyCode":vk,"modifiers":mods}))?;
         Ok(())
+    }
+
+    fn range_state(&mut self, args: Value) -> Option<(FocusedText,TextFormat)> {
+        let state = self.eval(args).ok()?;
+        let id = state["id"].as_u64()?;
+        let text = state["text"].as_str()?;
+        let at = |key: &str| {
+            let mut units = state[key].as_u64()? as usize;
+            for (i,c) in text.char_indices() {
+                if units == 0 { return Some(i); }
+                units = units.checked_sub(c.len_utf16())?;
+            }
+            (units == 0).then_some(text.len())
+        };
+        let range = at("start")?..at("end")?;
+        let field = ((self.world? << 32) | id) as usize;
+        let style = state["style"].as_str()?;
+        let format = if style.is_empty() { TextFormat::Unavailable } else { TextFormat::Style(style.into()) };
+        Some((FocusedText { field, text: text.into(), range, plain_edit: false, secure: false }, format))
+    }
+    pub fn focused_range(&mut self) -> Option<(FocusedText,TextFormat)> {
+        self.range_state(json!({"op":"range"}))
+    }
+    pub fn select_range(&mut self, before: &FocusedText, range: std::ops::Range<usize>) -> Result<()> {
+        if self.focused_range().as_ref().map(|s| &s.0) != Some(before) { return Err("Page selection changed.".into()); }
+        let offsets = [range.start,range.end].map(|i| before.text[..i].encode_utf16().count());
+        let selected = self.range_state(json!({"op":"range","id":before.field as u32,"select":offsets}));
+        if !selected.is_some_and(|(f,_)| f.field == before.field && f.text == before.text && f.range == range) {
+            return Err("Page selection changed.".into());
+        }
+        Ok(())
+    }
+    pub fn insert_selection(&mut self, before: &FocusedText, with: &str) -> Result<bool> {
+        if self.focused_range().as_ref().map(|s| &s.0) != Some(before) { return Err("Page selection changed.".into()); }
+        self.call("Input.insertText", json!({"text":with}))?;
+        Ok(true)
     }
 
     fn insert(&mut self, text: &str) -> Result<()> {

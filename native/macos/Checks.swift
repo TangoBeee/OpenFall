@@ -1702,13 +1702,25 @@ extension Composer {
     asked = false
     Bubble.announce = announce
     let lines = StderrLines()
-    precondition(lines.add(Data("\u{1}status Opening Notes\n\u{1}tick\n\u{1}from a.example.org\n\u{1}asks\n\u{1}took 1\nno such file\n".utf8)) == ["Opening Notes", "\u{1}tick", "\u{1}from a.example.org", "\u{1}asks", "\u{1}took 1"])
+    let proof = String(Int(Date().timeIntervalSince1970 * 1000) + 180000) + " [1,2]"
+    precondition(lines.add(Data("\u{1}status Opening Notes\n\u{1}edit \(proof)\n\u{1}tick\n\u{1}from a.example.org\n\u{1}asks\n\u{1}took 1\nno such file\n".utf8)) == ["Opening Notes", "\u{1}tick", "\u{1}from a.example.org", "\u{1}asks", "\u{1}took 1"])
+    precondition(lines.takeEdit() == proof && lines.takeEdit() == nil)
+    let firstJob = Work(), otherJob = Work()
+    firstJob.rememberEdit(proof)
+    otherJob.rememberEdit("0 [3]")
+    precondition(firstJob.edit == proof && otherJob.edit == nil)
+    firstJob.rememberEdit(nil)
+    precondition(firstJob.edit == nil)
     let checkingTask = Process(), checkingInput = Pipe()
+    let savedWork = self.work
+    self.work = firstJob
     run = checkingTask
     pipe = checkingInput
     cancelled = false
-    precondition(checkEvent("\u{1}beside \"Ready.\"", from: checkingTask))
-    precondition(run == nil && checking?.process === checkingTask)
+    precondition(checkEvent("\u{1}beside \"Ready.\"", from: checkingTask, edit: { proof }))
+    precondition(run == nil && checking?.process === checkingTask && firstJob.edit == proof && otherJob.edit == nil)
+    firstJob.rememberEdit(nil)
+    self.work = savedWork
     run = Process() // Keep editing from prewarming an engine.
     controlTextDidBeginEditing(Notification(name: NSControl.textDidBeginEditingNotification))
     run = nil

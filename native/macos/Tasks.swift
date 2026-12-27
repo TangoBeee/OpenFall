@@ -2,6 +2,17 @@ import Foundation
 
 final class Work {
   let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+  var edit: String?
+  private var editTimer: Timer?
+  func rememberEdit(_ data: String?) {
+    editTimer?.invalidate()
+    edit = nil
+    guard let data, let expires = Double(data.prefix(while: { $0 != " " })) else { return }
+    let remaining = expires / 1000 - Date().timeIntervalSince1970
+    guard remaining > 0 else { return }
+    edit = data
+    editTimer = Timer.scheduledTimer(withTimeInterval: min(180, remaining), repeats: false) { [weak self] _ in self?.edit = nil }
+  }
   var automatic = false
   var run: Process?, pipe: Pipe?
   var started = 0.0, startedAt = -100.0, lastExchange = -1000.0

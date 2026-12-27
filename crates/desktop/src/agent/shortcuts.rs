@@ -470,7 +470,7 @@ fn selected_match(text: &str, needle: &str, word: bool, selection: &std::ops::Ra
 }
 
 /// Byte ranges of non-empty paragraphs: blank-line separated when blank lines exist, else one per non-empty line.
-fn paragraph_range(text: &str, ord: Option<usize>) -> Option<std::ops::Range<usize>> {
+fn paragraphs(text: &str) -> Option<Vec<std::ops::Range<usize>>> {
     let mut lines = vec![];
     let mut at = 0usize;
     for raw_line in text.split('\n') {
@@ -499,21 +499,58 @@ fn paragraph_range(text: &str, ord: Option<usize>) -> Option<std::ops::Range<usi
             if !blank { paras.push(s..e); }
         }
     }
+    Some(paras)
+}
+
+fn paragraph_range(text: &str, ord: Option<usize>) -> Option<std::ops::Range<usize>> {
+    let paras = paragraphs(text)?;
     match ord {
         Some(n) => n.checked_sub(1).and_then(|i| paras.get(i).cloned()),
         None => paras.last().cloned(),
     }
 }
 
+enum EditFollow<'a> { Undo, Correct(&'a str), Next, Title }
+
+fn edit_follow(request: &str) -> Option<EditFollow<'_>> {
+    let r = plain(request);
+    if text_undo(r) { return Some(EditFollow::Undo); }
+    if r.eq_ignore_ascii_case("do the same in the next paragraph") { return Some(EditFollow::Next); }
+    if r.eq_ignore_ascii_case("also in the title") { return Some(EditFollow::Title); }
+    let word = strip_ci(r, "no, ").or_else(|| strip_ci(r, "i meant "))?.trim();
+    (!word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '\''))).then_some(EditFollow::Correct(word))
+}
+
+pub(crate) fn follows_edit(request: &str) -> bool { edit_follow(request).is_some() }
+
+fn follow_range(session: &Session, ft: &crate::engine::session::FocusedText, how: EditFollow<'_>) -> Option<(std::ops::Range<usize>,String,bool)> {
+    let e = session.verified_edit(ft)?;
+    if matches!(how, EditFollow::Undo) { return Some((e.range.clone(),e.original.clone(),true)); }
+    if let EditFollow::Correct(word) = how {
+        if e.inserted.is_empty() || e.inserted.contains(char::is_whitespace) { return None; }
+        return Some((e.range.clone(),word.into(),false));
+    }
+    if e.find.is_empty() || e.find.contains('\n') || e.inserted.contains('\n') { return None; }
+    let scope = if matches!(how, EditFollow::Next) {
+        let paras = paragraphs(&ft.text)?;
+        let i = paras.iter().position(|p| p.start <= e.range.start && e.range.end <= p.end)?;
+        paras.get(i+1)?.clone()
+    } else {
+        let title = ft.text.lines().next()?;
+        if !title.starts_with("# ") || ft.text.lines().skip(1).any(|l| l.starts_with("# ")) || e.range.start <= title.len() { return None; }
+        2..title.len()
+    };
+    let hit = selected_match(ft.text.get(scope.clone())?, &e.find, false, &(0..0))?;
+    Some((scope.start+hit.start..scope.start+hit.end,e.inserted.clone(),false))
+}
+
 fn text_range_line(session: &mut Session, request: &str, look: &mut dyn FnMut(&mut Session) -> Result<()>) -> Result<Option<Line>> {
-    if text_undo(request) {
+    if let Some(how) = edit_follow(request) {
         if session.last_text_edit.is_none() { return Ok(None); }
         look(session)?;
         let Some(ft) = session.focused_text() else { return Ok(None); };
-        let Some(edit) = session.last_text_edit.as_ref().filter(|edit| {
-            ft.plain_edit && edit.field == ft.field && edit.after == ft.text && edit.app == session.app()
-        }) else { return Ok(None); };
-        session.pending_range = Some((ft, edit.range.clone(), Some(edit.original.clone()), true));
+        let Some((range,with,undo)) = follow_range(session,&ft,how) else { return Ok(None); };
+        session.pending_range = Some((ft,range,Some(with),undo));
         return Ok(Some(text_range_act(true)));
     }
     let Some(cmd) = parse_text_cmd(plain(request)) else { return Ok(None); };
@@ -567,7 +604,6 @@ fn text_range_line(session: &mut Session, request: &str, look: &mut dyn FnMut(&m
         })
     };
     let Some((range, replace)) = plan() else { return Ok(None); };
-    if replace.is_some() && !ft.plain_edit { return Ok(None); }
     let edit = replace.is_some();
     session.pending_range = Some((ft, range, replace, false));
     Ok(Some(text_range_act(edit)))
@@ -867,7 +903,7 @@ fn is_to_end(session: &mut Session, name: &str, look: &mut dyn FnMut(&mut Sessio
 /// The same for just these words. `read`: the window has been read for them.
 fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut bool) -> Result<Vec<Line>> {
     let said = plain(request).to_lowercase();
-    if text_undo(request) && session.last_text_edit.is_some() {
+    if follows_edit(request) && session.last_text_edit.is_some() {
         let mut look = |s: &mut Session| if std::mem::replace(read, true) { Ok(()) } else { s.look_first(gate) };
         return text_range_line(session, request, &mut look)?.map(|line| vec![line]).ok_or_else(String::new);
     }

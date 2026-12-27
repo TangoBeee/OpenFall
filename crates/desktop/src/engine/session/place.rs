@@ -69,6 +69,53 @@ pub(crate) fn private_words(text: &str) -> bool {
     ["incognito", "inprivate", "private window", "private browsing", "private tab"].iter().any(|w| low.contains(w))
 }
 
+impl LastTextEdit {
+    fn fresh(&self) -> bool { self.at.elapsed().is_ok_and(|age| age.as_secs() < 180) }
+    pub(crate) fn unpack(line: &str) -> Option<Self> {
+        let (_,data) = line.split_once(' ')?;
+        let bytes: Vec<u8> = serde_json::from_str(data).ok()?;
+        let mut edit: Self = serde_json::from_slice(&bytes).ok()?;
+        edit.imported = true;
+        edit.fresh().then_some(edit)
+    }
+    pub(crate) fn pack(&self) -> Option<String> {
+        if self.imported || !self.fresh() { return None; }
+        // A single control line, even for line breaks and control characters.
+        let expires = self.at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() + 180_000;
+        let data = serde_json::to_string(&serde_json::to_vec(self).ok()?).ok()?;
+        (data.len() < 4000).then(|| format!("{expires} {data}"))
+    }
+}
+
+impl Session {
+    fn edit_place(&self) -> Option<(u64,u64)> {
+        if self.private_task || self.truncation.truncated || private_controls(&self.nodes) || private_words(&self.app()) { return None; }
+        let mut fields = self.nodes.iter().enumerate().filter(|(_,n)| n.focused && n.edit);
+        let (index,n) = fields.next()?;
+        if fields.next().is_some() || risk::secret(n) || !n.enabled
+            || self.nodes.iter().filter(|m| m.edit && m.role == n.role && m.name == n.name && m.toolbar == n.toolbar).count() != 1 { return None; }
+        let page = self.desk.document_url().or_else(|| self.address().map(str::to_owned));
+        if is_browser(&self.app_name()) && page.as_deref().is_none_or(str::is_empty) { return None; }
+        let id = self.instance.as_ref()?.place_id();
+        if id.2.is_empty() || id.2 == "0" { return None; }
+        Some((stamp((id,self.app(),page,selected(&self.nodes))), stamp((index,&n.role,&n.name,n.toolbar,n.layer))))
+    }
+    pub(super) fn remember_edit(&self, original: &str, inserted: &str, range: std::ops::Range<usize>, after: &str) -> Option<LastTextEdit> {
+        if original.len() + inserted.len() > 720 { return None; }
+        let (window,field) = self.edit_place()?;
+        let left = after[..range.start].chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
+        let right = after[range.end..].chars().take(12).collect();
+        Some(LastTextEdit { window, field, after: stamp(after), left, right, range, original: original.into(), find: original.into(), inserted: inserted.into(),
+            at: std::time::SystemTime::now(), imported: false })
+    }
+    pub(crate) fn verified_edit(&self, ft: &FocusedText) -> Option<&LastTextEdit> {
+        let edit = self.last_text_edit.as_ref()?;
+        (!ft.secure && edit.fresh() && self.edit_place()? == (edit.window,edit.field) && stamp(&ft.text) == edit.after
+            && ft.text.get(edit.range.clone())? == edit.inserted
+            && ft.text[..edit.range.start].ends_with(&edit.left) && ft.text[edit.range.end..].starts_with(&edit.right)).then_some(edit)
+    }
+}
+
 impl Session {
     // A finished request may live on for a check or a follow-up.
     pub(crate) fn release_destination(&mut self) {

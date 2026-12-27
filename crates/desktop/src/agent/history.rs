@@ -3,7 +3,7 @@ use super::*;
 pub fn with_history(session: &mut Session, request: &str, run: impl FnOnce(&mut Session) -> Result<Outcome>) -> Result<Outcome> {
     let _privacy = Privacy::enter(&session.private, false);
     session.last_mark = None;
-    if !super::shortcuts::text_undo(request) { session.last_text_edit = None; }
+    if !super::shortcuts::follows_edit(request) { session.last_text_edit = None; }
     let reset = matches!(request.trim().to_ascii_lowercase().as_str(), "new" | "reset");
     if reset || session.history.last.is_some_and(|t| t.elapsed().as_secs() >= KEPT) {
         session.history = Conversation::default();

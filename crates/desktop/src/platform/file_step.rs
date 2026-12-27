@@ -98,10 +98,9 @@ impl Action {
             allowed(&from,&home)?;
             let history = undo::History::load(&home,false)?;
             if stop() { return denied(); }
-            let label = from.file_name().map(|n| format!("trash {}", n.to_string_lossy()));
             let dest = undo::trash_to(&from,&home)?;
             if let Some(mut history) = history {
-                history.note_trash(&home,&dest,from,label,stop)
+                history.note_trash(&home,&dest,from,stop)
                     .map_err(|_| io::Error::other(undo::UNSAVED))?;
             }
             return Ok(dest.display().to_string());
@@ -132,15 +131,7 @@ impl Action {
             }
         }
         if let Some(mut history) = history {
-            let verb = match self {
-                Self::Folder(_) => "make folder",
-                Self::Move(..) => "move",
-                Self::Rename(..) => "rename",
-                Self::Copy(..) => "copy",
-                Self::Trash(_) | Self::Find(_) => "",
-            };
-            let label = to.file_name().map(|n| format!("{verb} {}", n.to_string_lossy()));
-            history.note(&home,&to,old,matches!(self,Self::Folder(_)),label,stop)
+            history.note(&home,&to,old,matches!(self,Self::Folder(_)),stop)
                 .map_err(|_| io::Error::other(undo::UNSAVED))?;
         }
         Ok(to.display().to_string())

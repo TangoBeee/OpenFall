@@ -63,6 +63,11 @@ final class Ear {
   /// The first sample of this sentence, and where a voice began in it.
   private var from = 0, voiceFrom = 0
   private var timer: Timer?
+  /// Current timer cadence and tolerance, exposed for wake-up checks.
+  private(set) var timerInterval = 0.0
+  private(set) var timerTolerance = 0.0
+  /// Waiting in silence: no active speech, partial words, closing, or pending retry.
+  var idle: Bool { text.isEmpty && spokeAt == 0 && !closing && retryAt == 0 && !owed }
   private var awake: NSObjectProtocol?
   private var turn = UUID()
   private var failures = 0, retryAt = 0.0
@@ -107,10 +112,25 @@ final class Ear {
     _ = hearAgain
     renewAt = now + renewEvery
     begin()
-    let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
+    installTimer(fast: !idle)
+  }
+  /// Fast 100 ms ticks only while speaking, transcribing, closing, or retrying; slow coalesced ticks while waiting.
+  private func installTimer(fast: Bool) {
+    let interval = fast ? 0.1 : 2.0
+    let tolerance = fast ? 0.02 : 1.0
+    guard timer == nil || interval != timerInterval else { return }
+    timer?.invalidate()
+    let next = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
+    next.tolerance = tolerance
     // Also while a menu is open.
-    RunLoop.main.add(timer, forMode: .common)
-    self.timer = timer
+    RunLoop.main.add(next, forMode: .common)
+    timer = next
+    timerInterval = interval
+    timerTolerance = tolerance
+  }
+  private func schedule() {
+    guard timer != nil else { return }
+    installTimer(fast: !idle)
   }
   private func openMic() {
     mic?.close()
@@ -123,6 +143,8 @@ final class Ear {
   func stop() {
     timer?.invalidate()
     timer = nil
+    timerInterval = 0
+    timerTolerance = 0
     if let awake { ProcessInfo.processInfo.endActivity(awake) }
     awake = nil
     turn = UUID()
@@ -187,6 +209,7 @@ final class Ear {
     if let missed = Sound.buffer(sound.since(from)) { next.add(missed) }
     writing = next
     lock.unlock()
+    schedule()
   }
   /// Hear the last seconds again with a fresh recognition.
   private func again(from seconds: Double) {
@@ -212,6 +235,7 @@ final class Ear {
     // The service behind it may have been restarted: ask for a new connection.
     fresh = failures > 2
     retryAt = now + min(5, 0.1 * pow(2, Double(min(failures, 6))))
+    schedule()
   }
   /// Forget the current sentence and listen on.
   func drop(keeping: Double = 0) { lock.lock(); from = max(from, sound.end - Int(keeping * Sound.rate)); lock.unlock(); begin() }
@@ -227,6 +251,7 @@ final class Ear {
       failures = 0
       owed = false
       doubt = 8
+      schedule()
       if !closing && !final { onWords(words) }
     }
     guard final || failed else { return }
@@ -287,6 +312,7 @@ final class Ear {
       spokeAt = now
       // The voice began a little before it was loud.
       if !owed { lock.lock(); voiceFrom = sound.end - Int(0.8 * Sound.rate); lock.unlock() }
+      schedule()
     }
   }
   func tick() {
@@ -366,6 +392,7 @@ final class Ear {
     closing = true
     closedAt = now
     voiceEnd = voiceAt
+    schedule()
     lock.lock()
     from = sound.end
     ending = writing

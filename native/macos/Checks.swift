@@ -657,6 +657,17 @@ func checkListening() {
   room.sound(60)
   precondition(room.writer.samples <= 71 * 16_000)
   room.ear.stop()
+
+  // Waiting in silence wakes rarely with wide tolerance; voice wakes fast without missing the first word.
+  room = Room()
+  precondition(room.ear.idle && room.ear.timerInterval >= 2.0 && room.ear.timerTolerance >= 1.0, "idle wake-ups: \(1.0 / max(room.ear.timerInterval, 0.001))/s")
+  let idleWakeUpsPerSec = 1.0 / room.ear.timerInterval
+  precondition(idleWakeUpsPerSec <= 0.5, "expected <= 0.5 idle wake-ups/s, got \(idleWakeUpsPerSec)")
+  room.sound(0.2, 0.1)
+  precondition(!room.ear.idle && room.ear.timerInterval == 0.1 && room.ear.timerTolerance <= 0.05)
+  room.say("open Amazon and find a pen")
+  precondition(room.said == ["open Amazon and find a pen"] && room.ear.idle && room.ear.timerInterval >= 2.0)
+  room.ear.stop()
 }
 
 extension Composer {

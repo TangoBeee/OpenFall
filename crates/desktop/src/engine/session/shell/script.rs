@@ -37,23 +37,210 @@ fn instructions(request: &str) -> String {
     let forms = if cfg!(windows) {
         "PowerShell: Move-Item A B, Copy-Item A B. Check Test-Path B. Batch: Get-ChildItem DIR -File | Rename-Item -NewName { 'PREFIX' + $_.Name } ; check Get-ChildItem DIR"
     } else {
-        "sh: mv A B, cp A B. Check test -f B. Batch: for f in DIR/*; do mv \"$f\" \"DIR/PREFIX${f##*/}\"; done ; check ls DIR"
+        "sh: mv A B, cp A B (check test -f B); batch rename: for f in DIR/*; do mv \"$f\" \"DIR/PREFIX${f##*/}\"; done (check ls DIR); convert: for f in DIR/*.EXT; do sips -s format FMT \"$f\" --out \"OUT/${f%.*}.FMT\"; done (or textutil -convert FMT \"$f\" -output \"OUT/${f%.*}.FMT\") (check ls OUT); resize: for f in DIR/*.EXT; do sips -Z PX \"$f\" --out \"OUT/${f##*/}\"; done (check ls OUT); join: cat DIR/*.EXT > OUT (check test -f OUT); sort by date: for f in DIR/*; do cp \"$f\" \"OUT/$(date -r \"$f\" +%Y-%m-%d)/${f##*/}\"; done (check ls OUT); count: wc -l|-w|-c DIR/*.EXT > OUT (check test -f OUT); list table: ls -l DIR/*.EXT > OUT (check test -f OUT)"
     };
     let forms = if bulk(request).is_some_and(|(_,_,_,after)| !after.is_empty()) {
         forms.replace("'PREFIX' + $_.Name","$_.Name + 'SUFFIX'").replace("PREFIX${f##*/}","${f##*/}SUFFIX")
     } else { forms.into() };
     let trash = if cfg!(target_os="macos") { " Or trash A with check test ! -e A." } else { "" };
-    format!("Request: {request:?}\nOnly if ordinary steps are exhausted or one loop replaces many changes, give ONE smallest local script for {}. Otherwise reply done NONE. No network or downloads. For this reply only return done followed by JSON: done {{\"change\":\"one line\",\"script\":\"...\",\"check\":\"one command\"}}. Literal home-relative paths without spaces. One command per line. Only these forms: {forms}.{trash}",std::env::consts::OS)
+    format!("Request: {request:?}\nOnly if ordinary steps are exhausted or one loop replaces many changes, give ONE smallest local script for {}. Otherwise reply done NONE. No network or downloads. Never overwrite existing files. For this reply only return done followed by JSON: done {{\"change\":\"one line\",\"script\":\"...\",\"check\":\"one command\"}}. Literal home-relative paths without spaces. One command per line. Only these forms: {forms}.{trash}",std::env::consts::OS)
 }
 
+const MAX_BATCH: usize = 200;
+const FORMATS: &[&str] = &["jpeg", "jpg", "png", "webp", "gif", "tiff", "bmp", "pdf", "txt", "html", "rtf", "docx", "odt"];
+
 struct Change { op: &'static str, from: String, to: Option<String> }
+
+enum StepItem {
+    File(Change),
+    Folder(String),
+    Command { op: &'static str, line: String, out: Option<String> },
+}
 
 fn plain(name: &str) -> bool {
     !name.is_empty() && !name.starts_with(['.','-']) && name.chars().all(|c| c.is_alphanumeric() || "._-".contains(c))
 }
 
+fn plain_path(p: &str) -> bool { !p.is_empty() && p.split('/').all(plain) }
+
+/// Resolve a home-relative `DIR/*`, `DIR/*.EXT`, or `DIR` glob strictly within what the request named.
+fn scan_glob(home: &Path, pattern: &str, request: &str, allow_bare_dir: bool, stop: &dyn Fn() -> bool) -> Option<(String, Vec<String>)> {
+    let (dir, ext) = if let Some(d) = pattern.strip_suffix("/*") {
+        (d, None)
+    } else if let Some((d, e)) = pattern.rsplit_once("/*.") {
+        if !plain(e) || e.contains('.') { return None; }
+        (d, Some(e.to_ascii_lowercase()))
+    } else if allow_bare_dir {
+        (pattern, None)
+    } else { return None; };
+    if !plain_path(dir) { return None; }
+    let dir_path = home.join(dir);
+    if file_step::checked(&dir_path, home).ok() != Some(true) { return None; }
+    if shell::named(&dir_path, None, home, request).is_none() { return None; }
+    let mut files = vec![];
+    for entry in fs::read_dir(&dir_path).ok()? {
+        if stop() { return None; }
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        if name.starts_with('.') || !plain(&name) { continue; }
+        let full = dir_path.join(&name);
+        if file_step::checked(&full, home).ok() != Some(false) { continue; }
+        if let Some(want) = &ext {
+            if !full.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(want)) { continue; }
+        }
+        if files.len() >= MAX_BATCH { return None; }
+        files.push(format!("{dir}/{name}"));
+    }
+    files.sort();
+    (!files.is_empty()).then_some((dir.into(), files))
+}
+
+fn check_new_file(home: &Path, rel: &str) -> Option<PathBuf> {
+    if !plain_path(rel) { return None; }
+    let dest = home.join(rel);
+    file_step::allowed(&dest, home).ok()?;
+    let parent = dest.parent()?;
+    if parent != home && file_step::checked(parent, home).ok() != Some(true) { return None; }
+    if dest.try_exists().ok()? || dest.is_symlink() { return None; }
+    Some(dest)
+}
+
+fn check_out_dir(home: &Path, out: &str) -> Option<bool> {
+    if !plain_path(out) { return None; }
+    let path = home.join(out);
+    file_step::allowed(&path, home).ok()?;
+    if path.is_symlink() { return None; }
+    if path.try_exists().ok()? {
+        if file_step::checked(&path, home).ok() != Some(true) { return None; }
+        Some(false) // already exists
+    } else {
+        let parent = path.parent()?;
+        if parent != home && file_step::checked(parent, home).ok() != Some(true) { return None; }
+        Some(true) // needs creation
+    }
+}
+
 impl Script {
-    fn list(&self, home: &Path, request: &str, stop: &dyn Fn()->bool) -> Option<Vec<Change>> {
+    fn widened(&self, home: &Path, request: &str, stop: &dyn Fn() -> bool) -> Option<Vec<StepItem>> {
+        let line = self.script.trim();
+        if line.contains('\n') { return None; }
+        let ok_file_check = |out: &str| self.check == if cfg!(windows) { format!("Test-Path {out}") } else { format!("test -f {out}") };
+        let ok_dir_check = |out: &str| self.check == if cfg!(windows) { format!("Get-ChildItem {out}") } else { format!("ls {out}") };
+        let words: Vec<&str> = line.split_whitespace().collect();
+        // Join: cat DIR/*.EXT > OUT
+        if let ["cat", pat, ">", out] = words.as_slice() {
+            if !ok_file_check(out) { return None; }
+            let (_, files) = scan_glob(home, pat, request, false, stop)?;
+            check_new_file(home, out)?;
+            let srcs = files.iter().map(|f| format!("~/{f}")).collect::<Vec<_>>().join(" ");
+            return Some(vec![StepItem::Command { op: "joined", line: format!("cat {srcs} > ~/{out}"), out: Some((*out).into()) }]);
+        }
+        // Count: wc -l|-w|-c DIR/*.EXT [> OUT]
+        if let ["wc", flag @ ("-l" | "-w" | "-c"), pat, ">", out] = words.as_slice() {
+            if !ok_file_check(out) { return None; }
+            let (_, files) = scan_glob(home, pat, request, false, stop)?;
+            check_new_file(home, out)?;
+            let srcs = files.iter().map(|f| format!("~/{f}")).collect::<Vec<_>>().join(" ");
+            return Some(vec![StepItem::Command { op: "counted", line: format!("wc {flag} {srcs} > ~/{out}"), out: Some((*out).into()) }]);
+        }
+        if let ["wc", flag @ ("-l" | "-w" | "-c"), pat] = words.as_slice() {
+            let (dir, files) = scan_glob(home, pat, request, false, stop)?;
+            if self.check != line && !ok_dir_check(&dir) { return None; }
+            let srcs = files.iter().map(|f| format!("~/{f}")).collect::<Vec<_>>().join(" ");
+            return Some(vec![StepItem::Command { op: "counted", line: format!("wc {flag} {srcs}"), out: None }]);
+        }
+        // List to a table: ls -l DIR[/*.EXT] > OUT
+        if let ["ls", "-l", pat, ">", out] = words.as_slice() {
+            if !ok_file_check(out) { return None; }
+            let (_, files) = scan_glob(home, pat, request, true, stop)?;
+            check_new_file(home, out)?;
+            let srcs = files.iter().map(|f| format!("~/{f}")).collect::<Vec<_>>().join(" ");
+            return Some(vec![StepItem::Command { op: "listed", line: format!("ls -l {srcs} > ~/{out}"), out: Some((*out).into()) }]);
+        }
+        // Loop forms: for f in PAT; do ...; done
+        let rest = line.strip_prefix("for f in ")?.strip_suffix("; done")?;
+        let (pat, body) = rest.split_once("; do ")?;
+        // Sort by date: cp "$f" "OUT/$(date -r "$f" +%Y-%m-%d)/${f##*/}"
+        if let Some(out) = body.strip_prefix(r#"cp "$f" ""#).and_then(|s| s.strip_suffix(r#"/$(date -r "$f" +%Y-%m-%d)/${f##*/}""#)) {
+            if !ok_dir_check(out) { return None; }
+            let (dir, files) = scan_glob(home, pat, request, false, stop)?;
+            if out == dir { return None; }
+            let need_out = check_out_dir(home, out)?;
+            let mut items = vec![];
+            if need_out { items.push(StepItem::Folder(out.into())); }
+            let mut dates = HashSet::new();
+            for f in files {
+                let full = home.join(&f);
+                let modified = full.metadata().ok()?.modified().ok()?;
+                let day = chrono::DateTime::<chrono::Local>::from(modified).format("%Y-%m-%d").to_string();
+                let date_dir = format!("{out}/{day}");
+                if dates.insert(date_dir.clone()) && !home.join(&date_dir).try_exists().ok()? {
+                    items.push(StepItem::Folder(date_dir.clone()));
+                }
+                let name = Path::new(&f).file_name()?.to_str()?;
+                let to = format!("{date_dir}/{name}");
+                let dest = home.join(&to);
+                file_step::allowed(&dest, home).ok()?;
+                if dest.try_exists().ok()? || dest.is_symlink() { return None; }
+                items.push(StepItem::File(Change { op: "copy", from: f, to: Some(to) }));
+            }
+            return Some(items);
+        }
+        // Convert: sips -s format FMT "$f" --out "OUT/${f%.*}.FMT" or textutil -convert FMT "$f" -output "OUT/${f%.*}.FMT"
+        let convert = body.strip_prefix("sips -s format ").map(|r| ("sips", r))
+            .or_else(|| body.strip_prefix("textutil -convert ").map(|r| ("textutil", r)));
+        if let Some((tool, after)) = convert {
+            let (fmt, tail) = after.split_once(' ')?;
+            if !FORMATS.contains(&fmt) { return None; }
+            let flag = if tool == "sips" { "--out" } else { "-output" };
+            let out = tail.strip_prefix(&format!("\"$f\" {flag} \""))?.strip_suffix(&format!("/${{f%.*}}.{fmt}\""))?;
+            if !ok_dir_check(out) { return None; }
+            let (_, files) = scan_glob(home, pat, request, false, stop)?;
+            let need_out = check_out_dir(home, out)?;
+            let mut items = vec![];
+            if need_out { items.push(StepItem::Folder(out.into())); }
+            for f in files {
+                let stem = Path::new(&f).file_stem()?.to_str()?;
+                let to = format!("{out}/{stem}.{fmt}");
+                if to == f { return None; }
+                let dest = home.join(&to);
+                file_step::allowed(&dest, home).ok()?;
+                if dest.try_exists().ok()? || dest.is_symlink() { return None; }
+                let cmd = if tool == "sips" {
+                    format!("sips -s format {fmt} ~/{f} --out ~/{to}")
+                } else {
+                    format!("textutil -convert {fmt} ~/{f} -output ~/{to}")
+                };
+                items.push(StepItem::Command { op: "converted", line: cmd, out: Some(to) });
+            }
+            return Some(items);
+        }
+        // Resize: sips -Z PX "$f" --out "OUT/${f##*/}"
+        if let Some(after) = body.strip_prefix("sips -Z ") {
+            let (px_s, tail) = after.split_once(' ')?;
+            let px: u32 = px_s.parse().ok()?;
+            if !(16..=16384).contains(&px) { return None; }
+            let out = tail.strip_prefix(r#""$f" --out ""#)?.strip_suffix(r#"/${f##*/}""#)?;
+            if !ok_dir_check(out) { return None; }
+            let (dir, files) = scan_glob(home, pat, request, false, stop)?;
+            if out == dir { return None; }
+            let need_out = check_out_dir(home, out)?;
+            let mut items = vec![];
+            if need_out { items.push(StepItem::Folder(out.into())); }
+            for f in files {
+                let name = Path::new(&f).file_name()?.to_str()?;
+                let to = format!("{out}/{name}");
+                let dest = home.join(&to);
+                file_step::allowed(&dest, home).ok()?;
+                if dest.try_exists().ok()? || dest.is_symlink() { return None; }
+                items.push(StepItem::Command { op: "resized", line: format!("sips -Z {px} ~/{f} --out ~/{to}"), out: Some(to) });
+            }
+            return Some(items);
+        }
+        None
+    }
+
+    fn list(&self, home: &Path, request: &str, stop: &dyn Fn()->bool) -> Option<Vec<StepItem>> {
         if self.change.trim().is_empty() || self.change.chars().any(char::is_control) || self.change.len()>160 { return None; }
         if let Some((n,dir,prefix,suffix)) = bulk(request) {
             let (script,check) = if cfg!(windows) {
@@ -72,8 +259,9 @@ impl Script {
                 list.push(Change { op:"move", from:format!("{dir}/{name}"),to:Some(format!("{dir}/{prefix}{name}{suffix}")) });
             }
             list.sort_by(|a,b| a.from.cmp(&b.from));
-            return (list.len()==n).then_some(list);
+            return (list.len()==n).then(|| list.into_iter().map(StepItem::File).collect());
         }
+        if let Some(wide) = self.widened(home, request, stop) { return Some(wide); }
         let mut list = vec![];
         for line in self.script.lines() {
             let words = line.split(' ').collect::<Vec<_>>();
@@ -93,48 +281,98 @@ impl Script {
             Some(b) => format!("test -f {b}"),
             None => format!("test ! -e {}",c.from),
         });
-        proves.then_some(list)
+        proves.then(|| list.into_iter().map(StepItem::File).collect())
     }
 }
 
-struct Ready { jobs: Vec<Job>, ask: bool, summary: String }
+struct ReadyJob { job: Job, op: &'static str, folder: bool, nonempty: bool }
+struct Ready { jobs: Vec<ReadyJob>, ask: bool, summary: String }
+
+fn verify_file(p: &Path, home: &Path, nonempty: bool) -> bool {
+    if file_step::checked(p, home).ok() != Some(false) { return false; }
+    let Ok(mut f) = fs::File::open(p) else { return false };
+    if !nonempty { return true; }
+    let mut b = [0u8; 1];
+    p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) && std::io::Read::read(&mut f, &mut b).is_ok_and(|n| n > 0)
+}
 
 impl Session {
     // Dry run: resolve every source and destination, including the last, before asking or running.
     fn prepare_script(&self, script: &Script, home: &Path, stop: &dyn Fn()->bool) -> Option<Ready> {
         let list = script.list(home,&self.user_request,stop)?;
         let mut seen = HashSet::new();
+        let mut dirs = HashSet::new();
         let mut ready = Ready { jobs:vec![],ask:list.len()>50,summary:String::new() };
-        for c in list {
+        for item in list {
             if stop() { return None; }
-            for name in std::iter::once(&c.from).chain(c.to.iter()) {
-                if !name.split('/').all(plain) || !seen.insert(name.to_lowercase()) { return None; }
+            match item {
+                StepItem::Folder(dir) => {
+                    if !plain_path(&dir) || !dirs.insert(dir.to_lowercase()) { return None; }
+                    let dest = home.join(&dir);
+                    file_step::allowed(&dest, home).ok()?;
+                    if dest.try_exists().ok()? || dest.is_symlink() { return None; }
+                    let line = format!("files {}", json!({"folder": dir}));
+                    let plan = shell::plan(&line).ok()?;
+                    let (job, why) = self.allowance(&line, &plan, home);
+                    if let Some(why) = why.or_else(|| self.ordered().then(|| "Looks like a shell command".into())) {
+                        let course = self.course(Risk::Ask(why), stakes::Step { text: &line, ..Default::default() });
+                        if matches!(course, consent::Course::Block(_) | consent::Course::Leave { .. }) { return None; }
+                        ready.ask = true;
+                    }
+                    ready.jobs.push(ReadyJob { job, op: "folder", folder: true, nonempty: false });
+                }
+                StepItem::File(c) => {
+                    for name in std::iter::once(&c.from).chain(c.to.iter()) {
+                        if !plain_path(name) || !seen.insert(name.to_lowercase()) { return None; }
+                    }
+                    let from = home.join(&c.from);
+                    if file_step::checked(&from,home).ok()? { return None; }
+                    let line = if let Some(to) = &c.to {
+                        let dest = home.join(to);
+                        file_step::allowed(&dest,home).ok()?;
+                        let parent = dest.parent()?;
+                        let rel_parent = parent.strip_prefix(home).ok().map(|p| p.to_string_lossy().to_lowercase());
+                        let planned_dir = rel_parent.is_some_and(|p| dirs.contains(&p));
+                        if !planned_dir && parent != home && !file_step::checked(parent,home).ok()? { return None; }
+                        if !planned_dir && (from.parent() != Some(parent) || shell::named(&dest,None,home,&self.user_request).is_none()) { ready.ask = true; }
+                        if dest.try_exists().ok()? || dest.is_symlink() { return None; }
+                        format!("files {}",json!({(c.op):[c.from,to]}))
+                    } else {
+                        ready.ask = true;
+                        format!("trash ~/{}",c.from)
+                    };
+                    let plan = shell::plan(&line).ok()?;
+                    if plan.unknown.is_some() || plan.trashes != c.to.is_none() { return None; }
+                    let (job,why) = self.allowance(&line,&plan,home);
+                    if job.take.len()!=usize::from(c.op!="copy") || job.change.len()!=usize::from(c.to.is_some()) { return None; }
+                    if let Some(why) = why.or_else(|| self.ordered().then(|| "Looks like a shell command".into())) {
+                        let course = self.course(Risk::Ask(why),stakes::Step { text:&line,..Default::default() });
+                        if matches!(course,consent::Course::Block(_) | consent::Course::Leave { .. }) { return None; }
+                        ready.ask = true;
+                    }
+                    if ready.jobs.len()<5 { ready.summary.push_str(&format!("{} … ",c.op)); }
+                    let op = if c.to.is_none() { "trashed" } else if c.op == "copy" { "copied" } else { "moved" };
+                    ready.jobs.push(ReadyJob { job, op, folder: false, nonempty: false });
+                }
+                StepItem::Command { op, line, out } => {
+                    if let Some(o) = &out {
+                        if !plain_path(o) || !seen.insert(o.to_lowercase()) { return None; }
+                        let dest = home.join(o);
+                        file_step::allowed(&dest, home).ok()?;
+                        if dest.try_exists().ok()? || dest.is_symlink() { return None; }
+                    }
+                    let plan = shell::plan(&line).ok()?;
+                    if plan.unknown.is_some() || plan.changes.is_some() || plan.trashes || plan.moves { return None; }
+                    let (job, why) = self.allowance(&line, &plan, home);
+                    if let Some(why) = why.or_else(|| self.ordered().then(|| "Looks like a shell command".into())) {
+                        let course = self.course(Risk::Ask(why), stakes::Step { text: &line, ..Default::default() });
+                        if matches!(course, consent::Course::Block(_) | consent::Course::Leave { .. }) { return None; }
+                        ready.ask = true;
+                    }
+                    if ready.jobs.len() < 5 { ready.summary.push_str(&format!("{op} … ")); }
+                    ready.jobs.push(ReadyJob { job, op, folder: false, nonempty: out.is_some() });
+                }
             }
-            let from = home.join(&c.from);
-            if file_step::checked(&from,home).ok()? { return None; }
-            let line = if let Some(to) = &c.to {
-                let dest = home.join(to);
-                file_step::allowed(&dest,home).ok()?;
-                let parent = dest.parent()?;
-                if parent != home && !file_step::checked(parent,home).ok()? { return None; }
-                if from.parent() != Some(parent) || shell::named(&dest,None,home,&self.user_request).is_none() { ready.ask = true; }
-                if dest.try_exists().ok()? || dest.is_symlink() { return None; }
-                format!("files {}",json!({(c.op):[c.from,to]}))
-            } else {
-                ready.ask = true;
-                format!("trash ~/{}",c.from)
-            };
-            let plan = shell::plan(&line).ok()?;
-            if plan.unknown.is_some() || plan.trashes != c.to.is_none() { return None; }
-            let (job,why) = self.allowance(&line,&plan,home);
-            if job.take.len()!=usize::from(c.op!="copy") || job.change.len()!=usize::from(c.to.is_some()) { return None; }
-            if let Some(why) = why.or_else(|| self.ordered().then(|| "Looks like a shell command".into())) {
-                let course = self.course(Risk::Ask(why),stakes::Step { text:&line,..Default::default() });
-                if matches!(course,consent::Course::Block(_) | consent::Course::Leave { .. }) { return None; }
-                ready.ask = true;
-            }
-            if ready.jobs.len()<5 { ready.summary.push_str(&format!("{} … ",c.op)); }
-            ready.jobs.push(job);
         }
         if ready.jobs.len()>5 { ready.summary = format!("rename … ({} files)",ready.jobs.len()); }
         Some(ready)
@@ -185,8 +423,8 @@ impl Session {
             let n = ready.jobs.len();
             diary::add(&format!("script: {} check …",ready.summary));
             if ready.ask {
-                let title = if n>50 { format!("Rename {n} files?") } else { "Run this script?".into() };
-                gate.ask(&title,&review_detail(script.script.clone())?)?;
+                let title = if n>50 { format!("Run on {n} files?") } else { "Run this script?".into() };
+                gate.ask(&title,&review_detail(format!("{}\n\n{}", script.change, script.script))?)?;
             }
             self.check_user(gate)?;
             if gate.waiting() { break; }
@@ -196,26 +434,38 @@ impl Session {
             // A file may have arrived while the person was reading the question.
             if ready.ask {
                 let Some(now) = self.prepare_script(script,home,&stop) else { gate.check()?; break };
-                if !now.jobs.iter().map(|j| &j.line).eq(ready.jobs.iter().map(|j| &j.line)) { break; }
+                if !now.jobs.iter().map(|j| &j.job.line).eq(ready.jobs.iter().map(|j| &j.job.line)) { break; }
             }
             let mut done = 0;
             self.steps += 1;
             self.entered = true;
-            self.show.step(self.steps,"Working with files","run");
+            self.show.step(self.steps,&script.change,"run");
             let mut effects = vec![];
-            for job in ready.jobs {
+            for item in ready.jobs {
                 if stop() { break; }
-                let ran = self.desk.command_line(&job,&stop);
+                let ran = self.desk.command_line(&item.job,&stop);
                 (self.last_act,self.unseen) = (Some(Instant::now()),true);
                 gate.check()?;
-                if stop() || !ran.is_ok_and(|r| r.code==Some(0) && !r.late) { break; }
-                // Check every effect, even when the model only asked to test one.
-                if job.change.iter().any(|p| file_step::checked(p,home).ok()!=Some(false)) || job.take.iter().any(|p| !matches!(p.try_exists(),Ok(false))) { break; }
-                effects.push(if job.trash { "trashed" } else if job.take.is_empty() { "copied" } else { "moved" });
+                let Ok(ran) = ran else { break };
+                if stop() || ran.code!=Some(0) || ran.late { break; }
+                // Check every effect: folder exists, or file exists, opens, and is non-empty when generated.
+                let bad_change = item.job.change.iter().any(|p| {
+                    if item.folder { file_step::checked(p,home).ok() != Some(true) }
+                    else { !verify_file(p, home, item.nonempty) }
+                });
+                if bad_change || item.job.take.iter().any(|p| !matches!(p.try_exists(),Ok(false))) { break; }
+                if !item.job.line.starts_with("files ") && !item.folder && !item.job.change.is_empty() {
+                    if let Ok(Some(mut h)) = file_step::undo::History::load(home, false) {
+                        for p in &item.job.change {
+                            if p.is_file() { let _ = h.note(home, p, None, false, &stop); }
+                        }
+                    }
+                }
+                if !item.folder { effects.push(item.op); }
                 done += 1;
             }
             ok = done==n;
-            let changes = ["moved","copied","trashed"].into_iter().filter_map(|op| {
+            let changes = ["moved","copied","trashed","converted","resized","joined","counted","listed"].into_iter().filter_map(|op| {
                 let count = effects.iter().filter(|e| **e==op).count();
                 (count>0).then(|| format!("{count} {op}"))
             }).collect::<Vec<_>>().join(", ");
@@ -449,5 +699,100 @@ mod tests {
     fn script_deadline() {
         assert!(!expired(Instant::now()));
         assert!(expired(Instant::now()-Duration::from_secs(20)));
+    }
+    #[test]
+    fn script_widened_local_jobs_verify_undo_and_scope() {
+        use file_step::undo::Wish;
+        struct LocalDesk(PathBuf, bool);
+        impl Desktop for LocalDesk {
+            fn home(&self) -> Option<PathBuf> { Some(self.0.clone()) }
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn app(&self) -> String { "Desk".into() }
+            fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
+            fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+            fn command_line(&mut self, job: &Job, stop: &dyn Fn() -> bool) -> Result<Ran> {
+                if job.line.starts_with("files ") { return crate::platform::file_step::run(&job.line, &self.0, stop); }
+                if self.1 {
+                    // Simulate empty (0-byte) output to verify size/open check rejects it.
+                    for p in &job.change { fs::write(p, b"").unwrap(); }
+                    return Ok(Ran { code: Some(0), ..Default::default() });
+                }
+                if job.line.starts_with("cat ") {
+                    let mut buf = Vec::new();
+                    for tok in job.line.split_whitespace().skip(1).take_while(|t| *t != ">") {
+                        let p = self.0.join(tok.trim_start_matches("~/"));
+                        if p.is_file() { buf.extend(fs::read(p).unwrap()); buf.push(b'\n'); }
+                    }
+                    for p in &job.change { fs::write(p, &buf).unwrap(); }
+                    return Ok(Ran { code: Some(0), ..Default::default() });
+                }
+                if job.line.starts_with("wc ") || job.line.starts_with("ls ") || job.line.starts_with("sips ") {
+                    for p in &job.change { fs::write(p, b"verified-output\n").unwrap(); }
+                    return Ok(Ran { out: b"3 total\n".to_vec(), code: Some(0), ..Default::default() });
+                }
+                Err("unexpected command".into())
+            }
+        }
+        let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target").canonicalize().unwrap().join(format!("script-wide-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let dir = home.join("Notes");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(home.join(".Trash")).unwrap();
+        fs::create_dir_all(home.join("Other")).unwrap();
+        fs::write(home.join("Other/x.txt"), "secret").unwrap();
+        for i in 0..3 { fs::write(dir.join(format!("n{i}.txt")), format!("line {i}")).unwrap(); }
+        let g = Ask(Cell::new(0));
+        Wish::On.run(&home, &g, || Ok(())).unwrap();
+
+        let mk = |req: &str, empty: bool| {
+            let mut s = Session::new(Box::new(LocalDesk(home.clone(), empty)), false);
+            s.user_request = req.into();
+            s
+        };
+        // 1. Join files in Notes -> new file, verified, recorded in undo.
+        let mut s = mk("join the txt files in Notes", false);
+        let mut m = reply("cat Notes/*.txt > Notes/joined.txt", "test -f Notes/joined.txt");
+        let out = s.script(&g, &mut m, true).unwrap().unwrap();
+        assert!(out.ok && dir.join("joined.txt").is_file(), "{}", out.message);
+        // Refuses overwriting existing joined.txt.
+        let mut m2 = reply("cat Notes/*.txt > Notes/joined.txt", "test -f Notes/joined.txt");
+        assert!(!s.script(&g, &mut m2, true).unwrap().unwrap().ok);
+        // Undo removes joined.txt to Trash.
+        Wish::Undo.run(&home, &g, || Ok(())).unwrap();
+        assert!(!dir.join("joined.txt").exists());
+
+        // 2. Scope: refuses folder not named in request ("Other" when request asks about "Notes").
+        let mut m3 = reply("cat Other/*.txt > Other/joined.txt", "test -f Other/joined.txt");
+        assert!(!s.script(&g, &mut m3, true).unwrap().unwrap().ok);
+
+        // 3. Empty (0-byte) output fails verification.
+        let mut s_empty = mk("count lines in Notes", true);
+        let mut m4 = reply("wc -l Notes/*.txt > Notes/counts.txt", "test -f Notes/counts.txt");
+        assert!(!s_empty.script(&g, &mut m4, true).unwrap().unwrap().ok);
+        let _ = fs::remove_file(dir.join("counts.txt"));
+
+        // 4. Count, list to table, sort by date, convert, resize all work through the same check.
+        let mut s_cnt = mk("count lines in Notes", false);
+        let mut m_cnt = reply("wc -l Notes/*.txt > Notes/counts.txt", "test -f Notes/counts.txt");
+        assert!(s_cnt.script(&g, &mut m_cnt, true).unwrap().unwrap().ok);
+
+        let mut s_tbl = mk("list files in Notes to a table", false);
+        let mut m_tbl = reply("ls -l Notes/*.txt > Notes/table.csv", "test -f Notes/table.csv");
+        assert!(s_tbl.script(&g, &mut m_tbl, true).unwrap().unwrap().ok);
+
+        let mut s_sort = mk("sort files in Notes by date", false);
+        let mut m_sort = reply(r#"for f in Notes/*.txt; do cp "$f" "Sorted/$(date -r "$f" +%Y-%m-%d)/${f##*/}"; done"#, "ls Sorted");
+        assert!(s_sort.script(&g, &mut m_sort, true).unwrap().unwrap().ok);
+
+        let mut s_conv = mk("convert images in Notes to jpeg", false);
+        let mut m_conv = reply(r#"for f in Notes/*.txt; do sips -s format jpeg "$f" --out "Converted/${f%.*}.jpeg"; done"#, "ls Converted");
+        assert!(s_conv.script(&g, &mut m_conv, true).unwrap().unwrap().ok);
+
+        let mut s_res = mk("resize images in Notes", false);
+        let mut m_res = reply(r#"for f in Notes/*.txt; do sips -Z 800 "$f" --out "Resized/${f##*/}"; done"#, "ls Resized");
+        assert!(s_res.script(&g, &mut m_res, true).unwrap().unwrap().ok);
+
+        let _ = fs::remove_dir_all(&home);
     }
 }

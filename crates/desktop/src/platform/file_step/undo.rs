@@ -27,6 +27,19 @@ fn current_task() -> Option<String> {
     std::env::var("OPENFALL_TASK").ok().filter(|s| !s.is_empty())
 }
 
+/// Only the kind of act and plain file name; never user words or file contents.
+fn act_label(old: Option<&Path>, path: &Path, folder: bool, trashed: bool) -> Option<String> {
+    let verb = if trashed { "trash" }
+        else if folder { "make folder" }
+        else if old.is_none() { "copy" }
+        else if old.and_then(Path::parent) == path.parent() { "rename" }
+        else { "move" };
+    let target = if trashed { old.unwrap_or(path) } else { path };
+    let name: String = target.file_name()?.to_string_lossy().chars().filter(|c| !c.is_control()).take(80).collect();
+    let name = name.trim();
+    Some(if name.is_empty() { verb.into() } else { format!("{verb} {name}") })
+}
+
 /// Pick the indices of acts belonging to the meant task, and its name when unclear.
 fn select_acts(acts: &[Act], task: Option<&str>) -> Option<(Vec<usize>, Option<String>)> {
     if acts.is_empty() { return None; }
@@ -96,7 +109,7 @@ fn snapshot(path: &Path,home: &Path,in_trash: bool,stop: &dyn Fn() -> bool) -> i
     }).collect()
 }
 
-pub(super) struct History { file: File, acts: Vec<Act> }
+pub(crate) struct History { file: File, acts: Vec<Act> }
 
 impl History {
     // The first line is the switch. Removing the file also forgets everything.
@@ -143,7 +156,7 @@ impl History {
         Ok(Some(file))
     }
 
-    pub(super) fn load(home: &Path,create: bool) -> io::Result<Option<Self>> {
+    pub(crate) fn load(home: &Path,create: bool) -> io::Result<Option<Self>> {
         let Some(mut file) = Self::open(home,create)? else { return Ok(None) };
         let mut data = String::new();
         file.read_to_string(&mut data)?;
@@ -153,8 +166,14 @@ impl History {
         let now = files::now();
         let count = acts.len();
         acts.retain(|a| now.checked_sub(a.when).is_some_and(|age| age < DAY));
+        let mut scrubbed = false;
+        for a in &mut acts {
+            let folder = !a.trashed && a.old.is_none() && a.entries.len() == 1 && a.entries[0].size.is_none();
+            let clean = act_label(a.old.as_deref(), &a.path, folder, a.trashed);
+            if a.label != clean { a.label = clean; scrubbed = true; }
+        }
         let mut h = Self { file, acts };
-        if count != h.acts.len() || create { h.save()?; }
+        if count != h.acts.len() || scrubbed || create { h.save()?; }
         Ok(Some(h))
     }
 
@@ -169,19 +188,21 @@ impl History {
         self.file.sync_all()
     }
 
-    pub(super) fn note_for(&mut self,home: &Path,path: &Path,old: Option<PathBuf>,folder: bool,trashed: bool,task: Option<String>,label: Option<String>,stop: &dyn Fn() -> bool) -> io::Result<()> {
+    pub(super) fn note_for(&mut self,home: &Path,path: &Path,old: Option<PathBuf>,folder: bool,trashed: bool,task: Option<String>,stop: &dyn Fn() -> bool) -> io::Result<()> {
+        if crate::agent::is_private() { return Ok(()); }
         let entries = snapshot(path,home,trashed,stop)?;
         if folder && (entries.len() != 1 || entries[0].size.is_some()) { return denied(); }
+        let label = act_label(old.as_deref(), path, folder, trashed);
         self.acts.push(Act { when:files::now(), old, path:path.into(), entries, trashed, task, label });
         self.save()
     }
 
-    pub(super) fn note(&mut self,home: &Path,path: &Path,old: Option<PathBuf>,folder: bool,label: Option<String>,stop: &dyn Fn() -> bool) -> io::Result<()> {
-        self.note_for(home,path,old,folder,false,current_task(),label,stop)
+    pub(crate) fn note(&mut self,home: &Path,path: &Path,old: Option<PathBuf>,folder: bool,stop: &dyn Fn() -> bool) -> io::Result<()> {
+        self.note_for(home,path,old,folder,false,current_task(),stop)
     }
 
-    pub(super) fn note_trash(&mut self,home: &Path,path: &Path,old: PathBuf,label: Option<String>,stop: &dyn Fn() -> bool) -> io::Result<()> {
-        self.note_for(home,path,Some(old),false,true,current_task(),label,stop)
+    pub(super) fn note_trash(&mut self,home: &Path,path: &Path,old: PathBuf,stop: &dyn Fn() -> bool) -> io::Result<()> {
+        self.note_for(home,path,Some(old),false,true,current_task(),stop)
     }
 }
 
@@ -599,9 +620,9 @@ mod tests {
         // Two tasks interleave their file changes.
         let mut log = History::load(&h,false).unwrap().unwrap();
         exclusive(&h.join("alpha.txt"),&h.join("DirA/alpha.txt")).unwrap();
-        log.note_for(&h,&h.join("DirA/alpha.txt"),Some(h.join("alpha.txt")),false,false,Some("task-a".into()),Some("move alpha.txt".into()),&|| false).unwrap();
+        log.note_for(&h,&h.join("DirA/alpha.txt"),Some(h.join("alpha.txt")),false,false,Some("task-a".into()),&|| false).unwrap();
         exclusive(&h.join("beta.txt"),&h.join("DirB/beta.txt")).unwrap();
-        log.note_for(&h,&h.join("DirB/beta.txt"),Some(h.join("beta.txt")),false,false,Some("task-b".into()),Some("move beta.txt".into()),&|| false).unwrap();
+        log.note_for(&h,&h.join("DirB/beta.txt"),Some(h.join("beta.txt")),false,false,Some("task-b".into()),&|| false).unwrap();
         drop(log);
         // Undoing for task-a undoes ONLY task-a, leaving task-b untouched.
         let msg = Wish::Undo.run_for(&h,Some("task-a"),&Allow,|| Ok(())).unwrap();
@@ -610,10 +631,51 @@ mod tests {
         // unclear -> takes the newest (task-a) and names it.
         let mut log = History::load(&h,false).unwrap().unwrap();
         exclusive(&h.join("alpha.txt"),&h.join("DirA/alpha2.txt")).unwrap();
-        log.note_for(&h,&h.join("DirA/alpha2.txt"),Some(h.join("alpha.txt")),false,false,Some("task-a".into()),Some("move alpha2.txt".into()),&|| false).unwrap();
+        log.note_for(&h,&h.join("DirA/alpha2.txt"),Some(h.join("alpha.txt")),false,false,Some("task-a".into()),&|| false).unwrap();
         drop(log);
         let msg = Wish::Undo.run_for(&h,Some("task-other"),&Allow,|| Ok(())).unwrap();
         assert!(msg.contains("move alpha2.txt") && h.join("alpha.txt").exists() && h.join("DirB/beta.txt").exists(), "{msg}");
+        fs::remove_dir_all(h).unwrap();
+    }
+
+    #[test]
+    fn file_undo_omits_private_work_sanitizes_label_and_prunes_disk() {
+        let h = sandbox("privacy");
+        let record = h.join(".file-undo");
+        // Private window work must never land in the file-undo record.
+        let state = std::sync::Arc::new(crate::agent::TaskState::default());
+        {
+            let _guard = crate::agent::Privacy::enter(&state, true);
+            step(&h, r#"{"folder":"PrivateNote"}"#);
+        }
+        assert!(h.join("PrivateNote").is_dir());
+        assert!(!fs::read_to_string(&record).unwrap().contains("PrivateNote"));
+        // Normal work gets only kind + plain file name; tampered labels with user words are scrubbed on load.
+        fs::write(h.join("Report.txt"), "top secret body").unwrap();
+        step(&h, r#"{"rename":["Report.txt","Final.txt"]}"#);
+        let raw = fs::read_to_string(&record).unwrap();
+        assert!(raw.contains("\"rename Final.txt\"") && !raw.contains("top secret body"), "{raw}");
+        let tampered = raw.replace("\"rename Final.txt\"", "\"rename please move my secret words\"");
+        fs::write(&record, tampered).unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        {
+            let mut log = History::load(&h, false).unwrap().unwrap();
+            #[cfg(unix)] {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(log.file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            assert_eq!(log.acts[0].label.as_deref(), Some("rename Final.txt"));
+            log.acts[0].when -= DAY;
+            log.save().unwrap();
+        }
+        assert!(!fs::read_to_string(&record).unwrap().contains("secret words"));
+        // Entries older than a day vanish from disk on load.
+        assert!(History::load(&h, false).unwrap().unwrap().acts.is_empty());
+        let after = fs::read_to_string(&record).unwrap();
+        assert!(!after.contains("Final.txt") && !after.contains("Report.txt"), "{after}");
         fs::remove_dir_all(h).unwrap();
     }
 }

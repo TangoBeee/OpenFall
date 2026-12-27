@@ -1445,6 +1445,42 @@ fn editor_wall_detects_signup_upgrade_and_respects_domain() {
 }
 
 #[test]
+fn editor_wall_switches_at_most_twice_covers_public_upload_and_keeps_progress() {
+    let addr = |url: &str| {
+        let mut n = Node::new("addr", "textfield", "Address", url);
+        n.toolbar = true;
+        n.edit = true;
+        n
+    };
+    let goto = Step::Goto { url: "https://other.example/edit".into(), app: None };
+    let mut s = Session::new(Box::<Notes>::default(), false);
+    s.start_editor("Create a video with music and export it in a free web video editor");
+    // Tool 1: user made music progress, then hits a public-upload wall.
+    s.nodes = vec![addr("https://first.example/edit")];
+    let _ = s.editor_note(true);
+    s.nodes.push(Node::new("m", "text", "Audio track", "theme.mp3"));
+    assert!(s.editor_note(false).contains("✓music"));
+    s.nodes.push(Node::new("w1", "dialog", "Export", "Publish publicly to export"));
+    let n1 = s.editor_note(false);
+    assert!(n1.contains("Wall.") && n1.contains("music"), "{n1}");
+    assert!(!s.editor_blocked(&goto));
+    assert!(s.editor_blocked(&Step::Click { id: 1, expect: None }));
+
+    // Switch 1 -> Tool 2: hits an account wall.
+    s.nodes = vec![addr("https://second.example/edit"), Node::new("w2", "heading", "Sign in to continue", "")];
+    let n2 = s.editor_note(false);
+    assert!(n2.contains("Wall."), "{n2}");
+    assert!(!s.editor_blocked(&goto));
+
+    // Switch 2 -> Tool 3: hits a payment wall. At most two changes: now blocked from switching again.
+    s.nodes = vec![addr("https://third.example/edit"), Node::new("w3", "heading", "Payment required", "")];
+    let n3 = s.editor_note(false);
+    assert!(n3.contains("Wall.") && n3.contains("two"), "{n3}");
+    assert!(s.editor_blocked(&goto));
+    assert!(matches!(s.editor_end(&Allow).unwrap(), Some(crate::engine::session::EditorEnd::Fail(_))));
+}
+
+#[test]
 fn editor_wall_ignores_ambient_upgrade_buttons() {
     let mut s = Session::new(Box::<Notes>::default(), false);
     s.start_editor("Create a video with music and effects in Notes");

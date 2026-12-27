@@ -20,6 +20,46 @@ const SKIP_EXPORT_EXTS: &[&str] = &[
     ".prproj", ".aep", ".fcpxml", ".drp", ".kdenlive", ".mlt", ".osp", ".veg", ".xcf", ".blend", ".proj", ".project",
 ];
 
+const MAX_SWITCHES: usize = 2;
+const GENERIC_TOOLS: &[&str] = &["editor", "video", "audio", "photo", "image", "music", "free", "web", "online", "tool", "app", "browser"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wall { Account, Payment, Upload }
+
+impl Wall {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Account => "an account",
+            Self::Payment => "payment",
+            Self::Upload => "uploading publicly",
+        }
+    }
+}
+
+fn detect_wall(nodes: &[Node], seen: &[Node]) -> Option<Wall> {
+    for n in nodes.iter().chain(seen).filter(|n| !n.toolbar && !n.edit && matches!(n.role.as_str(), "heading" | "dialog" | "text" | "seen" | "button" | "link")) {
+        let s = format!("{} {}", n.name, n.value).to_lowercase();
+        if ["no account required", "no sign in required", "no sign-in required", "no login required", "no upload required", "without publishing", "without an account"].iter().any(|ok| s.contains(ok)) { continue; }
+        let dialog = n.role == "dialog" || n.layer == Some("dialog");
+        if ["upgrade to export", "upgrade to unlock", "upgrade to download", "subscription required", "subscribe to continue", "payment required", "unlock export", "paywall"].iter().any(|k| s.contains(k))
+            || dialog && ["upgrade to pro", "start free trial", "unlock with pro", "choose a plan"].iter().any(|k| s.contains(k)) {
+            return Some(Wall::Payment);
+        }
+        if ["publish to export", "publish to download", "publish to continue", "publish publicly", "share publicly to export", "share publicly to download",
+            "upload publicly", "post publicly to", "publicly visible to export", "must be published", "requires public upload", "upload to community",
+            "share to unlock", "post to unlock", "share to export", "share to download"].iter().any(|k| s.contains(k))
+            || dialog && ["share publicly", "upload to gallery", "post to community"].iter().any(|k| s.contains(k)) {
+            return Some(Wall::Upload);
+        }
+        if ["sign in to continue", "sign up to continue", "log in to continue", "account required", "login required", "sign in required",
+            "sign in to export", "sign up to export", "log in to export", "create an account to continue", "create account to continue"].iter().any(|k| s.contains(k))
+            || dialog && s.contains("create a free account") {
+            return Some(Wall::Account);
+        }
+    }
+    None
+}
+
 pub(crate) enum EditorEnd {
     Retry(String),
     Fail(String),
@@ -32,9 +72,11 @@ pub(crate) struct Editor {
     quotes: Vec<(String, bool)>,
     request: String,
     since: u64,
-    wall: bool,
+    wall: Option<Wall>,
     fixed: bool,
     place: Option<(String, String)>,
+    tool: Option<(String, String)>,
+    switches: usize,
     before: HashSet<u64>,
     made: HashSet<PathBuf>,
     imported: HashSet<PathBuf>,
@@ -229,7 +271,7 @@ impl Editor {
             && !(parts.len() == 1 && has(&["import", "upload"])) { return None; }
         if parts.is_empty() { parts.push(("content", false)); }
         Some(Self {
-            parts, seconds, count, quotes, request: r, since: files::now(), wall: false, fixed: false, place: None,
+            parts, seconds, count, quotes, request: r, since: files::now(), wall: None, fixed: false, place: None, tool: None, switches: 0,
             before: HashSet::new(), made: HashSet::new(), imported: HashSet::new(), existing: HashMap::new(), attempts: 0,
         })
     }
@@ -283,6 +325,14 @@ impl Editor {
     }
 
     fn pending(&self, name: &str) -> bool { self.parts.contains(&(name, false)) }
+
+    fn progress(&self) -> Option<String> {
+        let mut items: Vec<String> = self.parts.iter().filter_map(|(p, seen)| (*seen).then(|| (*p).to_string())).collect();
+        let mut files: Vec<String> = self.made.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+        files.sort();
+        items.extend(files);
+        (!items.is_empty()).then(|| items.join(", "))
+    }
 }
 
 impl Session {
@@ -305,6 +355,8 @@ impl Session {
             let old = self.editor.take().unwrap();
             next.since = old.since;
             next.place = old.place;
+            next.tool = old.tool;
+            next.switches = old.switches;
             next.before = old.before;
             next.made = old.made;
             next.imported = old.imported;
@@ -322,14 +374,23 @@ impl Session {
         let mut note = String::new();
         let seen: Vec<_> = self.sight.iter().flat_map(|s| &s.seen).map(|(_, s)| Node::new("", "seen", &s.text, "")).collect();
         let now_place = (app.clone(), address.clone());
+        let now_tool = (app.clone(), host.clone());
         let navigated = !first && plan.place.as_ref().is_some_and(|p| p != &now_place);
+        let switched_tool = !first && plan.tool.as_ref().is_some_and(|t| t != &now_tool);
         if first || navigated {
             plan.place = Some(now_place);
             plan.before.extend(self.nodes.iter().chain(&seen).map(stamp));
             if first {
-                note.push_str("\nUse the editor itself. One act per reply. First inspect templates, Create with and Import before building by hand. Prefer its media library. Only import intended files via fill on Import with the path. Never upload other local data. On bare canvas/timeline use screenshot coordinates, drag_at, shortcuts and undo. Check each change. At a mandatory login/payment say why immediately and offer a free no-account editor. Continue there unless they specified the tool. Show the exported filename and duration.");
+                note.push_str("\nUse the editor itself. One act per reply. First inspect templates, Create with and Import before building by hand. Prefer its media library. Only import intended files via fill on Import with the path. Never upload other local data. On bare canvas/timeline use screenshot coordinates, drag_at, shortcuts and undo. Check each change. At a mandatory login, payment or public upload say why in one short line and switch to another free editor unless they named this tool. Never sign up or pay. Show the exported filename and duration.");
             }
         } else { plan.see(&self.nodes); plan.see(&seen); }
+        plan.tool = Some(now_tool);
+        if switched_tool && plan.wall.is_some() {
+            plan.switches += 1;
+            plan.attempts = 0;
+            for (_, seen) in &mut plan.parts { *seen = false; }
+            for (_, seen) in &mut plan.quotes { *seen = false; }
+        }
         if first || plan.parts.iter().all(|p| !p.1) {
             let routes = self.nodes.iter().zip(&self.node_ids).filter(|(n,_)| !n.toolbar && n.enabled && (n.click || n.role == "button"));
             let mut options = vec![];
@@ -340,27 +401,36 @@ impl Session {
             }
             if !options.is_empty() { note.push_str(&format!("\nCheck these controls first: {}", options.join(", "))); }
         }
-        let wall = self.nodes.iter().chain(&seen).filter(|n| !n.toolbar && !n.edit && matches!(n.role.as_str(), "heading" | "dialog" | "text" | "seen" | "button" | "link")).any(|n| {
-            let s = format!("{} {}", n.name, n.value).to_lowercase();
-            if ["no account required", "no sign in required", "no sign-in required", "no login required"].iter().any(|ok| s.contains(ok)) { return false; }
-            let hard = ["sign in to continue", "sign up to continue", "log in to continue", "account required", "login required", "sign in required",
-                "sign in to export", "sign up to export", "log in to export", "upgrade to export", "upgrade to unlock", "upgrade to download",
-                "subscription required", "subscribe to continue", "payment required", "create an account to continue", "create account to continue",
-                "unlock export", "paywall"].iter().any(|k| s.contains(k));
-            let dialog = n.role == "dialog" || n.layer == Some("dialog");
-            let promo = dialog && ["upgrade to pro", "create a free account", "start free trial", "unlock with pro", "choose a plan"].iter().any(|k| s.contains(k));
-            hard || promo
-        });
-        if !plan.wall {
+        let wall = detect_wall(&self.nodes, &seen);
+        if plan.wall.is_none() {
             let req = format!(" {} ", norm_tokens(&plan.request));
-            plan.fixed |= [app.as_str(), host.as_str()].iter().any(|name| name.len() > 1 && req.contains(&format!(" {name} ")));
+            plan.fixed |= [app.as_str(), host.as_str()].iter().any(|name| name.len() > 1 && !GENERIC_TOOLS.contains(name) && req.contains(&format!(" {name} ")));
         }
-        if wall && !plan.wall {
-            self.show.say("This editor requires an account or payment. A free editor without sign-in is an alternative.");
-            note.push_str("\nWall. Name a free no-login alternative now. If the person named this tool stop here and offer it. Otherwise open the alternative and continue. Never pay or register.");
-        }
-        if wall && plan.fixed { note.push_str(" The person named this editor. Offer the alternative in done and stop."); }
-        if !wall && plan.wall {
+        if let Some(kind) = wall {
+            let can_switch = !plan.fixed && plan.switches < MAX_SWITCHES;
+            let progress = plan.progress();
+            if plan.wall.is_none() || switched_tool {
+                let mut line = if can_switch {
+                    format!("Switching to another free editor because this one requires {}.", kind.reason())
+                } else if plan.fixed {
+                    format!("Stopping here because this editor requires {}.", kind.reason())
+                } else {
+                    format!("Stopping after two switches because this editor also requires {}.", kind.reason())
+                };
+                if let Some(done) = &progress { line.push_str(&format!(" Already made: {done}.")); }
+                self.show.say(&line);
+            }
+            if can_switch {
+                note.push_str(&format!("\nWall. This editor requires {}. Pick another free no-login editor now, open it and continue. Never sign up, pay, or upload publicly.", kind.reason()));
+                if let Some(done) = &progress { note.push_str(&format!(" Already made: {done} — carry it over or reuse saved files; do not lose it silently.")); }
+            } else if plan.fixed {
+                note.push_str(&format!("\nWall. The person named this editor and it requires {}. Stay here, explain why in done and stop. Never sign up, pay, or upload publicly.", kind.reason()));
+                if let Some(done) = &progress { note.push_str(&format!(" Tell them what was already made: {done}.")); }
+            } else {
+                note.push_str(&format!("\nWall. Already switched two times and this editor also requires {}. Stop here, explain why in done. Never sign up, pay, or upload publicly.", kind.reason()));
+                if let Some(done) = &progress { note.push_str(&format!(" Tell them what was already made: {done}.")); }
+            }
+        } else if plan.wall.is_some() {
             plan.attempts = 0;
             for (_, seen) in &mut plan.parts { *seen = false; }
             for (_, seen) in &mut plan.quotes { *seen = false; }
@@ -374,16 +444,23 @@ impl Session {
     }
 
     pub(crate) fn editor_blocked(&self, step: &Step) -> bool {
-        self.editor.as_ref().is_some_and(|p| p.wall && !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Find { .. } | Step::Wait { .. })
-            && (p.fixed || !matches!(step, Step::Open { .. } | Step::Goto { .. })))
+        self.editor.as_ref().is_some_and(|p| p.wall.is_some() && !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Find { .. } | Step::Wait { .. })
+            && (p.fixed || p.switches >= MAX_SWITCHES || !matches!(step, Step::Open { .. } | Step::Goto { .. })))
     }
 
     pub(crate) fn editor_end(&mut self, gate: &dyn Gate) -> Result<Option<EditorEnd>> {
         let Some(plan) = self.editor.as_mut() else { return Ok(None) };
-        if plan.wall {
+        if let Some(kind) = plan.wall {
             plan.attempts += 1;
-            let msg = "The editor requires sign-in or payment. Use a free editor without an account instead.".into();
-            return Ok(Some(if plan.fixed || plan.attempts > 1 { EditorEnd::Fail(msg) } else { EditorEnd::Retry(msg) }));
+            let mut msg = if plan.fixed {
+                format!("This editor requires {}. Stopping here as requested.", kind.reason())
+            } else if plan.switches >= MAX_SWITCHES {
+                format!("Stopped after two switches: this editor also requires {}.", kind.reason())
+            } else {
+                format!("This editor requires {}. Switch to a free editor without an account instead.", kind.reason())
+            };
+            if let Some(done) = plan.progress() { msg.push_str(&format!(" Already made: {done}.")); }
+            return Ok(Some(if plan.fixed || plan.switches >= MAX_SWITCHES || plan.attempts > 1 { EditorEnd::Fail(msg) } else { EditorEnd::Retry(msg) }));
         }
         let seen: Vec<_> = self.sight.iter().flat_map(|s| &s.seen).map(|(_, s)| Node::new("", "seen", &s.text, "")).collect();
         plan.see(&self.nodes);

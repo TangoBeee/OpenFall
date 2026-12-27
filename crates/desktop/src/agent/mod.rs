@@ -307,6 +307,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if session.mode == Mode::Run && session.wants_program() { prompt.push_str(INSTALLS); }
     if session.mode == Mode::Run && guard::fills_form(request) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(gate)); }
     if session.mode == Mode::Run && session.wants_gone() { prompt.push_str(UNINSTALLS); }
+    // Optional external MCP tools: zero cost when off or unrelated; one-line summaries only when fitting.
+    if session.mode == Mode::Run && !crate::agent::is_private() && !session.private_task {
+        if let Some(tools_block) = session.mcp_clients.offer_for_request(&guard_words(session, request), gate) {
+            prompt.push_str(&tools_block);
+        }
+    }
     // A tool named in the request, or opened just before when this request belongs in it, is where the work is done.
     let guard_req = guard_words(session, request);
     let mut bound_by_request = session.mode == Mode::Run
@@ -2182,7 +2188,7 @@ pub fn commands(lines: &[String]) -> Result<Vec<Line>> {
 
 pub fn actions(session: &mut Session, gate: &dyn Gate, lines: &[Line], recording: &mut crate::agent::workflows::Recording) -> Result<Outcome> {
     // Opening an app or a site needs nothing in front, and no more does a command; an empty desktop is not an error.
-    if !matches!(lines.first(), Some(Line::Act { verb, .. }) if matches!(verb.as_str(), "open" | "launch" | "quit" | "goto" | "open_url" | "run" | "web")) {
+    if !matches!(lines.first(), Some(Line::Act { verb, .. }) if matches!(verb.as_str(), "open" | "launch" | "quit" | "goto" | "open_url" | "run" | "web" | "tool" | "tool_info")) {
         if let Err(e) = session.observe(None, gate) {
             if !no_window(&e) { return Err(e); }
         }

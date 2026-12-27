@@ -13,6 +13,7 @@ use std::{
     thread,
 };
 
+pub(crate) mod client;
 pub(crate) mod join;
 mod schema;
 pub(crate) use schema::tools;

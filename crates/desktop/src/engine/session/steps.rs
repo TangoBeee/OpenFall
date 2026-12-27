@@ -61,6 +61,10 @@ pub enum Step {
     Run { line: String },
     /// Look something up on the web without a browser: some words, or the numbers of what was found.
     Web { what: String },
+    /// Inspect full parameter schema of one external MCP tool.
+    ToolInfo { target: String },
+    /// Call one external MCP tool (`server/tool`) with JSON arguments.
+    ToolCall { target: String, args: Value },
     /// Take a screenshot for the model.
     Look,
     /// Click a point on the last screenshot, in its pixels. `label` is what
@@ -78,7 +82,7 @@ impl Step {
         }
     }
     /// Does it need no app in front? Everything else needs the current screen.
-    pub fn apart(&self) -> bool { matches!(self, Step::Open { .. } | Step::Quit { .. } | Step::Goto { .. } | Step::Pause { .. } | Step::Run { .. } | Step::Web { .. }) }
+    pub fn apart(&self) -> bool { matches!(self, Step::Open { .. } | Step::Quit { .. } | Step::Goto { .. } | Step::Pause { .. } | Step::Run { .. } | Step::Web { .. } | Step::ToolInfo { .. } | Step::ToolCall { .. }) }
     pub fn describe(&self, label: &dyn Fn(usize) -> String) -> String {
         match self {
             Step::Draw { shape, .. } if shape == "clear" => "Clear drawings".into(),
@@ -119,6 +123,8 @@ impl Step {
             Step::Run { line } if line.starts_with("files ") => "Work with files".into(),
             Step::Run { line } => format!("Run {}", clip(line.trim(), 80)),
             Step::Web { what } => format!("Look up {}", clip(what.trim(), 80)),
+            Step::ToolInfo { target } => format!("Inspect tool {}", clip(target.trim(), 80)),
+            Step::ToolCall { target, .. } => format!("Use tool {}", clip(target.trim(), 80)),
             Step::Look => "Look at the window".into(),
             Step::ClickAt { label, .. } if !label.trim().is_empty() => format!("Click {:?}", clip(label, 40)),
             Step::ClickAt { x, y, .. } => format!("Click at {x},{y}"),

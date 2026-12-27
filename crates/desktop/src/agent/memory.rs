@@ -32,6 +32,17 @@ pub struct Memory {
     pub about: String,
 }
 
+impl Memory {
+    /// Remembered facts and answers, used to prevent external tools from leaking unrelated memory.
+    pub fn remembered_texts(&self) -> Vec<String> {
+        let mut out = self.facts.clone();
+        for (_, a) in &self.answers {
+            out.push(a.clone());
+        }
+        out
+    }
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Correction { text: String, seen: u8 }

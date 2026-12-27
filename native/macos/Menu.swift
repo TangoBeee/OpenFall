@@ -197,6 +197,55 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     NSApp.activate(ignoringOtherApps: true)
     alert.runModal()
   }
+  @objc func toggleExternalTools(_ item: NSMenuItem) {
+    let next = item.state == .on ? "off" : "on"
+    engine(["tools", next])
+    show(next == "on" ? "External tools enabled." : "External tools are off.")
+  }
+  @objc func toggleOneTool(_ item: NSMenuItem) {
+    guard let name = item.representedObject as? String else { return }
+    let action = item.state == .on ? "disable" : "enable"
+    let out = engine(["tools", action, name])
+    if !out.isEmpty { show(out) }
+  }
+  @objc func addExternalTool() {
+    let kind = NSPopUpButton(frame: NSRect(x: 0, y: 120, width: 320, height: 26))
+    kind.addItems(withTitles: ["Local program (stdio)", "Remote server (https://)"])
+    let name = NSTextField(frame: NSRect(x: 0, y: 90, width: 320, height: 24))
+    name.placeholderString = "Name (e.g. calendar)"
+    let target = NSTextField(frame: NSRect(x: 0, y: 60, width: 320, height: 24))
+    target.placeholderString = "Command path or https:// URL"
+    let secretEnv = NSTextField(frame: NSRect(x: 0, y: 30, width: 320, height: 24))
+    secretEnv.placeholderString = "Optional secret env var name (never paste the secret)"
+    let readOnly = NSButton(checkboxWithTitle: "Mark server as read-only", target: nil, action: nil)
+    readOnly.frame = NSRect(x: 0, y: 4, width: 320, height: 20)
+    let box = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 150))
+    box.addSubview(kind); box.addSubview(name); box.addSubview(target); box.addSubview(secretEnv); box.addSubview(readOnly)
+    let alert = NSAlert()
+    alert.messageText = "Add an external MCP tool"
+    alert.informativeText = "Off by default. Secrets are referenced by environment variable name or a 0600 file in tools.json. Sign-in flows are not supported yet."
+    alert.accessoryView = box
+    alert.addButton(withTitle: "Add"); alert.addButton(withTitle: "Cancel")
+    alert.window.initialFirstResponder = name
+    NSApp.activate(ignoringOtherApps: true)
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    let n = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let t = target.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !n.isEmpty, !t.isEmpty else { show("Name and command or URL are required."); return }
+    var args = ["tools", "add", n]
+    let isHttps = kind.indexOfSelectedItem == 1
+    args += isHttps ? ["--url", t] : ["--command", t]
+    let envName = secretEnv.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !envName.isEmpty { args += isHttps ? ["--bearer-env", envName] : ["--env", envName] }
+    if readOnly.state == .on { args.append("--read-only") }
+    let out = engine(args)
+    show(out.isEmpty ? "Could not save tool. Check the name, URL or env var." : out)
+  }
+  @objc func openToolsSettings() {
+    let path = engine(["tools", "path"])
+    guard !path.isEmpty else { return }
+    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+  }
   @objc func showMemory() {
     let alert = NSAlert()
     alert.messageText = "What Openfall remembers"
@@ -473,6 +522,28 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     add(ext,"Enable browser extension",#selector(toggleExtension)).state = extOn ? .on : .off
     add(ext,"New pairing code…",#selector(pairExtension)).isEnabled = extOn
     row("Browser extension","puzzlepiece.extension").submenu = ext
+    let tools = NSMenu()
+    tools.autoenablesItems = false
+    let toolsJson = engine(["tools","list"])
+    let toolsObj = (try? JSONSerialization.jsonObject(with: Data(toolsJson.utf8))) as? [String: Any]
+    let toolsOn = (toolsObj?["enabled"] as? Bool) ?? false
+    add(tools,"Enable external tools",#selector(toggleExternalTools)).state = toolsOn ? .on : .off
+    let serverRows = (toolsObj?["servers"] as? [[String: Any]]) ?? []
+    if !serverRows.isEmpty {
+      tools.addItem(.separator())
+      for s in serverRows {
+        guard let name = s["name"] as? String else { continue }
+        let kind = (s["kind"] as? String) ?? "stdio"
+        let ro = (s["read_only"] as? Bool) == true ? " · read-only" : ""
+        let item = add(tools,"\(name) (\(kind)\(ro))",#selector(toggleOneTool(_:)),name)
+        item.state = ((s["enabled"] as? Bool) ?? false) ? .on : .off
+        item.isEnabled = toolsOn
+      }
+    }
+    tools.addItem(.separator())
+    add(tools,"Add external tool…",#selector(addExternalTool))
+    add(tools,"Show tools.json in Finder…",#selector(openToolsSettings))
+    row("External tools","wrench.and.screwdriver").submenu = tools
     let later = waiting()
     if !later.isEmpty { row("Later (\(later.count))","alarm").submenu = laterMenu(later) }
     let permissions = NSMenu()

@@ -32,6 +32,8 @@ const USAGE: &str = concat!("Openfall ", env!("CARGO_PKG_VERSION"), " — let yo
   openfall workflow list|show|run|save|forget   saved tasks with parameters
   openfall browser open https://…        open a page in Openfall's own browser profile
   openfall extension [status|on|off|pair]  optional browser extension bridge (off by default)
+  openfall tools [status|list|on|off|add|enable|disable|remove|path]
+                                         optional external MCP tools (off by default)
   openfall live [--model M] [--demo] [--events] [--mic]
                                          voice session (OpenAI Realtime); stdin: JSON lines with audio or text;
                                          --mic listens to the default microphone (Windows, Linux)
@@ -72,6 +74,7 @@ fn run() -> Result<(), String> {
         #[cfg(feature = "realtime")]
         Some("extension") => cli::extension::command(&args[1..])?,
         Some("notes") => cli::notes::command(&args[1..])?,
+        Some("tools") => cli::tools::command(&args[1..])?,
         Some("memory") => cli::memory::command(&args[1..])?,
         Some("later") => cli::memory::later(&args[1..])?,
         Some("log") => cli::memory::log(&args[1..])?,

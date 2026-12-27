@@ -632,6 +632,8 @@ pub fn step_words(step: &crate::engine::session::Step, _described: &str, app: &s
             else { "Running command in the background".into() }
         }
         Step::Web { .. } => "Searching the web in the background".into(),
+        Step::ToolInfo { target } => format!("Checking tool {}", crate::engine::session::clip(target, 40)),
+        Step::ToolCall { target, .. } => format!("Using tool {}", crate::engine::session::clip(target, 40)),
         Step::Sketch { .. } | Step::Draw { .. } => "Drawing".into(),
         Step::CopyType => "Typing".into(),
         Step::Point { .. } => "Pointing".into(),

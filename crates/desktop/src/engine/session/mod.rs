@@ -672,6 +672,8 @@ pub struct Session {
     pub later: crate::agent::later::Later,
     /// Learning by watching: off by default; enabled only when the menu switch is on.
     pub watch_enabled: bool,
+    /// Optional external MCP tool clients: off by default, lazy, cleaned up on Drop.
+    pub(crate) mcp_clients: crate::mcp::client::ClientPool,
     /// The window that this task was asked in, when that was some time ago.
     pub asked_in: Option<String>,
     pub disclosure: crate::engine::disclosure::Disclosure,
@@ -1020,6 +1022,7 @@ impl Session {
             starts: Default::default(),
             later: Default::default(),
             watch_enabled: false,
+            mcp_clients: Default::default(),
             asked_in: None,
             disclosure: Default::default(),
             entered: false, offhand: false, unseen: false, asking: false, tick: false,

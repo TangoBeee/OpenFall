@@ -84,8 +84,8 @@ pub enum Parsed {
     Line(Result<Line, String>),
 }
 
-const VERBS: [&str; 49] = [
-    "draw", "play", "sketch", "copytype", "cell", "menu", "run", "web",
+const VERBS: [&str; 51] = [
+    "draw", "play", "sketch", "copytype", "cell", "menu", "run", "web", "tool", "tool_info",
     "say", "done", "ask", "numbers", "select_number", "point", "zoom", "zoom_at", "hold", "release", "drag",
     "click", "focus", "double_click", "right_click", "hover", "fill", "type", "key", "press", "scroll", "open",
     "launch", "switch", "wait", "look", "screenshot", "click_at", "clickat", "tap", "double_click_at",
@@ -166,10 +166,45 @@ fn shell(line: &str) -> Option<String> {
     }
 }
 
+/// External MCP tool line: `tool server/name {"arg":"val"}` or `tool_info server/name`.
+fn mcp_tool_line(line: &str) -> Option<Result<Line, String>> {
+    let mut parts = line.splitn(3, char::is_whitespace);
+    let verb = parts.next()?.to_lowercase();
+    if verb != "tool" && verb != "tool_info" {
+        return None;
+    }
+    let target = parts.next().map(str::trim).unwrap_or("").trim_matches('"');
+    if target.is_empty() || !target.contains('/') {
+        return Some(Err(format!("Use: {verb} <server>/<tool>{}", if verb == "tool" { " {\"arg\":\"value\"}" } else { "" })));
+    }
+    if verb == "tool_info" {
+        return Some(Ok(Line::Act {
+            verb,
+            target: Some(Target::Label(target.to_string())),
+            text: None,
+            expect: None,
+            extra: vec![],
+        }));
+    }
+    let rest = parts.next().map(str::trim).unwrap_or("{}");
+    let raw = if rest.is_empty() { "{}" } else { rest };
+    if serde_json::from_str::<serde_json::Value>(raw).is_err() {
+        return Some(Err("tool arguments must be valid JSON, e.g. tool server/name {\"key\":\"val\"}".into()));
+    }
+    Some(Ok(Line::Act {
+        verb,
+        target: Some(Target::Label(target.to_string())),
+        text: Some(raw.to_string()),
+        expect: None,
+        extra: vec![],
+    }))
+}
+
 /// Parse one line, telling prose apart from commands. Known verbs with bad
 /// arguments stay hard errors.
 pub fn parse_line(line: &str) -> Parsed {
     let line = line.trim().trim_start_matches(['-', '*', '>']).trim();
+    if let Some(res) = mcp_tool_line(line) { return Parsed::Line(res); }
     if let Some(text) = shell(line) { return Parsed::Line(Ok(Line::Act { verb: "run".into(), target: None, text: Some(text), expect: None, extra: vec![] })); }
     let line = unbracketed(nested(line).as_deref().unwrap_or(line));
     let line = line.trim();
@@ -579,6 +614,22 @@ impl Line {
             }
             "run" => Step::Run { line: text },
             "web" => Step::Web { what: text },
+            "tool_info" => {
+                let Some(Target::Label(t)) = target else { return Err("Use: tool_info <server>/<tool>".into()); };
+                Step::ToolInfo { target: t.clone() }
+            }
+            "tool" => {
+                let Some(Target::Label(t)) = target else { return Err("Use: tool <server>/<tool> {\"arg\":\"value\"}".into()); };
+                let args: serde_json::Value = if text.trim().is_empty() {
+                    serde_json::json!({})
+                } else {
+                    serde_json::from_str(&text).map_err(|_| "tool arguments must be valid JSON".to_string())?
+                };
+                if !args.is_object() {
+                    return Err("tool arguments must be a JSON object".into());
+                }
+                Step::ToolCall { target: t.clone(), args }
+            }
             "cell" => Step::Cell { at: extra.first().cloned().ok_or("Which cell?")?, text },
             "edit_range" | "select_range" => Step::TextRange { edit: verb == "edit_range" },
             "sketch" => {

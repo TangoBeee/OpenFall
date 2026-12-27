@@ -26,7 +26,7 @@ impl Session {
     pub fn run(&mut self, step: &Step, gate: &dyn Gate) -> Result<Value> {
         let _privacy = self.began.is_none().then(|| crate::agent::Privacy::enter(&self.private, self.private_task));
         if self.editor_blocked(step) { return Err("Editor blocked. Offer a free alternative and respect the named tool.".into()); }
-        if self.unconfirmed && matches!(step, Step::Run { .. } | Step::Web { .. }) { return Err("Blocked: unconfirmed speech.".into()); }
+        if self.unconfirmed && matches!(step, Step::Run { .. } | Step::Web { .. } | Step::ToolCall { .. }) { return Err("Blocked: unconfirmed speech.".into()); }
         // Check before special field setters, web requests and any implicit attachment.
         if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Draw { .. } | Step::Point { .. } | Step::Numbers) {
             if self.show_only() {
@@ -57,7 +57,7 @@ impl Session {
                 }
             }
         }
-        if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Web { .. }) { gate.settle()?; }
+        if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Web { .. } | Step::ToolInfo { .. }) { gate.settle()?; }
         if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Find { .. }) { self.claim()?; }
         if self.steps == 0 && self.began.is_none() && !self.placed() && !self.user_request.is_empty() {
             self.begin_place(&self.user_request.clone());
@@ -75,7 +75,7 @@ impl Session {
         let app_now = self.app_name();
         self.show.status(&crate::ui::show::step_words(step, &text, &app_now));
         self.entered |= self.writes(step);
-        if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Find { .. } | Step::Scroll { .. } | Step::Web { .. }) { self.off = None; }
+        if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Find { .. } | Step::Scroll { .. } | Step::Web { .. } | Step::ToolInfo { .. } | Step::ToolCall { .. }) { self.off = None; }
         let pick = match step {
             Step::Click { id, .. } => self.index(*id).ok().map(|i| self.nodes[i].name.clone()),
             Step::ClickAt { label, .. } => Some(label.clone()),
@@ -108,7 +108,7 @@ impl Session {
             if let Ok(v) = &mut result {
                 if !self.ocr.is_empty() { v["untrusted_elements"] = json!(self.rows()); }
             }
-        } else if !matches!(step, Step::Numbers | Step::Point { .. } | Step::Web { .. }) {
+        } else if !matches!(step, Step::Numbers | Step::Point { .. } | Step::Web { .. } | Step::ToolInfo { .. } | Step::ToolCall { .. }) {
             self.ocr.clear();
         }
         if !result.as_ref().is_ok_and(|v| v["verified"] == true) { self.release_all()?; }
@@ -153,6 +153,8 @@ impl Session {
             Step::Menu { .. } => "menu",
             Step::Run { .. } => "run",
             Step::Web { .. } => "web",
+            Step::ToolInfo { .. } => "tool_info",
+            Step::ToolCall { .. } => "tool",
             Step::ClickAt { .. } => "click_at",
         };
         // Receipts never include typed or field text.
@@ -188,6 +190,34 @@ impl Session {
     pub(super) fn run_inner(&mut self, step: &Step, text: &str, gate: &dyn Gate) -> Result<Value> {
         // It touches nothing that the person has their hands on.
         if let Step::Web { what } = step { return self.web(what, text, gate); }
+        if let Step::ToolInfo { target } = step {
+            if self.mode != Mode::Run {
+                self.show.status(text);
+                return self.preview(&[], &Risk::Safe, gate);
+            }
+            self.unseen = true;
+            let out = self.mcp_clients.describe_tool(target, gate)?;
+            return Ok(json!({"verified": true, "output": out}));
+        }
+        if let Step::ToolCall { target, args } = step {
+            if self.mode != Mode::Run {
+                self.show.status(text);
+                return self.preview(&[], &Risk::Ask(format!("Use external tool {target}")), gate);
+            }
+            self.unseen = true;
+            let private = crate::agent::is_private() || self.private_task || self.private_place();
+            let mem = self.memory.remembered_texts();
+            let out = self.mcp_clients.call_tool(
+                target,
+                args,
+                private,
+                &self.disclosure,
+                &self.user_request,
+                &mem,
+                gate,
+            )?;
+            return Ok(json!({"verified": true, "output": out}));
+        }
         self.check_user(gate)?;
         if step.apart() { self.let_go(); } else { self.sync_instance()?; }
         if let Step::Numbers = step {

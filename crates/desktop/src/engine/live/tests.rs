@@ -4,6 +4,7 @@ use crate::platform::{Mouse, Point};
 /// A pretend game: boxes come from the right, and one on the left jumps when space goes down.
 struct World {
     log: Vec<(f64, String)>,
+    block: Option<(mpsc::Sender<()>,mpsc::Receiver<()>)>,
     begun: Instant,
     jumped: Option<Instant>,
     crashed: bool,
@@ -22,7 +23,7 @@ struct Stage(Arc<Mutex<World>>);
 const PLACE: [f64; 4] = [100., 50., 960., 600.];
 
 fn stage(kind: Kind) -> Stage {
-    Stage(Arc::new(Mutex::new(World { log: vec![], begun: Instant::now(), jumped: None, crashed: false, down: vec![], gone: None, kind, paddle: 250., view: (0., 0.), lit: None })))
+    Stage(Arc::new(Mutex::new(World { log: vec![], block: None, begun: Instant::now(), jumped: None, crashed: false, down: vec![], gone: None, kind, paddle: 250., view: (0., 0.), lit: None })))
 }
 fn speckle(x: i64, y: i64) -> u8 {
     let n = ((x.div_euclid(6) * 7919) ^ (y.div_euclid(6) * 104_729)) as u32;
@@ -69,7 +70,14 @@ impl World {
 }
 impl Hands for Stage {
     fn place(&self) -> [f64; 4] { PLACE }
-    fn frame(&mut self, _: usize) -> Result<Rgb> { Ok(self.0.lock().unwrap().picture()) }
+    fn frame(&mut self, _: usize) -> Result<Rgb> {
+        let mut world = self.0.lock().unwrap();
+        if let Some((entered,resume)) = world.block.take() {
+            entered.send(()).unwrap();
+            let _ = resume.recv_timeout(Duration::from_secs(3));
+        }
+        Ok(world.picture())
+    }
     fn key(&mut self, key: &str, down: bool) -> Result<()> {
         let mut w = self.0.lock().unwrap();
         w.note(format!("{} {key}", if down { "down" } else { "up" }));
@@ -367,4 +375,28 @@ fn a_button_that_went_is_not_clicked_again() {
     let r = until(&live, 3., |r| !r.tells.is_empty());
     assert_eq!(r.tells, ["through"]);
     assert_eq!(s.log().iter().filter(|l| l.starts_with("Down")).count(), 1, "{:?}", s.log());
+}
+
+#[test]
+fn finished_report_survives_a_slow_frame() {
+    let s = stage(Kind::Still);
+    let live = s.live();
+    live.program("note", "tell('ready')");
+    until(&live, 2., |r| r.finished);
+    let pause = || {
+        let (entered, inside) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        s.0.lock().unwrap().block = Some((entered,blocked));
+        inside.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume
+    };
+    let resume = pause();
+    let during = live.report();
+    live.heard();
+    resume.send(()).unwrap();
+    assert!(during.finished);
+    assert_eq!(during.tells, ["ready"]);
+    let resume = pause();
+    assert!(live.report().tells.is_empty());
+    resume.send(()).unwrap();
 }

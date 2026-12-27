@@ -253,8 +253,12 @@ impl Wired<'_> {
             self.body.sleep(next)?;
             self.shared.rule(self.body);
             self.look()?;
-            let (ran, acts, tells) = (self.since.elapsed().as_secs_f64(), self.body.acts.clone(), self.tells.clone());
-            self.shared.with(|r| if r.running { (r.ran, r.acts, r.tells) = (ran, acts, tells); r.frames += 1; });
+            let (ran, acts, tells) = (self.since.elapsed().as_secs_f64(), self.body.acts.clone(), std::mem::take(self.tells));
+            self.shared.with(|r| if r.running && !self.over() {
+                super::publish(&mut r.tells, tells);
+                (r.ran, r.acts) = (ran, acts);
+                r.frames += 1;
+            });
             if Instant::now() >= until { self.rested = true; return Ok(()); }
         }
     }

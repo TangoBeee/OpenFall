@@ -163,6 +163,14 @@ pub struct Shared {
 /// One of these, until it is done.
 struct Asked(Arc<Shared>);
 impl Drop for Asked { fn drop(&mut self) { self.0.asked.fetch_sub(1, SeqCst); } }
+// Published messages stay readable while the next picture or script is in progress.
+fn publish(tells: &mut Vec<String>, new: Vec<String>) {
+    for text in new {
+        if !tells.contains(&text) { tells.push(text); }
+    }
+    tells.drain(..tells.len().saturating_sub(12));
+}
+
 impl Shared {
     fn with<T>(&self, f: impl FnOnce(&mut Report) -> T) -> T { f(&mut self.report.lock().unwrap_or_else(|e| e.into_inner())) }
     fn rule(&self, body: &mut Body) {
@@ -305,9 +313,11 @@ impl Loop {
             self.body.hands.free()?;
             self.body.due()?;
             let version = self.shared.version.load(SeqCst);
-            let mut tells = self.shared.with(|r| std::mem::take(&mut r.tells));
+            let mut tells = vec![];
             let looked = self.wired(&mut tells, version, tick).look();
-            self.shared.with(|r| r.tells = tells);
+            if !tells.is_empty() {
+                self.shared.with(|r| if self.shared.version.load(SeqCst) == version { publish(&mut r.tells, tells); });
+            }
             looked?;
             self.watch();
             self.step()?;
@@ -366,7 +376,7 @@ impl Loop {
     fn step(&mut self) -> Result<()> {
         let Some(mut p) = self.program.take() else { return Ok(()) };
         if self.shared.version.load(SeqCst) != p.version { return self.body.release(None); }
-        let mut tells = self.shared.with(|r| std::mem::take(&mut r.tells));
+        let mut tells = vec![];
         let t = p.since.elapsed().as_secs_f64();
         let mut wired = self.wired(&mut tells, p.version, p.since);
         let mut done = p.script.start(&mut wired);
@@ -380,13 +390,17 @@ impl Loop {
         let known = self.pilot.as_ref().map(|p| p.notes.clone()).unwrap_or_default();
         // One without `frame` has done all of it in this one step.
         let ran = if plays { t } else { p.since.elapsed().as_secs_f64() };
-        self.shared.with(|r| { (r.tells, r.ran, r.acts, r.pilot) = (tells, ran, acts, known); r.frames += 1; });
+        self.shared.with(|r| if self.shared.version.load(SeqCst) == p.version {
+            publish(&mut r.tells, tells);
+            (r.ran, r.acts, r.pilot) = (ran, acts, known);
+            r.frames += 1;
+        });
         if let Some(why) = gone { return Err(why); }
         let newer = self.shared.version.load(SeqCst) != p.version;
         match done {
             Ok(()) if plays && !newer => self.program = Some(p),
             // A program without `frame` says what to do one after the other, and is through now.
-            Ok(()) => { self.body.release(None)?; if !newer { self.shared.with(|r| (r.running, r.finished) = (false, true)); } }
+            Ok(()) => { self.body.release(None)?; self.shared.with(|r| if self.shared.version.load(SeqCst) == p.version { (r.running, r.finished) = (false, true); }); }
             Err(f) => { self.body.release(None)?; self.fault(p.version, f); }
         }
         Ok(())

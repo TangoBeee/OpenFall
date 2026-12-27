@@ -77,6 +77,7 @@ struct Bar {
     auto: bool,
     offers: bool,
     release: Option<String>,
+    summon: super::summon::Shortcut,
     shortcut: &'static str,
     save_failed: bool,
     agents: serde_json::Value,
@@ -519,10 +520,13 @@ pub fn run(review: bool) -> Result<(), String> {
                 .and_then(|e| e["id"].as_str())
                 .unwrap_or("local")
                 .to_owned();
-            Ok(Box::new(Bar {
-                shortcut: crate::providers::config_dir()
+            let shortcut = crate::providers::config_dir()
                     .and_then(|dir| std::fs::read_to_string(dir.join("summon-shortcut")).ok())
-                    .map_or(SHORTCUTS[0], |value| shortcut(&value)),
+                    .map_or(SHORTCUTS[0], |value| shortcut(&value));
+            let mut summon = super::summon::Shortcut::new(cc.egui_ctx.clone());
+            if !review { summon.set(shortcut); }
+            Ok(Box::new(Bar {
+                shortcut, summon,
                 save_failed: false,
                 agents,
                 provider,

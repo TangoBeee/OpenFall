@@ -32,7 +32,7 @@ const EDIT: &str = "org.a11y.atspi.EditableText";
 const VALUE: &str = "org.a11y.atspi.Value";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 
-fn wayland() -> bool {
+pub(crate) fn wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
         || std::env::var_os("WAYLAND_SOCKET").is_some()
         || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))

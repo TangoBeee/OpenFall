@@ -14,6 +14,8 @@ pub struct Vad {
 }
 
 impl Vad {
+    pub fn silent_start(&self) -> bool { self.start.is_none() && self.voiced == 0 && self.cursor >= 400 * FRAME }
+
     /// Stop after 700 ms of quiet. Keep 200 ms on either side for soft consonants.
     pub fn push(&mut self, chunk: &[i16]) -> Option<Vec<i16>> {
         self.samples.extend_from_slice(chunk);
@@ -69,6 +71,15 @@ mod tests {
         let audio = [tone(2, 100), tone(20, 3000), tone(34, 100)].concat();
         assert!(vad.push(&audio).is_none());
         assert_eq!(vad.push(&tone(1, 100)).unwrap(), audio[..32 * FRAME]);
+    }
+
+    #[test]
+    fn silent_dictation_times_out_without_a_transcript() {
+        let mut vad = Vad::default();
+        assert!(vad.push(&tone(399,0)).is_none());
+        assert!(!vad.silent_start());
+        assert!(vad.push(&tone(1,0)).is_none());
+        assert!(vad.silent_start());
     }
 
     #[test]

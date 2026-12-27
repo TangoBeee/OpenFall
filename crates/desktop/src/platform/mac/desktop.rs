@@ -7,6 +7,7 @@ impl Desktop for Native {
     fn default_browser(&self) -> Option<String> { default_browser_os() }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { files::find(want, stop) }
     fn opens_with(&self, path: &std::path::Path) -> Option<String> { apps::app_for(path) }
+    fn arrange(&mut self, words: &str, gate: &dyn Gate) -> Option<Result<String>> { arrange::run(words, gate) }
     fn settings(&self, words: &str) -> Option<(String, bool)> { settings::find(words) }
     fn show(&mut self, what: &str) -> Result<()> { apps::show(what) }
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { Some(Box::new(install::Folders::new())) }

@@ -350,6 +350,7 @@ pub trait Desktop {
     fn install(&mut self, _file: &std::path::Path, _stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { Ok(None) }
     /// The app that a file or folder opens in, by its name, where the system tells.
     fn opens_with(&self, _path: &std::path::Path) -> Option<String> { None }
+    fn arrange(&mut self, _words: &str, _gate: &dyn Gate) -> Option<Result<String>> { None }
     /// The page of the computer's own settings that these words lead to: what `show` opens it by, and
     /// whether they are its very name.
     fn settings(&self, _words: &str) -> Option<(String, bool)> { None }
@@ -1113,6 +1114,9 @@ impl Session {
         crate::ui::show::asks();
     }
 
+    pub fn arrange(&mut self, words: &str, gate: &dyn Gate) -> Option<Result<String>> {
+        self.desk.arrange(words, gate)
+    }
     pub fn finish(&mut self, text: &str) {
         if self.badges.as_ref().is_some_and(|(t,_)| t.elapsed() < Duration::from_secs(20)) {
             self.show.status(text);

@@ -52,6 +52,7 @@ fn record() -> Result<Vec<i16>> {
         if let Some(samples) = vad.push(&chunk) {
             return Ok(samples);
         }
+        if vad.silent_start() { return Err("No speech heard in eight seconds.".into()); }
     }
     Err("No complete utterance in 60 seconds. Speak and pause to finish.".into())
 }

@@ -521,6 +521,7 @@ mod web;
 pub(crate) use web::release_for as release_apps;
 mod focus;
 
+mod arrange;
 mod layout;
 pub use layout::*;
 

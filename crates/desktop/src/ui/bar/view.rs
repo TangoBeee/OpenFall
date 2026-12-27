@@ -3,6 +3,11 @@ use super::*;
 impl eframe::App for Bar {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
+        let summoned = self.summon.pressed();
+        if summoned {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
         if std::mem::take(&mut self.place_bar) { self.monitor(ctx, None); }
         if let Some(Ok(result)) = self.listening.as_ref().map(|rx| rx.try_recv()) {
             self.listening = None;
@@ -131,6 +136,7 @@ impl eframe::App for Bar {
                                 .hint_text("Ask Openfall…")
                                 .desired_width(205.),
                         );
+                        if summoned { edit.request_focus(); }
                         if edit.changed() {
                             self.prewarm()
                         }
@@ -201,12 +207,12 @@ impl eframe::App for Bar {
                                 self.save_failed = save_shortcut(self.shortcut).is_err();
                                 if self.save_failed {
                                     self.shortcut = previous;
-                                }
+                                } else { self.summon.set(self.shortcut); }
                             }
                             if self.save_failed {
                                 ui.label("Could not save shortcut.");
                             }
-                            ui.small("Preference only. Global shortcuts are unavailable on this platform.");
+                            ui.small(self.summon.status);
                             ui.separator();
                             if let Some(agents) = self.agents.as_array() {
                                 for entry in agents {

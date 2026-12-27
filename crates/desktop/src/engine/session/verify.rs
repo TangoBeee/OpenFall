@@ -36,6 +36,8 @@ impl Session {
         // In an app that draws itself the picture is all that can tell of an effect.
         let (mut drawn, mut slid) = (self.drawn.take(), None::<crate::capture::shot::Thumb>);
         let mut asis = self.asis.take();
+        let aim = target.filter(|_| !drag && matches!(op, Op::Click)).and_then(|n| n.rect);
+        let mut area = None;
         // Where much of the window is a picture, that tells what a button did, and the focus tells nothing.
         let (mut eye, mut seen, mut lit) = (self.eye.take(), None::<u64>, false);
         let by_eye = eye.is_some();
@@ -165,13 +167,15 @@ impl Session {
             // An app of its own shows at once that it does something. Where even the picture is the same
             // as before, nothing will come.
             let mut other = false;
-            if let Some((was, p)) = asis.take_if(|_| !changed && expect.is_none() && !nav && elapsed() >= 350).and_then(|was| Some((was, self.desk.capture(false).ok()?.thumb))) {
+            if let Some((was, p)) = asis.take_if(|_| !changed && expect.is_none() && !nav && elapsed() >= 350).and_then(|was| Some((was, self.desk.capture(false).ok()?))) {
+                area = super::pointer::around(p.rect, aim);
+                let p = p.thumb;
                 if was.like(&p) {
                     last = Some(now);
                     break;
                 }
                 // A photo that was turned: the picture alone tells of that.
-                if matches!(op, Op::Click) && drawn.is_none() && was.diff(&p, None) > 0.002 { (drawn, slid, other) = (Some(was), Some(p), true); }
+                if matches!(op, Op::Click) && drawn.is_none() && was.diff(&p, area) > 0.002 { (drawn, slid, other) = (Some(was), Some(p), true); }
             }
             if let Some(eye) = eye.as_mut().filter(|_| !changed && expect.is_none() && !nav) {
                 if let Some((other, itself)) = self.desk.capture(false).ok().and_then(|now| eye.look(&now, false)) {
@@ -186,8 +190,8 @@ impl Session {
             }
             // There and quiet: what still slides into its place would swallow the next key.
             if let Some(was) = drawn.as_ref().filter(|_| !changed && !other && expect.is_none()) {
-                let p = self.desk.capture(false).ok().map(|p| p.thumb).filter(|p| was.diff(p, None) > 0.002);
-                let rests = p.as_ref().zip(slid.as_ref()).is_some_and(|(p, l)| if still { l.diff(p, None) <= 0.002 } else { l.like(p) });
+                let p = self.desk.capture(false).ok().map(|p| { area = super::pointer::around(p.rect, aim); p.thumb }).filter(|p| was.diff(p, area) > 0.002);
+                let rests = p.as_ref().zip(slid.as_ref()).is_some_and(|(p, l)| if still || area.is_some() { l.diff(p, area) <= 0.002 } else { l.like(p) });
                 slid = p;
                 if rests || still && slid.is_some() && elapsed() >= 600 {
                     last = Some(now);

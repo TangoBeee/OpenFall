@@ -102,7 +102,7 @@ impl Socket {
     }
     /// Connect and hand over the instructions, before there is anything to ask.
     pub(super) fn warm(&mut self, base: &Value, history: &[Value]) {
-        if self.failed || self.last.is_some() || self.connect().is_err() { return; }
+        if self.failed || self.last.is_some() || super::limit::check().is_err() || self.connect().is_err() { return; }
         let mut body = base.clone();
         body["type"] = json!("response.create");
         body["generate"] = json!(false);
@@ -145,6 +145,7 @@ impl Socket {
             body["type"] = json!("response.create");
             body["input"] = history[from.map_or(0, |l| l.1)..].iter().map(item).collect();
             if let Some((id, _)) = from { body["previous_response_id"] = json!(id); }
+            super::limit::check()?;
             if self.wire.is_none() || self.send(&body).is_err() { self.wire = None; continue; }
             self.pictures += usize::from(has_picture);
             self.open = true;

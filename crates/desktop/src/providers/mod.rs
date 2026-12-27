@@ -44,6 +44,7 @@ pub(crate) mod models;
 pub(crate) mod redact;
 pub(crate) mod stuck;
 pub(crate) mod usage;
+pub(crate) mod limit;
 
 use anthropic::Anthropic;
 use claude::Claude;
@@ -343,6 +344,7 @@ fn short(url: &str, headers: &[String], body: Option<&Value>, seconds: &str) -> 
 /// message on a non-2xx status.
 pub(crate) fn post_stream(url: &str, headers: &[String], body: &Value, gate: &dyn Gate, on_line: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
     failure::record(None);
+    if !headers.is_empty() { limit::check()?; }
     // A model on this computer may need many minutes to read a screen; Stop ends it at any time.
     let most = if url.starts_with("http://") { 1800 } else { 300 };
     let mut config = format!("url = {}\nrequest = \"POST\"\nno-buffer\nsilent\nshow-error\nmax-time = {most}\nconnect-timeout = 10\n", cfg(url));

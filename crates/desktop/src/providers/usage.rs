@@ -17,9 +17,14 @@ pub struct Request {
     cached: u64,
     writes: u64,
     usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reported: Option<f64>,
 }
 
 impl Request {
+    #[cfg(test)]
+    pub(super) fn priced(reported: Option<f64>) -> Self { Self { usd: Some(55.), reported, ..Default::default() } }
+
     /// Merge cumulative snapshots, including the separate message start and delta.
     pub fn observe(&mut self, event: &Value) {
         let g = &event["usageMetadata"];
@@ -104,18 +109,24 @@ impl Request {
 
 /// Call once per completed response, including Realtime response.done.
 pub fn record(model: &str, mut request: Request) {
+    request.reported = request.usd;
+    let missing = request.reported.is_none();
     if request == Request::default() {
+        let _ = super::limit::inspect(true);
         return;
     }
     let Some(dir) = crate::providers::config_dir() else { return };
     request.usd = request.usd.or_else(|| request.cost(model));
-    let day = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs() / 86400;
+    let day = day();
     if append(&dir, day, request).is_err() {
         eprintln!("Could not save model usage.");
     }
+    let _ = super::limit::inspect(missing);
 }
 
-fn append(dir: &Path, day: u64, request: Request) -> io::Result<()> {
+pub(super) fn day() -> u64 { SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs() / 86400 }
+
+pub(super) fn append(dir: &Path, day: u64, request: Request) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut line = serde_json::to_vec(&(day, request))?;
     line.push(b'\n');

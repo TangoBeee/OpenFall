@@ -209,6 +209,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         Ok(o) => {
             if session.tick { show::tick(); }
             if session.overheard { show::nothing(); }
+            if let Some(note) = providers::limit::notice() { println!("{note}"); }
             println!("{}", o.message);
             if !o.ok {
                 std::process::exit(2)
@@ -301,6 +302,15 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     // `hearing::taken` does what is left out here.
     let plainly = !session.doubted && !showing;
     if plainly && session.mode == session::Mode::Run && !session.demo {
+        if open.is_none() && early.is_empty() && !gate.talking() && !gate.waiting() {
+            if session.approve == session::Approve::Risky && !session.consent_per_app {
+                if let Some(result) = providers::limit::command(text, gate).or_else(|| session.arrange(text, gate)) {
+                    let message = result?;
+                    session.finish(&message);
+                    return Ok(agent::Outcome { message, ok: true });
+                }
+            }
+        }
         use chrono::Local;
         if let Some(said) = session.later.command(text, Local::now()) {
             while gate.talking() && !gate.waiting() { gate.sleep(std::time::Duration::from_millis(15))?; }

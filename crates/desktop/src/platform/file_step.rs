@@ -135,7 +135,7 @@ fn external(path: &Path) -> Option<&Path> {
     (unsafe { GetDriveTypeW(wide.as_ptr()) } == 2).then_some(root)
 }
 
-fn allowed(path: &Path, home: &Path) -> io::Result<()> {
+pub(crate) fn allowed(path: &Path, home: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -239,7 +239,7 @@ fn inventory(root: &Path, home: &Path, stop: &dyn Fn() -> bool) -> io::Result<Ve
     Ok(all)
 }
 
-fn checked(path: &Path,home: &Path) -> io::Result<bool> {
+pub(crate) fn checked(path: &Path,home: &Path) -> io::Result<bool> {
     allowed(path,home)?;
     let m = path.symlink_metadata()?;
     if !(m.is_dir() || m.is_file()) || path.canonicalize()? != path { return denied(); }

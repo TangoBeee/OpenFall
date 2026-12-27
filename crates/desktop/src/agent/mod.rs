@@ -125,6 +125,7 @@ pub fn plan(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut d
 
 fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut dyn Model, recording: &mut crate::agent::workflows::Recording) -> Result<Outcome> {
     let (started, begun) = (Instant::now(), std::time::SystemTime::now());
+    if let Some(out) = session.script(gate, model, false)? { return Ok(out); }
     // Another app that came up, once it was told.
     let mut beside: Option<String> = None;
     session.disclosure = crate::engine::disclosure::Disclosure::new(request);
@@ -497,6 +498,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             continue;
         }
         if turn - worked.0 >= STUCK.1 || worked.1.elapsed() > STUCK.0.max(slowest * 4) {
+            if verified == 0 && failed > 0 { if let Some(out) = session.script(gate, model, true)? { return Ok(out); } }
             let msg = format!("Stopped: no progress for a while. {verified} steps verified. Say “continue” to go on.") + if dead_words > 0 { blind(session) } else { "" };
             session.finish(&msg);
             return Ok(Outcome { message: msg, ok: false });
@@ -1473,6 +1475,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // only cost time. What it says is missing is for the person to hear.
         if let Some((true, text)) = ending.as_ref().filter(|(_, text)| (guard::gave_up(text) || guard::not_over(text)) && ends && !gate.waiting() && session.mode == Mode::Run && argued >= if guard::keeps_on(request) { 6 } else { 3 }) {
             trace(started, "it has no further step");
+            if verified == 0 && guard::gave_up(text) {
+                if let Some(out) = session.script(gate, model, true)? { return Ok(out); }
+            }
             let text = crate::providers::redact::scrub(text.clone());
             session.finish(&text);
             return Ok(Outcome { ok: guard::ended(&text) && !guard::gave_up(&text), message: text });
@@ -1673,6 +1678,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 let msg = if picture && !session.recolours() { summary(PICTURE, verified, unverified, started) }
                     else if picture { summary("I coloured what I could 🎨 A part of it did not take its colour. Which one shall I try again?", verified, unverified, started) }
                     else { "Stopped: nothing worked three times in a row. Try saying it another way.".to_string() + if dead_words > 0 { blind(session) } else { "" } };
+                if !picture && verified == 0 { if let Some(out) = session.script(gate, model, true)? { return Ok(out); } }
                 session.finish(&msg);
                 return Ok(Outcome { ok: picture && !session.recolours(), message: msg });
             }

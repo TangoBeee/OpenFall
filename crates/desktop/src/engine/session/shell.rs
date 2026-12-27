@@ -1,6 +1,7 @@
 //! `run "du -sh ~/Downloads"`: a command of the system, where that is the short way. What it is
 //! allowed is decided here; the sandbox of the system holds it to that.
 use super::*;
+mod script;
 use crate::{engine::shell::{self, Job, Plan}, platform::command::Ran};
 use std::path::{Path, PathBuf};
 

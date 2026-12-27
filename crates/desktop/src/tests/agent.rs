@@ -1305,7 +1305,10 @@ fn pointing_never_lets_a_model_press_the_target() {
         let mut model = Script { replies: vec!["click_at 40 40\ndone \"ok\""], prompts: prompts.clone() };
         let state = Rc::new(RefCell::new(CanvasState::default()));
         let mut s = canvas(&state);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        s.show = Show::recorded(events.clone());
         let out = crate::agent::run(&mut s, &Allow, request, &mut model);
+        assert!(events.lock().unwrap().iter().any(|(_, event)| event["ev"] == "draw"));
         assert!(state.borrow().clicks.is_empty() && prompts.borrow().is_empty(), "{request}");
         assert!(out.unwrap().ok);
     }

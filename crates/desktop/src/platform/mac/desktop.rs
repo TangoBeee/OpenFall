@@ -365,6 +365,7 @@ impl Desktop for Native {
     fn lend(&mut self, real: bool) {
         self.lent = real;
     }
+    fn gecko(&self) -> bool { self.gecko }
     fn in_front(&self) -> bool { frontmost() == Some(self.pid) }
     fn elsewhere(&self) -> bool {
         !window_list().iter().any(|w| w.pid == self.pid && w.layer == 0 && w.rect[2] > 1. && w.rect[3] > 1.) && self.front_window().is_some()

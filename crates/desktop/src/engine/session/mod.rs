@@ -20,6 +20,7 @@ use std::{
 };
 
 mod steps;
+pub(crate) mod place;
 mod alike;
 pub use news::News;
 #[cfg(target_os = "macos")]
@@ -451,6 +452,7 @@ pub trait Desktop {
     /// Use the person's pointer for gestures until told otherwise.
     fn lend(&mut self, _real: bool) {}
     /// Is the app that was worked in the one in front? True where this system cannot say.
+    fn gecko(&self) -> bool { false }
     fn in_front(&self) -> bool { true }
     /// Is the person in another app by now than when this one was looked for without a name, or on another page
     /// of it? False where this system cannot say.
@@ -608,6 +610,8 @@ pub struct Session {
     dragged: Option<measure::Drag>,
     /// The picture right before a press on a button, where only that tells what it did.
     eye: Option<pointer::Eye>,
+    pub(crate) private_task: bool,
+    place_failed: bool,
     pub private_answer: bool,
     pub file_answer: bool,
     pub history: crate::agent::Conversation,
@@ -631,6 +635,8 @@ pub struct Session {
     pub tick: bool,
     /// The open microphone heard the request, and it may have been talk with someone else.
     pub doubted: bool,
+    // A model may decide who was addressed. It cannot grant permission.
+    pub unconfirmed: bool,
     /// So many seconds after the last thing they asked, where that is not long ago.
     pub since_last: Option<u64>,
     /// It was that: nothing is done for it, nothing is said, and nothing is kept of it.
@@ -650,6 +656,8 @@ pub struct Session {
     pub demo: bool,
     /// What the person typed or said; a site named in it opens without asking.
     pub user_request: String,
+    pub(crate) ticket: Option<std::path::PathBuf>,
+    pub(crate) needs_access: bool,
     /// Games that were played for this request, each with what came of it: none is played twice, and the next
     /// one is another one. `onward`: what the model wrote to do next, below the end of a game. `anew`: the
     /// conversation was started anew while one was played, so that all before it is forgotten.
@@ -719,6 +727,8 @@ pub struct Session {
     docked: bool,
     last_act: Option<Instant>,
     /// Sites this session opened, so their tabs are its own to move on.
+    original_tabs: Option<place::Tabs>,
+    early_tab: Option<(u64,u64)>,
     opened: HashSet<String>,
     /// What the pages in the tabs that this task opened call themselves. In memory only.
     our_tabs: HashSet<String>,
@@ -937,6 +947,8 @@ impl Session {
             #[cfg(feature = "realtime")]
             browser: None,
             mode: Mode::Run,
+            private_task: false,
+            place_failed: false,
             private_answer: false,
             file_answer: false,
             history: Default::default(),
@@ -947,7 +959,7 @@ impl Session {
             asked_in: None,
             disclosure: Default::default(),
             entered: false, offhand: false, unseen: false, asking: false, tick: false,
-            doubted: false, since_last: None, overheard: false, corrects: None,
+            doubted: false, unconfirmed: false, since_last: None, overheard: false, corrects: None,
             held: vec![],
             window: None,
             acting: None,
@@ -958,7 +970,7 @@ impl Session {
             consent_per_app: false,
             yield_to_user: false,
             demo,
-            user_request: String::new(),
+            user_request: String::new(), ticket: None, needs_access: false,
             games: vec![],
             onward: vec![],
             closing: false,
@@ -993,6 +1005,7 @@ impl Session {
             last_mark: None,
             docked: false,
             last_act: None,
+            original_tabs: None, early_tab: None,
             opened: HashSet::new(),
             our_tabs: HashSet::new(),
             cur_tab: None,
@@ -1080,6 +1093,7 @@ impl Session {
         // on to and what is noted here have to be the same one.
         let _ = self.desk.rebind();
         let instance = self.desk.instance()?;
+        self.check_place(instance.as_ref())?;
         if instance != self.instance { self.clear_followups(); }
         self.instance = instance;
         self.clear_badges();
@@ -1106,6 +1120,7 @@ impl Session {
     }
 
     fn check_instance(&self) -> Result<()> {
+        self.check_place(self.instance.as_ref())?;
         if self.attached && self.instance != self.desk.instance()? {
             return Err("Attached app changed. Attach again.".into());
         }
@@ -1117,6 +1132,7 @@ impl Session {
     fn sync_instance(&mut self) -> Result<()> {
         if self.attached {
             let live = self.desk.instance()?;
+            self.check_place(live.as_ref())?;
             if self.instance.as_ref().zip(live.as_ref()).is_some_and(|(a, b)| a.window_moved(b)) {
                 self.desk.rebind()?;
                 self.instance = self.desk.instance()?;
@@ -1168,6 +1184,9 @@ impl Session {
             let how = crate::agent::words::follow(&words.trim().trim_end_matches(['.', '!']).to_lowercase())?.factor()?;
             Some((self.last_change()?.window?, how))
         });
+        if self.ticket.is_some() && (adjust.is_some() || crate::platform::layout_requested(words.trim().trim_end_matches('.').to_lowercase().as_str())) {
+            if let Err(e) = self.claim() { return Some(Err(e)); }
+        }
         self.desk.arrange(words, gate, adjust).map(|result| result.map(|(message, window)| {
             if let Some(place) = window.filter(|p| p.before != p.after) {
                 self.history.current = self.change(repeat::Kind::Window, None, 1., None).map(|mut c| { c.window = Some(place); c });
@@ -1183,6 +1202,11 @@ impl Session {
         Ok(result.unwrap_or_else(|| "I couldn't read that here.".into()))
     }
     pub fn finish(&mut self, text: &str) {
+        if self.placed() && !text.is_empty() {
+            let mut out = crate::agent::Outcome { message: text.into(), ok: true };
+            self.place_outcome(&mut out);
+            if !out.ok { self.show.end(&out.message); return; }
+        }
         if self.badges.as_ref().is_some_and(|(t,_)| t.elapsed() < Duration::from_secs(20)) {
             self.show.status(text);
         } else {

@@ -30,6 +30,7 @@ impl Native {
 }
 
 impl Desktop for Native {
+    fn gecko(&self) -> bool { self.toolkit.eq_ignore_ascii_case("Gecko") }
     fn in_front(&self) -> bool { self.win.as_ref().and_then(|w| proxy(self.bus().ok()?,w,ACCESS).ok()).is_some_and(|p| state(&p) & ACTIVE != 0) }
     fn commands(&mut self, fresh: bool) -> Option<Vec<Choice>> {
         if !fresh { return self.menus.cached(); }

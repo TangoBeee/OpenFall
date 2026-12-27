@@ -1332,6 +1332,7 @@ pub fn show_only(request: &str) -> bool {
         return true;
     }
     for wh in ["where is ", "wheres ", "where are ", "where can i find "] {
+        if leading_place && names_screen_place(request) && s.contains(&format!(" {wh}")) { return true; }
         if let Some(rest) = s.strip_prefix(wh) {
             if names_screen_place(request) || has_ui(rest) { return true; }
             let Some((head, _)) = rest.split_once(" and ") else { return false };

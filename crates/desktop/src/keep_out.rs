@@ -207,6 +207,7 @@ impl Desktop for Guard<'_> {
     fn knock(&mut self, at: Point) -> Result<bool> { self.here()?; self.inner.knock(at) }
     fn soft_breaks(&mut self, on: bool) { self.inner.soft_breaks(on) }
     fn lend(&mut self, real: bool) { self.inner.lend(real) }
+    fn gecko(&self) -> bool { self.inner.gecko() }
     fn in_front(&self) -> bool { if self.here().is_err() { return Default::default(); } self.inner.in_front() }
     fn moved_on(&self) -> bool { if self.here().is_err() { return true; } self.inner.moved_on() }
     fn elsewhere(&self) -> bool { if self.here().is_err() { return true; } self.inner.elsewhere() }

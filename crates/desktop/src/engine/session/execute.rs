@@ -1,6 +1,18 @@
 use super::*;
 
 impl Session {
+    // The bar can retry until the first action. Whichever side creates this empty file wins.
+    pub(crate) fn claim(&mut self) -> Result<()> {
+        Self::claim_ticket(&mut self.ticket)
+    }
+    pub(crate) fn claim_ticket(ticket: &mut Option<std::path::PathBuf>) -> Result<()> {
+        if let Some(path) = ticket.as_ref() {
+            std::fs::File::create_new(path).map_err(|_| "Request already stopped.")?;
+            *ticket = None;
+        }
+        Ok(())
+    }
+
     /// Does this step write something down, other than what is to be looked up?
     fn writes(&self, step: &Step) -> bool {
         let field = match step {
@@ -12,6 +24,7 @@ impl Session {
     }
     /// Run one step with risk checks, overlay, dispatch and verification.
     pub fn run(&mut self, step: &Step, gate: &dyn Gate) -> Result<Value> {
+        if self.unconfirmed && matches!(step, Step::Run { .. } | Step::Web { .. }) { return Err("Blocked: unconfirmed speech.".into()); }
         // Check before special field setters, web requests and any implicit attachment.
         if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Draw { .. } | Step::Point { .. } | Step::Numbers) {
             if self.show_only() {
@@ -29,6 +42,11 @@ impl Session {
         // Whoever drives: an agent of our own, one from outside, a voice.
         if self.for_a_person_only(step) { return Err("Blocked: only the person may do a human check. Tell them, and go on once it is done.".into()); }
         if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Web { .. }) { gate.settle()?; }
+        if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Find { .. }) { self.claim()?; }
+        if self.steps == 0 && self.began.is_none() && !self.placed() && !self.user_request.is_empty() {
+            self.begin_place(&self.user_request.clone());
+        }
+        self.before_place_step(step, gate)?;
         let text = step.describe(&|id| self.label(id));
         // A message or a file: the log says what kind of thing it was, and not what stood there.
         let logged = if let Step::Menu { id: Some(id), name } = step { Some(format!("{} ({})", clip(name.trim(), 60), self.index(*id).map_or("text", |i| self.nodes[i].role.as_str()))) } else { None };
@@ -59,6 +77,8 @@ impl Session {
                 }
             } else { self.history.current = None; }
         }
+        if self.mode == Mode::Run { self.closed_place(step); }
+        if result.is_ok() && self.placed() && self.mode == Mode::Run { result = result.and_then(|v| self.after_place_step(step).map(|_| v)); }
         if let Some(name) = pick.filter(|_| result.is_ok()) { self.tool_chosen(&name); }
         self.follow_our_tab(step, &page_before);
         // Those may bring another conversation up; the others tell it themselves (see `keeps_to`).
@@ -123,6 +143,7 @@ impl Session {
     }
 
     pub fn begin_acting(&mut self) -> Result<()> {
+        self.claim()?;
         if self.acting.is_none() {
             self.acting = Some(crate::engine::acting_lock::acquire()?);
         }
@@ -174,6 +195,10 @@ impl Session {
         }
         if let Step::Point { id, .. } = step {
             let (rect, name, role, area) = self.target_rect(*id, gate)?;
+            if self.show_only() {
+                if !self.show.can_draw() { return Err("I couldn't mark it on screen.".into()); }
+                self.show.draw(vec![json!({"kind":"ellipse","rect":rect,"text":clip(&name,36),"locate":true})]);
+            }
             self.show.aim(rect, text);
             self.show.pause();
             self.last_mark = Some(crate::agent::Marked { id: Some(*id), name, role, rect, app: self.app_name(), area, at: Instant::now() });
@@ -395,6 +420,7 @@ impl Session {
             verdict = self.gesture_verdict(*kind, subject.unwrap(), dest, verdict);
         }
         let deed = matches!(verdict, Risk::Ask(_));
+        if deed && self.unconfirmed { return Err("Blocked: unconfirmed speech.".into()); }
         // In a message Return alone would send every paragraph by itself.
         let soft = matches!(&op, Op::Fill(t) | Op::Type(t) if t.trim_end_matches(['\n', '\r']).contains('\n')) && risk::writes_to_people(subject, &self.desk.app());
         if matches!((&verdict, step), (Risk::Ask(_), Step::Click { .. })) && !flagged
@@ -546,6 +572,7 @@ impl Session {
         } else {
             self.hand_over(index, &op, soft).map_err(|e| format!("{UNKNOWN} ({e})"))?;
         }
+        if let Op::Key(keys) = &op { self.opened_window(keys, false, gate)?; }
         // Choosing "Approve" among the answers of a form sends nothing off.
         let sends = deed && !matches!(op, Op::Click if node.as_ref().is_some_and(verify::chooses));
         self.deeds += usize::from(sends);

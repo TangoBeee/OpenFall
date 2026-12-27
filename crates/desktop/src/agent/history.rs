@@ -6,12 +6,41 @@ pub fn with_history(session: &mut Session, request: &str, run: impl FnOnce(&mut 
     if reset || session.history.last.is_some_and(|t| t.elapsed().as_secs() >= KEPT) {
         session.history = Conversation::default();
     }
+    if session.placed() && (starts_anew(request) || request.to_ascii_lowercase().strip_prefix("open ").is_some_and(|a| session.has_app(a) && !crate::platform::is_browser(a))) {
+        let low = request.to_lowercase();
+        if !["search", "play", "continue", "go to", "visit", "find"].iter().any(|w| low.starts_with(w))
+            && !low.contains('.') && !low.contains("window") && !low.contains("tab") && !super::early::split(request,true,session).done.iter().any(|s| matches!(s, super::early::Certain::Site { .. })) {
+            session.history.browser = None;
+        }
+    }
     if reset { return Ok(Outcome { message:"Conversation cleared.".into(), ok:true }); }
     (session.entered, session.offhand, session.unseen, session.asking) = (false, false, false, false);
     session.began = Some(Instant::now());
     session.history.current = None;
     session.history.volume = None;
-    let outcome = run(session).map_err(crate::providers::redact::scrub);
+    let off = session.memory.off;
+    session.private_task = false;
+    session.begin_place(request);
+    let low = request.to_lowercase();
+    let mut outcome = if ["other profile", "different profile", "another profile"].iter().any(|s| low.contains(s))
+        && (low.contains("browser") || low.contains("go to") || low.contains('.') || crate::platform::is_browser(&session.app_name())) {
+        Err("I can’t verify which browser profile is active.".into())
+    } else { run(session).map_err(crate::providers::redact::scrub) };
+    if let Ok(o) = &mut outcome { session.place_outcome(o); }
+    if session.private_task {
+        private_mode(false);
+        session.memory.off = off;
+        session.memory.about.clear();
+        session.forget_private_page();
+        outcome = outcome.map(|mut o| {
+            o.message = if o.ok { "Done." } else { "I couldn't complete the private task." }.into();
+            o
+        }).map_err(|_| "I couldn't complete the private task.".to_string());
+        session.began = None;
+        session.tick = false;
+        session.history = Conversation { last: Some(Instant::now()), browser: session.history.browser.take(), ..Default::default() };
+        return outcome;
+    }
     if session.private_answer { session.history.change = None; return outcome; }
     // What ended before anybody knew whether it was meant for Openfall is talk too: nothing is kept of it.
     session.overheard = session.doubted && match &outcome { Ok(o) => o.ok && hearing::not_meant(super::telling::bare(&o.message).0), Err(_) => session.steps == 0 };
@@ -57,6 +86,8 @@ const KEPT: u64 = 600;
 pub struct Conversation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badges: Option<(std::time::SystemTime, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) browser: Option<crate::engine::session::place::Place>,
     turns: Vec<(String, String)>,
     screen: String,
     /// The well-known site that a request named, while the person stays there. Kept although
@@ -172,7 +203,7 @@ impl Conversation {
     pub fn save(&self, demo: bool) -> std::io::Result<()> {
         use std::{fs, io::Write};
         let Some(path) = Self::path(demo) else { return Ok(()) };
-        if self.turns.is_empty() {
+        if self.turns.is_empty() && self.browser.is_none() {
             return match fs::remove_file(path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 result => result,
@@ -224,8 +255,11 @@ fn conversation_expires_and_resets() {
     let task = |_: &mut Session| Ok(Outcome { message:"saved".into(), ok:true });
     with_history(&mut s, "first", task).unwrap();
     let Some(then) = Instant::now().checked_sub(std::time::Duration::from_secs(600)) else { return }; // Started just now: on Windows its clock goes back no further.
+    assert!(with_history(&mut s,"open board.example in another profile", |_| unreachable!()).is_err());
+    s.history.browser = Some(Default::default());
     s.history.last = Some(then);
     with_history(&mut s, "second", |s| {
+        assert!(!s.placed());
         assert!(s.history.context().is_empty());
         task(s)
     }).unwrap();

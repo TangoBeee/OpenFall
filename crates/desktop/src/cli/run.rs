@@ -9,7 +9,6 @@ use std::{
 /// The bar says that macOS does not let Openfall act in apps yet. What needs no more than an answer, a reminder
 /// or an app that opens is done all the same; for the rest the bar asks for that permission, and goes on then.
 const NO_ACCESS: &str = "Enable Accessibility for desktop control.";
-fn no_access() -> bool { std::env::var_os("OPENFALL_NEEDS_ACCESS").is_some() }
 
 /// One request from the command bar. Started when the person begins typing,
 /// so the app they were in is captured and the agent connection is warm by
@@ -20,10 +19,12 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     gate.in_words.store(std::env::var("OPENFALL_ASKS").is_ok_and(|v| v == "voice"), SeqCst);
     let mut session = Session::new(desktop(demo), demo);
     session.mode = mode;
+    session.needs_access = std::env::var_os("OPENFALL_NEEDS_ACCESS").is_some();
+    session.ticket = std::env::var_os("OPENFALL_CLAIM").map(Into::into);
     session.yield_to_user = !demo && mode == session::Mode::Run;
     session.auto = gate.auto.clone();
     // Capture the app the person is working in before anything else changes focus.
-    let _ = session.attach(None, gate.as_ref());
+    if !session.needs_access { let _ = session.attach(None, gate.as_ref()); }
 
     // Warm the provider in parallel with typing.
     let connect = || (provider != "local").then(|| {
@@ -51,7 +52,8 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     let mut place: Option<agent::later::Place> = None;
     // The request was spoken: other ways it was written down.
     let mut also: Option<Vec<String>> = None;
-    let mut early_live = mode == session::Mode::Run;
+    let mut loaded = false;
+    let mut early_live = mode == session::Mode::Run && !session.needs_access;
     let mut shown = false;
     let mut input = io::stdin().lock();
     let text = loop {
@@ -73,12 +75,13 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         if let Some(ago) = agent::hearing::in_doubt(&line) { (heard, session.since_last) = (true, ago); continue; }
         if let Some(there) = line.strip_prefix("\u{1}place ") { place = serde_json::from_str(there).ok(); continue; }
         if let Some(other) = line.strip_prefix("\u{1}also ") { also = Some(agent::hearing::others(other)); continue; }
-        if early.is_empty() { session.join(gate.as_ref()); }
+        if !line.starts_with('\u{1}') { received(); }
+        if early.is_empty() && !session.needs_access { session.join(gate.as_ref()); }
         // The voice says that this is all of it. It is thought about, and nothing is done yet.
         if let Some(all) = line.strip_prefix("\u{1}pause ") {
             let mut ways = all.trim().split('\u{1f}');
             let said = ways.next().unwrap_or_default().to_string();
-            if said.is_empty() || !early_live || provider == "local" { continue; }
+            if said.is_empty() || !early_live || provider == "local" || needs_final(&said) { continue; }
             also = Some(ways.map(str::to_string).collect());
             *gate.speech.lock().unwrap() = mcp::Speech::start(&said, true);
             break said;
@@ -86,10 +89,11 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         let begins = line.strip_prefix("\u{1}begin ");
         let Some(partial) = begins.or(line.strip_prefix("\u{1}early ")) else { break line.trim().to_owned() };
         // "After 5 hours open …": nothing of that is for now.
-        early_live &= !agent::later::mentions(partial);
+        early_live &= !agent::later::mentions(partial) && !needs_final(partial);
         if !early_live {
             continue;
         }
+        if !loaded { session.history = agent::Conversation::load(demo); loaded = true; }
         session.user_request = partial.trim().to_string();
         let split = agent::early::split(partial.trim(), false, &session);
         if !split.done.starts_with(&early) {
@@ -97,6 +101,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             continue;
         }
         for step in split.done[early.len()..].to_vec() {
+            if matches!(step, agent::early::Certain::Site { .. }) && !agent::early::site_ready(partial, session.placed()) { break; }
             if !agent::early::early_ok(&step) {
                 early_live = false;
                 break;
@@ -113,7 +118,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             early.push(step);
         }
         // More than that waits for a model, but not for the end of the sentence.
-        if begins.is_some() && early_live && provider != "local" {
+        if begins.is_some() && early_live && provider != "local" && !agent::early::place_words(partial) && early.len() == split.done.len() {
             let from = partial.rfind(&split.rest).unwrap_or(0);
             if let Some(n) = agent::early::leads(&split.rest, matches!(early.last(), Some(agent::early::Certain::Site { .. }))) {
                 let said = partial[..from + n].trim().to_string();
@@ -145,6 +150,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             if watcher.speech.lock().unwrap().on.is_some() {
                 watcher.speech.lock().unwrap().heard = Some(std::time::Instant::now());
                 if line.starts_with('\u{1}') { continue; }
+                received();
                 let more = watcher.speech.lock().unwrap().end(line.trim());
                 if let Some(more) = more { watcher.said.lock().unwrap().push(more); }
                 continue;
@@ -167,9 +173,13 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     });
     if keep_out.is_some() || file_wish.is_some() {
         use session::Gate;
+        if std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+            eprintln!("\u{1}{}", if keep_out.is_some() { "keep-out" } else { "undo" });
+        }
         gate.hear_out()?;
         gate.check()?;
         if direct_request(heard,&gate) {
+            session.claim()?;
             if let Some(name) = keep_out {
                 crate::keep_out::save(&name)?;
                 println!("Added to your keep-out list.");
@@ -191,7 +201,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         session.show = show::Show::start();
     }
     session.show.status("Thinking");
-    session.history = agent::Conversation::load(demo);
+    if !loaded { session.history = agent::Conversation::load(demo); }
     if !demo { (session.memory, session.later) = (agent::memory::Memory::load(), agent::later::Later::load()); }
     session.spoken = also.is_some();
     session.hearings = also.unwrap_or_default();
@@ -208,6 +218,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         if open_question.is_none() && early.is_empty() && !showing { put_right(&mut session, &mut text); }
         if said != text { agent::diary::add(&format!("put right: {text}")); }
         let there = place.take().filter(|_| !showing && !agent::guard::show_only(&text));
+        if there.is_some() { session.claim()?; }
         let mut outcome = agent::with_history(&mut session, &text, |s| {
             if let Some(place) = there { s.user_request = text.clone(); agent::later::go_back(s, gate.as_ref(), place)?; }
             route(s, gate.as_ref(), &text, warm.take(), &provider, &early, open_question.as_ref(), heard)
@@ -274,11 +285,14 @@ pub(crate) fn put_right(session: &mut Session, text: &mut String) {
 fn put_back(session: &mut Session, gate: &dyn session::Gate, text: &str, wrong: &[agent::early::Certain], done: &[agent::early::Certain], kept: usize) -> session::Result<()> {
     use agent::early::Certain;
     let Some((since, was)) = session.begun.take() else { return Ok(()) };
-    let site = done.iter().any(|c| matches!(c, Certain::Site { .. }));
+    let site = session.placed() || done.iter().any(|c| matches!(c, Certain::Site { .. }));
     let mut gone = false;
     for step in wrong.iter().rev().filter(|s| !agent::early::still(text, s) || site && matches!(s, Certain::Site { .. })) {
         gate.check()?;
         let went = session.unopen(step, since);
+        if !went && session.placed() && matches!(step, Certain::Site { .. }) {
+            return Err("I couldn't identify the tab opened earlier, so I left it alone.".into());
+        }
         agent::diary::add(&format!("{}: {}", if went { "taken back" } else { "not what they said, but it stays" }, step.describe()));
         gone |= went;
     }
@@ -317,9 +331,11 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     session.private_answer = false;
     session.file_answer = false;
     session.doubted = heard && open.is_none();
+    session.unconfirmed = session.doubted;
     let showing = session.show_only() || session.coaching();
-    if showing {
-        if let Some(target) = agent::point::heard(session, gate) {
+    if showing && session.needs_access { return Err(NO_ACCESS.into()); }
+    if showing || session.spoken && !session.needs_access {
+        if let Some(target) = agent::point::heard(session, gate, showing) {
             let mut model = None;
             return target.show(session, gate, |prompt, shot| {
                 if model.is_none() { model = joined(warm.take()).ok(); }
@@ -362,7 +378,8 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     if plainly && session.mode == session::Mode::Run && !session.demo {
         if open.is_none() && early.is_empty() && !gate.talking() && !gate.waiting() {
             if session.approve == session::Approve::Risky && !session.consent_per_app {
-                if let Some(result) = providers::limit::command(text, gate).or_else(|| session.arrange(text, gate)) {
+                if session.ticket.is_some() && providers::limit::parse(text).is_some() { session.claim()?; }
+                if let Some(result) = providers::limit::command(text, gate).or_else(|| if session.needs_access { None } else { session.arrange(text, gate) }) {
                     let message = result?;
                     session.finish(&message);
                     return Ok(agent::Outcome { message, ok: true });
@@ -370,7 +387,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             }
         }
         use chrono::Local;
-        if let Some(said) = session.later.command(text, Local::now()) {
+        if let Some(said) = session.later.command_with_ticket(text, Local::now(), &mut session.ticket) {
             while gate.talking() && !gate.waiting() { gate.sleep(std::time::Duration::from_millis(15))?; }
             session.finish(&said);
             return Ok(agent::Outcome { message: said, ok: true });
@@ -381,17 +398,18 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             gate.settle()?;
             if !gate.waiting() {
                 let place = agent::later::here(session);
+                session.claim()?;
                 let said = session.later.keep(plan, Some(place), Local::now())?;
                 session.finish(&said);
                 return Ok(agent::Outcome { message: said, ok: true });
             }
         }
     }
-    if let Some(said) = if plainly { session.memory.command(text) } else { None } {
+    if let Some(said) = if plainly && !session.private_task { session.memory.command_with_ticket(text, &mut session.ticket) } else { None } {
         session.show.end(&said);
         return Ok(agent::Outcome { message: said, ok: true });
     }
-    if plainly { session.memory.notice(text); }
+    if plainly { session.memory.notice_with_ticket(text, &mut session.ticket)?; }
     // "No, not that one": what that name was taken for is not it.
     if plainly && agent::opening::refuses(text) {
         if let Some((wish, _)) = session.history.last_request().and_then(agent::opening::wish) { session.memory.not_that(&wish.name()); }
@@ -411,7 +429,11 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     // An answer to a plain question may have settled it by now.
     let plainly = !session.doubted && !showing && !conflict;
     if !plainly {
+        if session.needs_access { return Err(NO_ACCESS.into()); }
     } else if session.mode == session::Mode::Run {
+        if session.placed() && early.is_empty() && !gate.talking() && !gate.waiting() && session.hearings.iter().all(|h| h.eq_ignore_ascii_case(text)) {
+            if let Some(done) = session.direct_window(text, gate) { return done; }
+        }
         // Clauses code can do with certainty run now; only the rest waits on a model.
         let split = |s: &Session, text: &str| {
             let split = agent::early::split(text, true, s);
@@ -430,11 +452,20 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             && session.hearings.iter().any(|other| split(session, other).done != done) {
             (done, rest) = (vec![], text.to_string());
         }
-        if no_access() && (!rest.is_empty() || done.iter().any(|c| matches!(c, agent::early::Certain::Keys(_)))) { return Err(NO_ACCESS.into()); }
+        if session.needs_access && (!rest.is_empty() || done.iter().any(|c| matches!(c, agent::early::Certain::Keys(_)))) { return Err(NO_ACCESS.into()); }
         // What already ran while the person was speaking is not repeated, and what was wrong is taken back.
-        let skip = done.iter().zip(early).take_while(|(a, b)| agent::early::same(a, b)).count();
+        let mut skip = done.iter().zip(early).take_while(|(a, b)| agent::early::same(a, b) && !(session.placed() && matches!(a, agent::early::Certain::Site { .. }))).count();
         if skip < early.len() { put_back(session, gate, text, &early[skip..], &done, skip)?; }
         session.begun = None;
+        if session.placed() && matches!(early.get(skip), Some(agent::early::Certain::Site { .. }))
+            && (session.wants_private_window() || text.to_lowercase().contains("new window")) {
+            if let Some(agent::early::Certain::Site { host, .. }) = done.get(skip) {
+                let kind = if session.wants_private_window() { "private window" } else { "window" };
+                let open = format!("open a new {kind} and go to {host}");
+                session.direct_window(&open, gate).ok_or("I couldn't verify the requested window.")??;
+                skip += 1;
+            }
+        }
         let mut ran = vec![];
         for (i, step) in done.iter().enumerate() {
             let last = rest.is_empty() && i + 1 == done.len();
@@ -493,6 +524,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     } else if let Some(site) = navigation::parse(text).filter(|site| !site.remainder) {
         return session.guide_site(gate, &site.host);
     }
+    if session.needs_access { return Err(if session.steps == 0 { NO_ACCESS.into() } else { "Enable Accessibility before continuing.".into() }); }
     // One more thing that code can do alone, but only when all it needs is plainly there.
     if open.is_none() && doubt.is_empty() && plainly {
         let lines = match agent::sure(session, gate, &left) {
@@ -612,6 +644,9 @@ pub(crate) fn website(session: &mut Session, gate: &mcp::Control, site: &navigat
 pub(crate) fn website_in(session: &mut Session, gate: &mcp::Control, site: &navigation::Site, browser: Option<&str>, last: bool) -> session::Result<agent::Outcome> {
     use session::Gate;
     let url = format!("https://{}/", site.host);
+    if session.placed() {
+        return run_certain(session, gate, &agent::early::Certain::Site { host: site.host.clone(), browser: browser.map(str::to_owned) }, last);
+    }
     let list = crate::keep_out::rules();
     if list.active() {
         list.url(&url)?;
@@ -702,12 +737,38 @@ mod tests {
     }
 }
 
+// Local wishes bypass the agent. A pause must never settle which wish it was.
+fn needs_final(text: &str) -> bool {
+    crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
+}
+
+#[test]
+fn local_wishes_wait_for_the_final_words() {
+    assert!(needs_final("never touch Fern"));
+    assert!(needs_final("turn on file undo"));
+    assert!(!needs_final("open Fern"));
+}
+
+// A warm engine may have started on a pause and exited before it got the final line.
+fn received() {
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}received"); }
+}
+
 fn direct_request(heard: bool, gate: &mcp::Control) -> bool {
     use session::Gate;
     if heard || gate.waiting() { return false; }
     // end() counts a continuation before the watcher queues it.
     let speech = gate.speech.lock().unwrap();
     speech.on.is_none() && speech.changed.is_none() && speech.own == 0
+}
+
+#[test]
+fn an_interrupted_local_wish_stops_before_it_can_act() {
+    let gate = mcp::Control::default();
+    *gate.speech.lock().unwrap() = mcp::Speech::start("undo the last move", true);
+    gate.closed.store(true, SeqCst);
+    assert!(gate.hear_out().is_err());
+    assert!(!direct_request(false, &gate));
 }
 
 #[test]

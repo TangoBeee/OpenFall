@@ -74,7 +74,7 @@ impl Session {
     /// is left out. Those who say that they want to be asked first are asked all the same.
     pub(crate) fn alone(&self) -> bool {
         let first = |t: &str| t.lines().any(stakes::asks_first);
-        self.auto.load(std::sync::atomic::Ordering::SeqCst) && self.own() && !first(&self.user_request) && !self.hearings.iter().any(|h| first(h)) && !self.history.still_meant(&self.user_request).is_some_and(first)
+        !self.unconfirmed && self.auto.load(std::sync::atomic::Ordering::SeqCst) && self.own() && !first(&self.user_request) && !self.hearings.iter().any(|h| first(h)) && !self.history.still_meant(&self.user_request).is_some_and(first)
     }
 
     pub(super) fn their_words(&self) -> Said<'_> {
@@ -126,6 +126,7 @@ impl Session {
 
     /// What is to be done with a step that the rules say this of.
     pub(super) fn course(&self, risk: Risk, step: stakes::Step) -> Course {
+        if self.unconfirmed && matches!(risk, Risk::Ask(_)) { return Course::Block("Unconfirmed speech.".into()); }
         let why = match risk { Risk::Block(why) => return Course::Block(why), Risk::Safe => return Course::Go, Risk::Ask(why) => why };
         // In a menu of its own only the menu knows whose it is.
         let step = stakes::Step { why: &why, of: step.of.or(self.whose.as_deref()), ..step };

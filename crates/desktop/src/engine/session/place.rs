@@ -1,0 +1,679 @@
+use super::*;
+use crate::platform::{Identity, is_browser};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+const LOST: &str = "I couldn't verify the requested browser window and tab. I stopped there.";
+const PRIVATE: &[&str] = &["new incognito window", "new private window", "new inprivate window", "new private browsing window"];
+
+fn stamp(x: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    x.hash(&mut h);
+    h.finish()
+}
+
+// The bar starts a fresh process each turn. Keep only opaque control identities.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Place {
+    window: Option<u64>,
+    #[serde(default)]
+    fixed: bool,
+    tab: Option<u64>,
+    private: bool,
+    other: Option<u64>,
+    new: bool,
+}
+
+pub(super) struct Tabs(u64, HashSet<u64>);
+
+impl Tabs {
+    fn keys(nodes: &[Node]) -> HashSet<u64> {
+        nodes.iter().filter(|n| n.toolbar && n.role == "tab" && !n.key.is_empty()).map(|n| stamp(&n.key)).collect()
+    }
+    fn added(&self, window: &Identity, nodes: &[Node]) -> Option<(u64,u64)> {
+        let tab = selected(nodes)?;
+        let now = Self::keys(nodes);
+        (self.0 == stamp(window) && !self.1.is_empty() && !self.1.contains(&tab)
+            && now.len() == self.1.len()+1 && self.1.is_subset(&now)).then_some((self.0,tab))
+    }
+}
+
+fn selected(nodes: &[Node]) -> Option<u64> {
+    let mut tabs = nodes.iter().filter(|n| n.toolbar && n.role == "tab" && n.value.eq_ignore_ascii_case("selected"));
+    let key = &tabs.next()?.key;
+    (tabs.next().is_none() && !key.is_empty()).then(|| stamp(key))
+}
+
+fn shortcut(keys: &str) -> String {
+    keys.to_lowercase().replace(' ', "").replace("command+", "cmd+").replace("shift+ctrl+", "ctrl+shift+").replace("shift+cmd+", "cmd+shift+")
+}
+
+pub(super) fn private_key(keys: &str) -> bool {
+    matches!(shortcut(keys).as_str(), "cmd+shift+n" | "ctrl+shift+n" | "cmd+shift+p" | "ctrl+shift+p")
+}
+
+pub(super) fn normal(action: &str) -> bool {
+    matches!(shortcut(action.rsplit('>').next().unwrap_or_default()).as_str(), "newwindow" | "cmd+n" | "ctrl+n")
+}
+
+fn private_controls(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| n.toolbar && !n.edit && matches!(n.role.as_str(), "button" | "status" | "label")
+        && matches!(n.name.to_lowercase().as_str(), "private browsing" | "incognito" | "inprivate" | "private window"))
+}
+
+pub(crate) fn private_words(text: &str) -> bool {
+    let low = text.to_lowercase();
+    ["incognito", "inprivate", "private window", "private browsing", "private tab"].iter().any(|w| low.contains(w))
+}
+
+impl Session {
+    pub(super) fn tabs_before(&self) -> Option<Tabs> {
+        Some(Tabs(stamp(self.instance.as_ref()?), Tabs::keys(&self.nodes)))
+    }
+
+    pub(super) fn remember_early(&mut self, before: Tabs) {
+        self.early_tab = self.instance.as_ref().and_then(|id| before.added(id, &self.nodes));
+    }
+
+    pub(super) fn close_early(&mut self, host: &str) -> bool {
+        let Some((win,tab)) = self.early_tab.take() else { return false };
+        let Ok(nodes) = self.desk.read() else { return false };
+        self.adopt(nodes);
+        self.on_site(host) && selected(&self.nodes) == Some(tab) && self.desk.in_front()
+            && self.desk.instance().ok().flatten().map(stamp) == Some(win)
+            && self.desk.perform(None, &Op::Key(if cfg!(target_os="macos") { "cmd+w" } else { "ctrl+w" }.into())).is_ok()
+    }
+
+    // Only the original window has a before picture. Never close by address alone.
+    pub(super) fn recover_tab(&mut self, host: &str, gate: &dyn Gate) -> Result<()> {
+        gate.check()?;
+        let before = self.original_tabs.take().ok_or(LOST)?;
+        let wrong = self.desk.instance()?.ok_or(LOST)?;
+        if before.0 != stamp(&wrong) || !self.desk.in_front() { return Err(LOST.into()); }
+        self.desk.rebind()?;
+        let nodes = self.desk.read()?;
+        self.early_tab = before.added(&wrong, &nodes);
+        if !self.close_early(host) { return Err(LOST.into()); }
+        for _ in 0..20 {
+            gate.sleep(Duration::from_millis(50))?;
+            if self.desk.instance()? == self.instance && self.desk.in_front() {
+                self.desk.rebind()?;
+                return Ok(());
+            }
+        }
+        Err(LOST.into())
+    }
+
+    pub(crate) fn forget_private_page(&mut self) {
+        self.original_tabs = None; self.early_tab = None;
+        self.found = Default::default();
+        self.our_tabs.clear();
+        self.clear_followups();
+        self.left = None;
+        self.ocr.clear();
+        self.image = None;
+        self.shot = None;
+        self.sight = None;
+        self.asked_in = None;
+        self.said_last = None;
+        self.games.clear();
+        self.onward.clear();
+        self.opened.clear();
+        self.results = None;
+        self.at_results = None;
+        self.sought = None;
+        self.nodes.clear();
+        self.node_ids.clear();
+        self.ids.clear();
+        self.fresh = None;
+        self.ahead = None;
+    }
+
+    pub(crate) fn placed(&self) -> bool { self.history.browser.is_some() }
+
+    pub(crate) fn wants_private_window(&self) -> bool { self.history.browser.as_ref().is_some_and(|p| p.private && p.window.is_none()) }
+
+    pub(crate) fn private_place(&self) -> bool { self.history.browser.as_ref().is_some_and(|p| p.private) }
+
+    pub(crate) fn begin_place(&mut self, request: &str) {
+        self.place_failed = false;
+        let low = request.to_lowercase();
+        let private = private_words(&low);
+        let low = low.trim_end_matches(['.', '!', '?', ' ']);
+        let new = low.contains("new window") || PRIVATE.iter().any(|p| low.contains(*p));
+        let other = low.contains("other window") || low.contains("different window");
+        let fixed = low.contains("this tab") || low.contains("current tab");
+        let here = fixed || low.contains("this window") || low.contains("current window");
+        let regular = low.contains("normal window") || low.contains("regular window");
+        let marked = private_controls(&self.nodes);
+        let leaving_private = self.private_place() && (regular || other);
+        if private || new || other || here || regular || marked {
+            if !private && !marked && !self.placed() && !is_browser(&self.app_name()) && !self.nodes.iter().any(|n| n.toolbar && n.edit)
+                && !low.contains("browser") && !crate::platform::names_browser(low)
+                && !low.split_whitespace().any(|w| w.contains('.') && crate::net::navigation::normalize_url(w).is_ok()) { return; }
+            let origin = self.desk.instance().ok().flatten().map(stamp);
+            let previous = self.history.browser.as_ref().filter(|p| p.private).and_then(|p| p.window);
+            let known = previous.is_some() && previous == origin;
+            let away = other || regular && (previous.is_some() || marked);
+            if new || away || here || regular || !known {
+                let fixed = fixed && !new && !away;
+                if fixed && self.attached && self.instance.as_ref().map(stamp) == origin {
+                    if let Ok(nodes) = self.desk.read() { self.adopt(nodes); }
+                }
+                self.history.browser = Some(Place {
+                    fixed, tab: if fixed { selected(&self.nodes) } else { None },
+                    private: private || !new && !away && (known || marked), new,
+                    other: if away { previous.or(origin) } else { None },
+                    window: if !new && !away && (!private || known || marked) { origin } else { None },
+                });
+            }
+        }
+        if self.private_place() || marked || leaving_private { self.hide_place(); }
+    }
+
+    fn hide_place(&mut self) {
+        crate::agent::private_mode(true);
+        self.private_task = true;
+        self.memory.off = true;
+        crate::agent::diary::private_window();
+    }
+
+    pub(super) fn check_place(&self, live: Option<&Identity>) -> Result<()> {
+        if let Some(window) = self.history.browser.as_ref().and_then(|p| p.window) {
+            if !self.desk.in_front() || live.map(stamp) != Some(window) { return Err(LOST.into()); }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_tab(&self, nodes: &[Node]) -> Result<()> {
+        if let Some(tab) = self.history.browser.as_ref().filter(|p| p.fixed).and_then(|p| p.tab) {
+            if selected(nodes) != Some(tab) { return Err(LOST.into()); }
+        }
+        Ok(())
+    }
+
+    pub(super) fn at_place(&mut self, gate: &dyn Gate) -> Result<()> {
+        // An app can still report its own focused window after another app took the front.
+        self.attach(None, gate)?;
+        self.observe(None, gate)?;
+        let id = stamp(self.instance.as_ref().ok_or(LOST)?);
+        let marked = private_controls(&self.nodes);
+        if !is_browser(&self.app_name()) && !self.nodes.iter().any(|n| n.toolbar && n.edit) { return Err(LOST.into()); }
+        self.check_tab(&self.nodes)?;
+        let p = self.history.browser.as_mut().ok_or(LOST)?;
+        if p.window.is_none() && (p.new || p.private && !marked || p.other == Some(id)) { return Err(LOST.into()); }
+        p.window = Some(id);
+        p.tab = selected(&self.nodes);
+        p.private |= marked;
+        if p.private { self.hide_place(); }
+        Ok(())
+    }
+
+    // Called only after dispatch, so a refused command cannot establish a private window.
+    pub(super) fn opened_window(&mut self, action: &str, menu: bool, gate: &dyn Gate) -> Result<()> {
+        let low = if menu { action.to_lowercase() } else { shortcut(action) };
+        let private = if menu { PRIVATE.contains(&low.as_str()) } else {
+            matches!(low.as_str(), "cmd+shift+n" | "ctrl+shift+n" | "cmd+shift+p" | "ctrl+shift+p" | "shift+cmd+n" | "shift+cmd+p")
+        };
+        let tab = matches!(low.as_str(), "new tab" | "cmd+t" | "ctrl+t");
+        if !private && !tab && !matches!(low.as_str(), "new window" | "cmd+n" | "ctrl+n") { return Ok(()); }
+        if !is_browser(&self.app_name()) && !self.nodes.iter().any(|n| n.toolbar && n.edit) { return Ok(()); }
+        if tab {
+            if let Some(p) = &mut self.history.browser { p.tab = None; }
+            return Ok(());
+        }
+        if !private && !self.placed() { return Ok(()); }
+        if private && !self.placed() && !menu && (low.ends_with("+p") != self.desk.gecko()) { return Ok(()); }
+        if !private && self.private_place() { return Err(LOST.into()); }
+        self.history.browser = Some(Place { private, new: true, ..Default::default() });
+        if private { self.hide_place(); }
+        self.original_tabs = self.tabs_before();
+        let old = self.instance.clone().ok_or(LOST)?;
+        for _ in 0..50 {
+            gate.sleep(Duration::from_millis(40))?;
+            if let Ok(Some(now)) = self.desk.instance() {
+                if old.window_moved(&now) {
+                    self.desk.rebind()?;
+                    if self.desk.instance()?.as_ref() != Some(&now) { continue; }
+                    if !self.desk.in_front() { continue; }
+                    if private && !menu && (low.ends_with("+p") != self.desk.gecko()) && !private_controls(&self.desk.read()?) { return Err(LOST.into()); }
+                    self.instance = Some(now.clone());
+                    self.clear_followups();
+                    self.history.browser = Some(Place { private, window: Some(stamp(now)), ..Default::default() });
+                    return Ok(());
+                }
+            }
+        }
+        Err(LOST.into())
+    }
+
+    pub(crate) fn place_outcome(&self, out: &mut crate::agent::Outcome) {
+        if let Some(p) = &self.history.browser {
+            if !self.desk.in_front() || self.place_failed || p.window.is_none() || self.desk.instance().ok().flatten().as_ref().map(stamp) != p.window
+                || self.check_tab(&self.nodes).is_err() || private_words(&out.message) && !p.private
+                || crate::platform::names_browser(&out.message) && !self.app_name().split_whitespace().any(|w| is_browser(w) && out.message.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|word| word == w.to_lowercase())) {
+                out.ok = false;
+                out.message = LOST.into();
+            }
+        }
+    }
+}
+
+impl Session {
+    pub(super) fn closed_place(&mut self, step: &Step) {
+        if !self.placed() || !matches!(step, Step::Key { keys } if matches!(shortcut(keys).as_str(), "cmd+w" | "ctrl+w" | "cmd+shift+w" | "ctrl+shift+w")) { return; }
+        if self.history.browser.as_ref().is_some_and(|p| p.window.is_some()) && self.desk.instance().ok().flatten() != self.instance {
+            self.history.browser = None;
+            self.place_failed = true;
+        }
+    }
+
+    pub(super) fn guard_window(&self, action: &str) -> Result<()> {
+        if self.private_place() && (normal(action) || private_key(action) && (shortcut(action).ends_with("+p") != self.desk.gecko())) { return Err(LOST.into()); }
+        Ok(())
+    }
+
+    pub(super) fn before_place_step(&mut self, step: &Step, gate: &dyn Gate) -> Result<()> {
+        if self.place_failed && !self.placed() && self.private_task { return Err(LOST.into()); }
+        if !self.placed() { return Ok(()); }
+        if self.private_place() && matches!(step,Step::Key { .. } | Step::Menu { .. }) && !self.desk.in_front() { return Err(LOST.into()); }
+        match step {
+            Step::Key { keys } => self.guard_window(keys)?,
+            Step::Menu { name, .. } => self.guard_window(name)?,
+            _ => ()
+        }
+        if matches!(step, Step::Web { .. } | Step::Run { .. }) { return Err("Use the requested window directly.".into()); }
+        if matches!(step, Step::Look | Step::Pause { .. } | Step::Wait { .. } | Step::Open { .. } | Step::Goto { .. }) { return Ok(()); }
+        if self.history.browser.as_ref().is_some_and(|p| p.window.is_none()) {
+            match step {
+                Step::Menu { id: None, .. } => return Ok(()),
+                Step::Key { keys } if private_key(keys) || matches!(keys.to_lowercase().as_str(), "cmd+w" | "ctrl+w" | "command+w" | "cmd+n" | "ctrl+n" | "cmd+shift+n" | "ctrl+shift+n" | "cmd+shift+p" | "ctrl+shift+p" | "cmd+`" | "alt+tab") => return Ok(()),
+                _ => ()
+            }
+            self.at_place(gate)?;
+        } else {
+            self.sync_instance()?;
+            let nodes = self.peek(gate)?;
+            self.check_tab(&nodes)?;
+            self.adopt(nodes);
+        }
+        Ok(())
+    }
+
+    pub(super) fn after_place_step(&mut self, step: &Step) -> Result<()> {
+        if !self.placed() { return Ok(()); }
+        let keys = match step { Step::Key { keys } => keys.to_lowercase(), _ => String::new() };
+        if matches!(keys.as_str(), "cmd+w" | "ctrl+w" | "command+w") && self.history.browser.as_ref().is_some_and(|p| p.window.is_some()) {
+            if self.private_place() {
+                self.check_place(self.desk.instance()?.as_ref())?;
+                if let Some(p) = &mut self.history.browser { p.tab = selected(&self.nodes); }
+            } else { self.history.browser = None; }
+            return Ok(());
+        }
+        self.check_place(self.desk.instance()?.as_ref())?;
+        if let Some(p) = &mut self.history.browser {
+            if p.window.is_some() && (p.tab.is_none() || matches!(keys.as_str(), "cmd+t" | "ctrl+t" | "command+t")) {
+                p.tab = selected(&self.nodes);
+            }
+        }
+        self.check_tab(&self.nodes)
+    }
+
+    pub(super) fn beside_place(&mut self, gate: &dyn Gate) -> Result<()> {
+        let before = selected(&self.nodes);
+        let old: HashSet<_> = self.nodes.iter().filter(|n| n.toolbar && n.role == "tab").map(|n| stamp(&n.key)).collect();
+        self.check_instance()?;
+        self.desk.perform(None, &Op::Key(if cfg!(target_os="macos") { "cmd+t" } else { "ctrl+t" }.into()))?;
+        for _ in 0..30 {
+            gate.sleep(Duration::from_millis(40))?;
+            let nodes = self.peek(gate)?;
+            if selected(&nodes).is_some_and(|t| Some(t) != before && !old.contains(&t)) {
+                self.history.browser.as_mut().ok_or(LOST)?.tab = selected(&nodes);
+                self.adopt(nodes);
+                return Ok(());
+            }
+        }
+        Err(LOST.into())
+    }
+
+    pub(crate) fn direct_window(&mut self, request: &str, gate: &dyn Gate) -> Option<Result<crate::agent::Outcome>> {
+        let low = request.to_ascii_lowercase();
+        let rest = low.strip_prefix("open a new ")?;
+        let (kind, target) = rest.split_once(" and go to ")?;
+        let private = matches!(kind, "incognito window" | "private window" | "inprivate window");
+        if !private && kind != "window" || target.is_empty() || target.contains(char::is_whitespace) { return None; }
+        let raw = request[request.len()-target.len()..].trim_end_matches('.');
+        let url = if raw.contains('.') { crate::net::navigation::normalize_url(raw).ok()?.url }
+            else { crate::net::navigation::known(target)?.to_string() };
+        if self.observe(None, gate).is_err() || !is_browser(&self.app_name()) && !self.nodes.iter().any(|n| n.toolbar && n.edit) { return None; }
+        let commands = self.desk.commands(false).or_else(|| self.desk.commands(true));
+        let command = commands.as_ref().and_then(|all| all.iter().find(|c| c.enabled && c.path.last().is_some_and(|s| {
+            let name = s.to_lowercase();
+            if private { PRIVATE.contains(&name.as_str()) || private_key(&c.keys) && c.keys.to_lowercase().ends_with(if self.desk.gecko() { "+p" } else { "+n" }) } else { normal(&name) || normal(&c.keys) }
+        })));
+        let step = if let Some(c) = command { Step::Menu { id: None, name: c.path.join(" > ") } }
+            else if private { Step::Key { keys: format!("{}+shift+{}", if cfg!(target_os="macos") { "cmd" } else { "ctrl" }, if self.desk.gecko() { "p" } else { "n" }) } }
+            else { Step::Key { keys: if cfg!(target_os="macos") { "cmd+n" } else { "ctrl+n" }.into() } };
+        Some((|| {
+            self.run(&step, gate)?;
+            self.run(&Step::Goto { url, app: None }, gate)?;
+            Ok(crate::agent::Outcome { message: "Opened.".into(), ok: true })
+        })())
+    }
+}
+
+#[cfg(test)]
+mod window_place {
+    use super::*;
+    use crate::agent::{with_history, Outcome};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Allow;
+    impl Gate for Allow {
+        fn check(&self) -> Result<()> { Ok(()) }
+        fn ask(&self, _: &str, _: &str) -> Result<()> { Ok(()) }
+    }
+    #[derive(Default)]
+    struct State {
+        reads: usize, behind: bool, moved: bool, diverted: bool, redirects: bool, gecko: bool, local: bool,
+        app: String, window: usize, tab: usize, focused: bool, bar: String, page: String,
+        sent: Vec<(usize, usize)>, system: usize, lost: bool, wrong: bool,
+    }
+    struct Desk(Rc<RefCell<State>>);
+    impl Desktop for Desk {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn rebind(&mut self) -> Result<()> { Ok(()) }
+        fn resolve(&self, app: &str) -> Result<String> { Ok(app.into()) }
+        fn has_app(&self, _: &str) -> bool { false }
+        fn gecko(&self) -> bool { self.0.borrow().gecko }
+        fn in_front(&self) -> bool { !self.0.borrow().behind }
+        fn instance(&self) -> Result<Option<Identity>> {
+            Ok(Some(Identity::new(7, 9, "Leaf".into(), self.0.borrow().window.to_string())))
+        }
+        fn app(&self) -> String { let d=self.0.borrow(); format!("{} — {}", if d.app.is_empty() { "Leaf" } else { &d.app }, d.page) }
+        fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+        fn open_url(&mut self, _: &str, _: Option<&str>) -> Result<()> { self.0.borrow_mut().system += 1; Ok(()) }
+        fn commands(&mut self, _: bool) -> Option<Vec<Command>> {
+            if self.gecko() { return None; }
+            if self.0.borrow().local { return Some(vec![Command { path: vec!["Datei".into(), "Neues privates Fenster".into()], keys:"shift+ctrl+n".into(), enabled:true, ..Default::default() }]); }
+            Some(["New Private Window", "New Window"].map(|s| Command { path: vec!["File".into(), s.into()], enabled: true, ..Default::default() }).to_vec())
+        }
+        fn command(&mut self, _: &[String]) -> Result<bool> {
+            let mut d = self.0.borrow_mut();
+            d.window += 1;
+            d.page = "Blank".into();
+            Ok(true)
+        }
+        fn read(&mut self) -> Result<Vec<Node>> {
+            let mut d = self.0.borrow_mut();
+            d.reads += 1;
+            let mut nodes = vec![Node { toolbar: true, edit: true, focused: d.focused, ..Node::new("url","textfield",if d.local { "Ort" } else { "Address" },&d.bar) },
+                Node { toolbar: true, ..Node::new(format!("t{}",d.tab),"tab","Board","selected") },
+                Node::new("body","text",&d.page,"")];
+            if d.diverted { nodes.push(Node { toolbar:true, ..Node::new("t0","tab","Original","") }); }
+            Ok(nodes)
+        }
+        fn perform(&mut self, _: Option<usize>, op: &Op) -> Result<()> {
+            let mut d = self.0.borrow_mut();
+            match op {
+                Op::Focus => d.focused = true,
+                Op::Fill(url) => { d.bar = url.clone(); if d.lost { d.window += 1; } }
+                Op::Key(k) if k == "return" => {
+                    let at = (d.window,d.tab);
+                    d.sent.push(at);
+                    d.page = d.bar.clone();
+                    d.focused = false;
+                    if d.redirects { d.bar.push_str("?moved"); d.focused = true; }
+                    if d.moved { d.moved = false; d.window = 0; d.tab = 1; d.diverted = true; }
+                    if d.wrong { d.bar = "elsewhere.example".into(); }
+                }
+                Op::Key(k) if d.gecko && k.ends_with("shift+p") => { d.window += 1; d.page = "Blank".into(); }
+                Op::Key(k) if d.diverted && k.ends_with("+w") => { d.diverted = false; d.window = 1; d.tab = 0; d.bar.clear(); }
+                Op::Key(k) if k.ends_with("+t") || k.ends_with("+w") => d.tab += 1,
+                _ => return Err("unexpected action".into()),
+            }
+            Ok(())
+        }
+    }
+    fn setup() -> (Session, Rc<RefCell<State>>) {
+        let d = Rc::new(RefCell::new(State::default()));
+        let mut s = Session::new(Box::new(Desk(d.clone())), false);
+        s.observe(None, &Allow).unwrap();
+        (s,d)
+    }
+    fn go(s: &mut Session) -> Result<Value> {
+        s.run(&Step::Goto { url: "board.example".into(), app: Some("Leaf".into()) }, &Allow)
+    }
+    #[test]
+    fn close_menu_address_and_private_followup() {
+        let (mut s,d) = setup();
+        let request = "close this tab, open a new incognito window and start a match there";
+        s.user_request = request.into();
+        with_history(&mut s, request, |s| {
+            s.run(&Step::Key { keys: "cmd+w".into() }, &Allow)?;
+            s.run(&Step::Menu { id: None, name: "File > New Private Window".into() }, &Allow)?;
+            go(s)?;
+            assert!(s.memory.off);
+            Ok(Outcome { message: "board.example in private window".into(), ok: true })
+        }).unwrap();
+        assert!(s.ids.is_empty() && s.nodes.is_empty() && s.our_tabs.is_empty() && s.opened.is_empty());
+        let serialized = serde_json::to_string(&s.history).unwrap();
+        assert!(!serialized.contains("board") && !serialized.contains("match"));
+        let mut next = Session::new(Box::new(Desk(d.clone())), false);
+        next.history = serde_json::from_str(&serialized).unwrap();
+        with_history(&mut next,"keep playing",|s| {
+            s.keep_tabs = true;
+            go(s)?;
+            Ok(Outcome { message: "Done".into(), ok: true })
+        }).unwrap();
+        assert_eq!(d.borrow().sent, [(1,1),(1,2)]);
+        assert_eq!(d.borrow().system, 0);
+    }
+    #[test]
+    fn new_windows_without_a_model() {
+        for kind in ["window", "incognito window"] {
+            let (mut s,d) = setup();
+            let words = format!("open a new {kind} and go to board.example");
+            s.begin_place(&words);
+            assert!(s.direct_window(&words, &Allow).unwrap().unwrap().ok);
+            assert_eq!(d.borrow().sent, [(1,0)]);
+            assert_eq!(d.borrow().system, 0);
+        }
+    }
+    #[test]
+    fn this_tab_and_other_window() {
+        let (mut s,d) = setup();
+        s.begin_place("in this tab");
+        go(&mut s).unwrap();
+        d.borrow_mut().tab += 1;
+        assert!(go(&mut s).is_err());
+        s.begin_place("in the other window");
+        assert!(go(&mut s).is_err());
+        d.borrow_mut().window += 1;
+        go(&mut s).unwrap();
+        assert_eq!(d.borrow().sent, [(0,0),(1,1)]);
+        assert_eq!(d.borrow().system,0);
+    }
+    #[test]
+    fn closed_during_fill_or_wrong_front() {
+        for lost in [false,true] {
+            let (mut s,d) = setup();
+            s.begin_place("this tab");
+            if lost { d.borrow_mut().lost = true; } else { d.borrow_mut().window += 1; }
+            assert!(go(&mut s).is_err());
+            assert!(d.borrow().sent.is_empty());
+            assert_eq!(d.borrow().system,0);
+        }
+    }
+    #[test]
+    fn no_false_private_claim_or_unverified_page() {
+        let (mut s,d) = setup();
+        let o = with_history(&mut s, "in a private window", |s| {
+            assert!(go(s).is_err());
+            Ok(Outcome { ok:true, message:"Played in a private window.".into() })
+        }).unwrap();
+        assert!(!o.ok && !o.message.contains("Played"));
+        s.begin_place("this tab");
+        d.borrow_mut().wrong = true;
+        assert!(go(&mut s).is_err());
+        assert_eq!(d.borrow().system,0);
+    }
+    #[test]
+    fn results_beside_the_page() {
+        let (mut s,d) = setup();
+        s.begin_place("this tab");
+        s.keep_tabs = true;
+        let to = Results { url: "https://board.example/find?q=pawn".into(), text: "pawn".into(), all: true };
+        assert!(s.to_results(to, &Allow).unwrap());
+        assert_eq!(d.borrow().sent, [(0,1)]);
+        assert_eq!(d.borrow().system, 0);
+    }
+    #[test]
+    fn privacy_evidence_and_preflight() {
+        let (mut s,d) = setup();
+        for title in ["Board - Incognito", "Board (Private Window)"] {
+            d.borrow_mut().page = title.into();
+            s.begin_place("in a private window");
+            assert!(go(&mut s).is_err());
+            for step in [Step::Key { keys:"ctrl+n".into() }, Step::Menu { id:None, name:"File > New Window".into() }] {
+                assert!(s.before_place_step(&step,&Allow).is_err());
+            }
+            assert_eq!(d.borrow().window,0);
+        }
+        assert!(private_controls(&[Node { toolbar:true, ..Node::new("mode","button","Private browsing","") }]));
+    }
+
+    #[test]
+    fn lifetime_and_tab_scope() {
+        let (mut s,d) = setup();
+        for key in ["cmd+t","ctrl+n"] { s.opened_window(key,false,&Allow).unwrap(); assert!(!s.placed()); }
+        s.nodes.clear();
+        d.borrow_mut().app = "Zen".into();
+        s.begin_place("this tab");
+        d.borrow_mut().tab += 1;
+        assert!(go(&mut s).is_err());
+        s.begin_place("this window");
+        d.borrow_mut().tab += 1;
+        go(&mut s).unwrap();
+        with_history(&mut s,"open a plain text editor",|s| {
+            assert!(!s.placed()); Ok(Outcome { message:"Done".into(), ok:true })
+        }).unwrap();
+        s.nodes.clear();
+        d.borrow_mut().app = "Paper".into();
+        for request in ["open a new window.", "in this tab run a command"] {
+            s.begin_place(request);
+            assert!(!s.placed());
+        }
+    }
+
+    #[test]
+    fn closed_private_window_ends_binding() {
+        let (mut s,d) = setup();
+        s.begin_place("this window");
+        s.history.browser.as_mut().unwrap().private = true;
+        s.private_task = true;
+        d.borrow_mut().window += 1;
+        s.closed_place(&Step::Key { keys:"ctrl+w".into() });
+        assert!(!s.placed());
+        assert!(go(&mut s).is_err());
+        assert_eq!(d.borrow().system,0);
+    }
+
+    #[test]
+    fn foreground_and_normal_switch() {
+        let (mut s,d) = setup();
+        s.begin_place("this window");
+        d.borrow_mut().behind = true;
+        assert!(go(&mut s).is_err());
+        assert!(d.borrow().sent.is_empty());
+        d.borrow_mut().behind = false;
+        s.history.browser.as_mut().unwrap().private = true;
+        s.begin_place("go there in the normal window");
+        assert!(go(&mut s).is_err());
+        d.borrow_mut().window += 1;
+        go(&mut s).unwrap();
+    }
+
+    #[test]
+    fn localized_and_gecko() {
+        for gecko in [false,true] {
+            let (mut s,d) = setup();
+            d.borrow_mut().gecko = gecko;
+            d.borrow_mut().local = true;
+            let words = "open a new private window and go to board.example";
+            s.begin_place(words);
+            s.direct_window(words,&Allow).unwrap().unwrap();
+            assert_eq!(d.borrow().sent, [(1,0)]);
+        }
+        assert!(private_key("shift+ctrl+p") && private_key("shift+ctrl+n"));
+    }
+
+    #[test]
+    fn late_private_qualifier() {
+        let (mut s,d) = setup();
+        let old = s.tabs_before().unwrap();
+        d.borrow_mut().diverted = true;
+        d.borrow_mut().tab = 1;
+        d.borrow_mut().bar = "board.example".into();
+        s.observe(None,&Allow).unwrap();
+        s.remember_early(old);
+        s.opened.insert("board.example".into());
+        s.begin_place("open board.example and play there in incognito");
+        let step = crate::agent::early::Certain::Site { host:"board.example".into(), browser:None };
+        assert!(s.unopen(&step,std::time::SystemTime::now()));
+        s.direct_window("open a new private window and go to board.example",&Allow).unwrap().unwrap();
+        assert_eq!(d.borrow().sent,[(2,0)]);
+        assert_eq!(d.borrow().system,0);
+    }
+
+    #[test]
+    fn wrong_window_recovers_only_a_new_tab() {
+        let (mut s,d) = setup();
+        d.borrow_mut().moved = true;
+        let words = "open a new private window and go to board.example";
+        s.begin_place(words);
+        s.direct_window(words,&Allow).unwrap().unwrap();
+        assert_eq!(d.borrow().sent,[(1,0),(1,0)]);
+        assert!(!d.borrow().diverted);
+        let tabs = s.tabs_before().unwrap();
+        s.remember_early(tabs);
+        assert!(!s.close_early("board.example"));
+    }
+
+    #[test]
+    fn redirected_address_and_alias() {
+        let (mut s,d) = setup();
+        d.borrow_mut().redirects = true;
+        s.begin_place("this window");
+        go(&mut s).unwrap();
+        d.borrow_mut().app = "Google Chrome".into();
+        let mut out = Outcome { message:"Opened in Chrome".into(), ok:true };
+        s.place_outcome(&mut out);
+        assert!(out.ok);
+    }
+
+    #[test]
+    fn ordinary_open_and_unfinished_speech() {
+        let (mut s,d) = setup();
+        let reads = d.borrow().reads;
+        struct Count(std::cell::Cell<usize>);
+        impl Gate for Count {
+            fn check(&self) -> Result<()> { Ok(()) }
+            fn ask(&self, _: &str, _: &str) -> Result<()> { unreachable!() }
+            fn sleep(&self, d: Duration) -> Result<()> {
+                assert_eq!(d, Duration::from_millis(200));
+                self.0.set(self.0.get()+1);
+                Ok(())
+            }
+        }
+        let count = Count(Default::default());
+        s.begin_place("open board.example and play");
+        assert_eq!(reads,d.borrow().reads);
+        s.passing = true;
+        s.run(&Step::Goto { url: "board.example".into(), app: None }, &count).unwrap();
+        assert_eq!(reads,d.borrow().reads);
+        assert_eq!(count.0.get(),1);
+        assert_eq!(d.borrow().system,1);
+        use crate::agent::early::{early_ok, Certain};
+        assert!(early_ok(&Certain::Site { host: "board.example".into(), browser: None }));
+    }
+}

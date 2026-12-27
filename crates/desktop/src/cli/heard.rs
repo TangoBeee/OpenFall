@@ -100,6 +100,7 @@ pub(super) fn choose(s: &mut Session, gate: &dyn session::Gate, first: &str, fil
     let proof = next.is_empty().then(|| beside::Proof::File {
         query: query.clone(), opened: hits[0].clone(), others: hits.iter().skip(1).take(5).cloned().collect(),
     });
+    s.claim()?;
     let Some(message) = s.picked_file(query, hits, next, gate)? else { return Ok(Choice::Conflict) };
     s.beside = proof.and_then(|proof| beside::Check::new(s, first, &said, proof));
     Ok(Choice::Done(message))

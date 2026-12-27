@@ -36,7 +36,7 @@ impl Session {
     pub(super) fn our_tab(&self, n: &Node) -> bool { self.our_tabs.len() > 1 && n.toolbar && n.role == "tab" && self.is_our_title(&n.name) }
 
     /// Has something been written on this page, that leaving it would lose?
-    fn holds_writing(&self) -> bool {
+    pub(super) fn holds_writing(&self) -> bool {
         self.nodes.iter().any(|n| n.edit && !n.toolbar && matches!(n.role.as_str(), "textfield" | "textarea") && !n.value.trim().is_empty() && !n.name.to_lowercase().contains("search"))
     }
     /// Do they want one more, or some to look at beside each other?

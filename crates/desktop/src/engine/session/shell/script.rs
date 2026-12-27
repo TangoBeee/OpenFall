@@ -143,6 +143,7 @@ impl Session {
     // Only at the ordinary loop's terminal failure, or for an explicit repeated transformation.
     // This turn is never parsed as ordinary steps, recorded as a workflow or fed back for replay.
     pub(crate) fn script(&mut self, gate: &dyn Gate, model: &mut dyn Model, exhausted: bool) -> Result<Option<Outcome>> {
+        if self.unconfirmed { return Ok(None); }
         let early = bulk(&self.user_request).is_some();
         if !exhausted && !early || exhausted && early { return Ok(None); }
         if exhausted && !shell::about(&self.user_request) && !self.user_request.contains('/') && !self.user_request.split_whitespace().any(|word| {
@@ -153,6 +154,7 @@ impl Session {
             self.doubted || gate.waiting() || crate::keep_out::rules().active() { return Ok(None); }
         gate.settle()?;
         let Some(home) = self.desk.home().and_then(|p| p.canonicalize().ok()) else { return Ok(None) };
+        self.claim()?;
         let result = self.try_script(gate,model,&home);
         // Drop even a denied script before the next request.
         if !matches!(result,Ok(None)) { let _ = model.fresh(); }

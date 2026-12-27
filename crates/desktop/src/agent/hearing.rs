@@ -86,10 +86,10 @@ pub(super) fn taken(session: &mut crate::engine::session::Session) -> Option<Str
     if session.show_only() || session.coaching() { return None; }
     let said = session.user_request.clone();
     if session.mode == crate::engine::session::Mode::Run && !session.demo {
-        if let Some(told) = session.later.command(&said, chrono::Local::now()) { return Some(told); }
+        if let Some(told) = session.later.command_with_ticket(&said, chrono::Local::now(), &mut session.ticket) { return Some(told); }
     }
-    if let Some(told) = session.memory.command(&said) { return Some(told); }
-    session.memory.notice(&said);
+    if let Some(told) = session.memory.command_with_ticket(&said, &mut session.ticket) { return Some(told); }
+    if let Err(e) = session.memory.notice_with_ticket(&said, &mut session.ticket) { return Some(e); }
     if super::opening::refuses(&said) {
         if let Some((wish, _)) = session.history.last_request().and_then(super::opening::wish) { session.memory.not_that(&wish.name()); }
     }

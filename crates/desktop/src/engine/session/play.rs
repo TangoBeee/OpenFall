@@ -8,6 +8,7 @@ impl Session {
     pub fn hands(&mut self, asked: bool, gate: &dyn Gate) -> Result<Box<dyn Hands>> { self.hands_for(asked, true, gate) }
     /// Without `keys` only the mouse is used: where the cursor is does not matter then.
     pub(super) fn hands_for(&mut self, asked: bool, keys: bool, gate: &dyn Gate) -> Result<Box<dyn Hands>> {
+        if self.unconfirmed { return Err("Blocked: unconfirmed speech.".into()); }
         gate.check()?;
         if self.mode != Mode::Run { return Err("Nothing is played in a preview.".into()); }
         if keys { self.focus_free(gate)?; }

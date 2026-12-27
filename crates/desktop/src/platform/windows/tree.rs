@@ -190,6 +190,7 @@ impl Native {
         self.ui()?.element_from_handle(self.hwnd.into()).map_err(err)
     }
     pub(super) fn take(&mut self, ui: UIAutomation, w: Win) {
+        self.gecko = class(w.hwnd) == "MozillaWindowClass";
         self.menus = Default::default();
         (self.hwnd, self.main, self.pid) = (w.hwnd, w.hwnd, w.pid);
         (self.name, self.title) = (w.name, w.title);

@@ -40,6 +40,7 @@ struct State { app: String, site: String, focus: &'static str, filled: Vec<(Stri
     text: Option<crate::engine::session::FocusedText>,
     formatting_kept: bool,
     /// Tabs exposed by the window itself, and which one is currently selected.
+    exposes_tabs: bool,
     tabs: Vec<String>,
     active_tab: usize,
     /// Omit the default "Play" button from the mock page.
@@ -68,6 +69,9 @@ impl Desktop for Computer {
     fn attach(&mut self, app: Option<&str>) -> Result<()> {
         if let Some(a) = app { self.0.borrow_mut().app = a.into(); }
         Ok(())
+    }
+    fn instance(&self) -> Result<Option<crate::platform::Identity>> {
+        Ok(self.0.borrow().exposes_tabs.then(|| crate::platform::Identity::new(1,1,"Leaf".into(),"1".into())))
     }
     fn app(&self) -> String { let s = self.0.borrow(); format!("{} — {}", s.app, s.titled.iter().find(|t| s.site.starts_with(t.0)).map_or(s.site.as_str(), |t| t.1)) }
     fn open(&mut self, name: &str) -> Result<()> {
@@ -113,6 +117,7 @@ impl Desktop for Computer {
     fn open_url(&mut self, url: &str, app: Option<&str>) -> Result<()> {
         let mut s = self.0.borrow_mut();
         s.visit(url);
+        if s.exposes_tabs { s.tabs.push("New page".into()); s.active_tab = 1; }
         let line = format!("site {}{}", s.site, app.map(|a| format!(" in {a}")).unwrap_or_default());
         s.log.push(line);
         Ok(())
@@ -684,6 +689,7 @@ fn what_was_begun_wrongly_is_taken_back() {
     ];
     for (early, fresh, said, did, asks) in cases {
         let mut c = Command::new();
+        if matches!(early, Certain::Site { .. }) { let mut state = c.state.borrow_mut(); state.exposes_tabs = true; state.tabs.push("Earlier".into()); }
         c.session.attach(None, &Allow).unwrap();
         c.session.begun = Some((std::time::SystemTime::now(), "Firefox".into()));
         crate::cli::run::run_certain(&mut c.session, &Allow, &early, false).unwrap();
@@ -842,6 +848,7 @@ fn a_search_field_that_is_out_of_view_is_no_reason_to_ask_a_model() {
 #[test]
 fn pointing_precedes_shortcuts_and_dismissals() {
     let mut c = Command::new();
+    c.session.show = Show::recorded(Default::default());
     c.state.borrow_mut().has.extend(["Accept all", "Reject all", "Cookie preferences"]);
     for text in ["Where is the Save button?", "Just point to Save, don't click it", "Show me the Pricing link",
         "Point at the Sign in button, not the link", "Point at Save", "Point to Reject all without clicking",

@@ -212,7 +212,7 @@ impl Session {
 
         let verdict = self.command_risk(&it);
         let deed = matches!(verdict, Risk::Ask(_));
-        let verdict = self.with_held(if deed && self.told_to(&it) { Risk::Safe } else { verdict });
+        let verdict = self.with_held(if deed && !self.unconfirmed && self.told_to(&it) { Risk::Safe } else { verdict });
         self.show.status(text);
         let field = if deed { self.outgoing(&Op::Click, None) } else { None };
         if let Some(f) = field.clone().filter(|f| self.mode == Mode::Run && risk::writes_to_people(Some(f), &self.desk.app())) { self.keeps_to(&f)?; }
@@ -231,13 +231,18 @@ impl Session {
         let keys = Op::Key(it.keys.clone());
         if it.keys.is_empty() { self.left = None; } else { self.sets_out(&keys, None, None, &before); }
         let evidence = self.evidence(&keys);
+        self.guard_window(it.title())?;
+        self.guard_window(&it.keys)?;
         let mut sent = self.desk.command(&it.path);
         // Its title is another one by now, as "Undo Typing" that became "Undo Paste": its shortcut is not.
         let renamed = |c: &Command| !it.keys.is_empty() && c.keys == it.keys && c.path[..c.path.len() - 1] == it.path[..it.path.len() - 1];
         if let Some(now) = sent.is_err().then(|| self.desk.commands(true)).flatten().and_then(|all| all.iter().position(renamed).or_else(|| pick(&all, name).ok()).map(|i| all[i].clone())) {
-            if now.path != it.path && (deed && renamed(&now) || self.command_risk(&now) == Risk::Safe) { (sent, it) = (self.desk.command(&now.path), now); }
+            if now.path != it.path && (deed && renamed(&now) || self.command_risk(&now) == Risk::Safe) { self.guard_window(now.title())?; self.guard_window(&now.keys)?; (sent, it) = (self.desk.command(&now.path), now); }
         }
         if !sent? { return Err(format!("{:?} is greyed out now, so nothing was done. Open or select what it is for first.", self.disclosure.mask(&it.place()))); }
+        let action = if super::place::private_key(&it.keys) && self.private_place() { "new private window" }
+            else if super::place::normal(&it.keys) { "new window" } else { it.title() };
+        self.opened_window(action, true, gate)?;
         self.deeds += usize::from(deed);
         self.wrote(&Op::Click, false, false, field.as_ref());
         self.last_act = Some(Instant::now());

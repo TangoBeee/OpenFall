@@ -106,8 +106,14 @@ fn repair_private_path() {
 /// A task begins. `how`: spoken or typed, and which agent. `doubted`: heard by the open microphone,
 /// so nothing is written before it is clear that it was meant.
 pub(crate) fn begin(session: &Session, off: bool, how: &str, asked: &str, doubted: bool) {
+    if session.spoken && std::iter::once(asked).chain(session.hearings.iter().map(String::as_str)).any(|h| super::point::spoken_place(h).is_some()) { return; }
     if session.demo || off || session.history.file_search.is_some() || std::iter::once(asked).chain(session.hearings.iter().map(String::as_str)).any(private_request) { return; }
-    if let Some(dir) = dir() { begin_in(&dir, how, asked, &session.hearings, doubted); }
+    if let Some(dir) = dir() {
+        if session.private_place() || std::iter::once(asked).chain(session.hearings.iter().map(String::as_str)).any(crate::engine::session::place::private_words) {
+            begin_in(&dir, how, "", &[], true);
+            private_window();
+        } else { begin_in(&dir, how, asked, &session.hearings, doubted); }
+    }
 }
 pub(crate) fn begin_in(dir: &Path, how: &str, asked: &str, others: &[String], doubted: bool) {
     if super::guard::show_only(asked) || others.iter().any(|s| super::guard::show_only(s)) { return; }
@@ -121,7 +127,13 @@ pub(crate) fn begin_in(dir: &Path, how: &str, asked: &str, others: &[String], do
     NOW.with(|n| *n.borrow_mut() = Some(t));
 }
 
-/// It was meant for Openfall: what was held back is written down.
+pub(crate) fn private_window() {
+    if let Some(t) = NOW.with(|n| n.borrow_mut().take()) {
+        if t.held.is_none() && fs::remove_file(&t.path).is_err() { return; }
+        let _ = write(&t.path, "a private window\n");
+    }
+}
+
 pub(crate) fn meant() { with(|t| if let Some(held) = t.held.take() { let _ = write(&t.path, &held); }); }
 
 /// One thing that happened, in Openfall's own words.
@@ -245,6 +257,16 @@ mod tests {
         assert!(files(&d).is_empty());
     }
 
+    #[test]
+    fn window_place_log() {
+        let dir = place("window-place");
+        begin_in(&dir, "typed", "open board.example", &[], false);
+        private_window();
+        add("secret heading");
+        end(&fine("secret page"), false);
+        assert_eq!(show_in(&dir, 1), "a private window");
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn a_task_tells_what_was_done_and_nothing_private() {
         let d = place("one");

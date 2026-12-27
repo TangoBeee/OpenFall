@@ -363,6 +363,7 @@ impl Later {
     pub fn all(&self) -> &[Task] { &self.all }
     /// Keep it. What the person is told.
     pub fn keep(&mut self, plan: Plan, place: Option<Place>, now: DateTime<Local>) -> Result<String, String> {
+        if super::is_private() { return Err("Private work cannot be scheduled.".into()); }
         self.read();
         if self.all.len() >= MOST { return Err(format!("{MOST} things are waiting already. Cancel some first.")); }
         if plan.text.chars().count() > LONG { return Err("That is too long to keep for later.".into()); }
@@ -401,7 +402,11 @@ impl Later {
         self.all.iter().take(12).map(|t| format!("⏰ {}: {}", told(&When { at: moment(t.at), every: t.every }, now), crate::engine::session::clip(&t.text, 80))).collect::<Vec<_>>().join("\n")
     }
     /// "What is scheduled?", "cancel the reminder": answered without a model.
+    #[cfg(test)]
     pub fn command(&mut self, text: &str, now: DateTime<Local>) -> Option<String> {
+        self.command_with_ticket(text, now, &mut None)
+    }
+    pub fn command_with_ticket(&mut self, text: &str, now: DateTime<Local>, ticket: &mut Option<PathBuf>) -> Option<String> {
         let l = words(trim_fillers(text)).into_iter().map(|w| w.low).collect::<Vec<_>>();
         let kind = |w: &str| matches!(w, "scheduled" | "reminder" | "reminders" | "timer" | "timers" | "schedule" | "later" | "planned" | "pending" | "waiting" | "upcoming");
         if l.len() > 14 || !l.iter().any(|w| kind(w)) { return None; }
@@ -416,7 +421,9 @@ impl Later {
             return match hits.len() {
                 0 if !own.is_empty() => None,
                 0 => Some("Nothing like that is waiting.".into()),
-                n if n == 1 || every => { self.all.retain(|t| !hits.contains(&t.id)); Some(match self.save() { Ok(()) if n == 1 => "Cancelled 👍".into(), Ok(()) => format!("All {n} cancelled 👍"), Err(e) => e }) }
+                n if n == 1 || every => {
+                    if let Err(e) = crate::engine::session::Session::claim_ticket(ticket) { return Some(e); }
+                    self.all.retain(|t| !hits.contains(&t.id)); Some(match self.save() { Ok(()) if n == 1 => "Cancelled 👍".into(), Ok(()) => format!("All {n} cancelled 👍"), Err(e) => e }) }
                 n => Some(format!("Which of the {n}?\n{}", self.show(now))),
             };
         }
@@ -521,6 +528,14 @@ mod tests {
         }
     }
     #[test]
+    fn window_place_cannot_schedule() {
+        let mut l = Later::default();
+        crate::agent::private_mode(true);
+        assert!(l.keep(plan("after 5 hours open board.example",now()).unwrap(),None,now()).is_err());
+        crate::agent::private_mode(false);
+    }
+
+    #[test]
     fn it_waits_in_one_private_file() {
         let path = std::env::temp_dir().join(format!("openfall-later-{}", std::process::id())).join("later.json");
         let mut l = Later::at(path.clone());
@@ -541,7 +556,11 @@ mod tests {
         let late = now() + Duration::days(3);
         assert_eq!((l.take(late).unwrap().place, l.take(late).unwrap().text), (Some(place), "open the news".to_string()));
         assert!(l.take(late).is_none() && moment(l.all()[0].at).format("%d %H:%M").to_string() == "28 09:00");
-        assert_eq!(l.command("cancel the scheduled task", now()).as_deref(), Some("Cancelled 👍"));
+        let mut ticket = Some(path.with_extension("ticket"));
+        assert!(l.command_with_ticket("show my reminders", now(), &mut ticket).is_some() && ticket.is_some());
+        assert_eq!(l.command_with_ticket("cancel the scheduled task", now(), &mut ticket).as_deref(), Some("Cancelled 👍"));
+        assert!(ticket.is_none());
+        std::fs::remove_file(path.with_extension("ticket")).unwrap();
         assert_eq!((l.command("show my reminders", now()).as_deref(), l.command("cancel my scheduled amazon order", now()), l.command("open my calendar", now())), (Some("Nothing is waiting."), None, None));
         std::fs::write(&path, "{").unwrap();
         l.keep(plan("in 20 minutes open youtube", now()).unwrap(), None, now()).unwrap();

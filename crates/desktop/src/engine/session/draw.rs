@@ -44,9 +44,19 @@ impl Session {
         Ok(nodes)
     }
 
-    pub(crate) fn visible_picture(&mut self) -> Option<Shot> {
-        self.check_instance().ok()?;
-        self.desk.pictured().then(|| self.desk.capture(true).ok()).flatten()
+    pub(crate) fn visible_picture(&mut self) -> Result<Option<Shot>> {
+        if self.check_instance().is_err() { return Ok(None); }
+        if !self.desk.pictured() {
+            if cfg!(target_os = "macos") && !self.demo && std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+                return Err("Allow Screen Recording in System Settings → Privacy & Security → Screen Recording.".into());
+            }
+            return Ok(None);
+        }
+        match self.desk.capture(true) {
+            Ok(shot) => Ok(Some(shot)),
+            Err(e) if e.contains("Screen Recording") => Err(e),
+            Err(_) => Ok(None),
+        }
     }
 
     pub(crate) fn picture_labels(&mut self, shot: &Shot) -> Vec<Node> {
@@ -180,6 +190,7 @@ impl Session {
         if let Some(c) = color {
             s["color"] = json!(c);
         }
+        if self.show_only() && !self.show.can_draw() { return Err("I couldn't mark it on screen.".into()); }
         self.show.draw(vec![s]);
         if let Some((rect, Some((id, name, role, area)))) = second.or(first) {
             self.last_mark = Some(crate::agent::Marked { id: Some(id), name, role, rect, app: self.app_name(), area, at: Instant::now() });

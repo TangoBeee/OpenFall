@@ -307,10 +307,25 @@ pub fn tidy<'a>(text: &'a str, names: &dyn Names) -> &'a str {
     if !s.done.is_empty() && s.rest.is_empty() { cut } else { text }
 }
 
-/// While the person is still speaking only opening an app or a site may start early:
-/// a misheard word must never press keys.
+/// The end of the sentence may still say which window a site belongs in.
 pub fn early_ok(c: &Certain) -> bool {
     matches!(c, Certain::App(_) | Certain::Site { .. })
+}
+
+pub(crate) fn place_words(text: &str) -> bool {
+    crate::engine::session::place::private_words(text) || text.split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w.to_ascii_lowercase().as_str(), "window" | "tab" | "profile"))
+}
+
+pub(crate) fn site_ready(text: &str, placed: bool) -> bool {
+    if placed || place_words(text) { return false; }
+    let low = text.to_lowercase();
+    let words: Vec<_> = low.split_whitespace().collect();
+    for word in words.iter().skip(2) {
+        if matches!(*word, "in" | "on" | "with" | "using" | "inside") { return false; }
+        if matches!(*word, "and" | "then") || super::guard::DO.contains(word) { return true; }
+    }
+    false
 }
 
 /// Are these the same step? How a name is written makes no other app of it.
@@ -414,6 +429,15 @@ mod tests {
 
     #[test]
     fn slow_speech_opens_the_site_first() {
+        for t in ["open board.example and play", "open board.example then play", "open board.example play"] {
+            let s = split(t,false,&Mine);
+            assert!(site_ready(t,false), "{t}");
+            if t.contains(" and ") { assert!(s.done.iter().any(|c| matches!(c, Certain::Site { .. }) && early_ok(c))); }
+        }
+        for t in ["open board.example", "open board.example in a private window", "open a private window and go to board.example", "open board.example and play there in incognito"] {
+            assert!(!site_ready(t,false));
+        }
+        assert!(!site_ready("open board.example and play",true));
         let s = split("Open Amazon and", false, &Mine);
         assert_eq!(s.done.len(), 1);
         let whole = run("Open Amazon and order something for my Raspberry Pi for AI development");

@@ -51,8 +51,59 @@ fn run(desk: Screen, request: &str, model: Option<&mut dyn Model>) -> (agent::Ou
 }
 
 #[test]
+fn only_local_changes_claim_a_retry_ticket() {
+    let mut s = Session::new(Box::new(screen(Area::Dock)), true);
+    let path = std::env::temp_dir().join(format!("local-claim-{}", std::process::id()));
+    s.ticket = Some(path.clone());
+    s.needs_access = true;
+    for text in ["delete the blue file", "clear the field", "remember to open the drawer"] {
+        let _ = crate::cli::run::route(&mut s, &Allow, text, None, "local", &[], None, false);
+        assert!(s.ticket.is_some() && !path.exists(), "{text}");
+    }
+    s.memory.command_with_ticket("forget that I like tea", &mut s.ticket).unwrap();
+    assert!(s.ticket.is_some() && !path.exists());
+    s.memory.command_with_ticket("forget everything", &mut s.ticket).unwrap();
+    assert!(s.ticket.is_none() && path.exists());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn only_one_runner_can_claim_a_request() {
+    let path = std::env::temp_dir().join(format!("openfall-claim-{}", std::process::id()));
+    let mut s = Session::new(Box::new(screen(Area::Dock)), true);
+    s.ticket = Some(path.clone());
+    assert!(s.claim().is_ok() && s.claim().is_ok());
+    let mut other = Session::new(Box::new(screen(Area::Dock)), true);
+    other.ticket = Some(path.clone());
+    for _ in 0..2 { assert!(other.claim().is_err()); }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn missing_access_precedes_even_a_local_match() {
+    let mut s = Session::new(Box::new(screen(Area::Dock)), true);
+    s.show = Show::recorded(Default::default());
+    s.needs_access = true;
+    for heard in [true, false] {
+        let out = crate::cli::run::route(&mut s, &Allow, "Where is Silver Finch in my Dock?", None, "local", &[], None, heard);
+        assert!(out.err().unwrap().contains("Accessibility") && s.last_mark.is_none());
+    }
+    s.needs_access = false;
+    let out = crate::cli::run::route(&mut s, &Allow, "Where is Silver Finch in my Dock?", None, "local", &[], None, false).unwrap();
+    assert!(out.ok && s.last_mark.is_some());
+}
+
+#[test]
+fn a_rectangle_without_an_overlay_is_not_a_mark() {
+    let mut s = Session::new(Box::new(screen(Area::Dock)), true);
+    let out = crate::cli::run::route(&mut s, &Allow, "Okay, where is the Silver Finch in my Dock?", None, "local", &[], None, false).unwrap();
+    assert!(!out.ok && out.message.contains("mark") && s.last_mark.is_none() && s.receipts.is_empty());
+}
+
+#[test]
 fn pointing_outside_windows_is_local_even_with_nothing_attached() {
     for (request, area) in [
+        ("Okay, where is the Silver Finch in my Dock?", Area::Dock),
         ("Point where Silver Finch is in my Dock", Area::Dock),
         ("Show me Silver Finch in my Dock—don’t double-click it", Area::Dock),
         ("Can you point where is finch in my dock?", Area::Dock),
@@ -149,6 +200,42 @@ fn only_showing_reads_surfaces_and_missing_marks_expire() {
     assert_eq!(s.surface_rows("Point at the Dock icons").len(), 1);
     let step = crate::engine::lines::parse("point #1").unwrap().unwrap().step(&|_,_| unreachable!()).unwrap();
     assert!(s.run(&step, &Allow).unwrap_err().contains("missing"));
+}
+
+#[test]
+fn literal_places_follow_the_original_request() {
+    for text in ["where is the summary in my doc", "where is the collar on my dog"] {
+        let mut s = Session::new(Box::new(screen(Area::Dock)), true);
+        s.spoken = true;
+        s.user_request = text.into();
+        assert!(!s.show_only());
+        assert!(agent::point::heard(&mut s, &Allow, false).is_none());
+        let out = crate::cli::run::route(&mut s, &Allow, text, None, "local", &[], None, false);
+        assert!(!out.is_ok_and(|o| o.message.contains("match there")));
+        assert_eq!(s.user_request, text);
+    }
+}
+
+#[test]
+fn spoken_places_need_a_unique_label_in_the_right_place() {
+    for (area, text, yes) in [
+        (Area::Dock, "In my dog, where is the Silver Finch?", true),
+        (Area::Dock, "Where is Silver Finch in the doc?", true),
+        (Area::Menu, "Point at Silver Finch in the menu bear", true),
+        (Area::Desktop, "On my desk top, where is Silver Finch?", true),
+        (Area::Dock, "In my dog, where is the Finch?", false),
+        (Area::Dock, "Where is the missing item in my dog?", false),
+    ] {
+        let mut s = Session::new(Box::new(screen(area)), true);
+        s.show = Show::recorded(Default::default());
+        s.spoken = true;
+        s.hearings = vec![text.into()];
+        let out = crate::cli::run::route(&mut s, &Allow, text, None, "local", &[], None, false);
+        assert_eq!((out.is_ok_and(|r| r.ok), s.last_mark.is_some()), (yes,yes), "{text}");
+    }
+    for text in ["Open Silver Finch in my dog", "where is my dog", "where is Finch in my dog house", "where is the dog in my yard"] {
+        assert!(agent::point::spoken_place(text).is_none(), "{text}");
+    }
 }
 
 #[test]

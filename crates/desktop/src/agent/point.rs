@@ -9,6 +9,7 @@ pub(crate) struct Target {
     area: Option<Area>,
     circle: bool,
     behind: bool,
+    guessed: Option<&'static str>,
 }
 
 fn words(s: &str) -> String {
@@ -80,14 +81,64 @@ pub(crate) fn target(request: &str) -> Option<Target> {
         ("" | "is", Some(Area::Menu)) => "menu bar",
         _ => name,
     };
-    Some(Target { name: name.into(), area, behind, circle: verb.contains("circle") })
+    Some(Target { name: name.into(), area, behind, guessed: None, circle: verb.contains("circle") })
 }
 
-pub(crate) fn heard(s: &mut Session, gate: &dyn Gate) -> Option<Target> {
+// Only the whole place after a preposition can be wrong. The name must match on screen.
+pub(crate) fn spoken_place(request: &str) -> Option<Target> {
+    if !request.split_whitespace().any(|w| w.eq_ignore_ascii_case("in") || w.eq_ignore_ascii_case("on")) { return None; }
+    let simple = guard::pointing_words(request);
+    let line = early::trim_fillers(&simple);
+    let ask = |s: &str| ["where is ", "wheres ", "where are ", "where can i find ", "point at ", "point to ", "show me where ", "highlight ", "circle "]
+        .iter().find_map(|p| s.strip_prefix(p).map(str::to_owned));
+    let (place, name) = if let Some(rest) = line.strip_prefix("in ").or_else(|| line.strip_prefix("on ")) {
+        rest.match_indices(' ').find_map(|(i,_)| ask(&rest[i+1..]).map(|n| (&rest[..i], n)))?
+    } else {
+        let (n,p) = line.rsplit_once(" in ").or_else(|| line.rsplit_once(" on "))?;
+        (p, ask(n)?)
+    };
+    let place = ["my ", "the ", "this ", "your "].iter().find_map(|p| place.strip_prefix(p)).unwrap_or(place);
+    if place.len() > 14 || !place.chars().all(|c| c.is_ascii_lowercase() || c == ' ') { return None; }
+    // Voiced and unvoiced endings often trade places. Keep short words especially close.
+    let sound = |s: &str| s.replace(' ', "").replace("ow", "o").replace("ck", "k").replace('g', "k").replace('b', "p").replace('d', "t");
+    let heard = sound(place);
+    let (scope, area) = [("dock", Some(Area::Dock)), ("menu bar", Some(Area::Menu)), ("desktop", Some(Area::Desktop)),
+        ("window", None), ("tab", None)].into_iter().find(|(word,_)| {
+        let expected = sound(word);
+        place != *word && heard.as_bytes().first() == expected.as_bytes().first() && hearing::like(&heard, &expected) >= 0.84
+    })?;
+    let name = name.trim_start_matches("the ").trim_end_matches(" is");
+    if name.is_empty() || name.split_whitespace().any(|w| matches!(w, "and" | "then" | "not" | "dont" | "it" | "that")) { return None; }
+    Some(Target { name: name.into(), area, guessed: Some(scope), behind: false, circle: line.starts_with("circle ") })
+}
+
+#[test]
+fn similar_places_stay_in_their_own_scope() {
+    let tab = spoken_place("where is Birch on my tap").unwrap();
+    let window = spoken_place("in this windo where is Birch").unwrap();
+    let mut row = Node { rect: Some([2., 4., 10., 6.]), ..Node::new("", "button", "Birch", "") };
+    assert!(matches!(tab.find(&[row.clone()], false), Found::None));
+    assert!(matches!(window.find(&[row.clone()], false), Found::One(_)));
+    row.role = "tab".into();
+    assert!(matches!(tab.find(&[row], false), Found::One(_)));
+}
+
+pub(crate) fn heard(s: &mut Session, gate: &dyn Gate, showing: bool) -> Option<Target> {
     let mut choices = vec![];
-    for t in std::iter::once(&s.user_request).chain(&s.hearings).filter_map(|h| target(h)) {
+    for t in std::iter::once(&s.user_request).chain(&s.hearings).filter_map(|h| {
+        if s.spoken {
+            if let Some(place) = spoken_place(h) { return Some(place); }
+        }
+        if showing { target(h) } else { None }
+    }) {
         if !choices.contains(&t) { choices.push(t); }
     }
+    // A sound-alike place is only a hypothesis until one label matches there.
+    choices.retain(|t| {
+        if t.guessed.is_none() { return true; }
+        let nodes = match t.area { Some(a) => s.landmarks(a), None => s.visible_controls(gate) };
+        nodes.is_ok_and(|rows| matches!(t.find(&rows, false), Found::One(_)))
+    });
     if choices.len() < 2 || s.doubted { return choices.into_iter().next(); }
     let mut hit = None;
     let mut window = None;
@@ -121,6 +172,7 @@ impl Target {
             if let Some(r) = want.strip_suffix(suffix) { want = r; }
         }
         for n in nodes {
+            if self.guessed == Some("tab") && n.role != "tab" { continue; }
             let Some(rect) = n.rect.filter(|r| valid(*r)) else { continue };
             let label = words(&n.name.replace(['’', '\''], ""));
             if n.focused && n.edit && matches!(self.name.as_str(), "im typing" | "i am typing" | "cursor" | "caret") { return Found::One(rect); }
@@ -128,7 +180,7 @@ impl Target {
             let rank = if label == self.name { 4 }
                 else if label == want && role == n.role { 4 }
                 else if label == want || label.replace(' ', "") == want.replace(' ', "") { 3 }
-                else if partial && !want.is_empty() && format!(" {label} ").contains(&format!(" {want} ")) { 2 }
+                else if partial && self.guessed.is_none() && !want.is_empty() && format!(" {label} ").contains(&format!(" {want} ")) { 2 }
                 else { continue };
             if rank > best { (best, found) = (rank, Found::One(rect)); }
             else if rank == best && !matches!(found, Found::One(r) if r == rect) { found = Found::Several; }
@@ -146,6 +198,14 @@ impl Target {
         }
         s.disclosure = crate::engine::disclosure::Disclosure::new(&s.user_request);
         s.show.status("Looking on screen");
+        if self.guessed.is_some() {
+            let nodes = match self.area { Some(a) => s.landmarks(a)?, None => s.visible_controls(gate)? };
+            return match self.find(&nodes, false) {
+                Found::One(r) => self.mark(s, gate, r, self.area.is_none()),
+                Found::Several => end(s, "Several items match.", false),
+                Found::None => end(s, "I don’t see a match there.", false),
+            };
+        }
         let mut window = None;
         if !self.behind && self.area.is_none_or(|a| a == Area::Screen) {
             window = s.visible_controls(gate).ok();
@@ -180,7 +240,7 @@ impl Target {
             }
         }
         if let Some(mut nodes) = window {
-            let picture = s.visible_picture();
+            let picture = s.visible_picture()?;
             gate.check()?;
             if let Some(shot) = &picture {
                 let labels = s.picture_labels(shot);
@@ -209,6 +269,7 @@ impl Target {
         if !valid(r) || window && !s.still_visible(r) { return end(s, "It's no longer visible.", false); }
         let shape = if self.circle || r[2] < 1.6 * r[3] { "ellipse" } else { "rect" };
         let label = clip(&self.name, 36);
+        if !s.show.can_draw() { return end(s, "I couldn't mark it on screen.", false); }
         s.show.draw(vec![serde_json::json!({"kind":shape, "rect":r, "text":label, "locate":true,"menuPid":menu})]);
         let op = if self.circle { "draw" } else { "point" };
         s.receipts.push_front(serde_json::json!({"op": op, "outcome": "verified", "ms": 0}));
@@ -263,5 +324,5 @@ pub(super) fn menu(s: &mut Session, gate: &dyn Gate) -> Result<Option<Outcome>> 
     let Some(r) = s.reveal_command(name, gate)? else { return Ok(None) };
     // The gate settled just before opening. Hand the menus to the overlay with their mark.
     let pid = s.menu_pid();
-    Target { name: name.into(), area: Some(Area::Menu), circle: false, behind: false }.draw_mark(s, r, false, pid).map(Some)
+    Target { name: name.into(), area: Some(Area::Menu), guessed: None, circle: false, behind: false }.draw_mark(s, r, false, pid).map(Some)
 }

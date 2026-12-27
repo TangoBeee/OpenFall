@@ -5,6 +5,7 @@ use crate::agent;
 fn desktop() -> Command {
     let mut c = Command::new();
     c.session.demo = true;
+    c.session.show = Show::recorded(Default::default());
     c.session.spoken = true;
     c.session.approve = Approve::Risky;
     c
@@ -195,6 +196,7 @@ fn missing_and_unplaced_targets_are_different() {
 #[test]
 fn seen_rows_can_be_pointed_at_and_circled() {
     let mut s = super::super::sight::painted_page();
+    s.show = Show::recorded(Default::default());
     let id = s.find("ADD Potato fry", |n| n.click).unwrap();
     assert!(s.seen_rows().iter().any(|r| r.starts_with(&format!("#{id} seen"))));
     for (said, op) in [("Point to Add beside potato fry", "point"), ("Circle Add beside potato fry", "draw circle")] {
@@ -348,6 +350,7 @@ fn desktop_landmarks_can_be_marked_with_no_app_window_open() {
         }
     }
     let mut s = Session::new(Box::new(DesktopOnly), true);
+    s.show = Show::recorded(Default::default());
     let prompts = Rc::new(RefCell::new(vec![]));
     let mut model = Script { replies: vec!["point #1\ndone \"Here\""], prompts: prompts.clone() };
     let out = agent::run(&mut s, &Allow, "Point to the desktop icons", &mut model).unwrap();
@@ -429,6 +432,19 @@ fn pointing_blocks_gestures_and_conflicting_hearings() {
     c.session.hearings = vec!["Point at Save".into()];
     run_reply(&mut c, "Right click Save", &["right_click #2", "point #2\ndone \"Here\""]);
     assert_eq!(c.did(), "");
+}
+
+#[test]
+fn no_overlay_means_no_verified_model_mark() {
+    let mut c = desktop();
+    c.session.attach(None, &Allow).unwrap();
+    c.session.user_request = "Point to Save".into();
+    c.session.show = Show::off();
+    for line in ["point #2", "draw circle #2"] {
+        let step = crate::engine::lines::parse(line).unwrap().unwrap().step(&|_,_| unreachable!()).unwrap();
+        assert!(c.session.run(&step, &Allow).unwrap_err().contains("mark"));
+        assert!(c.session.last_mark.is_none());
+    }
 }
 
 #[test]

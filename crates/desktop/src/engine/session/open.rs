@@ -253,6 +253,7 @@ impl Session {
 
     /// Open an https link in the named browser, else the attached browser, else the default one.
     fn goto(&mut self, raw: &str, app: Option<&str>, text: &str, gate: &dyn Gate) -> Result<Value> {
+        if self.private_task && !self.placed() && self.place_failed { return Err("The private window closed.".into()); }
         let mut site = navigation::normalize_url(raw)?;
         crate::keep_out::rules().url(&site.url)?;
         let said = navigation::mentioned(&self.user_request, &site.host);
@@ -269,6 +270,7 @@ impl Session {
         }
         self.show.state("loading");
         let browser = match app {
+            _ if self.placed() => None,
             Some(a) if !plain(a) => return Err("Give a plain browser name".into()),
             Some(a) => Some(self.desk.resolve(self.their_browser(a).as_deref().unwrap_or(a))?),
             None => {
@@ -307,6 +309,15 @@ impl Session {
         self.show.status(&format!("Opening {}", site.host));
         let began = Instant::now();
         self.let_go();
+        if self.placed() {
+            self.at_results = self.results.take();
+            if let Some(r) = &self.at_results { self.next = if r.all { Next::Results } else { Next::Look }; }
+            let url = self.at_results.as_ref().map_or(site.url, |r| r.url.clone());
+            self.place_failed = true;
+            let opened = self.goto_place(&url, gate)?;
+            self.place_failed = false;
+            return Ok(opened);
+        }
         // Know the browser by name even when it is the default one: the person may be in
         // another app by the time its window comes.
         let window = browser.clone().or_else(|| self.desk.default_browser().and_then(|b| self.desk.resolve(&b).ok()));
@@ -331,6 +342,7 @@ impl Session {
         if let Some(r) = &self.at_results { self.next = if r.all { Next::Results } else { Next::Look }; }
         let url = self.at_results.as_ref().map_or(site.url, |r| r.url.clone());
         self.sought = crate::net::results::sought(&url);
+        let tabs = if self.begun.is_some() { self.tabs_before() } else { None };
         self.desk.open_url(&url, browser.as_deref())?;
         crate::agent::trace(began, "address sent");
         self.opened.insert(bare(&site.host).to_owned());
@@ -341,6 +353,7 @@ impl Session {
             return Ok(json!({"verified": true, "note": "Opened in a tab of its own."}));
         }
         let v = self.wait_front(window.as_deref(), before, Some(&url), gate)?;
+        if let Some(tabs) = tabs { self.remember_early(tabs); }
         self.note_our_tab();
         Ok(v)
     }
@@ -354,8 +367,7 @@ impl Session {
         let gone = match step {
             Certain::App(_) => !platform::is_browser(&self.app_name()) && self.desk.leave(since),
             Certain::Site { host, .. } => {
-                let ours = platform::is_browser(&self.app_name()) && self.opened.contains(bare(host)) && self.on_site(host);
-                ours && self.desk.perform(None, &Op::Key(if cfg!(target_os = "macos") { "cmd+w" } else { "ctrl+w" }.into())).is_ok() && self.opened.remove(bare(host))
+                self.opened.contains(bare(host)) && self.close_early(host) && self.opened.remove(bare(host))
             }
             Certain::Keys(_) => false,
         };
@@ -372,6 +384,12 @@ impl Session {
     /// not, or when its bar does not take the address.
     pub fn to_results(&mut self, to: Results, gate: &dyn Gate) -> Result<bool> {
         gate.settle()?;
+        if self.placed() {
+            let url = to.url.clone();
+            self.results = Some(to);
+            self.goto(&url, None, "Open results", gate)?;
+            return Ok(true);
+        }
         let url = to.url.as_str();
         let host = navigation::normalize_url(url)?.host;
         if !self.attached || !self.on_site(&host) && !self.ours(url) { return Ok(false); }
@@ -426,19 +444,74 @@ impl Session {
 
     /// Put an address in the browser's own address bar and go there. False when the bar did not
     /// take it exactly: a completed or shortened address would lead somewhere else.
+    fn goto_place(&mut self, url: &str, gate: &dyn Gate) -> Result<Value> {
+        let target = navigation::normalize_url(url)?;
+        let host = target.host;
+        self.at_place(gate)?;
+        crate::keep_out::rules().app(&self.app_name())?;
+        if self.passing || self.keep_tabs || self.holds_writing() { self.beside_place(gate)?; }
+        let old = self.nodes.clone();
+        if !self.in_tab(url, gate)? {
+            self.check_instance()?;
+            self.desk.perform(None, &Op::Key(if cfg!(target_os="macos") { "cmd+l" } else { "ctrl+l" }.into()))?;
+            gate.sleep(Duration::from_millis(70))?;
+            let nodes = self.peek(gate)?;
+            self.check_tab(&nodes)?;
+            self.adopt(nodes);
+            if !self.in_tab(url, gate)? { return Err("I couldn't use the address field in that window.".into()); }
+        }
+        self.sought = crate::net::results::sought(url);
+        let seen = self.check_instance().and_then(|_| self.first_look(Some(&old), gate)).and_then(|_| self.check_instance());
+        if let Err(e) = seen {
+            if self.desk.instance()? == self.instance || self.original_tabs.is_none() { return Err(e); }
+            self.recover_tab(&host, gate)?;
+            return self.goto_place(url, gate);
+        }
+        self.check_tab(&self.nodes)?;
+        let doc = self.desk.document_url().and_then(|u| navigation::normalize_url(&u).ok());
+        let changed = !calm(&old, &self.nodes);
+        let matches = |d: navigation::Url| bare(&d.host) == bare(&host);
+        if !doc.map_or_else(|| self.nodes.iter().any(|n| n.toolbar && n.edit && (!n.focused || changed) &&
+            navigation::normalize_url(&n.value).is_ok_and(matches)), matches) {
+            return Err("I couldn't verify the page in the requested window.".into());
+        }
+        self.opened.insert(bare(&host).to_owned());
+        let mut v = self.view();
+        v["verified"] = json!(true);
+        Ok(v)
+    }
+
     fn in_tab(&mut self, url: &str, gate: &dyn Gate) -> Result<bool> {
         crate::keep_out::rules().url(url)?;
-        let bar = |s: &Self| s.nodes.iter().position(|n| n.toolbar && n.edit && n.value.contains('.') && !n.value.trim().contains(' '));
-        let Some(i) = bar(self) else { return Ok(false) };
+        let address = |n: &Node| n.toolbar && n.edit && n.value.contains('.') && !n.value.trim().contains(' ');
+        let field = if self.placed() {
+            self.nodes.iter().position(|n| n.toolbar && n.edit && n.focused)
+                .or_else(|| self.nodes.iter().position(|n| n.toolbar && n.edit && n.name.to_lowercase().contains("address")))
+                .or_else(|| self.nodes.iter().position(address))
+                .or_else(|| { let mut fields = self.nodes.iter().enumerate().filter(|(_,n)| n.toolbar && n.edit); let (i,_) = fields.next()?; fields.next().is_none().then_some(i) })
+        } else { self.nodes.iter().position(address) };
+        let Some(i) = field else { return Ok(false) };
         let key = self.nodes[i].key.clone();
-        if self.desk.perform(Some(i), &Op::Focus).is_err() || self.desk.perform(Some(i), &Op::Fill(url.into())).is_err() { return Ok(false); }
+        if self.placed() { self.check_instance()?; self.check_tab(&self.nodes)?; }
+        if self.desk.perform(Some(i), &Op::Focus).is_err() { return Ok(false); }
+        if self.placed() {
+            let nodes = self.peek(gate)?;
+            self.check_tab(&nodes)?;
+            if !nodes.get(i).is_some_and(|n| n.focused && n.key == key && n.toolbar && n.edit) { return Ok(false); }
+            self.check_instance()?;
+        }
+        if self.desk.perform(Some(i), &Op::Fill(url.into())).is_err() { return Ok(false); }
         gate.sleep(Duration::from_millis(60))?;
         let nodes = self.peek(gate)?;
         self.adopt(nodes);
+        if self.placed() { self.check_instance()?; self.check_tab(&self.nodes)?; }
         let plain = |s: &str| s.trim().trim_start_matches("https://").trim_end_matches('/').to_owned();
         if !self.nodes.iter().any(|n| n.key == key && n.focused && plain(&n.value) == plain(url)) {
             // Put the page's own address back.
-            for _ in 0..2 { let _ = self.desk.perform(None, &Op::Key("escape".into())); }
+            for _ in 0..2 {
+                if self.placed() { self.check_instance()?; }
+                let _ = self.desk.perform(None, &Op::Key("escape".into()));
+            }
             return Ok(false);
         }
         self.desk.perform(None, &Op::Key("return".into()))?;

@@ -150,36 +150,47 @@ impl Memory {
 
     /// Keep a lasting wish found in the person's words. True when there was one.
     pub fn notice(&mut self, said: &str) -> bool {
-        if self.off { return false; }
-        let Some(fact) = lasting(said).and_then(keepable) else { return false };
+        self.notice_with_ticket(said, &mut None).unwrap_or(false)
+    }
+    pub fn notice_with_ticket(&mut self, said: &str, ticket: &mut Option<PathBuf>) -> Result<bool, String> {
+        if self.off { return Ok(false); }
+        let Some(fact) = lasting(said).and_then(keepable) else { return Ok(false) };
+        crate::engine::session::Session::claim_ticket(ticket)?;
         self.facts.retain(|f| alike(f, &fact).0 < 0.8);
         self.facts.push(fact);
         if self.facts.len() > FACTS { self.facts.remove(0); }
         self.save();
-        true
+        Ok(true)
     }
     #[cfg(test)]
     pub fn facts(&self) -> &[String] { &self.facts }
     /// Requests about the memory itself, answered without a model.
+    #[cfg(test)]
     pub fn command(&mut self, text: &str) -> Option<String> {
+        self.command_with_ticket(text, &mut None)
+    }
+    pub fn command_with_ticket(&mut self, text: &str, ticket: &mut Option<PathBuf>) -> Option<String> {
         let l = text.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
         let l = l.trim_start_matches("openfall").trim_start_matches([',', ' ']);
         if ["what do you remember", "what do you remember about me", "what do you know about me", "show me what you remember"].contains(&l) {
             return Some(self.show());
         }
         if ["forget everything", "forget everything about me", "forget everything you remember", "clear your memory"].contains(&l) {
+            if let Err(e) = crate::engine::session::Session::claim_ticket(ticket) { return Some(e); }
             self.clear();
             return Some("Forgotten. Nothing is remembered now.".into());
         }
         if let Some(what) = l.strip_prefix("forget that ") {
-            let before = self.facts.len();
+            if !self.facts.iter().any(|f| alike(f, what).0 >= 0.5) { return Some("I had not remembered that.".into()); }
+            if let Err(e) = crate::engine::session::Session::claim_ticket(ticket) { return Some(e); }
             self.facts.retain(|f| alike(f, what).0 < 0.5);
             self.save();
-            return Some(if self.facts.len() < before { "Forgotten." } else { "I had not remembered that." }.into());
+            return Some("Forgotten.".into());
         }
         if l.starts_with("remember ") && lasting(text).is_some() {
             if self.off { return Some("Memory is off. Turn it on in the menu.".into()); }
-            return Some(if self.notice(text) { "I'll remember that." } else { "That looks private or too long, so I did not keep it." }.into());
+            let kept = match self.notice_with_ticket(text, ticket) { Ok(kept) => kept, Err(e) => return Some(e) };
+            return Some(if kept { "I'll remember that." } else { "That looks private or too long, so I did not keep it." }.into());
         }
         None
     }
@@ -244,6 +255,7 @@ impl Memory {
     /// Whether it led to them. Not twice in a row, and that site is searched from its own page
     /// for good.
     pub fn results_came(&mut self, host: &str, came: bool) {
+        if self.off { return; }
         let Some(site) = self.sites.iter_mut().rev().find(|s| results::of(&s.results, host)) else { return };
         let failed = if came { 0 } else { site.failed.saturating_add(1) };
         if std::mem::replace(&mut site.failed, failed) != failed { self.save(); }
@@ -264,6 +276,7 @@ impl Memory {
     pub fn place(&self, name: &str) -> Option<&str> { self.names.iter().find(|n| !self.off && n.name == name && n.seen > 1).map(|n| n.site.as_str()) }
     /// "No, not that one."
     pub fn not_that(&mut self, name: &str) {
+        if self.off { return; }
         let before = self.names.len();
         self.names.retain(|n| n.name != name);
         if self.names.len() < before { self.save(); }
@@ -362,6 +375,7 @@ mod tests {
         m.not_that("paint website");
         assert_eq!(m.place("paint website"), None);
         m.off = true;
+        m.not_that("acme wiki");
         m.found("paint website", "jspaint.app");
         assert_eq!((m.place("acme wiki"), m.names.len()), (None, 1));
         m.clear();

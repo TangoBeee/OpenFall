@@ -57,6 +57,7 @@ impl Desktop for App {
 fn viewer(request: &str) -> (Session, Rc<RefCell<Viewer>>) {
     let app = Rc::new(RefCell::new(Viewer { undo: "Undo Rotate", ..Default::default() }));
     let mut s = Session::new(Box::new(App(app.clone())), false);
+    s.show = Show::recorded(Default::default());
     s.demo = true;
     s.user_request = request.into();
     s.observe(None, &Allow).unwrap();
@@ -177,6 +178,15 @@ fn reveal_without_choosing_and_identify_under_pointer() {
     model.replies = vec!["done \"A picture.\""; 3];
     crate::agent::run(&mut s, &Allow, "What is this?", &mut model).unwrap();
     assert!(prompts.borrow()[0].contains("pointing at element #"));
+}
+
+#[test]
+fn a_doubtful_request_does_not_authorize_deletion() {
+    let (mut s, app) = viewer("delete the picture");
+    s.unconfirmed = true;
+    s.auto.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(s.run(&menu("Delete Picture"), &Allow).is_err());
+    assert!(app.borrow().log.is_empty());
 }
 
 #[test]

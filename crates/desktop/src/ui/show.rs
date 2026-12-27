@@ -207,6 +207,7 @@ impl Show {
         if self.line.watched() { self.line.send(v); }
     }
     pub fn status(&mut self, text: &str) {
+        let text = crate::agent::public_text(text);
         bar_line(text);
         self.send(json!({"ev":"status","text":text}));
     }
@@ -251,6 +252,7 @@ impl Show {
     fn shown(&self) -> bool {
         self.pace.is_some() && self.line.watched()
     }
+    pub fn can_draw(&self) -> bool { self.line.watched() || self.mirror }
     /// Shapes in global screen points; see engine::session::draw.
     pub fn draw(&mut self, shapes: Vec<Value>) {
         let mut ev = json!({"ev":"draw","shapes":shapes});
@@ -263,10 +265,12 @@ impl Show {
     }
     /// state: run | ok | warn | fail | ask
     pub fn step(&mut self, n: usize, text: &str, state: &str) {
+        let text = crate::agent::public_text(text);
         if state == "ask" { bar_line("Waiting for your approval"); }
         self.send(json!({"ev":"step","id":n,"text":text,"state":state}));
     }
     pub fn say(&mut self, text: &str) {
+        let text = crate::agent::public_text(text);
         bar_line(text);
         self.send(json!({"ev":"say","text":text}));
     }
@@ -275,6 +279,7 @@ impl Show {
         self.send(json!({"ev":"state","state":state}));
     }
     pub fn end(&mut self, text: &str) {
+        let text = crate::agent::public_text(text);
         self.send(json!({"ev":"end","text":text}));
     }
     /// Let the cursor arrive so the person sees where the action lands.

@@ -19,6 +19,7 @@ impl Session {
     /// May these words go out? Nothing that the person did not say themselves: no address, no number
     /// of theirs, no key.
     fn may_go_out(&self, what: &str) -> Result<()> {
+        if self.placed() { return Err("Use the requested browser window.".into()); }
         if self.demo { return Err("Practice mode has no web".into()); }
         if self.disclosure.mask(what) != what || crate::providers::redact::scrub(what) != what { return Err("Not looked for on the web: there is something private in it.".into()); }
         Ok(())
@@ -170,6 +171,15 @@ mod tests {
         (s, seen)
     }
     fn run(s: &mut Session, what: &str) -> Result<String> { s.run(&Step::Web { what: what.into() }, &Yes(Default::default())).map(|v| { assert_eq!(v["verified"], true); v["output"].as_str().unwrap().to_string() }) }
+
+    #[test]
+    fn window_place_forgets_page_notes() {
+        let (mut s,_) = session(vec![]);
+        s.found.note("https://board.example","secret page");
+        assert_eq!(s.found.read.len(),1);
+        s.forget_private_page();
+        assert!(s.found.read.is_empty());
+    }
 
     #[test]
     fn it_is_looked_up_without_a_browser() {

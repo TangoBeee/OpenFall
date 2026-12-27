@@ -134,7 +134,7 @@ fn enabled(provider: &str, setting: Option<&str>) -> bool {
 
 pub(super) fn finish(s: &mut Session, gate: Arc<mcp::Control>, provider: String, model: String, message: &str) {
     let Some(check) = s.beside.take() else { return };
-    if s.demo || s.private_answer || s.overheard || s.asking || gate.murmur() || gate.holding()
+    if s.demo || s.private_task || s.private_answer || s.overheard || s.asking || gate.murmur() || gate.holding()
         || !enabled(&provider, std::env::var("OPENFALL_BESIDE").ok().as_deref()) { return; }
     eprintln!("\u{1}beside {}", serde_json::json!(message));
     let until = Instant::now() + LIMIT;

@@ -210,6 +210,7 @@ pub fn doctor() -> Result<String> {
 pub struct Native {
     menus: super::menu::native::Snapshot,
     pub(super) bound: Option<super::Identity>,
+    gecko: bool,
     secure: SecureFields,
     api: Option<UIAutomation>,
     /// The window that is read and typed into.

@@ -42,7 +42,13 @@ pub use history::{with_history, Conversation, Marked};
 pub use prompt::SYSTEM;
 pub use shortcuts::{local, sure};
 
+thread_local! { static PRIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+pub(crate) fn private_mode(on: bool) { PRIVATE.set(on); }
+pub(crate) fn is_private() -> bool { PRIVATE.get() }
+pub(crate) fn public_text(text: &str) -> &str { if is_private() { "a private window" } else { text } }
+
 pub(crate) fn trace(started: Instant, what: &str) {
+    if is_private() { return; }
     diary::timed(what);
     if std::env::var_os("OPENFALL_TRACE").is_some() {
         eprintln!("[{:>7.1} ms] {}", started.elapsed().as_secs_f64() * 1000., crate::providers::redact::scrub(what));
@@ -52,10 +58,20 @@ pub(crate) fn trace(started: Instant, what: &str) {
     }
 }
 
-/// How long each part of a bar task took, kept on this computer: step kinds and times only,
-/// never words from the screen or the request.
+#[test]
+fn window_place_private_timing() {
+    let dir = std::env::temp_dir().join(format!("timing-private-{}",std::process::id()));
+    private_mode(true);
+    timing(&dir, Instant::now(), "secret page").unwrap();
+    assert_eq!(public_text("secret page"), "a private window");
+    private_mode(false);
+    assert!(!dir.join("timing.log").exists());
+}
+
+/// Only step kinds and times, never words from the screen or the request.
 fn timing(dir: &std::path::Path, started: Instant, what: &str) -> std::io::Result<()> {
     use std::io::Write;
+    if is_private() { return Ok(()); }
     let path = dir.join("timing.log");
     let full = std::fs::symlink_metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
     let mut open = std::fs::OpenOptions::new();
@@ -110,7 +126,7 @@ pub fn plan(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut d
     let supplied = session.user_request.is_empty() && (guard::show_only(request) || guard::wants_preview(request));
     if supplied { session.user_request = request.into(); }
     let mode = session.mode;
-    let result = if let Some(target) = point::heard(session, gate) {
+    let result = if let Some(target) = point::heard(session, gate, true) {
         target.show(session, gate, |prompt, shot| point::reply(model, gate, prompt, shot))
     } else {
         plan_inner(session, gate, request, model, recording)
@@ -240,6 +256,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     // A request that goes on, such as "keep replying": what it waits for, whether something came for it yet, and
     // the conversation that is watched (see `stands`).
     let (mut stand, mut came, mut watched) = (if session.mode == Mode::Run { stands::stands(&guard_words(session, request)) } else { None }, false, None::<String>);
+    let original_unconfirmed = session.unconfirmed;
     let newest = stand.and_then(|_| session.newest());
     if let Some(s) = stand { prompt.push_str(&stands::note(s, newest.as_ref())); }
     if game && !at_once { prompt.push_str("\n\n(A game is played with the command play: write it as soon as the game itself is in front. A start page, a menu or a list of songs, levels, characters or modes is not the game yet: choose one there yourself, any one when the request names none, press its start, and write play below that. Is the game not open yet, open it first.)"); }
@@ -408,7 +425,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // The person keeps talking while it works: what they add changes the task at once.
         for more in gate.added() {
             // It may have been meant for someone else: it changes nothing here. The model sees it.
-            if let Some(said) = hearing::perhaps(&more) { diary::add("heard more, perhaps not meant for it"); prompt = format!("{}\n\n{prompt}", hearing::overheard(said)); continue; }
+            if let Some(said) = hearing::perhaps(&more) { session.unconfirmed = true; diary::add("heard more, perhaps not meant for it"); prompt = format!("{}\n\n{prompt}", hearing::overheard(said)); continue; }
             // This one is plainly for it, so the task is too.
             if session.doubted { session.doubted = false; diary::meant(); crate::ui::show::meant(); }
             let (more, others) = hearing::apart(&more);
@@ -419,7 +436,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             hearing::grow(&mut session.hearings, &session.user_request, &more, &others);
             whole.push_str(&format!("\nThen the person said: {more}"));
             diary::add(&format!("they said more: {more}"));
-            session.memory.notice(&more);
+            session.memory.notice_with_ticket(&more, &mut session.ticket)?;
             session.hold_loosely();
             spoke = true;
             session.user_request.push_str(&format!("\n{more}"));
@@ -554,10 +571,11 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // The last step took what was written out of its field, on a page the model had seen.
         let mut off = false;
         let mut handle = |line: &str, session: &mut Session, feedback: &mut Vec<String>, live: Option<&mut dyn Model>| -> Result<()> {
-            if let Some(plan) = if session.mode == Mode::Run && !show_only && !session.coaching() { later::written(line, request, chrono::Local::now()) } else { None } {
+            if let Some(plan) = if session.mode == Mode::Run && !session.unconfirmed && !show_only && !session.coaching() { later::written(line, request, chrono::Local::now()) } else { None } {
                 parsed_any = true;
                 if halted || finish.is_some() { return Ok(()); }
                 gate.settle()?;
+                session.claim()?;
                 match plan.and_then(|mut plan| { let (more, place) = (later::more_than(&plan, request), later::here(session)); if let Some(own) = if more { None } else { later::without_time(request, &plan.when) } { plan.text = own; } session.later.keep(plan, Some(place), chrono::Local::now()).map(|told| (told, more)) }) {
                     Ok((told, more)) => {
                         (useful, did) = (useful + 1, true);
@@ -976,9 +994,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                     _ => {}
                                 }
                                 let mark_step = matches!(step, Step::Point { .. } | Step::Draw { .. });
-                                if matches!(step, Step::Point { .. } | Step::Numbers) || matches!(&step, Step::Draw { shape, .. } if shape != "clear") {
+                                if matches!(step, Step::Point { .. }) || matches!(&step, Step::Draw { shape, .. } if shape != "clear") {
                                     marked = true;
-                                }
+                                } else if matches!(&step, Step::Draw { shape, .. } if shape == "clear") { marked = false; }
                                 did |= !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Scroll { .. })
                                     && (!mark_step || show_only || guard::wants_draw(request) || guard::wants_preview(request));
                                 if matches!(step, Step::Fill { .. } | Step::Type { .. } | Step::Cell { .. } | Step::Run { .. }) {
@@ -1437,6 +1455,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             crate::ui::show::awaits(false);
             match news.map_err(crate::providers::redact::scrub)? {
                 crate::engine::session::News::Came(rows) => {
+                    // A fresh message resumes the original task, without authority from room talk.
+                    session.unconfirmed = original_unconfirmed;
                     trace(started, "something new came");
                     diary::add("something new came");
                     (came, deeds, unsent, spoke, stands_there) = (true, session.deeds, false, false, 0);

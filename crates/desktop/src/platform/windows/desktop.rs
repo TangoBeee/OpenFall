@@ -31,6 +31,7 @@ impl Native {
 }
 
 impl Desktop for Native {
+    fn gecko(&self) -> bool { self.gecko }
     fn in_front(&self) -> bool { (unsafe { GetForegroundWindow() }) == self.hwnd }
     fn commands(&mut self, fresh: bool) -> Option<Vec<Choice>> {
         if !fresh { return self.menus.cached(); }

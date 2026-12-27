@@ -51,6 +51,19 @@ fn fill(s: &mut Session, name: &str, text: &str, gate: &dyn Gate) {
 }
 
 #[test]
+fn doubtful_words_cannot_authorize_a_send_even_in_auto_mode() {
+    let (mut s, c) = chat("Kite", "Fern", "send hello to Fern");
+    fill(&mut s, "Message to Fern", "hello", &Allow);
+    s.auto.store(true, std::sync::atomic::Ordering::SeqCst);
+    s.unconfirmed = true;
+    assert!(!s.alone());
+    assert!(s.run(&enter(), &Allow).is_err());
+    let id = s.find("Send now", |n| n.click).unwrap();
+    assert!(s.run(&Step::Click { id, expect: None }, &Allow).is_err());
+    assert!(c.borrow().sent.is_empty());
+}
+
+#[test]
 fn search_then_send_what_was_asked_for_without_a_question() {
     let (mut s, c) = chat("Slack", "general", "open slack, find Ana and send hi to her... I mean send hi to Ana");
     let (no, begun) = (No(Default::default()), Instant::now());

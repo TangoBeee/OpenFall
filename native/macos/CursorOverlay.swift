@@ -76,8 +76,24 @@ final class CursorOverlay: @unchecked Sendable {
     return false
   }
   /// Forward one JSON event line.
-  func send(_ json: String) {
+  private var labels = [String: String]()
+  func tasks(_ jobs: [Work]) {
     lock.lock(); defer { lock.unlock() }
+    labels = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0.label) })
+  }
+
+  func send(_ json: String, task: String = "") {
+    lock.lock(); defer { lock.unlock() }
+    if !task.isEmpty {
+      guard let label = labels[task] else { return }
+      if labels.count > 1 {
+        if json.contains(#""ev":"end""#) || json.contains(#""state":"idle""#) { return }
+        if json.first == "{", let name = try? JSONEncoder().encode(label) {
+          writeLocked("{\"task\":" + String(decoding: name, as: UTF8.self) + "," + json.dropFirst())
+          return
+        }
+      }
+    }
     writeLocked(json)
   }
 

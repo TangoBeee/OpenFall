@@ -137,7 +137,7 @@ impl Native {
     // Only a menu bar title can be pressed. Never press a menu entry, even one with children.
     pub(super) fn reveal_title(&mut self, path: &[String]) -> Option<[f64; 4]> {
         if path.len() < 2 || frontmost() != Some(self.pid) { return None; }
-        self.confirm_identity().ok()?;
+        let _turn = self.guard(input::Input::Keyboard).ok()?;
         let app = self.app.as_ref()?;
         let title = at(app, &path[..1])?;
         let menu = |el: &Element| el.children().into_iter().find(|c| c.string("AXRole").as_deref() == Some("AXMenu"));
@@ -163,23 +163,33 @@ impl Native {
     }
     /// Choose it. False where it is greyed out, and so nothing was done.
     pub(super) fn choose(&mut self, path: &[String]) -> Result<bool> {
-        self.confirm_identity()?;
+        let _turn = self.guard(input::Input::Target)?;
         let app = self.app.as_ref().filter(|a| a.pid() == Some(self.pid)).ok_or("The app quit")?;
         let item = at(app, path).ok_or("That command is not in the menus any more")?;
         // An app looks at whether a command makes sense now when it is asked for that, and again when
         // it is chosen: one that is greyed out does nothing.
         let grey = || item.get("AXEnabled").is_some_and(|v| !truth(&Some(v)));
-        if grey() {
+        let _borrow = if grey() {
             if frontmost() == Some(self.pid) { return Ok(false); }
             // Behind another app nearly all of them are grey: they are for the window in front. Someone who
             // is busy there is not interrupted for that.
             let still = [1, 3, 5, 10].into_iter().map(|kind| unsafe { CGEventSourceSecondsSinceLastEventType(1, kind) }).fold(f64::MAX, f64::min) > 2.;
             if !still || self.elsewhere() { return Err(format!("That command is greyed out while {0} is behind another app. Bring it to the front with open {0:?} first, or do it by hand", self.name)); }
-            activate_pid(self.pid);
+            let borrowed = if crate::engine::acting_lock::shared() {
+                Some(self.guard(input::Input::Borrow)?)
+            } else {
+                self.raise_bound()?;
+                activate_pid(self.pid);
+                None
+            };
             let end = Instant::now() + Duration::from_millis(600);
             while (frontmost() != Some(self.pid) || grey()) && Instant::now() < end { thread::sleep(Duration::from_millis(15)); }
             if grey() { return Ok(false); }
-        }
+            borrowed
+        } else {
+            self.keyboard_here()?;
+            None
+        };
         // No answer in time: a window that the command opened holds the app up.
         let answer = item.act("AXPress");
         if answer == 0 || answer == kAXErrorCannotComplete { Ok(true) } else { Err("The app refused that command".into()) }

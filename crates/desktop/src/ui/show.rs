@@ -469,7 +469,7 @@ pub fn source(site: &str) {
 }
 
 /// Live task status kept in memory for quiet-stretch ticks and instant "what are you doing?" answers.
-struct LiveStatus {
+pub(crate) struct LiveStatus {
     what: String,
     since: Instant,
     moved: Instant,
@@ -482,22 +482,23 @@ impl Default for LiveStatus {
         Self { what: "Starting".into(), since: now, moved: now, seq: 0, last_bar: String::new() }
     }
 }
-static LIVE: std::sync::LazyLock<Mutex<LiveStatus>> = std::sync::LazyLock::new(|| Mutex::new(LiveStatus::default()));
-
 /// Reset live status between tasks so stale phase or quiet durations never carry over.
 pub fn reset_live() {
-    *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = LiveStatus::default();
+    let task = crate::agent::private_flag();
+    *task.live.lock().unwrap_or_else(|e| e.into_inner()) = LiveStatus::default();
 }
 
 /// Record real progress so stall/status answers know something just moved.
 pub fn note_moved() {
-    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let task = crate::agent::private_flag();
+    let mut live = task.live.lock().unwrap_or_else(|e| e.into_inner());
     live.moved = Instant::now();
 }
 
 /// Set the live status phase directly (used by tests and quiet-stretch helpers).
 pub fn set_live(what: &str) {
-    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let task = crate::agent::private_flag();
+    let mut live = task.live.lock().unwrap_or_else(|e| e.into_inner());
     if live.what != what {
         live.what = what.to_string();
         live.since = Instant::now();
@@ -523,7 +524,8 @@ pub fn answer_status(said: &str) -> Option<String> {
     let asks_doing = matches!(phrase.as_str(), "what are you doing" | "what are you doing right now" | "what are you doing now" | "what's happening" | "whats happening" | "what is happening" | "what's going on" | "whats going on" | "what is going on" | "what are you up to" | "still working" | "are you still working" | "how is it going" | "how's it going" | "hows it going" | "status" | "what step are you on" | "where are you at");
     if !asks_stuck && !asks_doing { return None; }
     if crate::agent::is_private() { return Some("Working in a private window.".into()); }
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let task = crate::agent::private_flag();
+    let live = task.live.lock().unwrap_or_else(|e| e.into_inner());
     let phase_s = live.since.elapsed().as_secs();
     let quiet_s = live.moved.elapsed().as_secs();
     let what = live.what.trim_end_matches('.');
@@ -671,7 +673,8 @@ pub(crate) fn plain_step(text: &str) -> String {
 pub(crate) fn update_bar_line(text: &str) -> Option<String> {
     if text.trim().is_empty() { return None; }
     let line = plain_step(text);
-    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let task = crate::agent::private_flag();
+    let mut live = task.live.lock().unwrap_or_else(|e| e.into_inner());
     if live.what != line {
         live.what = line.clone();
         live.since = Instant::now();

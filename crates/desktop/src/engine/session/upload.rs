@@ -22,11 +22,71 @@ fn belongs(file: &str, button: &str, request: &str) -> bool {
     }
 }
 
+pub(crate) fn picker_wait<T>(desk: &mut (impl Desktop + ?Sized), gate: &dyn Gate, ready: impl Fn(&[Node]) -> Option<T>) -> Result<T> {
+    let start = Instant::now();
+    loop {
+        gate.check()?;
+        if gate.waiting() || !desk.in_front() { return Err("File selection interrupted.".into()); }
+        let nodes = desk.read()?;
+        if let Some(value) = ready(&nodes) {
+            gate.check()?;
+            if !gate.waiting() && desk.in_front() { return Ok(value); }
+            return Err("File selection interrupted.".into());
+        }
+        if start.elapsed() >= Duration::from_secs(3) { return Err("Could not verify the file selection.".into()); }
+        gate.sleep(Duration::from_millis(35))?;
+    }
+}
+
+pub(super) fn choose<D: Desktop + ?Sized>(desk: &mut D, path: &str, gate: &dyn Gate) -> Result<()> {
+    let window = desk.instance()?;
+    let check = |desk: &D| {
+        gate.check()?;
+        if gate.waiting() || !desk.in_front() || desk.instance()? != window { return Err("File selection interrupted.".into()); }
+        Ok::<(), String>(())
+    };
+    let button = |n: &Node| n.role == "button" && matches!(n.name.trim(), "Choose" | "Select" | "Upload" | "Open");
+    let field = |nodes: &[Node]| {
+        if !nodes.iter().any(button) || !nodes.iter().any(|n| n.role == "button" && n.name == "Cancel") { return None; }
+        let mut fields = nodes.iter().enumerate().filter(|(_,n)| n.edit && n.enabled && !n.toolbar && !risk::secret(n)
+            && matches!(n.name.trim_end_matches([':', ' ']).to_lowercase().as_str(), "file name" | "filename" | "location" | "path"));
+        let (i,n) = fields.next()?;
+        fields.next().is_none().then(|| (i,n.key.clone()))
+    };
+    #[cfg(target_os = "linux")]
+    if !cfg!(test) {
+        gate.check()?;
+        if gate.waiting() || !desk.in_front() { return Err("File selection interrupted.".into()); }
+        if field(&desk.read()?).is_none() {
+            let _turn = crate::engine::acting_lock::focus(false)?;
+            check(desk)?;
+            desk.perform(None, &Op::Key("ctrl+l".into()))?;
+        }
+    }
+    let (i, key) = picker_wait(desk, gate, field)?;
+    {
+        let _turn = crate::engine::acting_lock::focus(false)?;
+        check(desk)?;
+        desk.perform(Some(i), &Op::Fill(path.into()))?;
+    }
+    let open = picker_wait(desk, gate, |nodes| {
+        let (i, now) = field(nodes)?;
+        if now != key || nodes[i].value != path { return None; }
+        let mut buttons = nodes.iter().enumerate().filter(|(_,n)| button(n) && n.enabled && n.layer == nodes[i].layer);
+        let (i,_) = buttons.next()?;
+        buttons.next().is_none().then_some(i)
+    })?;
+    let _turn = crate::engine::acting_lock::focus(false)?;
+    check(desk)?;
+    desk.perform(Some(open), &Op::Click)
+}
+
 impl Session {
     /// `fill <button> "~/Documents/resume.pdf"`. None when that is no button for a file, or no path.
     pub(super) fn give_file(&mut self, id: usize, to: &str, gate: &dyn Gate) -> Option<Result<Value>> {
         let n = self.nodes[self.index(id).ok()?].clone();
-        if !(to.starts_with("~/") || to.starts_with('/')) || !takes_file(&n) { return None; }
+        let import = self.editor.is_some() && !n.toolbar && !n.edit && (n.click || n.role == "button") && words(&n.name).iter().any(|w| w == "import");
+        if !(to.starts_with("~/") || std::path::Path::new(to).is_absolute()) || !(takes_file(&n) || import) { return None; }
         Some(self.give(id, &n, to, gate))
     }
     fn give(&mut self, id: usize, n: &Node, to: &str, gate: &dyn Gate) -> Result<Value> {
@@ -37,6 +97,7 @@ impl Session {
         let below = path.strip_prefix(home.canonicalize().unwrap_or(home.clone())).map_err(|_| "Only a file of the person's own folders is given to a page.".to_string())?;
         if !path.is_file() || below.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) || below.starts_with("Library") { return Err("That is no file to give to a page.".into()); }
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        if self.editor.as_ref().is_some_and(|plan| !plan.meant(&path, &name)) { return Err("Not given: use the editor library or a file explicitly intended for import.".into()); }
         let resume = self.resumes.iter().any(|r| r.canonicalize().is_ok_and(|r| r == path)) && !words(&n.name).iter().any(|w| matches!(w.as_str(), "cover" | "photo" | "picture" | "image"));
         if !resume && !belongs(&name, &n.name, &self.user_request) && !belongs(&name, &n.name, &self.all_said()) { return Err(format!("Not given: neither the request nor this button speaks of a file like {name:?}. Take the one that is asked for.")); }
         let before = self.nodes.clone();
@@ -47,13 +108,18 @@ impl Session {
         let begun = Instant::now();
         while !up(self) && begun.elapsed() < Duration::from_secs(4) { gate.sleep(Duration::from_millis(100))?; self.again_now(gate)?; }
         if !up(self) { return Ok(self.outcome(&before, false, Some("No window to choose a file in was seen. Look at the window.".into()))); }
-        let went = self.desk.path_for_window(&path.to_string_lossy());
+        let path = path.to_str().filter(|p| !p.contains(char::is_control)).ok_or("Cannot enter this path safely.")?;
+        #[cfg(windows)]
+        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+        self.input_target(None)?;
+        self.desk.path_for_window(path, gate)?;
+        self.again_now(gate)?;
         let begun = Instant::now();
-        while up(self) && went.is_ok() && begun.elapsed() < Duration::from_secs(3) { gate.sleep(Duration::from_millis(150))?; self.again_now(gate)?; }
+        while up(self) && begun.elapsed() < Duration::from_secs(3) { gate.sleep(Duration::from_millis(150))?; self.again_now(gate)?; }
         if up(self) {
-            for _ in 0..2 { let _ = self.desk.perform(None, &Op::Key("escape".into())); gate.sleep(Duration::from_millis(200))?; }
+            self.deliver(None, &Op::Key("escape".into()))?;
             self.again_now(gate)?;
-            return Ok(self.outcome(&before, false, Some("The window to choose a file did not take it, and was closed again.".into())));
+            return Ok(self.outcome(&before, false, Some("The window to choose a file did not take it, check the dialog.".into())));
         }
         // The page shows its name, most of them after a moment.
         let stem = name.rsplit_once('.').map_or(name.as_str(), |s| s.0).chars().take(12).collect::<String>().to_lowercase();

@@ -34,6 +34,7 @@ pub fn with_history(session: &mut Session, request: &str, run: impl FnOnce(&mut 
         && (low.contains("browser") || low.contains("go to") || low.contains('.') || crate::platform::is_browser(&session.app_name())) {
         Err("I can’t verify which browser profile is active.".into())
     } else { run(session).map_err(crate::providers::redact::scrub) };
+    session.release_destination();
     if let Ok(o) = &mut outcome {
         if !session.asking && o.message != stands::TIRED && o.ok { session.place_outcome(o); }
         if session.private_task && session.asking {
@@ -60,7 +61,7 @@ pub fn with_history(session: &mut Session, request: &str, run: impl FnOnce(&mut 
         session.history = Conversation { last: Some(Instant::now()), browser: session.history.browser.take(), ..Default::default() };
         return outcome;
     }
-    if session.private_answer { session.history.change = None; return outcome; }
+    if session.private_answer { session.began = None; session.tick = false; session.history.change = None; return outcome; }
     // What ended before anybody knew whether it was meant for Openfall is talk too: nothing is kept of it.
     session.overheard = session.doubted && match &outcome { Ok(o) => o.ok && hearing::not_meant(super::telling::bare(&o.message).0), Err(_) => session.steps == 0 };
     session.tick = !session.overheard && outcome.as_ref().is_ok_and(|o| o.ok && super::telling::a_tick_will_do(session, request, &o.message));
@@ -141,10 +142,24 @@ fn private_search(search: &Option<(std::time::SystemTime, String, u64)>) -> bool
     search.as_ref().is_none_or(|(_, query, _)| query.contains('.'))
 }
 
+fn history_name(bar: u32, task: Option<&str>, demo: bool) -> Option<String> {
+    let Some(id) = task else { return Some(format!("bar-{bar}-{demo}.json")) };
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("bar-{bar}-{id}-{demo}.json"))
+}
+
+#[test]
+fn separate_task_histories() {
+    fn name(id: &str) -> Option<String> { history_name(12, Some(id), false) }
+    let first = name(&"a".repeat(32)).unwrap();
+    assert_ne!(Some(first.clone()), name(&"b".repeat(32)));
+    assert_ne!(Some(first), history_name(12, None, false));
+    assert!(name("../").is_none());
+}
+
 impl Conversation {
     fn path(demo: bool) -> Option<std::path::PathBuf> {
         let bar = bar_id(std::env::var("OPENFALL_RUNNER_PID").ok()?.parse().ok()?)?;
-        Some(crate::providers::config_dir()?.join(format!("bar-{bar}-{demo}.json")))
+        Some(crate::providers::config_dir()?.join(history_name(bar, std::env::var("OPENFALL_TASK").ok().as_deref(), demo)?))
     }
 
     pub fn load(demo: bool) -> Self {
@@ -157,7 +172,10 @@ impl Conversation {
     fn tidy(dir: &std::path::Path) {
         for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = file.file_name();
-            let ours = name.to_str().and_then(|n| n.strip_prefix("bar-")?.strip_suffix(".json")?.split_once('-')).is_some_and(|(id, demo)| id.parse::<u32>().is_ok() && matches!(demo, "true" | "false"));
+            let ours = name.to_str().and_then(|n| n.strip_prefix("bar-")?.strip_suffix(".json")?.split_once('-')).is_some_and(|(id, demo)| {
+                let (task, flag) = demo.split_once('-').map_or((None, demo), |(t,f)| (Some(t), f));
+                id.parse().ok().and_then(|bar| history_name(bar, task, flag == "true")).as_deref() == name.to_str()
+            });
             let fresh = file.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() < KEPT);
             if ours && !fresh { let _ = std::fs::remove_file(file.path()); }
         }

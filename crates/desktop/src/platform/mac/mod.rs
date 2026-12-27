@@ -199,11 +199,14 @@ fn what_flies_over_the_screen_takes_no_click_and_the_island_does() {
     assert!(shown("Dock", 20, [0., 0., 1512., 982.]) && !shown("Dock", 20, [400., 900., 700., 80.]) && !shown("Notes", 1000, [0., 0., 900., 700.]));
 }
 /// Would a click of the real pointer at this point go to this app?
-fn on_top_of(pid: i32, (x, y): Point) -> bool {
-    window_list().into_iter()
+fn on_top_of(pid: i32, number: u32, at: Point) -> bool {
+    reaches(window_list(), pid, number, at, crate::engine::acting_lock::shared())
+}
+fn reaches(windows: Vec<Win>, pid: i32, number: u32, (x, y): Point, shared: bool) -> bool {
+    windows.into_iter()
         .filter(|w| w.layer >= 0 && (w.layer < 25 || is_openfall(&w.name)) && !passes_clicks(w) && w.rect[2] > 1.)
         .find(|w| contains(&w.rect, x, y))
-        .is_some_and(|w| w.pid == pid)
+        .is_some_and(|w| w.pid == pid && (!shared || w.number == number))
 }
 fn is_openfall(name: &str) -> bool {
     name.to_lowercase().starts_with("openfall")
@@ -219,6 +222,7 @@ pub struct Native {
     name: String,
     window: String,
     handles: Vec<(Element, bool)>,
+    active_tab: Option<Element>,
     /// Apps whose web accessibility this session switched on.
     flipped: Vec<i32>,
     web_wait: Option<Instant>,
@@ -291,6 +295,7 @@ impl Native {
         self.app = Some(app);
         self.secure = SecureFields::default();
         self.handles.clear();
+        self.active_tab = None;
         self.trunc = Truncation::default();
         self.page = None;
         if list.sites() { list.document(&self.name, self.document_url())?; }
@@ -329,6 +334,7 @@ impl Native {
     /// To the front with a program that is running, and on in it.
     fn go_to(&mut self, pid: i32, name: String) -> Result<()> {
         crate::keep_out::rules().app(&name)?;
+        if crate::engine::acting_lock::shared() { return self.bind_pid(pid, name, false); }
         activate_pid(pid);
         let end = Instant::now() + Duration::from_millis(1500);
         while frontmost() != Some(pid) && Instant::now() < end {
@@ -357,9 +363,26 @@ impl Native {
                     .and_then(|a| a.iter().next().and_then(|v| Element::from(unsafe { CFType::wrap_under_get_rule(*v) })))
             })
     }
-    /// Does a real click or scroll at this point reach the attached app? Browsers keep extra
-    /// transparent windows of their own over the page; those are the same app.
-    fn on_top(&self, at: Point) -> bool { on_top_of(self.pid, at) }
+    fn on_top(&self, at: Point) -> bool {
+        self.bound.as_ref().and_then(|id| id.place_id().2.parse().ok())
+            .is_some_and(|number| on_top_of(self.pid, number, at))
+    }
+
+    fn raise_bound(&self) -> Result<()> {
+        let id = self.bound.as_ref().ok_or("Attach first")?;
+        Self::raise_window(self.pid, self.app.as_ref().ok_or("Missing app")?, id)
+    }
+
+    fn raise_window(pid: i32, app: &Element, id: &super::Identity) -> Result<()> {
+        if proc_info(pid)?.0 != id.started { return Err("The app changed".into()); }
+        let (_, key) = id.window.split_once(':').ok_or("Missing window identity")?;
+        let window = app.elements("AXWindows").into_iter()
+            .find(|w| unsafe { CFHash(w.0.as_CFTypeRef()) }.to_string() == key)
+            .ok_or("The bound window is gone")?;
+        window.act("AXRaise");
+        window.set("AXMain", &CFBoolean::true_value().as_CFType());
+        Ok(())
+    }
     /// The attached app's front window as the window server knows it.
     fn front_window(&self) -> Option<Win> {
         let of_app = |all: Vec<Win>| -> Vec<Win> {
@@ -554,4 +577,12 @@ mod desktop;
 
 pub(crate) fn front_app() -> Option<String> {
     Native::in_use().map(|(_, name)| name)
+}
+
+#[test]
+fn same_pid_cover_blocks_click() {
+    let windows = || vec![2,1].into_iter().map(|number| Win { pid: 7, number, name: "Desk".into(), title: String::new(), layer: 0, rect: [0.,0.,90.,90.] }).collect();
+    assert!(!reaches(windows(), 7, 1, (20.,20.), true));
+    assert!(reaches(windows(), 7, 2, (20.,20.), true));
+    assert!(reaches(windows(), 7, 1, (20.,20.), false));
 }

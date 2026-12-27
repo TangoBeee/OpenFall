@@ -86,7 +86,10 @@ pub(super) fn taken(session: &mut crate::engine::session::Session) -> Result<Opt
     if session.show_only() || session.coaching() { return Ok(None); }
     let said = session.user_request.clone();
     if session.mode == crate::engine::session::Mode::Run && !session.demo {
-        if let Some(told) = session.later.command_with_ticket(&said, chrono::Local::now(), &mut session.ticket)? { return Ok(Some(told)); }
+        if let Some(told) = super::later::control(session, &said, |_| None)? { return Ok(Some(told)); }
+        if session.starts.on() {
+            if let Some(told) = session.later.command_with_ticket(&said, chrono::Local::now(), &mut session.ticket)? { return Ok(Some(told)); }
+        }
     }
     if let Some(told) = session.memory.command_with_ticket(&said, &mut session.ticket)? { return Ok(Some(told)); }
     session.memory.notice_with_ticket(&said, &mut session.ticket)?;

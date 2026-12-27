@@ -105,7 +105,7 @@ impl Desktop for Hybrid {
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { self.native.allow_folders() }
     fn let_in(&mut self, app: &str) -> bool { self.native.let_in(app) }
     fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { self.native.resumes(stop) }
-    fn path_for_window(&mut self, path: &str) -> Result<()> { self.native.path_for_window(path) }
+    fn path_for_window(&mut self, path: &str, gate: &dyn Gate) -> Result<()> { self.native.path_for_window(path, gate) }
     fn install(&mut self, file: &std::path::Path, stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { self.native.install(file, stop) }
     fn show(&mut self, what: &str) -> Result<()> {
         self.on_web = false;
@@ -258,6 +258,7 @@ impl Desktop for Hybrid {
     }
     fn private_after_close(&mut self, old: &crate::platform::Identity) -> crate::engine::session::Result<()> { if self.on_web { return Err("No native browser window.".into()); } self.native.private_after_close(old) }
     fn gecko(&self) -> bool { !self.on_web && self.native.gecko() }
+    fn private_focus(&self) -> Result<Option<Box<dyn std::any::Any>>> { if self.on_web { Ok(None) } else { self.native.private_focus() } }
     fn in_front(&self) -> bool { self.on_web || self.native.in_front() }
     fn moved_on(&self) -> bool { !self.on_web && self.native.moved_on() }
     fn elsewhere(&self) -> bool {

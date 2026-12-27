@@ -217,3 +217,19 @@ fn point_inside_a_submenu_without_choosing() {
     assert!(app.borrow().log.is_empty());
     assert_eq!(s.last_mark.as_ref().unwrap().rect, [20.,30.,150.,24.]);
 }
+
+#[test]
+fn beside_corrects_the_menu_once() {
+    use crate::cli::run::beside::{self, Check, Proof};
+    let (mut s, v) = viewer("Rotate Left");
+    let wrong = crate::engine::lines::parse("menu \"View > Show Toolbar\"").unwrap().unwrap();
+    let check = Check::new(&s, "Rotate Left", "Show Toolbar", Proof::Actions(vec![], vec![wrong])).unwrap();
+    let prompt = check.prompt(&s);
+    let answer = beside::fake(&prompt, "Rotate Left").unwrap();
+    assert!(check.correct(&mut s, &Allow, &answer).is_some());
+    assert_eq!(v.borrow().turned, 1);
+    let done = crate::engine::lines::parse("menu \"Tools > Rotate Left\"").unwrap().unwrap();
+    let check = Check::new(&s, "Rotate Left", "Show Toolbar", Proof::Actions(vec![], vec![done])).unwrap();
+    assert!(check.correct(&mut s, &Allow, &answer).is_none());
+    assert_eq!(v.borrow().turned, 1);
+}

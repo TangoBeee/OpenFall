@@ -1264,3 +1264,41 @@ fn named_fields_need_no_model() {
     left_to_the_model(&["fill in Comment Jade and Missing Lima", "fill in Comment Jade and Comment Lime",
         "fill in Comment Salt and Pepper, Note Blue", "fill in Comment Jade, Note Blue and submit"]);
 }
+
+#[test]
+fn several_words_in_each_field() {
+    check(&[("fill in Comment Mira Holt, Note New Delhi, Search the fifth of March", "fill Comment=Mira Holt, fill Note=New Delhi, fill Search=the fifth of March", "")]);
+    left_to_the_model(&["fill in Comment my full name, Note New Delhi", "fill in Comment Mira Holt, Note New Delhi then submit",
+        "fill in Comment Mira Note New Delhi, Search Paris", "fill in Comment Mira Holt, Comment New Delhi"]);
+}
+
+#[test]
+#[cfg(not(windows))]
+fn beside_corrects_only_the_current_setting() {
+    use crate::cli::run::beside::{self, Check, Proof};
+    let mut c = Command::new();
+    c.state.borrow_mut().sound = "ok";
+    let request = "turn on dark mode";
+    for newer in [true, false] {
+        c.session.user_request = request.into();
+        let wrong = crate::engine::lines::parse("run setting dark off").unwrap().unwrap();
+        let check = Check::new(&c.session, request, "turn off dark mode", Proof::Actions(vec![], vec![wrong])).unwrap();
+        let answer = beside::fake(&check.prompt(&c.session), request).unwrap();
+        if newer { c.session.user_request = "stop".into(); }
+        assert_eq!(check.correct(&mut c.session, &Allow, &answer).is_some(), !newer);
+    }
+    assert_eq!(c.did(), "setting dark on");
+}
+
+#[test]
+fn beside_corrects_a_folder() {
+    use crate::cli::run::beside::{self, Check, Proof};
+    use crate::agent::early::Certain;
+    let mut c = Command::new();
+    let request = "open the home folder";
+    c.session.user_request = request.into();
+    let check = Check::new(&c.session, request, request, Proof::Actions(vec![Certain::App("pictures folder".into())], vec![])).unwrap();
+    let answer = beside::fake(&check.prompt(&c.session), request).unwrap();
+    assert!(check.correct(&mut c.session, &Allow, &answer).is_some());
+    assert_eq!(c.did(), "folder Home");
+}

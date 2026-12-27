@@ -42,37 +42,43 @@ pub use history::{with_history, Conversation, Marked};
 pub use prompt::SYSTEM;
 pub use shortcuts::{local, sure};
 
+#[derive(Default)]
+pub(crate) struct TaskState {
+    pub hidden: std::sync::atomic::AtomicBool,
+    pub live: std::sync::Mutex<crate::ui::show::LiveStatus>,
+}
+
 thread_local! {
-    static PRIVATE: std::cell::RefCell<std::sync::Arc<std::sync::atomic::AtomicBool>> =
-        std::cell::RefCell::new(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    static PRIVATE: std::cell::RefCell<std::sync::Arc<TaskState>> =
+        std::cell::RefCell::new(Default::default());
 }
 #[cfg(test)]
-pub(crate) fn private_mode(on: bool) { PRIVATE.with(|p| p.borrow().store(on, std::sync::atomic::Ordering::SeqCst)); }
-pub(crate) fn is_private() -> bool { PRIVATE.with(|p| p.borrow().load(std::sync::atomic::Ordering::SeqCst)) }
-pub(crate) fn private_flag() -> std::sync::Arc<std::sync::atomic::AtomicBool> { PRIVATE.with(|p| p.borrow().clone()) }
+pub(crate) fn private_mode(on: bool) { PRIVATE.with(|p| p.borrow().hidden.store(on, std::sync::atomic::Ordering::SeqCst)); }
+pub(crate) fn is_private() -> bool { PRIVATE.with(|p| p.borrow().hidden.load(std::sync::atomic::Ordering::SeqCst)) }
+pub(crate) fn private_flag() -> std::sync::Arc<TaskState> { PRIVATE.with(|p| p.borrow().clone()) }
 
 pub(crate) struct Privacy {
-    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    previous: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    flag: std::sync::Arc<TaskState>,
+    previous: std::sync::Arc<TaskState>,
     clear: bool,
 }
 impl Privacy {
     /// Bind this thread to a session's private flag. The outermost guard clears it on exit or panic.
-    pub(crate) fn enter(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>, on: bool) -> Self {
+    pub(crate) fn enter(flag: &std::sync::Arc<TaskState>, on: bool) -> Self {
         let previous = PRIVATE.with(|p| p.replace(flag.clone()));
         let nested = std::sync::Arc::ptr_eq(&previous, flag);
-        if on { flag.store(true, std::sync::atomic::Ordering::SeqCst); }
+        if on { flag.hidden.store(true, std::sync::atomic::Ordering::SeqCst); }
         Self { flag: flag.clone(), previous, clear: !nested }
     }
     /// Share a session's private flag on a helper thread without clearing it when that thread exits.
-    pub(crate) fn share(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+    pub(crate) fn share(flag: std::sync::Arc<TaskState>) -> Self {
         let previous = PRIVATE.with(|p| p.replace(flag.clone()));
         Self { flag, previous, clear: false }
     }
 }
 impl Drop for Privacy {
     fn drop(&mut self) {
-        if self.clear { self.flag.store(false, std::sync::atomic::Ordering::SeqCst); }
+        if self.clear { self.flag.hidden.store(false, std::sync::atomic::Ordering::SeqCst); }
         PRIVATE.with(|p| *p.borrow_mut() = self.previous.clone());
     }
 }
@@ -182,6 +188,7 @@ pub fn plan(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut d
         Err(e) => Err(e),
     };
     if supplied { session.user_request.clear(); }
+    session.editor = None;
     session.mode = mode;
     // Never leave a menu of ours open over the person's app after a failure.
     if !supplied && !result.as_ref().is_ok_and(|o| o.ok) && !session.show_only() { let _ = session.close_menu(gate); }
@@ -279,7 +286,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     let mut placeless = crafts.0 && !session.easel() && craft::opens(&session.user_request);
     // A page of games shows them as pictures, and what is no button to a program is in no list.
     let shown = game && session.in_browser() && !guard::opens_first(request);
-    if (session.thin() || crafts.0 || shown) && !placeless && model.sees() && !at_once {
+    session.start_editor(request);
+    if (session.thin() || crafts.0 || shown || session.editor.is_some()) && !placeless && model.sees() && !at_once {
         if let Ok(view) = session.run(&crate::engine::session::Step::Look, gate) {
             if view["untrusted_elements"].is_array() {
                 prompt.push_str(&format!("\nUpdated rows with untrusted OCR labels:\n{}", rows(&view)));
@@ -516,6 +524,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             session.hold_loosely();
             spoke = true;
             session.user_request.push_str(&format!("\n{more}"));
+            session.revise_editor(&more);
             nudged &= !guard::wants_text(&more);
             nudged_draw &= !guard::wants_draw(&more);
             show_only = session.show_only();
@@ -611,6 +620,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             session.finish(&msg);
             return Ok(Outcome { message: msg, ok: false });
         }
+        if session.editor.is_some() { prompt.push_str(&session.editor_note(turn == 0)); }
         let screen = guard::fingerprint(&session.rows());
         session.note_told();
         let verified_before = verified;
@@ -667,7 +677,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 if halted || finish.is_some() { return Ok(()); }
                 gate.settle()?;
                 session.claim()?;
-                match plan.and_then(|mut plan| { let (more, place) = (later::more_than(&plan, request), later::here(session)); if let Some(own) = if more { None } else { later::without_time(request, &plan.when) } { plan.text = own; } session.later.keep(plan, Some(place), chrono::Local::now()).map(|told| (told, more)) }) {
+                if !session.starts.on() && (session.demo || !plan.as_ref().is_ok_and(|p| session.starts.allows(session.spoken, p))) { kept = Some(later::OFF.into()); halted = true; return Ok(()); }
+                match plan.and_then(|mut plan| { let (more, place) = (later::more_than(&plan, request), later::here(session)); if let Some(own) = if more { None } else { later::without_time(request, &plan.when) } { plan.text = own; } session.later.requested(plan, Some(place), chrono::Local::now(), session.spoken).map(|told| (told, more)) }) {
                     Ok((told, more)) => {
                         (useful, did) = (useful + 1, true);
                         feedback.push(format!("✓ kept for later: {told}\n(That part is settled. Do what is left of the request now, if anything, and say in done what was kept and for when.)"));
@@ -691,7 +702,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 }
                 return Ok(());
             }
-            if answered { return Ok(()); }
+            if answered || session.editor.is_some() && ran > 0 { return Ok(()); }
             if let Some(to_me) = if session.doubted && !tried && finish.is_none() { hearing::said_to(line) } else { None } {
                 if to_me {
                     mine += 1;
@@ -1536,6 +1547,17 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     else { format!("(not the end yet: {what:?} is still going on, and it takes longer. If nothing else is left to do, write done and say that it is still going on.)") });
             }
         }
+        if session.editor.is_some() && ending.as_ref().is_some_and(|(done, _)| *done) && !gate.waiting() {
+            if let Some((stop, msg)) = session.editor_end(gate)? {
+                // One retry covers both editor evidence and the tool the person asked for.
+                let missing = guard::missing_from_result(request, &did_so(&log, &feedback), "", bound_tool.as_deref(), tool_used && !switched_away);
+                let msg = if missing.is_empty() { msg } else { format!("{msg} Missing or unconfirmed: {}.", missing.join(", ")) };
+                if stop { session.finish(&msg); return Ok(Outcome { ok: false, message: msg }); }
+                honesty_checked = true;
+                ending = None;
+                feedback.push(format!("Not confirmed yet: {msg} Check the result in the editor and finish missing work. Avoid duplicate exports."));
+            }
+        }
         // It asks leave for what was asked for.
         if !halted && settled < 3 && session.mode == Mode::Run && ending.as_ref().is_some_and(|(_, text)| guard::asks_leave(text, request)) {
             (ending, settled) = (None, settled + 1);
@@ -1965,6 +1987,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         }
         // Working by position means looking after every step. Doing it here saves asking for it.
         by_place = if aimed { by_place + 1 } else if did { 0 } else { by_place };
+        aimed |= session.editor.is_some() && ran > 0;
         aimed |= sketched || untold_press || crafts.0 && opened;
         // An end that does not count: the same words again would bring the same answer. It gets a fresh look.
         let again = ends && argued > 0 && next.is_none() && certain.is_none();

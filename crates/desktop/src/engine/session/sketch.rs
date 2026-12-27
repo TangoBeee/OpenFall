@@ -1084,7 +1084,7 @@ impl Session {
         Ok(None)
     }
     fn take_back(&mut self, hands: &mut Box<dyn Hands>, was: &mut Rgb, gate: &dyn Gate) -> Result<()> {
-        self.desk.perform(None, &Op::Key("cmd+z".into()))?;
+        self.deliver(None, &Op::Key("cmd+z".into()))?;
         gate.sleep(Duration::from_millis(140))?;
         *was = look(hands);
         Ok(())

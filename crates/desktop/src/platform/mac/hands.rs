@@ -3,9 +3,16 @@
 use super::*;
 use crate::engine::session::Hands;
 
+// A retained AXUIElement for read-only AXValue queries on the controls thread.
+// Only the AX proxy travels, never arbitrary CFType values or an AX observer.
+struct Tab(Element);
+unsafe impl Send for Tab {}
+
 pub(super) struct Quick {
     pid: i32,
     number: u32,
+    bound: super::super::Identity,
+    tab: Option<Tab>,
     win: [f64; 4],
     /// The page in a browser, the whole window elsewhere.
     part: [f64; 4],
@@ -31,6 +38,7 @@ impl Native {
     pub(super) fn quick(&mut self) -> Result<Quick> {
         self.allowed_to_capture()?;
         if frontmost() != Some(self.pid) {
+            let _turn = crate::engine::acting_lock::focus(true)?;
             activate_pid(self.pid);
             let begun = Instant::now();
             while frontmost() != Some(self.pid) {
@@ -44,7 +52,7 @@ impl Native {
         // Fields it cannot place are a reason to look at nothing, as with any other picture.
         let hidden = if self.secure.rects(win.rect).is_err() { self.read_tree()?; self.secure.rects(win.rect)?.to_vec() } else { self.secure.rects(win.rect)?.to_vec() };
         load_layout();
-        Ok(Quick { pid: self.pid, number: win.number, win: win.rect, part: page.unwrap_or(win.rect), hidden, flags: 0, button: None, since: Instant::now(), checked: None, lent: None, ours: None, arrives: self.arrives() })
+        Ok(Quick { bound: self.bound.clone().ok_or("Attach first")?, tab: self.active_tab.clone().map(Tab), pid: self.pid, number: win.number, win: win.rect, part: page.unwrap_or(win.rect), hidden, flags: 0, button: None, since: Instant::now(), checked: None, lent: None, ours: None, arrives: self.arrives() })
     }
 }
 
@@ -69,6 +77,8 @@ impl Hands for Quick {
         Ok(img)
     }
     fn key(&mut self, key: &str, down: bool) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
+        if down { self.target()?; }
         let (code, flag) = code(key)?;
         if down { self.flags |= flag } else { self.flags &= !flag }
         unsafe {
@@ -82,6 +92,8 @@ impl Hands for Quick {
     }
     /// By its sign, whatever the keyboard: one with Hindi keys has none for "w".
     fn letter(&mut self, c: char) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
+        self.target()?;
         for unit in c.encode_utf16(&mut [0; 2]) {
             for down in [true, false] {
                 unsafe {
@@ -97,6 +109,8 @@ impl Hands for Quick {
         Ok(())
     }
     fn mouse(&mut self, what: Mouse, right: bool, at: Point) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
+        if what != Mouse::Up { self.target()?; }
         // Outside of its own window there is nothing for it.
         if !contains(&self.win, at.0, at.1) { return Err("That point is outside the window".into()); }
         match what { Mouse::Down => self.button = Some(right), Mouse::Up => self.button = None, _ => {} }
@@ -105,7 +119,7 @@ impl Hands for Quick {
         let to = CGPoint { x: at.0, y: at.1 };
         let Some((_, last)) = &mut self.lent else { return self.post(kind, to, (0, 0)) };
         // What lies on top there would get it. The button always goes up again.
-        if what != Mouse::Up && !on_top_of(self.pid, at) { return Err("Another window covers that point".into()); }
+        if what != Mouse::Up && !on_top_of(self.pid, self.number, at) { return Err("Another window covers that point".into()); }
         *last = at;
         unsafe {
             let ev = CGEventCreateMouseEvent(ptr::null(), kind, to, matches!(kind, 3 | 4 | 7) as u32);
@@ -129,12 +143,16 @@ impl Hands for Quick {
         Ok(real)
     }
     fn turn(&mut self, dx: i32, dy: i32) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
+        self.target()?;
         // Most read how far it moved. Some measure from the middle of the window, where they hold it.
         let [x, y, w, h] = self.win;
         let kind = match self.button { None => 5, Some(false) => 6, Some(true) => 7 };
         self.post(kind, CGPoint { x: x + w / 2. + dx as f64, y: y + h / 2. + dy as f64 }, (dx, dy))
     }
     fn wheel(&mut self, lines: i32) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
+        self.target()?;
         let [x, y, w, h] = self.part;
         let at = CGPoint { x: x + w / 2., y: y + h / 2. };
         unsafe {
@@ -162,7 +180,11 @@ impl Hands for Quick {
         let press = if self.ours.is_some_and(|o| !later_than(press, o.elapsed().as_secs_f64())) { f64::MAX } else { press };
         let theirs = press.min(ago(10));
         if theirs < self.since.elapsed().as_secs_f64() { return Err("You took over, so I let go of the controls".into()); }
-        if frontmost() != Some(self.pid) { return Err("The window is not in front any more".into()); }
+        if frontmost() != Some(self.pid) {
+            if !crate::engine::acting_lock::shared() { return Err("The window is not in front any more".into()); }
+            let _turn = crate::engine::acting_lock::focus(true)?;
+            self.target()?;
+        }
         match windows_of(1 | 16).into_iter().find(|w| w.number == self.number) {
             Some(w) if w.rect == self.win => Ok(()),
             Some(_) => Err("The window moved".into()),
@@ -178,6 +200,24 @@ fn our_own_press_is_not_the_persons() {
 }
 
 impl Quick {
+    // A game never takes focus back from the person. If a sibling borrowed focus, Borrow::drop
+    // restores it before releasing the acting lock; otherwise the person moved on and we pause.
+    fn target(&self) -> Result<()> {
+        if !crate::engine::acting_lock::shared() { return Ok(()); }
+        let here = frontmost() == Some(self.pid) && window_list().iter()
+            .find(|w| w.pid == self.pid && w.layer == 0 && w.rect[2] > 1. && w.rect[3] > 1.)
+            .is_some_and(|w| w.number == self.number && w.rect == self.win);
+        if !here { return Err("The window is not in front any more".into()); }
+        let focused = Element::app(self.pid).and_then(|a| a.get("AXFocusedWindow")).ok_or("Missing window")?;
+        let key = unsafe { CFHash(focused.as_CFTypeRef()) };
+        if self.bound.window.split_once(':').and_then(|(_, k)| k.parse().ok()) != Some(key) {
+            return Err("The focused window changed".into());
+        }
+        if let Some(Tab(tab)) = &self.tab {
+            if text(&tab.get("AXValue")).as_deref() != Some("1") { return Err("The selected tab changed.".into()); }
+        }
+        Ok(())
+    }
     fn post(&self, kind: u32, at: CGPoint, by: (i32, i32)) -> Result<()> {
         unsafe {
             let ev = CGEventCreateMouseEvent(ptr::null(), kind, at, matches!(kind, 3 | 4 | 7) as u32);
@@ -199,4 +239,12 @@ fn every_key_a_game_uses_has_a_code() {
     assert_eq!(code("shift"), Ok((56, 0x20000)));
     assert_eq!((code("w").unwrap().0, code("space").unwrap().0), (us_code('w').unwrap(), 49), "on a US keyboard");
     assert!(code("hyper").is_err());
+}
+
+#[test]
+fn game_never_steals_focus_when_away() {
+    // Quick::target never raises or activates; away means pause.
+    let src = include_str!("hands.rs");
+    let body = src.split("fn target(&self)").nth(1).unwrap().split("fn post(&self)").next().unwrap();
+    assert!(!body.contains("activate_pid") && !body.contains("raise_window"));
 }

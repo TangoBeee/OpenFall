@@ -128,12 +128,15 @@ impl Memory {
         m
     }
     fn save(&self) {
+        if !crate::engine::acting_lock::shared() { self.persist(); }
+    }
+    fn persist(&self) {
         use std::io::Write;
         let Some(path) = &self.path else { return };
         let _ = (|| -> std::io::Result<()> {
             std::fs::create_dir_all(path.parent().unwrap())?;
             // Written beside and moved over, so a crash never leaves half a file.
-            let next = path.with_extension("new");
+            let next = path.with_extension(format!("{}.new", std::process::id()));
             let mut open = std::fs::OpenOptions::new();
             open.write(true).create(true).truncate(true);
             #[cfg(unix)]
@@ -145,7 +148,7 @@ impl Memory {
     pub fn turn(&mut self, on: bool) { self.off = !on; self.save(); }
     pub fn clear(&mut self) {
         (self.facts, self.answers, self.ways, self.sites, self.names) = Default::default();
-        self.save();
+        self.persist();
     }
 
     /// Keep a lasting wish found in the person's words. True when there was one.
@@ -184,10 +187,11 @@ impl Memory {
             if !self.facts.iter().any(|f| alike(f, what).0 >= 0.5) { return Ok(Some("I had not remembered that.".into())); }
             crate::engine::session::Session::claim_ticket(ticket)?;
             self.facts.retain(|f| alike(f, what).0 < 0.5);
-            self.save();
+            self.persist();
             return Ok(Some("Forgotten.".into()));
         }
         if l.starts_with("remember ") && lasting(text).is_some() {
+            if crate::engine::acting_lock::shared() { return Ok(Some("I can save that after the other tasks finish.".into())); }
             if self.off { return Ok(Some("Memory is off. Turn it on in the menu.".into())); }
             let kept = self.notice_with_ticket(text, ticket)?;
             return Ok(Some(if kept { "I'll remember that." } else { "That looks private or too long, so I did not keep it." }.into()));
@@ -197,7 +201,7 @@ impl Memory {
 
     /// The person answered a question. Choices are kept, permissions never.
     pub fn answered(&mut self, question: &str, answer: &str) {
-        if self.off || super::guard::theirs(question) { return; }
+        if crate::engine::acting_lock::shared() || self.off || super::guard::theirs(question) { return; }
         let (Some(q), Some(a)) = (keepable(question), keepable(answer)) else { return };
         self.answers.retain(|(old, _)| alike(old, &q).0 < 0.6);
         self.answers.push((q, a));
@@ -205,7 +209,7 @@ impl Memory {
         self.save();
     }
     pub fn answer(&self, question: &str) -> Option<&str> {
-        if self.off || super::guard::theirs(question) { return None; }
+        if crate::engine::acting_lock::shared() || self.off || super::guard::theirs(question) { return None; }
         self.answers.iter().rev().find(|(q, _)| { let (s, n) = alike(q, question); s >= 0.6 && n >= 2 }).map(|(_, a)| a.as_str())
     }
 
@@ -302,6 +306,7 @@ impl Memory {
             out += "The person asked you to remember (their own words; follow them unless the request says otherwise):\n";
             for f in self.facts.iter().rev().take(20) { out += &format!("- {f}\n"); }
         }
+        if crate::engine::acting_lock::shared() { return out; }
         for (q, a) in self.answers.iter().rev().filter(|(q, _)| alike(q, request).1 >= 2).take(3) {
             out += &format!("Asked before: {q} They said: {a}\n");
         }
@@ -327,6 +332,7 @@ impl Memory {
         }
         let mut out = String::new();
         if !self.facts.is_empty() { out += &format!("You asked me to remember:\n{}\n", self.facts.iter().map(|f| format!("• {f}")).collect::<Vec<_>>().join("\n")); }
+        if crate::engine::acting_lock::shared() { return out; }
         if !self.answers.is_empty() { out += &format!("Your answers:\n{}\n", self.answers.iter().map(|(q, a)| format!("• {q} → {a}")).collect::<Vec<_>>().join("\n")); }
         if !self.ways.is_empty() { out += &format!("Tasks that worked:\n{}\n", self.ways.iter().map(|w| format!("• {} ({} steps)", w.request, w.steps.len())).collect::<Vec<_>>().join("\n")); }
         let sites: Vec<&str> = self.sites.iter().filter_map(|s| s.results.trim_start_matches("https://").split('/').next()).map(|h| h.trim_start_matches("www.")).collect();

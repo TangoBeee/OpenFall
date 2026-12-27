@@ -28,7 +28,116 @@ pub(super) unsafe fn post_to_window(pid: i32, number: u32, rect: [f64; 4], ev: *
 /// middle one, and with a click count of none nothing opens by it.
 const SPARE: u32 = 7;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Input {
+    Target,
+    Keyboard,
+    Borrow,
+    Release,
+}
+
+#[allow(dead_code)]
+pub(super) enum InputTurn {
+    Turn(crate::engine::acting_lock::Turn),
+    Borrow(Borrow),
+}
+
+// Give focus back only if the person has not moved on while we borrowed it.
+pub(super) struct Borrow {
+    _lock: crate::engine::acting_lock::Turn,
+    target: i32,
+    previous: Option<(i32, u64)>,
+    sibling: Option<Element>,
+    raised: Option<Element>,
+}
+impl Drop for Borrow {
+    fn drop(&mut self) {
+        if let (Some(previous), Some(raised)) = (&self.sibling, &self.raised) {
+            let still = Element::app(self.target).and_then(|a| a.get("AXFocusedWindow"));
+            if frontmost() == Some(self.target) && still.as_ref() == Some(&raised.0) {
+                previous.act("AXRaise");
+                previous.set("AXMain", &CFBoolean::true_value().as_CFType());
+            }
+        }
+        if let Some((pid, started)) = self.previous {
+            if frontmost() == Some(self.target) && proc_info(pid).is_ok_and(|(t, _)| t == started) {
+                activate_pid(pid);
+                let from = Instant::now();
+                while frontmost() == Some(self.target) && from.elapsed() < Duration::from_millis(100) {
+                    thread::sleep(Duration::from_millis(4));
+                }
+            }
+        }
+    }
+}
+
 impl Native {
+    /// One guarded entry for every Mac input: acting turn + window/tab/focus checks.
+    pub(super) fn guard(&self, kind: Input) -> Result<InputTurn> {
+        match kind {
+            Input::Borrow => self.borrow_focus().map(InputTurn::Borrow),
+            Input::Release => crate::engine::acting_lock::focus(false).map(InputTurn::Turn),
+            Input::Target => {
+                let turn = crate::engine::acting_lock::focus(false)?;
+                self.input_here()?;
+                Ok(InputTurn::Turn(turn))
+            }
+            Input::Keyboard => {
+                let turn = crate::engine::acting_lock::focus(false)?;
+                self.input_here()?;
+                self.keyboard_here()?;
+                Ok(InputTurn::Turn(turn))
+            }
+        }
+    }
+
+    fn focused_is_bound(&self) -> bool {
+        let Some(focused) = self.app.as_ref().and_then(|a| a.get("AXFocusedWindow")) else { return false };
+        let key = unsafe { CFHash(focused.as_CFTypeRef()) };
+        self.bound.as_ref().and_then(|id| id.window.split_once(':')).and_then(|(_, k)| k.parse().ok()) == Some(key)
+    }
+
+    pub(super) fn borrow_focus(&self) -> Result<Borrow> {
+        let mut turn = Borrow { _lock: crate::engine::acting_lock::focus(false)?, target: self.pid, previous: None, sibling: None, raised: None };
+        if crate::engine::acting_lock::shared() {
+            let pid = frontmost().ok_or("Cannot identify the foreground app")?;
+            if pid == self.pid { turn.sibling = self.window(); }
+            else { turn.previous = Some((pid, proc_info(pid)?.0)); }
+            self.raise_bound()?;
+            if pid != self.pid { activate_pid(self.pid); }
+            let from = Instant::now();
+            while (pid != self.pid && frontmost() != Some(self.pid)) || !self.focused_is_bound() {
+                if from.elapsed() > Duration::from_millis(300) { return Err("Could not borrow focus".into()); }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.input_here()?;
+        if let Some(previous) = &turn.sibling {
+            turn.raised = self.window().filter(|w| w.0 != previous.0);
+        }
+        Ok(turn)
+    }
+
+    pub(super) fn keyboard_here(&self) -> Result<()> {
+        if !crate::engine::acting_lock::shared() { return Ok(()); }
+        self.input_here()?;
+        let focused = self.app.as_ref().and_then(|a| a.get("AXFocusedWindow")).ok_or("No focused window")?;
+        let key = unsafe { CFHash(focused.as_CFTypeRef()) };
+        if self.bound.as_ref().and_then(|id| id.window.split_once(':')).and_then(|(_, k)| k.parse().ok()) != Some(key) {
+            return Err("The focused window changed".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn input_here(&self) -> Result<()> {
+        self.confirm_identity()?;
+        if crate::engine::acting_lock::shared() {
+            if let Some(tab) = &self.active_tab {
+                if text(&tab.get("AXValue")).as_deref() != Some("1") { return Err("The selected tab changed.".into()); }
+            }
+        }
+        Ok(())
+    }
     /// Openfall's own mouse. The event names its window and the spot inside it and goes to that
     /// app alone, so the person's pointer stays where it is, and the window may be covered, on
     /// another desktop or behind the app the person is working in.
@@ -66,6 +175,7 @@ impl Native {
     }
     /// Address an event to a window and post it. Takes nothing over: the caller releases it.
     pub(super) unsafe fn to_window(&self, ev: *mut c_void, at: CGPoint, win: &Win) -> Result<()> {
+        if crate::engine::acting_lock::shared() { self.input_here()?; }
         post_to_window(self.pid, win.number, win.rect, ev, at)
     }
     /// Mark all that a field holds, or put the cursor at its end, without a key. In the background some
@@ -222,12 +332,17 @@ impl Native {
     }
     /// The window to choose a file belongs to another program of the system, which hears nothing of keys that go to
     /// the app alone. So these go where a keyboard's go, and only while the app is in front.
-    pub(super) fn give_path(&self, path: &str) -> Result<()> {
+    pub(super) fn give_path(&mut self, path: &str, gate: &dyn Gate) -> Result<()> {
         load_layout();
         let began = Instant::now();
-        let press = |code: u16, flags: u64, text: &[u16]| -> Result<()> {
-            if frontmost() != Some(self.pid) { return Err("Another app came to the front, so the file was not chosen.".into()); }
-            self.may_type(began)?;
+        let press = |desk: &Self, code: u16, flags: u64, text: &[u16]| -> Result<()> {
+            if frontmost() != Some(desk.pid) { return Err("Another app came to the front, so the file was not chosen.".into()); }
+            gate.check()?;
+            if crate::ui::show::stopped() { return Err("Stopped".into()); }
+            let theirs = unsafe { CGEventSourceSecondsSinceLastEventType(1, 10) };
+            if theirs < began.elapsed().as_secs_f64() && frontmost() == Some(desk.pid) {
+                return Err("You typed at the same time, so the rest was not typed".into());
+            }
             for down in [true, false] {
                 unsafe {
                     let ev = CGEventCreateKeyboardEvent(ptr::null(), code, down);
@@ -242,16 +357,37 @@ impl Native {
             Ok(())
         };
         // "Go to the folder", the path, and Return: once for the path and once for the file.
-        press(char_code('g').ok_or("No key for g")?, 0x100000 | 0x20000, &[])?;
-        thread::sleep(Duration::from_millis(600));
-        for c in path.chars() { let mut b = [0; 2]; press(0, 0, c.encode_utf16(&mut b))?; }
-        thread::sleep(Duration::from_millis(400));
-        press(36, 0, &[])?;
-        thread::sleep(Duration::from_millis(800));
-        press(36, 0, &[])
+        // Hold the acting lock only around each keystroke burst, never across dialog waits.
+        use crate::engine::session::picker_wait;
+        let old = self.read()?.into_iter().filter(|n| n.edit && n.focused).map(|n| n.key).collect::<Vec<_>>();
+        {
+            let _turn = crate::engine::acting_lock::focus(false)?;
+            press(self, char_code('g').ok_or("No key for g")?, 0x100000 | 0x20000, &[])?;
+        }
+        let key = picker_wait(self, gate, |nodes| nodes.iter().find(|n| n.focused && n.edit && n.enabled && !n.toolbar && !old.contains(&n.key)
+            && !crate::engine::risk::secret(n)).map(|n| n.key.clone()))?;
+        {
+            let _turn = crate::engine::acting_lock::focus(false)?;
+            for c in path.chars() { let mut b = [0; 2]; press(self, 0, 0, c.encode_utf16(&mut b))?; }
+        }
+        picker_wait(self, gate, |nodes| nodes.iter().any(|n| n.key == key && n.focused && n.value == path).then_some(()))?;
+        {
+            let _turn = crate::engine::acting_lock::focus(false)?;
+            press(self, 36, 0, &[])?;
+        }
+        let file = std::path::Path::new(path).file_name().and_then(|f| f.to_str()).ok_or("Missing filename")?;
+        picker_wait(self, gate, |nodes| (!nodes.iter().any(|n| n.key == key && n.focused)
+            && nodes.iter().any(|n| n.enabled && n.role == "button" && matches!(n.name.as_str(), "Open" | "Choose" | "Upload" | "Select"))
+            && nodes.iter().any(|n| n.name == file || n.value == file)).then_some(()))?;
+        let _turn = crate::engine::acting_lock::focus(false)?;
+        press(self, 36, 0, &[])
     }
     /// The person's own pointer.
     pub(super) fn mouse(&self, kind: u32, at: CGPoint, count: i64) -> Result<()> {
+        if matches!(kind, 1 | 3) {
+            if crate::engine::acting_lock::shared() { self.input_here()?; }
+            if !self.on_top((at.x, at.y)) { return Err("Another window covers that point".into()); }
+        }
         unsafe {
             let ev = CGEventCreateMouseEvent(ptr::null(), kind, at, matches!(kind, 3 | 4) as u32);
             if ev.is_null() {
@@ -266,7 +402,12 @@ impl Native {
         }
         Ok(())
     }
-    pub(super) fn post_key(&self, code: u16, flags: u64) {
+    pub(super) fn post_key(&self, code: u16, flags: u64) -> Result<()> {
+        self.keyboard_here()?;
+        self.post_key_raw(code, flags);
+        Ok(())
+    }
+    fn post_key_raw(&self, code: u16, flags: u64) {
         unsafe {
             for down in [true, false] {
                 let ev = CGEventCreateKeyboardEvent(ptr::null(), code, down);
@@ -282,8 +423,8 @@ impl Native {
     }
     /// Return. Where that sends a message, a break inside the text is written as people do it, with Shift, and in
     /// the Mac's own Messages with Option. The `last` one, with nothing behind it, is meant to send.
-    fn line_break(&self, last: bool) {
-        self.post_key(36, if !self.soft || last { 0 } else if self.name == "Messages" { 0x80000 } else { 0x20000 });
+    fn line_break(&self, last: bool) -> Result<()> {
+        self.post_key(36, if !self.soft || last { 0 } else if self.name == "Messages" { 0x80000 } else { 0x20000 })
     }
     /// Type one key at a time, at a quick person's pace. Stops at once when asked to, or when
     /// the person starts typing in the same app.
@@ -294,8 +435,8 @@ impl Native {
         for (key, gap) in crate::platform::rhythm::beats(text) {
             self.may_type(began)?;
             match key.as_str() {
-                "\n" => { breaks += 1; self.line_break(breaks == all && text.ends_with('\n')) }
-                "\t" => self.post_key(48, 0),
+                "\n" => { breaks += 1; self.line_break(breaks == all && text.ends_with('\n'))? }
+                "\t" => self.post_key(48, 0)?,
                 _ => {
                     let units: Vec<u16> = key.encode_utf16().collect();
                     let held = gap.mul_f64(0.4);
@@ -325,7 +466,7 @@ impl Native {
         let (all, mut breaks) = (text.matches('\n').count(), 0);
         for c in text.chars() {
             self.may_type(began)?;
-            match c { '\n' => { breaks += 1; self.line_break(breaks == all && text.ends_with('\n')); continue; } '\t' => { self.post_key(48, 0); continue; } _ => {} }
+            match c { '\n' => { breaks += 1; self.line_break(breaks == all && text.ends_with('\n'))?; continue; } '\t' => { self.post_key(48, 0)?; continue; } _ => {} }
             for unit in c.encode_utf16(&mut [0; 2]) {
                 for down in [true, false] {
                     unsafe {
@@ -343,6 +484,7 @@ impl Native {
         Ok(())
     }
     pub(super) fn may_type(&self, began: Instant) -> Result<()> {
+        self.keyboard_here()?;
         if crate::ui::show::stopped() { return Err("Stopped".into()); }
         // 10 is key-down, from the real keyboard only.
         let theirs = unsafe { CGEventSourceSecondsSinceLastEventType(1, 10) };
@@ -355,7 +497,7 @@ impl Native {
         if keys.eq_ignore_ascii_case("cmd+a") { return self.select_all(); }
         self.press_chord(keys)
     }
-    fn press_chord(&self, keys: &str) -> Result<()> {
+    fn parse_chord(keys: &str) -> Result<(u16, u64)> {
         let c = keys::parse(keys)?;
         // The person may have switched layouts since the last chord.
         load_layout();
@@ -381,7 +523,16 @@ impl Native {
                 char_code(ch.to_ascii_lowercase()).ok_or_else(|| format!("No key for {ch:?}"))?
             }
         };
-        self.post_key(code, flags);
+        Ok((code, flags))
+    }
+    fn press_chord(&self, keys: &str) -> Result<()> {
+        let (code, flags) = Self::parse_chord(keys)?;
+        self.post_key(code, flags)
+    }
+    /// Only when the caller already verified process/foreground state with no open window.
+    pub(super) fn press_chord_raw(&self, keys: &str) -> Result<()> {
+        let (code, flags) = Self::parse_chord(keys)?;
+        self.post_key_raw(code, flags);
         Ok(())
     }
 }

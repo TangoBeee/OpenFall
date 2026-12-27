@@ -6,6 +6,9 @@ use super::{rules::*, *};
 use std::path::PathBuf;
 
 fn ledger_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(std::env::temp_dir().join(format!("test-ledger-{}.json", std::process::id())));
+    #[cfg(not(test))]
     Some(crate::providers::config_dir()?.join("web-ledger.json"))
 }
 fn load() -> Vec<Entry> {
@@ -13,7 +16,7 @@ fn load() -> Vec<Entry> {
 }
 fn save(entries: &[Entry]) {
     let Some(path) = ledger_path() else { return };
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     if entries.is_empty() {
         let _ = std::fs::remove_file(&path);
     } else if std::fs::write(&tmp, render_ledger(entries)).is_ok() {
@@ -60,7 +63,9 @@ pub(super) fn gecko(pid: i32) -> bool {
 /// Turn the flag on for a browser or Electron app that has it off.
 /// True when this call flipped it (and recorded it).
 pub(super) fn enable(app: &Element, pid: i32, started: u64, exe: &std::path::Path) -> bool {
-    if !wants_web(exe, is_electron) || FLAGS.iter().any(|f| truth(&app.get(f))) {
+    if !wants_web(exe, is_electron) { return false; }
+    let Ok(_lock) = crate::engine::acting_lock::transaction("web-ledger.lock") else { return false };
+    if FLAGS.iter().any(|f| truth(&app.get(f))) {
         return false;
     }
     // Chromium waits two seconds after the flag, but describes its page at once to a tool that
@@ -81,6 +86,7 @@ pub(super) fn enable(app: &Element, pid: i32, started: u64, exe: &std::path::Pat
 
 /// Put back what this process flipped.
 pub(super) fn restore(pid: i32) {
+    let Ok(_lock) = crate::engine::acting_lock::transaction("web-ledger.lock") else { return };
     let me = std::process::id() as i32;
     // The bar's: it stays on for the next request, until the bar has been idle or quits.
     if load().iter().any(|e| e.pid == pid && e.owner != me) { return; }
@@ -92,6 +98,7 @@ pub(super) fn restore(pid: i32) {
 
 /// Put back everything the bar with this pid answers for.
 pub(crate) fn release_for(owner: i32) {
+    let Ok(_lock) = crate::engine::acting_lock::transaction("web-ledger.lock") else { return };
     let (mine, keep): (Vec<_>, Vec<_>) = load().into_iter().partition(|e| e.owner == owner);
     for e in &mine {
         if proc_info(e.pid).is_ok_and(|(started, _)| started == e.started) { set(e.pid, false); }
@@ -104,6 +111,7 @@ pub(crate) fn release_for(owner: i32) {
 pub(super) fn restore_stale() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        let Ok(_lock) = crate::engine::acting_lock::transaction("web-ledger.lock") else { return };
         let (stale, keep) = split_stale(load(), alive);
         if stale.is_empty() {
             return;
@@ -115,4 +123,20 @@ pub(super) fn restore_stale() {
         }
         save(&keep);
     });
+}
+
+#[test]
+fn concurrent_ledger_updates() {
+    let jobs: Vec<_> = (1..=8).map(|pid| thread::spawn(move || {
+        let _lock = crate::engine::acting_lock::transaction("web-ledger.lock").unwrap();
+        let mut all = load();
+        thread::sleep(Duration::from_millis(2));
+        all.push(Entry { pid, started: 3, owner: 9 });
+        save(&all);
+    })).collect();
+    for job in jobs { job.join().unwrap(); }
+    let mut ids: Vec<_> = load().into_iter().map(|entry| entry.pid).collect();
+    save(&[]);
+    ids.sort();
+    assert_eq!(ids, (1..=8).collect::<Vec<_>>());
 }

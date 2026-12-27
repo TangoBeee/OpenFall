@@ -23,13 +23,6 @@ impl eframe::App for Bar {
                 }
             }
         }
-        if self.request.is_none() {
-            if let Some(text) = self.due() {
-                self.result = text;
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
-            }
-            ctx.request_repaint_after(Duration::from_secs(5));
-        }
         ctx.set_visuals(egui::Visuals::dark());
         let close = || ctx.send_viewport_cmd(ViewportCommand::Close);
         egui::CentralPanel::default().show(ctx, |ui| {

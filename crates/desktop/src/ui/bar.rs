@@ -93,9 +93,6 @@ struct Bar {
     ticked: Option<Instant>,
     task: Option<mpsc::Receiver<(End, bool)>>,
     checking: Option<mpsc::Receiver<(End, bool)>>,
-    /// When to look again for what was asked for a later time, and where the one that starts was asked.
-    look: Instant,
-    place: String,
     stop: Option<mpsc::Sender<Tell>>,
     warm: Option<Warm>,
     live: Option<Live>,
@@ -402,22 +399,6 @@ impl Bar {
         }
         self.warm = spawn(&key.0, &key.1, self.auto && self.inside(), self.checks).ok().map(|(child, input)| Warm { key, child, input, born: Instant::now() });
     }
-    /// Start what was asked for this time, or tell it. What there is to tell.
-    fn due(&mut self) -> Option<String> {
-        use crate::agent::later::{Later, moment, told, When};
-        let free = self.task.is_none() && self.live.is_none() && self.listening.is_none() && self.draft.is_empty();
-        if !free || Instant::now() < self.look { return None; }
-        self.look = Instant::now() + Duration::from_secs(5);
-        let now = chrono::Local::now();
-        let due = Later::load().take(now)?;
-        let when = told(&When { at: moment(due.at), every: due.every }, now);
-        if due.remind { return Some(format!("⏰ {}", due.text)); }
-        if now.timestamp() - due.at > Later::TOO_LATE { return Some(format!("This was for {when}, and I could not do it then: {}. Ask me again if you still want it.", due.text)); }
-        self.place = due.place.and_then(|p| serde_json::to_string(&p).ok()).unwrap_or_default();
-        self.draft = due.text;
-        self.submit();
-        None
-    }
     fn drop_check(&mut self) {
         if self.checking.take().is_some() { self.stop = None; }
     }
@@ -445,14 +426,13 @@ impl Bar {
         let warm = self.warm.take().filter(|w| w.key == key && w.born.elapsed() < Duration::from_secs(110));
         let inside = self.inside();
         let checks = self.checks && inside;
-        let (text, place, auto) = (std::mem::take(&mut self.draft), std::mem::take(&mut self.place), self.auto && inside);
+        let (text, auto) = (std::mem::take(&mut self.draft), self.auto && inside);
         std::thread::spawn(move || {
             let exec = || -> io::Result<Option<End>> {
                 let (mut child, mut input) = match warm {
                     Some(w) => (w.child, w.input),
                     None => spawn(&key.0, &key.1, auto, checks)?,
                 };
-                if !place.is_empty() && inside { writeln!(input, "\u{1}place {place}")?; }
                 writeln!(input, "{}", text.replace(['\r', '\n'], " "))?;
                 input.flush()?;
                 let events = checks.then(|| {
@@ -589,8 +569,6 @@ pub fn run(review: bool) -> Result<(), String> {
                 task: None,
                 checking: None,
                 checks: !review && dir.is_some_and(|d| !d.join("checks-off").exists()),
-                look: Instant::now() + Duration::from_secs(5),
-                place: String::new(),
                 stop: None,
                 warm: None,
                 live: None,

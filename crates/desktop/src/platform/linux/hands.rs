@@ -99,6 +99,7 @@ impl Hands for Quick {
         Ok(img)
     }
     fn key(&mut self, key: &str, down: bool) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         let sym = match key {
             "shift" => 0xffe1, "ctrl" | "control" => 0xffe3, "alt" | "option" => 0xffe9,
             _ => symbol(&keys::parse(&key.to_lowercase())?.key)?,
@@ -110,6 +111,7 @@ impl Hands for Quick {
         self.x.send(if down { 2 } else { 3 }, code, (0, 0))
     }
     fn mouse(&mut self, what: Mouse, right: bool, at: Point) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         // Whatever else there is: a button that is down has to come up again.
         if what == Mouse::Up { return self.let_go(); }
         // Outside of its own window there is nothing for it.
@@ -126,11 +128,13 @@ impl Hands for Quick {
         self.x.send(4, if right { 3 } else { 1 }, (0, 0))
     }
     fn turn(&mut self, dx: i32, dy: i32) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         self.front()?;
         self.pointer.lose();
         self.x.send(6, 1, (dx.clamp(-9999, 9999) as i16, dy.clamp(-9999, 9999) as i16))
     }
     fn wheel(&mut self, lines: i32) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         self.front()?;
         // It goes to what is under the pointer.
         if self.x.pointer().is_some_and(|(x, y)| !within(&self.part, (x.into(), y.into()))) && !self.x.no_pointer() {

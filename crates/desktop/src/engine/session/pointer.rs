@@ -359,14 +359,14 @@ impl Session {
             let sure = self.surely(deed) || end.is_some() && !self.desk.own_drag();
             was.ours = !sure;
             self.desk.lend(sure);
-            let done = self.desk.gesture(k, (gx, gy), end, gate);
+            let done = self.guarded_gesture(k, (gx, gy), end, gate);
             self.desk.lend(false);
             done.map_err(|e| format!("{UNKNOWN} ({e})"))?;
             self.last_act = Some(Instant::now());
             let way = drop_at.map(|to| (at, to));
             let mut came = self.came_of(&was, way, None, gate)?;
-            if came == Came::Nothing && k == Gesture::Hover && self.desk.knock((gx, gy))? {
-                self.desk.gesture(k, (gx, gy), None, gate).map_err(|e| format!("{UNKNOWN} ({e})"))?;
+            if came == Came::Nothing && k == Gesture::Hover && { self.input_target(None)?; self.desk.knock((gx, gy))? } {
+                self.guarded_gesture(k, (gx, gy), None, gate).map_err(|e| format!("{UNKNOWN} ({e})"))?;
                 self.last_act = Some(Instant::now());
                 came = self.came_of(&was, None, None, gate)?;
             }
@@ -378,7 +378,7 @@ impl Session {
                 self.check_instance()?;
                 was.ours = false;
                 self.desk.lend(true);
-                let done = self.desk.gesture(k, (gx, gy), end, gate);
+                let done = self.guarded_gesture(k, (gx, gy), end, gate);
                 self.desk.lend(false);
                 done.map_err(|e| format!("{UNKNOWN} ({e})"))?;
                 self.last_act = Some(Instant::now());
@@ -390,7 +390,7 @@ impl Session {
         } else {
             let sure = self.surely(deed);
             was.ours = !sure;
-            match self.desk.click_at(gx, gy, sure) {
+            match self.press_at(gx, gy, sure) {
                 Ok(()) => {
                     went = true;
                     self.last_act = Some(Instant::now());
@@ -418,7 +418,7 @@ impl Session {
             self.check_user(gate)?;
             self.check_instance()?;
             was.ours = false;
-            match self.desk.click_at(gx, gy, true) {
+            match self.press_at(gx, gy, true) {
                 Ok(()) => {
                     self.last_act = Some(Instant::now());
                     came = self.came_of(&was, None, Some(own), gate)?;

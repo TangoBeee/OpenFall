@@ -60,6 +60,9 @@ mod own_menu;
 mod sheet;
 mod shop;
 mod upload;
+#[cfg(target_os = "macos")]
+pub(crate) use upload::picker_wait;
+mod editor;
 mod values;
 mod notices;
 mod news;
@@ -357,7 +360,7 @@ pub trait Desktop {
     /// The person's own resume, the likeliest first, and what stands in that one.
     fn resumes(&self, _stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { vec![] }
     /// The system's window to choose a file is open: tell it where the file is, and take it.
-    fn path_for_window(&mut self, _path: &str) -> Result<()> { Err("Files are not chosen this way on this system.".into()) }
+    fn path_for_window(&mut self, path: &str, gate: &dyn Gate) -> Result<()> { upload::choose(self, path, gate) }
     /// The system asks whether this app, new here, may be opened: say yes. False while it does not ask.
     fn let_in(&mut self, _app: &str) -> bool { false }
     /// Put the app in this download where apps belong. None: that is done by hand, once it is open.
@@ -455,6 +458,7 @@ pub trait Desktop {
     /// Only after closing the final tab of the still-running browser.
     fn private_after_close(&mut self, _old: &crate::platform::Identity) -> Result<()> { Err("No browser window is available.".into()) }
     fn gecko(&self) -> bool { false }
+    fn private_focus(&self) -> Result<Option<Box<dyn std::any::Any>>> { Ok(None) }
     fn in_front(&self) -> bool { true }
     /// Is the person in another app by now than when this one was looked for without a name, or on another page
     /// of it? False where this system cannot say.
@@ -612,7 +616,7 @@ pub struct Session {
     dragged: Option<measure::Drag>,
     /// The picture right before a press on a button, where only that tells what it did.
     eye: Option<pointer::Eye>,
-    pub(crate) private: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) private: std::sync::Arc<crate::agent::TaskState>,
     pub(crate) private_task: bool,
     place_failed: bool,
     pub private_answer: bool,
@@ -623,6 +627,7 @@ pub struct Session {
     /// Kept on this computer from task to task. Empty unless the bar loads it.
     pub memory: crate::agent::memory::Memory,
     /// What waits for its time. In no file unless the bar loads it.
+    pub starts: crate::agent::later::Starts,
     pub later: crate::agent::later::Later,
     /// The window that this task was asked in, when that was some time ago.
     pub asked_in: Option<String>,
@@ -649,7 +654,8 @@ pub struct Session {
     held: Vec<Option<String>>,
     window: Option<[f64; 4]>,
     desk: Box<dyn Desktop>,
-    acting: Option<std::fs::File>,
+    acting: Option<(u64, std::fs::File)>,
+    input_tab: Option<u64>,
     pub show: Show,
     pub approve: Approve,
     /// Ask once per app before sharing it with an agent that connected on its own (MCP).
@@ -740,6 +746,7 @@ pub struct Session {
     pub(crate) pending_range: Option<(FocusedText, std::ops::Range<usize>, Option<String>)>,
     last_tab: Option<String>,
     /// Files that were found to be the person's resume, whatever they are called.
+    pub(crate) editor: Option<editor::Editor>,
     resumes: Vec<std::path::PathBuf>,
     /// The programs that were installed for this request, by name.
     pub(super) brought: Vec<String>,
@@ -956,7 +963,7 @@ impl Session {
             #[cfg(feature = "realtime")]
             browser: None,
             mode: Mode::Run,
-            private: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            private: Default::default(),
             private_task: false,
             place_failed: false,
             private_answer: false,
@@ -965,6 +972,7 @@ impl Session {
             beside: None,
             pending_files: None,
             memory: Default::default(),
+            starts: Default::default(),
             later: Default::default(),
             asked_in: None,
             disclosure: Default::default(),
@@ -973,6 +981,7 @@ impl Session {
             held: vec![],
             window: None,
             acting: None,
+            input_tab: None,
             show: Show::off(),
             approve,
             hurried: false,
@@ -1021,7 +1030,7 @@ impl Session {
             cur_tab: None,
             pending_range: None,
             last_tab: None,
-            resumes: vec![],
+            editor: None, resumes: vec![],
             brought: vec![],
             begun: None,
             reacts: HashSet::new(),
@@ -1156,7 +1165,7 @@ impl Session {
         let _ = self.desk.rebind();
         let instance = self.desk.instance()?;
         self.check_place(instance.as_ref())?;
-        if instance != self.instance { self.clear_followups(); }
+        if instance != self.instance { self.clear_followups(); self.release_destination(); }
         self.instance = instance;
         self.clear_badges();
         self.ocr.clear();
@@ -1196,6 +1205,7 @@ impl Session {
             let live = self.desk.instance()?;
             self.check_place(live.as_ref())?;
             if self.instance.as_ref().zip(live.as_ref()).is_some_and(|(a, b)| a.window_moved(b)) {
+                if crate::engine::acting_lock::shared() { return Err("The task window changed.".into()); }
                 self.desk.rebind()?;
                 self.instance = self.desk.instance()?;
                 self.clear_followups();
@@ -1256,7 +1266,7 @@ impl Session {
             message
         }))
     }
-    pub(crate) fn private_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> { self.private.clone() }
+    pub(crate) fn private_flag(&self) -> std::sync::Arc<crate::agent::TaskState> { self.private.clone() }
     pub(crate) fn fact(&mut self, fact: crate::platform::facts::Fact, gate: &dyn Gate) -> Result<String> {
         gate.check()?;
         self.private_answer = true;
@@ -1307,6 +1317,7 @@ impl Session {
         self.check_instance()?;
         self.fresh = None;
         let mut nodes = self.desk.read()?;
+        self.check_input_tab(&nodes)?;
         self.notice_private(&nodes);
         self.read_at = Some(Instant::now());
         self.truncation = self.desk.truncation();

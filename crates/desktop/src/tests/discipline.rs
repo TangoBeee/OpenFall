@@ -47,6 +47,8 @@ impl Desktop for WebEditor {
             self.clicks.borrow_mut().push(name.clone());
             if self.fail_clicks { return Err("Control did not respond".into()); }
             self.nodes[i].name = format!("{name} (done)");
+            let result = ["Music track added", "Effects applied", "Total duration 00:15"][i];
+            self.nodes.push(Node::new(format!("result{i}"), "text", result, ""));
         }
         Ok(())
     }
@@ -76,7 +78,7 @@ fn run_a_refuses_shell_workaround_while_opened_tool_is_in_front_and_shows_plain_
     let mut model = Script {
         replies: vec![
             "run \"mkdir -p ~/Desktop/vid\"\n",
-            "click 1\nclick 2\nclick 3\n",
+            "click 1\n", "click 2\n", "click 3\n",
             "done \"Created a 15-second video in clipstudio.example with music and effects (animations missing).\"",
         ],
         prompts: prompts.clone(),

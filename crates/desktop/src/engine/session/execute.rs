@@ -25,6 +25,7 @@ impl Session {
     /// Run one step with risk checks, overlay, dispatch and verification.
     pub fn run(&mut self, step: &Step, gate: &dyn Gate) -> Result<Value> {
         let _privacy = self.began.is_none().then(|| crate::agent::Privacy::enter(&self.private, self.private_task));
+        if self.editor_blocked(step) { return Err("Editor blocked. Offer a free alternative and respect the named tool.".into()); }
         if self.unconfirmed && matches!(step, Step::Run { .. } | Step::Web { .. }) { return Err("Blocked: unconfirmed speech.".into()); }
         // Check before special field setters, web requests and any implicit attachment.
         if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Draw { .. } | Step::Point { .. } | Step::Numbers) {
@@ -61,6 +62,9 @@ impl Session {
         if self.steps == 0 && self.began.is_none() && !self.placed() && !self.user_request.is_empty() {
             self.begin_place(&self.user_request.clone());
         }
+        let _private_focus = if self.private_place() && matches!(step, Step::Key { .. } | Step::Menu { .. }) && self.mode == Mode::Run {
+            self.desk.private_focus()?
+        } else { None };
         self.before_place_step(step, gate)?;
         let text = step.describe(&|id| self.label(id));
         // A message or a file: the log says what kind of thing it was, and not what stood there.
@@ -161,11 +165,7 @@ impl Session {
     }
 
     pub fn begin_acting(&mut self) -> Result<()> {
-        self.claim()?;
-        if self.acting.is_none() {
-            self.acting = Some(crate::engine::acting_lock::acquire()?);
-        }
-        Ok(())
+        self.claim()
     }
 
     /// The step on the screen as it is now, when what it is about is there under another id. What is
@@ -441,7 +441,7 @@ impl Session {
         if deed && self.unconfirmed { return Err("Blocked: unconfirmed speech.".into()); }
         // In a message Return alone would send every paragraph by itself.
         let soft = matches!(&op, Op::Fill(t) | Op::Type(t) if t.trim_end_matches(['\n', '\r']).contains('\n')) && risk::writes_to_people(subject, &self.desk.app());
-        if matches!((&verdict, step), (Risk::Ask(_), Step::Click { .. })) && !flagged
+        if !self.starts.fired() && matches!((&verdict, step), (Risk::Ask(_), Step::Click { .. })) && !flagged
             && risk::asked_for(subject.unwrap(), &self.desk.app(), &self.nodes, &self.user_request, &self.hearings)
             && !risk::spares(&self.user_request, subject.unwrap(), step.target().and_then(|id| self.owner(id)).or_else(|| self.whose.clone()).as_deref()) {
             verdict = Risk::Safe;
@@ -450,7 +450,7 @@ impl Session {
         let again = field.as_ref().is_some_and(|f| self.went_out(f));
         // Return in the chat the person named, or its Send button, with the words they dictated.
         // Once: the same message a second time is no longer that.
-        if matches!(verdict, Risk::Ask(_)) && !flagged {
+        if !self.starts.fired() && matches!(verdict, Risk::Ask(_)) && !flagged {
             let sends = match (&op, step) {
                 (Op::Key(k), _) if matches!(k.to_lowercase().as_str(), "enter" | "return") => subject.cloned(),
                 (Op::Click, Step::Click { .. }) if subject.is_some_and(|n| matches!(n.name.trim().to_lowercase().as_str(), "send" | "send now" | "send message")) => {
@@ -571,14 +571,14 @@ impl Session {
                 self.drawn = bare.as_ref().map(|s| s.thumb.clone());
             }
             self.desk.lend(sure || to.is_some() && !self.desk.own_drag());
-            let done = self.desk.gesture(*kind, from, to, gate);
+            let done = self.guarded_gesture(*kind, from, to, gate);
             self.desk.lend(false);
             done.map_err(|e| format!("{UNKNOWN} ({e})"))?;
             self.menu_open = matches!(kind, Gesture::RightClick);
             self.pointing = matches!(kind, Gesture::Hover);
         } else if mouse_click {
             let (x, y) = aimed.map(center_of).ok_or("Target has no screen bounds")?;
-            self.desk.click_at(x, y, sure || self.desk.own_mouse().is_none()).map_err(|e| format!("{UNKNOWN} ({e})"))?;
+            self.press_at(x, y, sure || self.desk.own_mouse().is_none()).map_err(|e| format!("{UNKNOWN} ({e})"))?;
             if let Op::Type(_) = op {
                 // The click usually opens or focuses the real field; then type into it.
                 self.until_typable(focused.as_ref(), gate)?;
@@ -606,8 +606,8 @@ impl Session {
         }, dest.is_some(), gate)?;
         // A window that nobody was in before us does not know of our pointer yet.
         if let (false, true, Some((at, _))) = (verified, matches!(step, Step::Gesture { kind: Gesture::Hover, .. }), path) {
-            if same(&before, &after) && self.desk.knock(at)? {
-                self.desk.gesture(Gesture::Hover, at, None, gate).map_err(|e| format!("{UNKNOWN} ({e})"))?;
+            if same(&before, &after) && { self.input_target(None)?; self.desk.knock(at)? } {
+                self.guarded_gesture(Gesture::Hover, at, None, gate).map_err(|e| format!("{UNKNOWN} ({e})"))?;
                 self.last_act = Some(Instant::now());
                 self.pointing = true;
                 (after, verified, note) = self.settle(&before, &op, node.as_ref(), None, false, gate)?;
@@ -626,11 +626,11 @@ impl Session {
                 let done = match (step, path) {
                     (Step::Gesture { kind, .. }, Some((from, to))) => {
                         self.desk.lend(true);
-                        let done = self.desk.gesture(*kind, from, to, gate);
+                        let done = self.guarded_gesture(*kind, from, to, gate);
                         self.desk.lend(false);
                         done
                     }
-                    _ => aimed.map(center_of).ok_or("Target has no screen bounds".into()).and_then(|(x, y)| self.desk.click_at(x, y, true)),
+                    _ => aimed.map(center_of).ok_or("Target has no screen bounds".into()).and_then(|(x, y)| self.press_at(x, y, true)),
                 };
                 done.map_err(|e| format!("{UNKNOWN} ({e})"))?;
                 if let Op::Type(_) = op {
@@ -654,7 +654,7 @@ impl Session {
                 self.adopt(after.clone());
                 self.check_user(gate)?;
                 crate::platform::rhythm::careful();
-                self.desk.perform(now, &op).map_err(|e| format!("{UNKNOWN} ({e})"))?;
+                self.deliver(now, &op).map_err(|e| format!("{UNKNOWN} ({e})"))?;
                 self.last_act = Some(Instant::now());
                 (after, verified, note) = self.settle(&before, &op, node.as_ref(), None, false, gate)?;
             }
@@ -674,7 +674,7 @@ impl Session {
                 self.check_user(gate)?;
                 crate::platform::rhythm::careful();
                 let whole = Op::Fill(want.clone());
-                self.desk.perform(now, &whole).map_err(|e| format!("{UNKNOWN} ({e})"))?;
+                self.deliver(now, &whole).map_err(|e| format!("{UNKNOWN} ({e})"))?;
                 self.last_act = Some(Instant::now());
                 (after, verified, note) = self.settle(&before, &whole, Some(n), None, false, gate)?;
             }
@@ -700,7 +700,7 @@ impl Session {
     /// Hand it to the app. `soft`: a line break inside the text only begins a new line.
     fn hand_over(&mut self, at: Option<usize>, op: &Op, soft: bool) -> Result<()> {
         self.desk.soft_breaks(soft);
-        let done = self.desk.perform(at, op);
+        let done = self.deliver(at, op);
         self.desk.soft_breaks(false);
         done
     }
@@ -912,7 +912,7 @@ impl Session {
     pub fn close_menu(&mut self, gate: &dyn Gate) -> Result<()> {
         if !std::mem::take(&mut self.menu_open) { return Ok(()); }
         if self.read(gate)?.iter().any(|n| n.layer == Some("menu")) {
-            self.desk.perform(None, &Op::Key("escape".into()))?;
+            self.deliver(None, &Op::Key("escape".into()))?;
             self.last_act = Some(Instant::now());
             gate.sleep(Duration::from_millis(150))?;
         }
@@ -942,6 +942,7 @@ impl Session {
             self.allowed(verdict, None, with, "Edit text in the focused field".into(), label, gate)?;
             gate.check()?;
             if self.focused_text().as_ref() != Some(&before_ft) { return Err("The focused text changed.".into()); }
+            self.input_target(None)?;
             self.desk.replace_text_range(&before_ft, start..end, with)?;
             let expected = format!("{}{}{}", &before_ft.text[..start], with, &before_ft.text[end..]);
             let verified = self.desk.focused_text().is_some_and(|after| !after.secure && after.field == before_ft.field && after.text == expected);
@@ -952,6 +953,7 @@ impl Session {
         self.allowed(Risk::Safe, None, "", "Select text in the focused field".into(), label, gate)?;
         gate.check()?;
         if self.focused_text().as_ref() != Some(&before_ft) { return Err("The focused text changed.".into()); }
+        self.input_target(None)?;
         self.desk.set_text_range(&before_ft, start..end)?;
         let verified = self.desk.focused_text().is_some_and(|after| !after.secure && after.field == before_ft.field && after.range == (start..end) && after.text == before_ft.text);
         Ok(json!({"verified": verified, "note": if verified { "Text selected." } else { "Read-back selection did not match." }}))

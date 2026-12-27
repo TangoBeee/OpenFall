@@ -106,7 +106,7 @@ impl Desktop for Native {
         self.confirm_identity()?;
         match op {
             Op::Click => click(self.element(index)?),
-            Op::Focus => self.element(index)?.set_focus().map_err(err),
+            Op::Focus => { let _turn = crate::engine::acting_lock::focus(false)?; self.confirm_identity()?; self.element(index)?.set_focus().map_err(err) },
             Op::Fill(text) => {
                 let el = self.element(index)?;
                 if let Ok(p) = el.get_pattern::<UIValuePattern>() {
@@ -114,6 +114,8 @@ impl Desktop for Native {
                         return Ok(());
                     }
                 }
+                let _turn = crate::engine::acting_lock::focus(false)?;
+                self.confirm_identity()?;
                 // Rich editors without a writable Value: focus, select all, type.
                 el.set_focus().map_err(err)?;
                 self.front()?;
@@ -121,6 +123,8 @@ impl Desktop for Native {
                 self.type_text(text)
             }
             Op::Type(text) => {
+                let _turn = crate::engine::acting_lock::focus(false)?;
+                self.confirm_identity()?;
                 if let Some(i) = index {
                     let el = self.element(Some(i))?;
                     // Only an empty field has a known insertion point without focus.
@@ -137,6 +141,8 @@ impl Desktop for Native {
                 self.type_text(text)
             }
             Op::Key(k) => {
+                let _turn = crate::engine::acting_lock::focus(false)?;
+                self.confirm_identity()?;
                 let expr = chord(k)?;
                 if let Some(i) = index {
                     self.element(Some(i))?.set_focus().map_err(err)?;
@@ -169,6 +175,8 @@ impl Desktop for Native {
                 if let Some(p) = self.root().ok().and_then(|r| scrolls(&r)) {
                     return p.scroll(ScrollAmount::NoAmount, amount).map_err(err);
                 }
+                let _turn = crate::engine::acting_lock::focus(false)?;
+                self.confirm_identity()?;
                 self.front()?;
                 let key = if *pages > 0 { "{pagedown}" } else { "{pageup}" };
                 Keyboard::new().interval(0).send_keys(key).map_err(err)
@@ -222,6 +230,7 @@ impl Desktop for Native {
         self.frame(true)
     }
     fn held_key(&mut self, key: &str, down: bool) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
         if down { self.confirm_identity()?; self.front()?; }
         let vk = match key {
             "shift" => 0x10, "ctrl" | "cmd" => 0x11, "alt" => 0x12, "meta" => 0x5b,
@@ -236,6 +245,7 @@ impl Desktop for Native {
         Ok(())
     }
     fn held_mouse(&mut self, at: Option<Point>) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
         let Some((x,y)) = at else { return mouse(4) };
         self.confirm_identity()?;
         let _px = PhysicalPixels::new();
@@ -252,6 +262,7 @@ impl Desktop for Native {
         mouse(2)
     }
     fn gesture(&mut self, kind: Gesture, from: Point, to: Option<Point>, gate: &dyn Gate) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
         self.confirm_identity()?;
         self.root()?;
         let _px = PhysicalPixels::new();
@@ -283,6 +294,7 @@ impl Desktop for Native {
         }, || move_to(back.x, back.y))
     }
     fn click_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
         self.confirm_identity()?;
         self.root()?;
         let _px = PhysicalPixels::new();

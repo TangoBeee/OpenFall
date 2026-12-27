@@ -57,7 +57,7 @@ impl Session {
         let [i] = there[..] else { return Ok(false) };
         let was = self.title();
         let back = self.nodes.iter().position(|n| n.toolbar && n.role == "tab" && n.name.trim() == was.trim());
-        if self.desk.perform(Some(i), &Op::Click).is_err() { return Ok(false); }
+        if self.deliver(Some(i), &Op::Click).is_err() { return Ok(false); }
         let begun = Instant::now();
         while begun.elapsed() < Duration::from_millis(900) {
             gate.sleep(Duration::from_millis(80))?;
@@ -66,7 +66,7 @@ impl Session {
             if self.on_site(host) { return Ok(true); }
         }
         // It only called itself so. Back to where it was.
-        if let Some(i) = back.filter(|_| self.title() != was) { let _ = self.desk.perform(Some(i), &Op::Click); let nodes = self.peek(gate)?; self.adopt(nodes); }
+        if let Some(i) = back.filter(|_| self.title() != was) { let _ = self.deliver(Some(i), &Op::Click); let nodes = self.peek(gate)?; self.adopt(nodes); }
         Ok(false)
     }
 

@@ -140,4 +140,4 @@ pub(super) fn read(desk: &Native, area: Area) -> Result<Vec<Node>> {
     }
 }
 
-pub(super) fn exposed(pid: i32, at: Point) -> bool { displayed(at) && on_top_of(pid, at) }
+pub(super) fn exposed(desk: &Native, at: Point) -> bool { displayed(at) && desk.on_top(at) }

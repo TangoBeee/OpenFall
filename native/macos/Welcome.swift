@@ -844,11 +844,13 @@ extension Composer: NSWindowDelegate {
       page.trials.append(Trial(icon, request, page.wide, self, #selector(tryOut(_:))))
       page.add(page.trials[i], gap: i == 0 ? 18 : 8)
     }
-    let flip = Flip("bolt.fill", "Auto mode", "I never ask, not even before I pay, send or delete", page.wide, self, #selector(toggleAuto))
+    let flip = Flip("bolt.fill", "Auto mode", "Skip questions for direct requests, even to pay or delete", page.wide, self, #selector(toggleAuto))
     page.auto = flip
     flip.set(self.auto)
-    onAuto = { [weak self, weak flip] in if let self { flip?.set(self.auto) } }
-    page.card([flip], gap: 18)
+    let later = Flip("clock.arrow.circlepath", "Automatic tasks", "Start saved tasks on time or when something changes", page.wide, self, #selector(toggleAutomatic))
+    later.set(automatic)
+    onAuto = { [weak self, weak flip, weak later] in if let self { flip?.set(self.auto); later?.set(self.automatic) } }
+    page.card([flip, later], gap: 12)
     page.add(words("Say “stop” or press Escape twice to stop me.", 11.5, .regular, 0.45, wide: 420, center: true), gap: 16)
   }
 

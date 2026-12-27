@@ -370,9 +370,12 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     voice.isEnabled = !locked && selection == nil
     voice.state = voiceMode ? .on : .off
     voice.toolTip = "With the microphone on, keep talking. Say “stop listening” to end. Speech becomes text on this Mac, and only requests go to the selected agent."
+    let automaticRow = row("Automatic tasks", "clock.arrow.circlepath", #selector(toggleAutomatic))
+    automaticRow.state = automatic ? .on : .off
+    automaticRow.isEnabled = automatic || warmable.contains(agent)
     let mode = row("Auto mode","bolt",#selector(toggleAuto))
     (mode.state, mode.isEnabled) = (self.auto ? .on : .off, warmable.contains(agent))
-    mode.toolTip = mode.isEnabled ? "Never asks, also not before it pays, sends or deletes what you told it to" : "Not with this agent: it asks as ever"
+    mode.toolTip = mode.isEnabled ? "Skips questions for direct requests. Automatic tasks still ask before risky steps." : "Not with this agent: it asks as ever"
     let shortcuts = NSMenu()
     for (name, _) in SummonShortcut.choices {
       add(shortcuts,name,#selector(setShortcut(_:)),name).state = shortcut.name == name ? .on : .off

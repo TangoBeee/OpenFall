@@ -33,6 +33,7 @@ impl Desktop for Chat {
 fn ask(request: &str, model: impl FnOnce() -> Result<Box<dyn crate::providers::Model + Send>> + Send + 'static) -> (Result<crate::agent::Outcome>, Vec<crate::agent::later::Task>, Vec<String>) {
     let chat = Chat::default();
     let mut s = Session::new(Box::new(chat.clone()), false);
+    s.starts = crate::agent::later::Starts::On;
     s.attach(None, &Allow).unwrap();
     let warm = Some(std::thread::spawn(model));
     let out = route(&mut s, &Allow, request, warm, "openai", &[], None, false);
@@ -51,6 +52,7 @@ fn what_is_for_later_is_kept_and_not_done() {
     // Told from the words alone: no model is asked.
     let (out, kept, sent) = ask("after 5 hours send this message to Ana: hi", || Err("no model".into()));
     let said = out.unwrap().message;
+    assert!(!serde_json::to_string(&kept[0].place).unwrap().contains("Ana"));
     assert!(said.contains("Got it") && kept.len() == 1 && kept[0].text == "send this message to Ana: hi" && kept[0].place.as_ref().is_some_and(|p| p.app == "Chat") && sent.is_empty(), "{said}");
     // The model tells.
     let (out, kept, sent) = ask("send hi to Ana after 5 hours", || Ok(Box::new(Says("later \"after 5 hours\" \"send hi to Ana\"\n"))));
@@ -70,4 +72,94 @@ fn later_by_a_model() {
         let (out, kept, sent) = ask(request, || crate::providers::connect("openai", "", &super::practice::rules(), &Allow));
         println!("LATER {} {:.1} s | {request} | kept {:?} | sent {sent:?} | {:?}", if later == (kept.len() == 1) && later == sent.is_empty() { "RIGHT" } else { "WRONG" }, begun.elapsed().as_secs_f64(), kept.iter().map(|k| (crate::agent::later::moment(k.at).format("%d %H:%M").to_string(), &k.text)).collect::<Vec<_>>(), out.map(|o| o.message));
     }); });
+}
+
+#[test]
+fn starts_off() {
+    for text in ["every weekday at nine open my mail", "when I plug in my charger, open Notes", "tell me when this page shows a result", "remind me in 5 hours to stretch"] {
+        let mut s = Session::new(Box::new(Chat::default()), false);
+        let answer = route(&mut s, &Allow, text, None, "", &[], None, false).unwrap();
+        assert!(answer.message.contains("Automatic tasks"), "{text}");
+        assert!(s.later.all().is_empty());
+    }
+}
+
+#[test]
+fn automatic_steps_have_no_prior_yes() {
+    use super::approve::{cases, set};
+    struct Silent;
+    impl Gate for Silent {
+        fn check(&self) -> Result<()> { Ok(()) }
+        fn ask(&self, _: &str, _: &str) -> Result<()> { Err(crate::mcp::SILENT.into()) }
+    }
+    for line in [
+        "run // Checkout // pay for the pen // button Pay now",
+        "run // Chat: Sky // message Sky: hello // button Send // textarea Message to Sky = hello",
+        "run // Mail: Inbox // delete that email // button Delete",
+        "run // Files: Project // share the project // button Share",
+    ] {
+        let (mut s, step, ..) = set(&cases(line)[0], false);
+        s.starts = crate::agent::later::Starts::Fired;
+        s.auto.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!s.alone());
+        let result = s.run(&step, &Silent);
+        assert!(result.as_ref().is_err_and(|e| e.contains(crate::mcp::SILENT)), "{line} {result:?}");
+    }
+}
+
+#[test]
+fn watches_share_the_clock_and_can_be_stopped() {
+    use crate::agent::later::*;
+    let mut s = Session::new(Box::new(Chat::default()), false);
+    s.starts = Starts::On;
+    let mut say = |text| route(&mut s, &Allow, text, None, "", &[], None, false).unwrap().message;
+    assert!(say("when a new PDF comes into my Downloads, move it to Bills").contains("Bills"));
+    assert!(say("when Quill opens, open Notes").contains("Quill"));
+    assert!(say("every weekday at nine open my mail").contains("weekday"));
+    assert_eq!(say("What are you watching?").lines().count(), 3);
+    say("stop watching my downloads");
+    let list = say("What are you watching?");
+    assert!(list.contains("Quill") && !list.contains("Bills"));
+    say("stop all of them");
+    assert!(s.later.all().is_empty());
+}
+
+#[test]
+fn classify_only_the_trigger() {
+    use crate::agent::later::*;
+    let mut s = Session::new(Box::new(Chat::default()), false);
+    s.starts = Starts::On;
+    let text = "when Quill starts up, open Notes";
+    control(&mut s, text, |_| Some("open Other".into())).unwrap();
+    assert!(s.later.all().is_empty());
+    control(&mut s, text, |prompt| {
+        assert!(!prompt.contains("open Notes"));
+        Some("open Quill".into())
+    }).unwrap();
+    assert_eq!(s.later.all()[0].text, "open Notes");
+    s.starts = Starts::Fired;
+    assert_eq!(control(&mut s, text, |_| panic!()).unwrap().as_deref(), Some(OFF));
+    assert_eq!(s.later.all().len(), 1);
+}
+
+fn spoken_timer(text: &str, reply: Option<&'static str>) {
+    let chat = Chat::default();
+    let mut s = Session::new(Box::new(chat.clone()), false);
+    s.spoken = true;
+    let warm = reply.map(|line| std::thread::spawn(move || Ok(Box::new(Says(line)) as Box<dyn crate::providers::Model + Send>)));
+    let out = route(&mut s, &Allow, text, warm, "", &[], None, false).unwrap();
+    assert_eq!(s.later.all().len(), 1, "{}", out.message);
+    assert!(chat.0.borrow().sent.is_empty());
+    let due = crate::agent::later::moment(s.later.all()[0].at);
+    s.later.resume(due).unwrap();
+    assert!(s.later.take_timer(due).is_some() && s.later.take_timer(due).is_none());
+}
+
+#[test]
+fn spoken_clock_without_automatic() { spoken_timer("at 5 open Quill", None); }
+#[test]
+fn spoken_delay_without_automatic() { spoken_timer("in ten minutes open Quill", None); }
+#[test]
+fn spoken_model_timer_without_automatic() {
+    spoken_timer("send hi to Pine after 5 hours", Some("later \"after 5 hours\" \"send hi to Pine\"\n"));
 }

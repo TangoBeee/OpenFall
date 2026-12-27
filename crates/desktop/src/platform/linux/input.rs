@@ -72,6 +72,7 @@ impl Native {
                     c if c as u32 <= 255 => c as i32,
                     c => 0x01000000 | c as i32,
                 };
+                self.keyboard_target()?;
                 self.remote(rect)?.keys(u32::from(shift), sym)?;
                 }
                 std::thread::sleep(gap);

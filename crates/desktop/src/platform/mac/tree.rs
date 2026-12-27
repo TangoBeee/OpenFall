@@ -216,6 +216,9 @@ impl Native {
             }
             break scan;
         };
+        self.active_tab = scan.nodes.iter().zip(&scan.handles)
+            .find(|(n, _)| n.toolbar && n.role == "tab" && n.value == "selected")
+            .map(|(_, (el, _))| el.clone());
         self.handles = scan.handles;
         self.trunc = scan.info;
         self.page = scan.page;
@@ -489,7 +492,11 @@ impl Native {
         let Some(el) = here.iter().chain(&beside).nth(nth) else { return Ok(None) };
         let begun = Instant::now();
         let told = |shown: bool, what: &str| { crate::agent::trace(begun, what); Ok(Some(shown)) };
-        if el.act("AXScrollToVisible") != 0 { return told(false, "the app does not scroll there"); }
+        let scrolled = {
+            let _turn = self.guard(input::Input::Target)?;
+            el.act("AXScrollToVisible") == 0
+        };
+        if !scrolled { return told(false, "the app does not scroll there"); }
         // In view and standing still: pages scroll with an animation.
         let (mut last, view) = (None, seen_through(el, [x, y, x + w, y + h]));
         for _ in 0..10 {

@@ -2,7 +2,7 @@ use super::*;
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.private.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.private.hidden.store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = self.release_all();
     }
 }
@@ -25,10 +25,12 @@ impl Session {
     }
 
     pub(super) fn release(&mut self, key: Option<&str>) -> Result<()> {
+        // Release even after losing the window, or a physical modifier stays down.
         match key {
             Some(k) => self.desk.held_key(k, false),
             None => self.desk.held_mouse(None),
-        }
+        }?;
+        Ok(())
     }
 
     pub fn release_all(&mut self) -> Result<()> {
@@ -78,6 +80,7 @@ impl Session {
         let target = node.map(review_target).transpose()?.unwrap_or_default();
         if self.cleared(course, &format!("{} {target}", visible(text)), text, gate)? && self.read(gate)? != before { return Err("Window changed during approval".into()); }
         self.check_instance()?;
+        self.input_target(id.map(|id| self.index(id)).transpose()?)?;
         match &key {
             Some(k) => self.desk.held_key(k, true)?,
             None => self.desk.held_mouse(at)?,

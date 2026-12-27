@@ -425,6 +425,12 @@ func checkAnswers() {
   for (heard, asked) in [("go on", go), ("this costs money go on", go), ("place this order for 699", order), ("order for ₹699", order), ("send this to Anna", send), ("delete report pdf", wipe), ("cancel this order", cancel), ("money. Go on?", go),
                          ("It says are you sure no files will be saved allow it", "It says: “Are you sure? No files will be saved” Allow it?")] { check(heard, nil, asked, echo: true) }
   check("go on yes", yes, go, echo: true); check("for 699. Yes.", yes, order, echo: true); check("no files will be saved no", nil, "It says: “No files will be saved” Allow it?", echo: true)
+  precondition(Answer.leaveRunning("stop", 2))
+  precondition(Answer.leaveRunning("don’t stop", 1))
+  precondition(!Answer.leaveRunning("stop", 1))
+  precondition(Answer.stopsTask("stop", order, 1))
+  precondition(!Answer.stopsTask("stop", order, 2))
+  precondition(!Answer.stopsTask("don't stop", "Don't proceed?", 1))
   for said in ["yes", "for 699 yes", "place this no", "stop", "order haan"] { precondition(Answer.interrupts(said, order), said) }
   for said in ["place this", "place this order for", "for 699", "order for six hundred"] { precondition(!Answer.interrupts(said, order), said) }
   precondition(!Answer.interrupts("no files will", "It says: “No files will be saved” Allow it?"))
@@ -903,7 +909,9 @@ extension Composer {
     for line in ["stop", "he never came back from the war", "stop it"] { heard(line) }
     precondition(added.isEmpty && text == "Stopping…", "\(added)")
     heard("open example.org")
-    precondition(added.map(\.line) == ["open example.org"] && run != nil)
+    precondition(backlog.last?.lastText == "open example.org" && run != nil)
+    ended("Stopped.", 0)
+    precondition(testVoiceSubmissions.last == "open example.org" && backlog.isEmpty)
     // Nothing took it up: then it comes next. Talk that nothing took up comes only by itself, and as what it is.
     func next(_ all: [(String, Bool)]) -> (said: [String], unsure: Bool) {
       if run == nil { running() }
@@ -1181,7 +1189,7 @@ extension Composer {
     }
     func check(_ told: [String], _ open: Bool, _ why: String) {
       precondition(testTold.filter { !["hold", "go"].contains($0) } == told && (asking != nil) == open && bubble.isUp == open, "\(why): \(testTold) \(asking != nil)")
-      if !open { precondition(!speaker.on && !field.isEnabled || run == nil, why) }
+      if !open { precondition(!speaker.on && field.isEnabled || run == nil, why) }
     }
     use.call = false; tend()
     precondition(listening && ear != nil && run == nil)
@@ -1271,6 +1279,7 @@ extension Composer {
     use.call = false; tend()
     // Typed, with the microphone on or off. It does not take the keyboard.
     ask(); field.stringValue = "yes"; submit(); check(["yes \(n)"], false, "typed")
+    ask(); field.stringValue = "open the second link"; submit(); check(["more open the second link"], false, "typed follow-up")
     ask(); field.stringValue = "make it two"; submit(); check(["more make it two"], false, "typed, other words")
     listenOff("checked")
     ask(spoken: false); precondition(!speaker.on && text == Composer.yesTyped && !typing && !panel.isKeyWindow); time += 2; field.stringValue = " No "; submit(); check(["no \(n)"], false, "typed without a microphone")
@@ -2329,10 +2338,21 @@ extension Composer {
 extension Composer {
   /// What was asked for a later time, with an engine that is only a list here.
   func checkLater() {
+    setupDefaults.removeObject(forKey: "openfall.automatic")
+    askLater = { precondition($0 == ["timers"]); return "[]" }
+    resetAutomatic()
+    planLater()
+    wakeLater(in: 0)
+    startLater()
+    precondition(waiting().isEmpty && laterTimer == nil && signals == nil && !island.watching)
+    setupDefaults.set(true, forKey: "openfall.automatic")
+    signals = Signals()
+    defer { setupDefaults.removeObject(forKey: "openfall.automatic"); resetAutomatic() }
     var list: [[String: Any]] = [], cancelled = [String]()
     askLater = { a in
       func json(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(withJSONObject: v), as: UTF8.self) }
       switch a[0] {
+      case "timers": return "[]"
       case "list": return json(list)
       case "take": guard let i = list.firstIndex(where: { ($0["at"] as! Double) <= Date().timeIntervalSince1970 }) else { return "" }; return json(list.remove(at: i))
       default: cancelled += a.dropFirst(); list.removeAll { "\($0["id"]!)" == a[1] }; return ""

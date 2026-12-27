@@ -677,7 +677,25 @@ fn pressed(said: &str) -> Option<(String, u8)> {
     keys::parse(key).is_ok().then(|| (key.to_string(), times))
 }
 
-// One plain word per value. A second word could be another instruction.
+// A second label or instruction makes the whole sentence uncertain.
+fn field_value(session: &Session, value: &str) -> Option<String> {
+    if !value.chars().all(|c| c.is_alphanumeric() || " @._+-".contains(c)) { return None; }
+    let words: Vec<_> = value.split_whitespace().collect();
+    if words.is_empty() || words.len() > 6 { return None; }
+    for (i, w) in words.iter().enumerate() {
+        if !w.chars().any(char::is_alphanumeric) || matches!(w.to_lowercase().as_str(),
+            "then" | "and" | "or" | "but" | "submit" | "send" | "save" | "click" | "press" | "delete" | "instead" | "not" | "please" | "also" | "next" | "leave" | "blank" | "skip") { return None; }
+        if words.len() > 1 && (i+1..=words.len()).any(|j| session.field_label(&words[i..j].join(" "))) { return None; }
+    }
+    let lower = value.to_lowercase();
+    let date = lower.strip_prefix("the ").unwrap_or(&lower).split_once(" of ").is_some_and(|(day, month)| {
+        const DAYS: &str = "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth thirtieth";
+        DAYS.split_whitespace().any(|d| d == day) && crate::engine::dates::month_of(month).is_some()
+    });
+    if !date { for w in words { literal(w)?; } }
+    Some(value.into())
+}
+
 fn fields(session: &Session, rest: &str) -> Option<Vec<Line>> {
     let mut lines = Vec::new();
     let mut ids = std::collections::HashSet::new();
@@ -689,16 +707,23 @@ fn fields(session: &Session, rest: &str) -> Option<Vec<Line>> {
         let part = part.trim();
         let (label, value, replace) = match part.split_once(" with ") {
             Some((label, value)) => (label, value, true),
-            None => { let (label, value) = part.rsplit_once(' ')?; (label, value, false) }
+            None => {
+                let mut labels = part.match_indices(' ').filter_map(|(i, _)| {
+                    let label = part[..i].trim_end_matches([':', '=']);
+                    session.field_label(label).then_some((label, part[i+1..].trim(), false))
+                });
+                let one = labels.next()?;
+                if labels.next().is_some() { return None; }
+                one
+            }
         };
         let label = label.trim_end_matches([':', '=']);
-        if label.split_whitespace().any(|w| w.eq_ignore_ascii_case("and"))
-            || !value.chars().all(|c| c.is_alphanumeric() || "@._+-".contains(c))
-            || !value.chars().any(char::is_alphanumeric) || value.eq_ignore_ascii_case("and") { return None; }
+        if label.split_whitespace().any(|w| w.eq_ignore_ascii_case("and")) { return None; }
+        let value = field_value(session, value)?;
         let id = session.plain_field(label, replace)?;
         if !ids.insert(id) { return None; }
         let extra = if replace { vec![] } else { vec![label.into()] };
-        lines.push(Line::Act { verb: "fill".into(), target: Some(Target::Id(id)), text: Some(literal(value)?.into()), expect: None, extra });
+        lines.push(Line::Act { verb: "fill".into(), target: Some(Target::Id(id)), text: Some(value), expect: None, extra });
     }
     (lines.len() > 1).then_some(lines)
 }

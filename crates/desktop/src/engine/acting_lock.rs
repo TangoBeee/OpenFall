@@ -1,4 +1,4 @@
-//! Keep the file open for the run. Never unlink a live lock's path.
+//! Hold the file only across input that needs the foreground. Never unlink a live lock's path.
 use std::{
     fs::{File, OpenOptions},
     io,
@@ -12,7 +12,10 @@ fn directory() -> io::Result<PathBuf> {
         fn geteuid() -> u32;
     }
     let uid = unsafe { geteuid() };
+    #[cfg(not(test))]
     let dir = PathBuf::from(format!("/tmp/openfall-{uid}"));
+    #[cfg(test)]
+    let dir = std::env::temp_dir().join(format!("openfall-{uid}"));
     match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
         _ => {}
@@ -82,7 +85,7 @@ fn lock(file: &File) -> io::Result<()> {
     }
 }
 
-fn acquire_named(name: &str) -> io::Result<File> {
+fn open_lock(name: &str) -> io::Result<File> {
     let mut options = OpenOptions::new();
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 3);
@@ -92,38 +95,136 @@ fn acquire_named(name: &str) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(directory()?.join(name))?;
+    Ok(file)
+}
+
+fn acquire_named(name: &str) -> io::Result<File> {
+    let file = open_lock(name)?;
     lock(&file)?;
     Ok(file)
 }
 
-pub fn acquire() -> Result<File, String> {
-    // Tests act on made-up screens: a real run on this computer must not stop them.
+// A reservation names just one destination. It never holds the keyboard.
+pub(crate) fn reserve(destination: u64) -> Result<File, String> {
+    acquire_named(&format!("place-{destination:x}.lock")).map_err(|_| "I can't take over this window or tab. Another task may be using it.".into())
+}
+
+use std::time::{Duration, Instant, SystemTime};
+
+// Fast controls refresh the timestamp. Ordinary input waits for a gap, then competes
+// for the next turn even if the controls never pause. A crash leaves no owner.
+fn turn(name: &str, urgent: bool, patience: Duration) -> io::Result<File> {
+    let file = open_lock(name)?;
+    if !urgent {
+        let start = Instant::now();
+        while start.elapsed() < patience {
+            if crate::ui::show::stopped() { return Err(io::Error::other("Stopped")); }
+            let meta = file.metadata()?;
+            if meta.len() == 0 || meta.modified()?.elapsed().unwrap_or_default() >= Duration::from_millis(80) { break; }
+            if start.elapsed() > Duration::from_millis(250) && std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| eprintln!("\u{1}status Taking turns during pauses"));
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+    wait_for(&file, Duration::from_secs(3), crate::ui::show::stopped)?;
+    if urgent {
+        if file.metadata()?.len() == 0 { file.set_len(1)?; }
+        file.set_modified(SystemTime::now())?;
+    }
+    Ok(file)
+}
+
+// The bar marks each private request directory before starting a sibling.
+// A process stays pinned even after the sibling exits.
+pub(crate) fn shared() -> bool {
     #[cfg(test)]
-    static NTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    #[cfg(test)]
-    let name = format!("test-{}-{}.lock", std::process::id(), NTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    #[cfg(test)]
-    let name = name.as_str();
+    if let Some(forced) = TEST_SHARED.with(|c| c.get()) { return forced; }
+    static MARK: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    static PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    use std::sync::atomic::Ordering::Relaxed;
+    if PINNED.load(Relaxed) { return true; }
+    let Some(path) = MARK.get_or_init(|| std::env::var_os("OPENFALL_CLAIM").map(|p| PathBuf::from(p).with_file_name("shared"))) else {
+        return false;
+    };
+    let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = CHECKED.load(Relaxed);
+    if last != 0 && now.saturating_sub(last) < 20 { return false; }
+    CHECKED.store(now, Relaxed);
+    let shared = path.try_exists().unwrap_or(true);
+    if shared { PINNED.store(true, Relaxed); }
+    shared
+}
+
+#[cfg(test)]
+thread_local! { static TEST_SHARED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+
+#[cfg(test)]
+pub(crate) fn with_shared<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset { fn drop(&mut self) { TEST_SHARED.with(|c| c.set(self.0)); } }
+    let prev = TEST_SHARED.with(|c| c.replace(Some(on)));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn wait_for(file: &File, limit: Duration, stopped: impl Fn() -> bool) -> io::Result<()> {
+    let start = Instant::now();
+    loop {
+        if stopped() { return Err(io::Error::other("Stopped")); }
+        match lock(file) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || cfg!(windows) && e.raw_os_error() == Some(33) => (),
+            result => return result,
+        }
+        if start.elapsed() >= limit { return Err(io::ErrorKind::TimedOut.into()); }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+pub(crate) fn transaction(name: &str) -> Result<File, String> {
+    let file = open_lock(name).map_err(|e| e.to_string())?;
+    wait_for(&file, Duration::from_secs(5), || false).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+// Nested calls on the input thread (including key-up) share the same turn.
+// Solo tasks open no lock file.
+#[allow(dead_code)]
+pub(crate) struct Turn(Option<std::sync::Arc<File>>);
+
+pub(crate) fn focus(urgent: bool) -> Result<Turn, String> {
+    if !shared() { return Ok(Turn(None)); }
+    focus_locked(urgent)
+}
+
+fn focus_locked(urgent: bool) -> Result<Turn, String> {
+    thread_local! { static CURRENT: std::cell::RefCell<std::sync::Weak<File>> = const { std::cell::RefCell::new(std::sync::Weak::new()) }; }
+    if let Some(turn) = CURRENT.with(|slot| slot.borrow().upgrade()) { return Ok(Turn(Some(turn))); }
     #[cfg(not(test))]
     let name = "openfall-acting.lock";
-    let mut got = acquire_named(name);
-    // Windows frees a lock only some time after its file was closed: the run before this one may be over already.
+    #[cfg(test)]
+    let name = &format!("focus-{}.lock", std::process::id());
+    let guard = std::sync::Arc::new(turn(name, urgent, Duration::from_secs(2)).map_err(|e| format!("Blocked: cannot acquire acting lock ({e})"))?);
+    CURRENT.with(|slot| *slot.borrow_mut() = std::sync::Arc::downgrade(&guard));
+    Ok(Turn(Some(guard)))
+}
+
+#[test]
+fn reserve_only_one_destination() {
+    let id = (std::process::id() as u64) << 32;
+    let left = reserve(id).unwrap();
+    let right = reserve(id + 1).unwrap();
+    assert!(reserve(id).is_err());
+    drop(left);
+    // A program that another test starts just now holds a copy of it for a moment.
     let from = std::time::Instant::now();
-    while cfg!(windows) && from.elapsed().as_millis() < 500 && got.as_ref().is_err_and(|e| e.raw_os_error() == Some(33)) {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        got = acquire_named(name);
-    }
-    let file = got.map_err(|e| {
-        if e.kind() == io::ErrorKind::WouldBlock || (cfg!(windows) && e.raw_os_error() == Some(33))
-        {
-            "Blocked: another Openfall run is acting".into()
-        } else {
-            format!("Blocked: cannot acquire acting lock ({e})")
-        }
-    })?;
-    #[cfg(all(test, unix))]
-    let _ = directory().map(|d| std::fs::remove_file(d.join(name)));
-    Ok(file)
+    while reserve(id).is_err() { assert!(from.elapsed().as_secs() < 3); std::thread::sleep(Duration::from_millis(5)); }
+    drop(right);
+    let _ = std::fs::remove_file(directory().unwrap().join(format!("place-{id:x}.lock")));
+    let _ = std::fs::remove_file(directory().unwrap().join(format!("place-{:x}.lock", id + 1)));
 }
 
 #[test]
@@ -140,4 +241,89 @@ fn exclusive_until_closed() {
     let from = std::time::Instant::now();
     while acquire_named(&name).is_err() { assert!(from.elapsed().as_secs() < 3); std::thread::sleep(std::time::Duration::from_millis(5)); }
     std::fs::remove_file(directory().unwrap().join(name)).unwrap();
+}
+
+#[test]
+fn crash_releases_turn() {
+    const CHILD: &str = "OPENFALL_TEST_LOCK_CHILD";
+    if let Some(parent) = std::env::var(CHILD).ok().and_then(|v| v.parse::<u32>().ok()) {
+        let _turn = turn(&format!("crash-{parent}"), false, Duration::ZERO).unwrap();
+        std::process::exit(42);
+    }
+    let pid = std::process::id();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "engine::acting_lock::crash_releases_turn"])
+        .env(CHILD, pid.to_string()).status().unwrap();
+    assert_eq!(status.code(), Some(42));
+    let name = format!("crash-{pid}");
+    drop(acquire_named(&name).unwrap());
+    std::fs::remove_file(directory().unwrap().join(name)).unwrap();
+}
+
+#[test]
+fn continuous_input_yields() {
+    let name = format!("fair-{}", std::process::id());
+    let patience = Duration::from_millis(80);
+    let (started, ready) = std::sync::mpsc::channel();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::Relaxed;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 0..1000 {
+                if done.load(Relaxed) { break; }
+                let _guard = turn(&name, true, patience).unwrap();
+                if i == 0 { started.send(()).unwrap(); }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        ready.recv().unwrap();
+        let start = Instant::now();
+        let _guard = turn(&name, false, patience).unwrap();
+        done.store(true, Relaxed);
+        assert!(start.elapsed() >= patience && start.elapsed() < Duration::from_secs(1));
+    });
+    std::fs::remove_file(directory().unwrap().join(name)).unwrap();
+}
+
+#[test]
+fn cancelled_or_timed_out() {
+    let name = format!("busy-{}", std::process::id());
+    let _held = acquire_named(&name).unwrap();
+    let other = open_lock(&name).unwrap();
+    assert_eq!(wait_for(&other, Duration::ZERO, || false).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(wait_for(&other, Duration::from_secs(1), || true).unwrap_err().to_string(), "Stopped");
+}
+
+#[test]
+fn solo_opens_no_lock_file() {
+    with_shared(false, || {
+        let turn = focus(false).unwrap();
+        assert!(turn.0.is_none());
+    });
+}
+
+#[test]
+fn modifier_and_nested_keys_share_turn() {
+    let held = focus_locked(false).unwrap();
+    let typed = focus_locked(false).unwrap();
+    assert!(std::sync::Arc::ptr_eq(held.0.as_ref().unwrap(), typed.0.as_ref().unwrap()));
+    drop(typed);
+    assert!(acquire_named(&format!("focus-{}.lock", std::process::id())).is_err());
+}
+
+#[test]
+fn whole_dialog_excludes_another_writer() {
+    let held = focus_locked(false).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        let _turn = focus_locked(false).unwrap();
+        tx.send(()).unwrap();
+    });
+    for _ in 0..4 {
+        let _key = focus_locked(false).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(5)).is_err());
+    }
+    drop(held);
+    other.join().unwrap();
+    rx.recv().unwrap();
 }

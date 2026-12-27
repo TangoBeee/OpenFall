@@ -148,7 +148,7 @@ impl Session {
         if thing.rect.is_none_or(|r| r[2] <= 1. || r[3] <= 1.) { return Err(format!("{} has no place on the screen. Scroll it into view first.", self.label(id))); }
         // One that is open already may be that of something else.
         if self.nodes.iter().any(|n| in_menu(n) && !n.toolbar && n.layer == Some("menu") && far(&n.name, want, false).is_some()) && !in_menu(&thing) {
-            self.desk.perform(None, &Op::Key("escape".into()))?;
+            self.deliver(None, &Op::Key("escape".into()))?;
             self.last_act = Some(Instant::now());
             gate.sleep(Duration::from_millis(150))?;
             let now = self.read(gate)?;
@@ -278,7 +278,7 @@ impl Session {
             if !new.is_empty() && new.len() == last { break new; }
             if begun.elapsed() > Duration::from_millis(most) {
                 // Nobody was in that window before us, and it does not know of our pointer yet.
-                if !new.is_empty() || !self.desk.knock(at)? { break new; }
+                if !new.is_empty() || !{ self.input_target(None)?; self.desk.knock(at)? } { break new; }
                 self.point(at, gate)?;
                 (begun, most) = (Instant::now(), 700);
             }
@@ -312,7 +312,7 @@ impl Session {
             self.check_instance()?;
             self.show.press(part);
             self.desk.lend(lent);
-            let done = self.desk.gesture(Gesture::RightClick, at, None, gate);
+            let done = self.guarded_gesture(Gesture::RightClick, at, None, gate);
             self.desk.lend(false);
             done.map_err(|e| format!("{UNKNOWN} ({e})"))?;
             self.last_act = Some(Instant::now());
@@ -339,7 +339,7 @@ impl Session {
     fn point(&mut self, at: Point, gate: &dyn Gate) -> Result<()> {
         gate.check()?;
         self.check_instance()?;
-        self.desk.gesture(Gesture::Hover, at, None, gate).map_err(|e| format!("{UNKNOWN} ({e})"))?;
+        self.guarded_gesture(Gesture::Hover, at, None, gate).map_err(|e| format!("{UNKNOWN} ({e})"))?;
         self.last_act = Some(Instant::now());
         Ok(())
     }
@@ -354,7 +354,7 @@ impl Session {
         }
         gate.check()?;
         self.check_instance()?;
-        self.desk.perform(Some(at), &Op::Click).map_err(|e| format!("{UNKNOWN} ({e})"))?;
+        self.deliver(Some(at), &Op::Click).map_err(|e| format!("{UNKNOWN} ({e})"))?;
         self.last_act = Some(Instant::now());
         Ok(())
     }
@@ -395,7 +395,7 @@ impl Session {
         let now = self.read(gate)?;
         let open = |now: &[Node]| come(was, now, None).into_iter().any(|i| in_menu(&now[i]) || now[i].layer == Some("dialog"));
         if open(&now) {
-            self.desk.perform(None, &Op::Key("escape".into()))?;
+            self.deliver(None, &Op::Key("escape".into()))?;
             self.last_act = Some(Instant::now());
             for _ in 0..8 {
                 gate.sleep(Duration::from_millis(40))?;

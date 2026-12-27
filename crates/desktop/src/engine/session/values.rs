@@ -335,6 +335,7 @@ impl Session {
         for w in wants {
             want = w;
             let i = self.still(n).ok_or("That control is gone from the screen.")?;
+            self.input_target(Some(i))?;
             if self.desk.adjust(i, want).is_ok() { at = self.moved(n, at, 400, gate)?; }
             if !close(at, want) { at = self.by_keys(n, at, want, gate)?; }
             if !close(at, want) { at = self.by_track(n, at, want, gate)?; }
@@ -349,10 +350,10 @@ impl Session {
     /// With the arrow keys: one press tells how far each goes.
     fn by_keys(&mut self, n: &Node, mut at: f64, want: f64, gate: &dyn Gate) -> Result<f64> {
         let (i, _) = self.holds(n, gate)?;
-        if self.desk.perform(Some(i), &Op::Focus).is_err() { return Ok(at); }
+        if self.deliver(Some(i), &Op::Focus).is_err() { return Ok(at); }
         self.again_now(gate)?;
         if self.nodes.iter().any(|x| x.focused && x.edit) { return Ok(at); }
-        let press = |s: &mut Self, key: &str| -> Result<()> { gate.check()?; s.desk.perform(None, &Op::Key(key.into())) };
+        let press = |s: &mut Self, key: &str| -> Result<()> { gate.check()?; s.deliver(None, &Op::Key(key.into())) };
         for (up, down) in [("right", "left"), ("up", "down")] {
             press(self, up)?;
             let v = self.moved(n, at, 250, gate)?;
@@ -381,7 +382,7 @@ impl Session {
         for _ in 0..8 {
             gate.check()?;
             let (px, py) = spot(p);
-            if self.desk.click_at(px, py, self.desk.own_mouse().is_none()).is_err() { break; }
+            if self.press_at(px, py, self.desk.own_mouse().is_none()).is_err() { break; }
             at = self.moved(n, at, 300, gate)?;
             if close(at, want) { break; }
             let next = match last { None => 0.7, Some((p0, v0)) if (at - v0).abs() > 1e-9 => p + (want - at) * (p - p0) / (at - v0), _ => break };
@@ -437,7 +438,7 @@ impl Session {
                 hit = self.bring(&|x| x.key != n.key && !x.edit && !old.contains(&x.key) && bare(&x.name) == bare(to), gate)?;
             } else if hit.is_none() && matches!(n.role.as_str(), "popup" | "combobox") && !self.writing() {
                 // The system draws this list itself. The one that begins with what is typed gets chosen.
-                self.desk.perform(None, &Op::Type(to.into()))?;
+                self.deliver(None, &Op::Type(to.into()))?;
                 gate.sleep(Duration::from_millis(120))?;
                 self.again_now(gate)?;
                 if self.still(n).is_some_and(|i| shows(&self.nodes[i])) {

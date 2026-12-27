@@ -70,6 +70,15 @@ enum Answer: Equatable {
     let own = Set(words(asked))
     return words(heard).filter { !own.contains($0) }.joined(separator: " ")
   }
+  static func leaveRunning(_ said: String, _ count: Int) -> Bool {
+    let words = Ear.words(Ear.bare(said))
+    return (words.contains("stop") && Ear.negatedStop(said)) || (count > 1 && Ear.stops.contains(words.joined(separator: " ")))
+  }
+  static func stopsTask(_ heard: String, _ asked: String, _ count: Int) -> Bool {
+    guard count == 1, !Ear.negatedStop(heard) else { return false }
+    let extra = besides(heard, asked)
+    return !Ear.negatedStop(extra) && Ear.stops.contains(extra)
+  }
   /// While the question is still being spoken: does an answer end what was heard? Its own words are none.
   static func interrupts(_ heard: String, _ asked: String) -> Bool {
     let own = Set(words(asked))
@@ -157,6 +166,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
 
 /// A step that only the person can allow, while it waits for their word.
 struct Asking {
+  let id = UUID()
   let n: Int, question: String
   /// From then on they can answer. What was heard before is not about it.
   var since = Double.infinity
@@ -171,14 +181,15 @@ extension Composer {
 
   /// A step needs the person's word: the question is shown, and spoken when they talk with Openfall.
   func wonder(_ json: String) {
-    guard let v = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any], let n = v["n"] as? Int, let question = v["question"] as? String else { return }
+    guard let v = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any], let n = v["n"] as? Int, let raw = v["question"] as? String else { return }
+    let question = running.count > 1 ? owner.map { $0.label + ". " + raw } ?? raw : raw
     let until = offered ? max(heardAt + ListeningCues.lifetime, now + 2) : now - lastOfferEnd <= 2 ? now + 2 : -Double.infinity
     leaveOffer()
-    asking = Asking(n: n, question: question, offerUntil: until)
+    asking = Asking(n: n, question: raw, offerUntil: until)
     // They can type it as well.
     field.isEnabled = true
     field.stringValue = ""
-    ear?.whole = { Answer.of($0, question) != nil }
+    ear?.whole = { Answer.of($0, raw) != nil }
     placeholder(ear == nil ? Self.yesTyped : moment.aside ? Self.yesByName : Self.yesOrNo)
     reply(question, about: v["about"] as? String ?? "", for: Self.patience)
     stayAwake()
@@ -193,11 +204,12 @@ extension Composer {
     guard let q = asking else { return }
     guard let ear, !sounds.call, !SoundUse.muted, !NSWorkspace.shared.isVoiceOverEnabled else { asking?.since = now + 0.7; return }
     if tries < 8, !ear.text.isEmpty || now - ear.voiceAt < 0.4 && ear.busy < 0.8 {
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in if self?.asking?.n == q.n { self?.ask(words, tries + 1) } }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in if self?.asking?.id == q.id { self?.ask(words, tries + 1) } }
       return
     }
     if ear.text.isEmpty { ear.drop() }
     speaker.say(words) { [weak self] in
+      guard self?.asking?.id == q.id else { return }
       let all = self?.ear?.sentence() ?? []
       self?.listenForIt(keeping: 0.15)
       self?.lookBack(all.dropLast(Int(0.15 * Sound.rate)))
@@ -207,10 +219,10 @@ extension Composer {
   private func lookBack(_ before: ArraySlice<Float>, _ tries: Int = 0) {
     guard let q = asking, !before.isEmpty else { return }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-      guard let self, let ear = self.ear, let open = self.asking, open.n == q.n, open.since == q.since else { return }
+      guard let self, let ear = self.ear, let open = self.asking, open.id == q.id, open.since == q.since else { return }
       if self.now - ear.voiceAt < 0.7 { if tries < 5 { self.lookBack(before, tries + 1) }; return }
       _ = ear.hearAgain(before + ear.sentence()) { [weak self] heard in
-        guard let self, let open = self.asking, open.n == q.n, open.since == q.since, !self.moment.aside, let answer = Answer.of(heard.text, q.question, echo: true) else { return }
+        guard let self, let open = self.asking, open.id == q.id, open.since == q.since, !self.moment.aside, let answer = Answer.of(heard.text, q.question, echo: true) else { return }
         // How sure it was of the answer, not of the question.
         let sure = heard.words.filter { !Answer.besides($0.word, q.question).isEmpty }.map(\.sure).min() ?? 0
         if answer != .unclear, sure >= 0.6 { self.decide(answer) }
@@ -224,17 +236,18 @@ extension Composer {
   }
   /// While it speaks it hears itself. An answer in the middle of the question ends the question.
   func interrupted(_ text: String) {
-    guard let q = asking, Answer.interrupts(text, q.question) else { return }
+    guard let q = asking, !Answer.leaveRunning(text, running.count), Answer.interrupts(text, q.question) else { return }
     speaker.stop()
     listenForIt(keeping: 1.2)
-    let extra = Answer.besides(text, q.question)
-    if !cancelled, !Ear.negatedStop(extra), Ear.stops.contains(extra) { ear?.drop(keeping: 0.2); stopRun() }
+    if !cancelled, Answer.stopsTask(text, q.question, running.count) { ear?.drop(keeping: 0.2); stopRun() }
   }
 
   /// A finished sentence while a question is open. True when it was about that.
   func answered(_ said: String, _ others: [String], _ sure: Double?) -> Bool {
     if speaker.on { return true }
     guard let q = asking, now >= q.since else { return false }
+    if Answer.leaveRunning(said, running.count) { return true }
+    if ["meanwhile","separately"].contains(Destination.words(Ear.bare(said)).first ?? "") { return false }
     let age = now - q.since, named = ([said] + others).contains(where: Ear.named), busy = moment.busy
     // In a call or a film a yes is for someone else, unless it has the name in front.
     if moment.aside, !named { return false }
@@ -247,6 +260,7 @@ extension Composer {
       if Answer.thinks(few) { if rest.isEmpty, age < 30 { asking?.since = now }; if rest.isEmpty { return true } }
       // "Yes, but make it two" goes on with the task, and the engine takes the question back.
       if let more = Answer.goesOn(said), named || age < 30 && Ear.likely(more, near: true) >= 0.3 || age < 10 && more.lowercased().hasPrefix("but ") {
+        if let owner { work = owner }
         add(Ear.bare(said), others)
         return true
       }
@@ -282,7 +296,12 @@ extension Composer {
     switch Answer.of(text, q.question) {
     case .unclear?: break
     case let answer?: decide(answer, typed: true)
-    case nil: add(text, []); settled(q.n)
+    case nil:
+      let previous = work
+      defer { work = previous }
+      if let owner { work = owner }
+      add(text, [])
+      settled(q.n)
     }
   }
   private func decide(_ answer: Answer, typed: Bool = false) {
@@ -292,7 +311,7 @@ extension Composer {
       again()
       return
     }
-    tell(answer == .no ? "no \(q.n)" : "yes \(q.n)" + (answer == .all ? " all" : ""))
+    answerOwner(answer == .no ? "no \(q.n)" : "yes \(q.n)" + (answer == .all ? " all" : ""))
     log("the question was answered")
     settled(q.n)
   }
@@ -300,12 +319,14 @@ extension Composer {
   func settled(_ n: Int? = nil) {
     guard let q = asking, n == nil || q.n == n else { return }
     asking = nil
+    owner = nil
+    DispatchQueue.main.async { [weak self] in self?.nextQuestion() }
     speaker.stop()
     ear?.whole = { _ in false }
     bubble.close()
     guard run != nil, !cancelled else { return }
     field.stringValue = ""
-    field.isEnabled = false
+    field.isEnabled = true
     stopTyping()
     if [Self.yesOrNo, Self.yesByName, Self.yesTyped].contains(field.placeholderAttributedString?.string) { placeholder(progress, filler: true) }
   }

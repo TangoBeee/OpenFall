@@ -194,6 +194,7 @@ fn nothing_is_done_about_talk_before_the_agent_says_that_it_was_meant() {
     const MINE: &str = "think \"to me\"";
     let waiting = |p: &mut Person| {
         let plan = crate::agent::later::plan("remind me in 5 hours to call Ana", Local::now()).unwrap();
+        p.session.starts = crate::agent::later::Starts::On;
         p.session.later.keep(plan, None, Local::now()).unwrap();
     };
     let row = || vec![Node::new("a", "text", "A page", "")];

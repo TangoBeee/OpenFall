@@ -1,4 +1,35 @@
 use super::*;
+use crate::agent::{self, later, Outcome};
+
+fn live_request(s: &mut Session, gate: &dyn Gate, request: &str, model: &mut dyn Model) -> Result<Outcome> {
+    if s.spoken && !s.demo && !s.unconfirmed && s.mode == crate::engine::session::Mode::Run && !s.show_only() && !s.coaching() {
+        let now = chrono::Local::now();
+        if let Some(plan) = later::plan(request, now) {
+            return agent::with_history(s, request, |s| {
+                gate.settle()?;
+                if !s.starts.allows(true, &plan) { return Ok(Outcome { message: later::OFF.into(), ok: true }); }
+                s.claim()?;
+                let place = later::here(s);
+                let message = s.later.requested(plan, Some(place), now, true)?;
+                s.finish(&message);
+                Ok(Outcome { message, ok: true })
+            });
+        }
+    }
+    agent::run(s, gate, request, model)
+}
+
+fn fire(s: &mut Session, gate: &dyn Gate, task: later::Task, model: &mut dyn Model) -> Result<Outcome> {
+    if task.remind { return Ok(Outcome { message: format!("⏰ {}", task.text), ok: true }); }
+    if chrono::Local::now().timestamp() - task.at > 1800 { return Err("That task is over 30 minutes late, so I left it out.".into()); }
+    s.starts = later::Starts::Fired;
+    s.yield_to_user = true;
+    s.user_request = task.text.clone();
+    agent::with_history(s, &task.text, |s| {
+        if let Some(place) = task.place { later::go_back(s, gate, place)?; }
+        agent::plan(s, gate, &task.text, model, &mut Default::default())
+    })
+}
 
 /// Stops the current task when the person starts talking or says "stop".
 struct Voice<'a> {
@@ -68,6 +99,7 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
     rt.refresh_screen(session, gate)?;
     session.show.status("Listening");
     emit(json!({"ev":"ready"}));
+    if !session.demo { session.later = later::Later::load(); }
     let mut speech = Speech::default();
     loop {
         gate.check()?;
@@ -76,17 +108,27 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
             session.show.status("Listening…");
         }
         let typed_request = typed.try_recv().ok();
+        let mut due = None;
         let ev = match typed_request {
             Some(_) => Value::Null,
             None => match rt.events.recv_timeout(Duration::from_millis(30)) {
                 Ok(v) if v["type"] == "openfall.closed" => return Err(crate::providers::redact::scrub(v["why"].as_str().unwrap_or("OpenAI Realtime closed the session."))),
                 Ok(v) => v,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // The Mac bar owns its clock. Elsewhere use an idle gap in the live loop.
+                    if cfg!(target_os = "macos") || speech.id.is_some() || rt.speech.load(SeqCst) || session.later.all().is_empty() { continue; }
+                    let now = chrono::Local::now();
+                    if !session.later.all().iter().any(|t| t.timer() && !t.paused && t.at <= now.timestamp()) { continue; }
+                    due = session.later.take_timer(now);
+                    if due.is_none() { continue; }
+                    Value::Null
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err("OpenAI Realtime closed the session.".into()),
             },
         };
         speech.observe(&ev);
         let mut request = match (&typed_request, ev["type"].as_str()) {
+            _ if due.is_some() => String::new(),
             (Some(t), _) => t.clone(),
             (None, Some("input_audio_buffer.speech_started")) => {
                 if rt.screen.due(Instant::now()) {
@@ -115,6 +157,11 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
         rt.busy.store(true, SeqCst);
         let voice = Voice { inner: gate, barge: rt.barge.clone() };
         let result = (|| {
+            if let Some(task) = due {
+                let mut fresh = Session::new(crate::cli::desktop(false), false);
+                fresh.show.mirror = session.show.mirror;
+                return fire(&mut fresh, &voice, task, rt);
+            }
             if typed_request.is_none() {
                 request = std::mem::take(&mut speech).resolve(&rt.events, &mut rt.buffered, &voice)?;
                 if is_stop(&request) { return Err("Interrupted".into()); }
@@ -125,7 +172,9 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
             let history = request.is_empty().then(|| std::mem::take(&mut session.history));
             let result = {
                 let _privacy = crate::agent::Privacy::enter(&session.private, false);
-                let result = crate::agent::run(session, &voice, &request, rt);
+                session.spoken = typed_request.is_none();
+                let result = live_request(session, &voice, &request, rt);
+                if cfg!(target_os = "macos") && session.later.all().iter().any(|t| t.timer()) { emit(json!({"ev":"timer"})); }
                 if let Err(e) = &result {
                     if gate.check().is_ok() { session.show.end(e); }
                 }
@@ -154,6 +203,28 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
         crate::ui::show::reset();
         session.show.status("Listening");
     }
+}
+
+#[test]
+fn live_timer_reminds_once_without_a_model() {
+    struct Fake;
+    impl Gate for Fake {
+        fn check(&self) -> Result<()> { Ok(()) }
+        fn ask(&self, _: &str, _: &str) -> Result<()> { panic!() }
+    }
+    impl Model for Fake {
+        fn label(&self) -> String { "fake".into() }
+        fn turn(&mut self, _: &str, _: &dyn Gate, _: &mut dyn FnMut(&str) -> bool) -> Result<String> { panic!() }
+    }
+    let mut s = Session::new(Box::<crate::platform::Notes>::default(), false);
+    s.spoken = true;
+    s.user_request = "in ten minutes remind me to stretch".into();
+    let text = s.user_request.clone();
+    assert!(live_request(&mut s, &Fake, &text, &mut Fake).unwrap().ok);
+    let now = later::moment(s.later.all()[0].at);
+    let task = s.later.take_timer(now).unwrap();
+    assert!(fire(&mut s, &Fake, task, &mut Fake).unwrap().message.contains("stretch"));
+    assert!(s.later.take_timer(now).is_none());
 }
 
 #[test]

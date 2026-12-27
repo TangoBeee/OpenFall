@@ -478,7 +478,7 @@ impl Session {
         let old = self.nodes.clone();
         if !self.in_tab(url, gate)? {
             self.check_instance()?;
-            self.desk.perform(None, &Op::Key(if cfg!(target_os="macos") { "cmd+l" } else { "ctrl+l" }.into()))?;
+            self.deliver(None, &Op::Key(if cfg!(target_os="macos") { "cmd+l" } else { "ctrl+l" }.into()))?;
             gate.sleep(Duration::from_millis(70))?;
             let nodes = self.peek(gate)?;
             self.check_tab(&nodes)?;
@@ -518,7 +518,7 @@ impl Session {
         let Some(mut i) = field else { return Ok(false) };
         let key = self.nodes[i].key.clone();
         if self.placed() { self.check_instance()?; self.check_tab(&self.nodes)?; }
-        if self.desk.perform(Some(i), &Op::Focus).is_err() { return Ok(false); }
+        if self.deliver(Some(i), &Op::Focus).is_err() { return Ok(false); }
         if self.placed() {
             let nodes = self.peek(gate)?;
             self.check_tab(&nodes)?;
@@ -526,7 +526,7 @@ impl Session {
             i = now;
             self.check_instance()?;
         }
-        if self.desk.perform(Some(i), &Op::Fill(url.into())).is_err() { return Ok(false); }
+        if self.deliver(Some(i), &Op::Fill(url.into())).is_err() { return Ok(false); }
         gate.sleep(Duration::from_millis(60))?;
         let nodes = self.peek(gate)?;
         self.adopt(nodes);
@@ -536,11 +536,11 @@ impl Session {
             // Put the page's own address back.
             for _ in 0..2 {
                 if self.placed() { self.check_instance()?; }
-                let _ = self.desk.perform(None, &Op::Key("escape".into()));
+                let _ = self.deliver(None, &Op::Key("escape".into()));
             }
             return Ok(false);
         }
-        self.desk.perform(None, &Op::Key("return".into()))?;
+        self.deliver(None, &Op::Key("return".into()))?;
         self.last_act = Some(Instant::now());
         Ok(true)
     }

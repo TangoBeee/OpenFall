@@ -68,7 +68,7 @@ fn place(app: &str) -> String { app.to_lowercase().chars().filter(|c| c.is_alpha
 impl Session {
     /// Are these the person's own words, and do they leave it to us what is worth a question? An agent
     /// that connected by itself can say what it likes, and some people want to be asked each time.
-    pub(super) fn own(&self) -> bool { !self.user_request.trim().is_empty() && self.approve == Approve::Risky && !self.consent_per_app }
+    pub(super) fn own(&self) -> bool { !self.starts.fired() && !self.user_request.trim().is_empty() && self.approve == Approve::Risky && !self.consent_per_app }
 
     /// Auto mode: the person wants no question. What the request speaks of is done, and what it does not
     /// is left out. Those who say that they want to be asked first are asked all the same.
@@ -126,6 +126,9 @@ impl Session {
 
     /// What is to be done with a step that the rules say this of.
     pub(super) fn course(&self, risk: Risk, step: stakes::Step) -> Course {
+        let risk = if self.starts.fired() && risk == Risk::Safe && risk::folded(step.label) == "share" {
+            Risk::Ask("It shares this with others".into())
+        } else { risk };
         if self.unconfirmed && matches!(risk, Risk::Ask(_)) { return Course::Block("Unconfirmed speech.".into()); }
         let why = match risk { Risk::Block(why) => return Course::Block(why), Risk::Safe => return Course::Go, Risk::Ask(why) => why };
         // In a menu of its own only the menu knows whose it is.

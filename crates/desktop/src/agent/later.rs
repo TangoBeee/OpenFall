@@ -2,6 +2,8 @@
 //! at 6 to call mum". When that is, is told from the words by code. It is kept in one private file on
 //! this computer, and the bar starts it when its time has come. Where a time may as well belong to the
 //! task itself ("tell Ana to come at 5") nobody guesses: the model tells, with the words of the person.
+mod events;
+pub use events::*;
 use super::early::{trim_fillers, LOOK};
 use super::guard::DO;
 use crate::net::live::Here;
@@ -18,6 +20,14 @@ pub enum Every { Secs(i64), Day, Weekdays, Week }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<Event>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent: Vec<i64>,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    spoken: bool,
     /// Seconds since 1970.
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +118,15 @@ fn weekday(w: &str) -> Option<Weekday> {
 /// "6 pm", "18:30", "9:15", "6pm": hour, minute, whether that is one moment of the day; and words used.
 fn hour(w: &[Word], i: usize) -> Option<(u32, u32, bool, usize)> {
     let at = |k: usize| w.get(k).map_or("", |w| w.low.as_str());
+    if i > 0 && at(i - 1) == "at" && at(i).starts_with(char::is_alphabetic) {
+        if let Some(h) = amount(at(i)).filter(|h| (1.0..=12.0).contains(h)) {
+            return match at(i + 1) {
+                "am" => Some((h as u32 % 12, 0, true, 2)),
+                "pm" => Some((h as u32 % 12 + 12, 0, true, 2)),
+                _ => Some((h as u32, 0, false, 1)),
+            };
+        }
+    }
     let (digits, tail) = { let s = at(i); let cut = s.find(|c: char| c.is_alphabetic()).unwrap_or(s.len()); s.split_at(cut) };
     let (h, m) = match digits.split_once([':', '.']) { Some((h, m)) if m.len() == 2 => (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?), Some(_) => return None, None => (digits.parse::<u32>().ok()?, 0) };
     if h > 23 || m > 59 { return None; }
@@ -211,8 +230,14 @@ fn phrase(w: &[Word], i: usize, now: DateTime<Local>) -> Option<(When, usize, bo
 /// Where the person is now.
 pub fn here(session: &crate::engine::session::Session) -> Place {
     let app = session.app_name();
-    let url = session.address().filter(|_| crate::platform::is_browser(&app)).map(|a| if a.contains("://") { a.to_string() } else { format!("https://{a}") });
-    Place { window: crate::engine::session::clip(&session.app(), 200), app, url }
+    // Only compare the place when it fires. Neither page addresses nor window titles go to disk.
+    signature(app, &crate::engine::session::clip(&session.app(), 200), session.address())
+}
+fn signature(app: String, window: &str, url: Option<&str>) -> Place {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (window, url).hash(&mut hash);
+    Place { app, window: format!("#{:016x}", hash.finish()), url: None }
 }
 /// Its time has come: back to where it was asked, for a task that speaks of "this" or "here". Not done
 /// anywhere else than there.
@@ -221,7 +246,9 @@ pub fn go_back(session: &mut crate::engine::session::Session, gate: &dyn crate::
     let step = match &place.url { Some(url) => Step::Goto { url: url.clone(), app: Some(place.app.clone()) }, None => Step::Open { app: place.app.clone() } };
     session.run(&step, gate).map_err(|e| { if super::over(&e) { e } else { format!("I could not get back to {}, where you asked for this, so I left it out.", place.app) } })?;
     // The app may show something else by now.
-    if session.app() != place.window { session.asked_in = Some(place.window); }
+    if place.window.starts_with('#') {
+        if here(session) != place { return Err("That window changed, so I left the task out.".into()); }
+    } else if session.app() != place.window { session.asked_in = Some(place.window); }
     Ok(())
 }
 /// Is there more in the request than what was put off with this line?
@@ -333,8 +360,14 @@ fn reminder(rest: &str, now: DateTime<Local>) -> Option<Plan> {
 /// What waits, in its file. Without one (practice, tests) it is only kept as long as the task runs.
 #[derive(Default, Debug)]
 pub struct Later { path: Option<PathBuf>, all: Vec<Task>, broken: bool }
+impl Task {
+    pub fn timer(&self) -> bool { self.spoken && self.event.is_none() && self.every.is_none() }
+}
+
 impl Later {
-    pub fn load() -> Self { crate::providers::config_dir().map(|d| Self::at(d.join("later.json"))).unwrap_or_default() }
+    pub fn unopened() -> Self { Self { path: crate::providers::config_dir().map(|d| d.join("later.json")), ..Default::default() } }
+    pub fn load() -> Self { let mut l = Self::unopened(); l.read(); l }
+    #[cfg(test)]
     pub fn at(path: PathBuf) -> Self { let mut l = Self { path: Some(path), ..Default::default() }; l.read(); l }
     fn read(&mut self) {
         let Some(path) = &self.path else { return };
@@ -351,7 +384,7 @@ impl Later {
         if std::mem::take(&mut self.broken) { let _ = std::fs::rename(path, path.with_extension("unreadable")); }
         (|| -> std::io::Result<()> {
             std::fs::create_dir_all(path.parent().unwrap())?;
-            let next = path.with_extension("new");
+            let next = path.with_extension(format!("{}.new", std::process::id()));
             let mut open = std::fs::OpenOptions::new();
             open.write(true).create(true).truncate(true);
             #[cfg(unix)]
@@ -362,23 +395,33 @@ impl Later {
     }
     pub fn all(&self) -> &[Task] { &self.all }
     /// Keep it. What the person is told.
+    #[cfg(test)]
     pub fn keep(&mut self, plan: Plan, place: Option<Place>, now: DateTime<Local>) -> Result<String, String> {
+        self.insert(plan, place, now, None, false)
+    }
+    pub fn requested(&mut self, plan: Plan, place: Option<Place>, now: DateTime<Local>, spoken: bool) -> Result<String, String> {
+        let timer = spoken && plan.when.every.is_none();
+        let told = self.insert(plan, place, now, None, timer)?;
+        if timer && std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}timer"); }
+        Ok(told)
+    }
+    fn insert(&mut self, plan: Plan, place: Option<Place>, now: DateTime<Local>, event: Option<Event>, spoken: bool) -> Result<String, String> {
         if super::is_private() { return Err("Private work cannot be scheduled.".into()); }
+        let _lock = crate::engine::acting_lock::transaction("later.lock")?;
         self.read();
         if self.all.len() >= MOST { return Err(format!("{MOST} things are waiting already. Cancel some first.")); }
+        if plan.text.contains(char::is_control) { return Err("I can only keep a single line for later.".into()); }
         if plan.text.chars().count() > LONG { return Err("That is too long to keep for later.".into()); }
         let place = place.filter(|p| !plan.remind && !p.app.is_empty() && words(&plan.text).iter().any(|w| matches!(w.low.as_str(), "this" | "here" | "it" | "that" | "these" | "those" | "them" | "current" | "ye" | "yeh" | "yahan" | "isko" | "ise")));
         let told = format!("Got it ⏰ {}: {}", told(&plan.when, now), crate::engine::session::clip(&plan.text, 90));
         let asleep = !plan.remind && plan.when.at - now >= Duration::minutes(10);
-        let id = self.all.iter().map(|t| t.id).max().unwrap_or(0) + 1;
-        self.all.push(Task { id, at: plan.when.at.timestamp(), every: plan.when.every, text: plan.text, remind: plan.remind, place });
+        let id = self.all.iter().map(|t| t.id).max().unwrap_or(0).saturating_add(1).max(Local::now().timestamp_micros() as u64);
+        self.all.push(Task { id, event, spoken, paused: false, recent: vec![], at: plan.when.at.timestamp(), every: plan.when.every, text: plan.text, remind: plan.remind, place });
         self.save()?;
-        Ok(told + if asleep { ". The computer has to be awake and unlocked then." } else { "" })
+        Ok(told + if asleep { " (while the computer is awake and unlocked)." } else { "" })
     }
-    /// After so many seconds it may not be wanted any more: then it is told and not done.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub const TOO_LATE: i64 = 1800;
     pub fn cancel(&mut self, id: u64) -> bool {
+        let Ok(_lock) = crate::engine::acting_lock::transaction("later.lock") else { return false };
         self.read();
         let before = self.all.len();
         self.all.retain(|t| t.id != id);
@@ -387,19 +430,12 @@ impl Later {
     /// The first one whose time has come. It waits no more, or for its next time. Nothing is given out
     /// that could not be crossed off: it would be done again and again.
     pub fn take(&mut self, now: DateTime<Local>) -> Option<Task> {
-        self.read();
-        let i = self.all.iter().position(|t| t.at <= now.timestamp())?;
-        let task = self.all[i].clone();
-        match task.every {
-            Some(every) => self.all[i].at = next(task.at, every, now),
-            None => { self.all.remove(i); }
-        }
-        self.save().ok().map(|_| task)
+        self.claim_due(now, None)
     }
     /// What waits, for the person.
     pub fn show(&self, now: DateTime<Local>) -> String {
         if self.all.is_empty() { return "Nothing is waiting.".into(); }
-        self.all.iter().take(12).map(|t| format!("⏰ {}: {}", told(&When { at: moment(t.at), every: t.every }, now), crate::engine::session::clip(&t.text, 80))).collect::<Vec<_>>().join("\n")
+        self.all.iter().map(|t| format!("⏰ {}: {}", t.label(now), crate::engine::session::clip(&t.text, 80))).collect::<Vec<_>>().join("\n")
     }
     /// "What is scheduled?", "cancel the reminder": answered without a model.
     #[cfg(test)]
@@ -533,6 +569,18 @@ mod tests {
         crate::agent::private_mode(true);
         assert!(l.keep(plan("after 5 hours open board.example",now()).unwrap(),None,now()).is_err());
         crate::agent::private_mode(false);
+    }
+
+    #[test]
+    fn concurrent_reminders() {
+        let path = std::env::temp_dir().join(format!("parallel-{}.json", std::process::id()));
+        std::thread::scope(|scope| {
+            for _ in 0..6 { scope.spawn(|| {
+                Later::at(path.clone()).keep(plan("remind me in 20 minutes to read", now()).unwrap(), None, now()).unwrap();
+            }); }
+        });
+        assert_eq!(Later::at(path.clone()).all().len(), 6);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -68,7 +68,7 @@ impl Session {
     }
     fn press_key(&mut self, key: &str, gate: &dyn Gate) -> Result<()> {
         gate.check()?;
-        self.desk.perform(None, &Op::Key(key.into())).map_err(|e| format!("{UNKNOWN} ({e})"))
+        self.deliver(None, &Op::Key(key.into())).map_err(|e| format!("{UNKNOWN} ({e})"))
     }
     /// Put the cursor on this cell.
     fn go_to_cell(&mut self, to: (u32, u32), gate: &dyn Gate) -> Result<()> {
@@ -82,7 +82,7 @@ impl Session {
         }
         if at == to { return Ok(()); }
         if self.nodes[i].edit {
-            self.desk.perform(Some(i), &Op::Fill(called(to)))?;
+            self.deliver(Some(i), &Op::Fill(called(to)))?;
             self.press_key("enter", gate)?;
             at = self.until_at(1200, gate, |a| a == to)?;
         } else {
@@ -140,6 +140,7 @@ impl Session {
         }
         self.fresh = self.read_at;
         let ok = wrong.is_empty() && holds.as_ref().is_none_or(|h| same_content(last.1, h));
+        if ok && holds.is_some() { if let Some(plan) = &mut self.editor { plan.saw_cell(); } }
         let after = self.nodes.clone();
         let mut v = json!({"verified": ok, "changes": self.changes(&before, &after)});
         if !ok {
@@ -164,7 +165,7 @@ impl Session {
     /// `bare`: without the rest of a word that the sheet adds by itself.
     fn put(&mut self, at: (u32, u32), what: &str, bare: bool, gate: &dyn Gate) -> Result<bool> {
         if what.is_empty() { self.press_key("delete", gate)?; return Ok(true); }
-        self.desk.perform(None, &Op::Type(what.into())).map_err(|e| format!("{UNKNOWN} ({e})"))?;
+        self.deliver(None, &Op::Type(what.into())).map_err(|e| format!("{UNKNOWN} ({e})"))?;
         if bare { self.press_key("forwarddelete", gate).or_else(|_| self.press_key("del", gate))?; }
         self.press_key("enter", gate)?;
         Ok(self.until_at(900, gate, |a| a != at)? != at)

@@ -269,6 +269,7 @@ final class Pointer {
   let fill = CAGradientLayer()
   let edge = CAShapeLayer()
   let badge: StateBadge
+  let taskName = CATextLayer()
 
   init(scale: CGFloat) {
     badge = StateBadge(scale: scale)
@@ -283,6 +284,15 @@ final class Pointer {
     root.addSublayer(tilt)
     tilt.addSublayer(body)
     root.addSublayer(badge.root)
+    taskName.frame = CGRect(x: 32, y: -21, width: 118, height: 16)
+    taskName.contentsScale = scale
+    taskName.fontSize = 11
+    taskName.truncationMode = .end
+    taskName.alignmentMode = .center
+    taskName.backgroundColor = NSColor.black.withAlphaComponent(0.72).cgColor
+    taskName.cornerRadius = 6
+    taskName.isHidden = true
+    root.addSublayer(taskName)
 
     glow.path = shape
     glow.fillColor = tintBottom
@@ -984,6 +994,11 @@ final class Overlay: NSObject, NSApplicationDelegate {
     let starts = ["status", "step", "aim", "click", "at"].contains(ev)
       || (ev == "state" && state != nil && ![.idle, .done, .error].contains(state!))
     if starts { taskActive = true }
+    if ["aim","click","at","step","end","home"].contains(ev) {
+      let name = e["task"] as? String
+      stage.pointer.taskName.string = name
+      stage.pointer.taskName.isHidden = name == nil
+    }
     if persistent {
       if ev != "end" && ev != "home" && ev != "leave" && inputClosed == false { stage.show() }
       if starts { ended = false }

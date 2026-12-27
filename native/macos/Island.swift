@@ -223,6 +223,21 @@ final class Island: NSView {
   }
 
   let mark = Mark(), field = Entry(), mic = Knob(), shut = Shut()
+  private var watchMark: NSView?
+  var watching: Bool {
+    get { watchMark != nil }
+    set {
+      guard newValue != watching else { return }
+      guard newValue else { watchMark?.removeFromSuperview(); watchMark = nil; return }
+      let dot = NSView(frame: NSRect(x: 13, y: 3, width: 4, height: 4))
+      dot.wantsLayer = true
+      dot.layer?.backgroundColor = NSColor.leaf.cgColor
+      dot.layer?.cornerRadius = 2
+      dot.toolTip = "Automatic tasks waiting"
+      body.addSubview(dot)
+      watchMark = dot
+    }
+  }
   private let rim = Rim(), bolt = NSImageView()
   private let body = NSView(), middle = NSView(), line = NSTextField(labelWithString: "")
   /// The click between its buttons, and the pointer leaving it.
@@ -477,6 +492,7 @@ extension Composer {
   /// What it does now, or what it has to say while it waits. Resting and listening need no words, nor
   /// does a task that has only begun.
   var line: String {
+    if let taskLine { return taskLine }
     let text = field.placeholderAttributedString?.string ?? ""
     // Until it is known that they were for it, the words themselves stand there.
     if works { return filler && ProcessInfo.processInfo.systemUptime - started < Self.short * (doubted ? 3 : 1) ? (doubted && !cancelled ? Self.quoted(lastText) : "") : text }

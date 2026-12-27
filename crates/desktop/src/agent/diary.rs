@@ -19,6 +19,7 @@ struct Task {
     began: Instant,
     /// What is not written down yet, as long as it may have been talk with someone else.
     held: Option<String>,
+    brief: bool,
     size: usize,
     asked: String,
 }
@@ -70,7 +71,7 @@ fn first(text: &str, most: usize) -> String { clip(text.trim().lines().next().un
 
 impl Task {
     fn put(&mut self, line: &str) {
-        if self.size > MOST { return; }
+        if self.brief || self.size > MOST { return; }
         let mut line = format!("{line}\n");
         self.size += line.len();
         if self.size > MOST { line.push_str("        (longer than what is kept)\n"); }
@@ -109,18 +110,27 @@ pub(crate) fn begin(session: &Session, off: bool, how: &str, asked: &str, doubte
     if session.spoken && std::iter::once(asked).chain(session.hearings.iter().map(String::as_str)).any(|h| super::point::spoken_place(h).is_some()) { return; }
     if session.demo || off || session.history.file_search.is_some() || std::iter::once(asked).chain(session.hearings.iter().map(String::as_str)).any(private_request) { return; }
     if let Some(dir) = dir() {
+        if session.starts.fired() {
+            automatic(&dir);
+            return;
+        }
         if session.private_place() || std::iter::once(asked).chain(session.hearings.iter().map(String::as_str)).any(crate::engine::session::place::private_words) {
             begin_in(&dir, how, "", &[], true);
             private_window();
         } else { begin_in(&dir, how, asked, &session.hearings, doubted); }
     }
 }
+fn automatic(dir: &Path) {
+    begin_in(dir, "automatic", "Saved task", &[], false);
+    with(|t| t.brief = true);
+}
+
 pub(crate) fn begin_in(dir: &Path, how: &str, asked: &str, others: &[String], doubted: bool) {
     if super::guard::show_only(asked) || others.iter().any(|s| super::guard::show_only(s)) { return; }
     tidy(dir);
     let now = chrono::Local::now();
     let path = dir.join(format!("{}-{}.txt", now.format("%Y%m%d-%H%M%S"), std::process::id()));
-    let mut t = Task { path, began: Instant::now(), held: doubted.then(String::new), size: 0, asked: asked.to_lowercase() };
+    let mut t = Task { brief: false, path, began: Instant::now(), held: doubted.then(String::new), size: 0, asked: asked.to_lowercase() };
     t.put(&format!("{} · {how}", now.format("%-d %b %Y, %H:%M:%S")));
     t.put(&format!("  asked   {}", first(&clean(&asked.replace('\n', " / ")), 400)));
     if !others.is_empty() { t.put(&format!("  or      {}", others.iter().map(|o| first(&clean(o), 200)).collect::<Vec<_>>().join(" | "))); }
@@ -210,6 +220,11 @@ pub(crate) fn end(result: &Result<Outcome>, nothing: bool) {
     if nothing { if t.held.is_none() { let _ = fs::remove_file(&t.path); } return; }
     if let Some(held) = t.held.take() { let _ = write(&t.path, &held); }
     // However long it was, how it ended is told.
+    if t.brief {
+        t.brief = false;
+        t.at(if result.as_ref().is_ok_and(|o| o.ok) { "END" } else { "END, left out" });
+        return;
+    }
     t.size = 0;
     t.at(&match result {
         Ok(o) => format!("{} {}", if o.ok { "END  " } else { "END, not done: " }, first(&clean(&o.message.replace('\n', " / ")), 600)),
@@ -252,6 +267,18 @@ mod tests {
     use serde_json::json;
     fn place(name: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("openfall-diary-{name}-{}", std::process::id())); let _ = fs::remove_dir_all(&d); d }
     fn fine(t: &str) -> Result<Outcome> { Ok(Outcome { message: t.into(), ok: true }) }
+
+    #[test]
+    fn later_log_keeps_only_the_outcome() {
+        let dir = place("automatic");
+        automatic(&dir);
+        add("an incoming file named Star");
+        wrote("click 1 PageHeading");
+        end(&fine("TitleText"), false);
+        let log = show_in(&dir, 1);
+        assert!(log.contains("automatic") && log.contains("END") && !["Star", "PageHeading", "TitleText"].iter().any(|s| log.contains(s)));
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn pointing_keeps_screen_labels_out_of_the_diary() {

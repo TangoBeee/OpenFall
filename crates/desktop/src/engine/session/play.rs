@@ -29,6 +29,7 @@ impl Session {
         self.played.insert(self.app_name());
         if !self.demo { self.begin_acting()?; }
         self.check_instance()?;
+        self.input_target(None)?;
         let hands = self.desk.hands()?;
         // The picture and what was read from it are about to be out of date.
         self.ocr.clear();

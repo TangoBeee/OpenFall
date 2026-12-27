@@ -233,15 +233,17 @@ impl Session {
         let evidence = self.evidence(&keys);
         self.guard_window(it.title())?;
         self.guard_window(&it.keys)?;
+        self.input_target(None)?;
         let mut sent = self.desk.command(&it.path);
         // Its title is another one by now, as "Undo Typing" that became "Undo Paste": its shortcut is not.
         let renamed = |c: &Command| !it.keys.is_empty() && c.keys == it.keys && c.path[..c.path.len() - 1] == it.path[..it.path.len() - 1];
         if let Some(now) = sent.is_err().then(|| self.desk.commands(true)).flatten().and_then(|all| all.iter().position(renamed).or_else(|| pick(&all, name).ok()).map(|i| all[i].clone())) {
-            if now.path != it.path && (deed && renamed(&now) || self.command_risk(&now) == Risk::Safe) { self.guard_window(now.title())?; self.guard_window(&now.keys)?; (sent, it) = (self.desk.command(&now.path), now); }
+            if now.path != it.path && (deed && renamed(&now) || self.command_risk(&now) == Risk::Safe) { self.guard_window(now.title())?; self.guard_window(&now.keys)?; self.input_target(None)?; (sent, it) = (self.desk.command(&now.path), now); }
         }
         if !sent? { return Err(format!("{:?} is greyed out now, so nothing was done. Open or select what it is for first.", self.disclosure.mask(&it.place()))); }
         let action = if super::place::private_key(&it.keys) && self.private_place() { "new private window" }
-            else if super::place::normal(&it.keys) { "new window" } else { it.title() };
+            else if super::place::normal(&it.keys) { "new window" }
+            else if matches!(it.keys.as_str(), "cmd+t" | "ctrl+t") { "new tab" } else { it.title() };
         self.opened_window(action, true, gate)?;
         self.deeds += usize::from(deed);
         self.wrote(&Op::Click, false, false, field.as_ref());
@@ -264,6 +266,9 @@ impl Session {
         Ok(v)
     }
 
+    pub(crate) fn safe_menu(&mut self, name: &str) -> bool {
+        self.desk.commands(true).is_some_and(|all| all.iter().any(|it| it.enabled && it.path.join(" > ") == name && self.command_risk(it) == Risk::Safe))
+    }
     /// What its name says it does, and what its shortcut is known to do. One that ends in "…" only
     /// opens a window, where the button that does it is judged by itself.
     fn command_risk(&self, it: &Command) -> Risk {
@@ -284,7 +289,7 @@ impl Session {
     /// Did the person ask for just this, in so many words?
     fn told_to(&self, it: &Command) -> bool {
         let (app, n) = (self.desk.app(), item(it));
-        if self.ordered() { return false; }
+        if self.starts.fired() || self.ordered() { return false; }
         let safe = |r: Risk| r == Risk::Safe;
         let name = safe(risk::assess(&Op::Click, Some(&n), &self.nodes, &app, false))
             || risk::asked_for(&n, &app, &self.nodes, &self.user_request, &self.hearings) && !risk::spares(&self.user_request, &n, None);
@@ -360,7 +365,7 @@ impl Session {
         let c = &all[i];
         if c.own || c.path.len() < 2 { return Ok(None); }
         gate.settle()?;
-        self.check_instance()?;
+        self.input_target(None)?;
         Ok(self.desk.reveal_command(&c.path))
     }
 }

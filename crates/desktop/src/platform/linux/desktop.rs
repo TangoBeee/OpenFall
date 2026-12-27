@@ -118,6 +118,8 @@ impl Desktop for Native {
             Op::Fill(text) => {
                 let h = self.handle(index)?;
                 if !h.direct {
+                    let _turn = crate::engine::acting_lock::focus(false)?;
+                    self.confirm_identity()?;
                     // Where the text cannot be set: select all of it with the keyboard and type.
                     self.focus(&h.id)?;
                     self.wait_for_focus(&h.id)?;
@@ -132,6 +134,8 @@ impl Desktop for Native {
                 }
             }
             Op::Type(text) => {
+                let _turn = crate::engine::acting_lock::focus(false)?;
+                self.confirm_identity()?;
                 if let Some(i) = index {
                     let h = self.handle(Some(i))?;
                     // Insert at the caret when the field supports it: no key events needed.
@@ -150,6 +154,8 @@ impl Desktop for Native {
                 self.type_text(text)
             }
             Op::Key(k) => {
+                let _turn = crate::engine::acting_lock::focus(false)?;
+                self.confirm_identity()?;
                 if let Some(i) = index {
                     let h = self.handle(Some(i))?;
                     if self.focus(&h.id).is_ok() && h.edit { let _ = self.wait_for_focus(&h.id); }
@@ -157,6 +163,8 @@ impl Desktop for Native {
                 self.keys(k)
             }
             Op::Scroll(pages) => {
+                let _turn = crate::engine::acting_lock::focus(false)?;
+                self.confirm_identity()?;
                 if let Some(i) = index {
                     let _ = self.focus(&self.handle(Some(i))?.id);
                 }
@@ -180,6 +188,7 @@ impl Desktop for Native {
         self.frame(true)
     }
     fn held_key(&mut self, key: &str, down: bool) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
         let code = if down {
             if wayland() { return Err("Held input is unavailable on Wayland".into()); }
             self.front()?;
@@ -196,6 +205,7 @@ impl Desktop for Native {
         Ok(())
     }
     fn held_mouse(&mut self, at: Option<Point>) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
         if wayland() { return Err("Held input is unavailable on Wayland".into()); }
         let (x,y,code) = if let Some((x,y)) = at {
             self.confirm_identity()?;
@@ -206,6 +216,7 @@ impl Desktop for Native {
         self.dec()?.call("GenerateMouseEvent", &(x,y,code)).map_err(e)
     }
     fn gesture(&mut self, kind: Gesture, from: Point, to: Option<Point>, gate: &dyn Gate) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
         self.confirm_identity()?;
         if wayland() {
             return Err("Cannot verify window coverage and restore the pointer on Wayland".into());
@@ -239,6 +250,7 @@ impl Desktop for Native {
         }, restore)
     }
     fn click_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
         self.confirm_identity()?;
         if !borrow {
             return Err(NO_BACKGROUND.into());

@@ -6,32 +6,44 @@ extension Composer {
   struct Due: Equatable {
     var id = 0, at = 0.0, when = "", text = "", remind = false, late = 0.0
     /// Where it was asked, as the engine wrote it, for a task that speaks of "this" or "here".
-    var place = ""
+    var place = "", kind = "", name = "", suffix = "", paused = false
     init?(_ v: [String: Any]) {
       guard let id = v["id"] as? Int, let at = v["at"] as? Double, let text = v["text"] as? String, !text.isEmpty else { return nil }
       (self.id, self.at, self.text) = (id, at, Composer.oneLine(text, 700))
       (when, remind, late) = (v["when"] as? String ?? "", v["remind"] as? Bool ?? false, v["late"] as? Double ?? 0)
+      paused = v["paused"] as? Bool ?? false
+      if let event = v["event"] as? [String: String] {
+        (kind, name, suffix) = (event["kind"] ?? "", event["name"] ?? "", event["suffix"] ?? "")
+      }
       if let there = v["place"] as? [String: Any], let json = try? JSONSerialization.data(withJSONObject: there) { place = String(decoding: json, as: UTF8.self) }
     }
   }
   /// After that much time it may not be wanted any more: the person is told, and says whether to do it.
   static let tooLate = 1800.0
 
+  var clockEnabled: Bool { automatic ? signals != nil : timers }
   /// All that waits, soonest first.
   func waiting() -> [Due] {
-    guard let all = try? JSONSerialization.jsonObject(with: Data(askLater(["list"]).utf8)) as? [[String: Any]] else { return [] }
+    guard clockEnabled, let all = try? JSONSerialization.jsonObject(with: Data(askLater([automatic ? "list" : "timers"]).utf8)) as? [[String: Any]] else { return [] }
     return all.compactMap(Due.init)
   }
   /// Look again when the next one is due. Called at the start, after each task, and when the Mac wakes.
   func planLater() {
     laterTimer?.invalidate()
     laterTimer = nil
-    guard let next = waiting().map(\.at).min() else { return }
+    guard clockEnabled else { return }
+    let all = waiting()
+    if !automatic { timers = !all.isEmpty }
+    signals?.update(all, self)
+    island.watching = all.contains { !$0.paused }
+    if signals?.pending.isEmpty == false { wakeLater(in: 0.2); return }
+    guard let next = all.filter({ $0.kind.isEmpty && !$0.paused }).map(\.at).min() else { return }
     // Not further ahead than some minutes: the clock may be set, and a sleeping Mac counts no time.
     wakeLater(in: min(max(next - Date().timeIntervalSince1970, 0.2), 300))
   }
   func wakeLater(in seconds: Double) {
     laterTimer?.invalidate()
+    guard clockEnabled else { return }
     let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in self?.startLater() }
     RunLoop.main.add(timer, forMode: .common)
     laterTimer = timer
@@ -39,19 +51,34 @@ extension Composer {
   /// Nothing else is going on, and somebody could see it: a locked screen can be neither read nor used. A watch over
   /// a chat is nothing that has to be waited for: it can take hours.
   var freeForLater: Bool {
-    (run == nil || watches) && live == nil && captureID == nil && asking == nil && !recording && !settingUp && dragHelp == nil
-      && field.stringValue.isEmpty && heardAt == 0 && Self.attended()
+    (running.isEmpty && run == nil || running.count == 1 && running.first === work && watches && !work.automatic) && live == nil && captureID == nil && asking == nil && !recording && !settingUp && dragHelp == nil
+      && field.stringValue.isEmpty && heardAt == 0 && Self.attended() && quietForTask && browserTarget == nil && selection == nil && warmable.contains(agent)
   }
   func startLater() {
+    guard clockEnabled else { return }
     guard freeForLater else { wakeLater(in: 3); return }
-    let due = waiting().filter { $0.at <= Date().timeIntervalSince1970 }
+    let hit = signals?.pending.first
+    let due = waiting().filter { row in
+      !row.paused && (hit.map { row.id == $0.id } ?? (row.kind.isEmpty && row.at <= Date().timeIntervalSince1970))
+    }
     guard !due.isEmpty else { planLater(); return }
-    // A reminder is only shown, and the watch goes on. For anything else it ends, and they are told.
-    if watches, !due.allSatisfy(\.remind) { leftWatch = true; stopRun(); wakeLater(in: 0.5); return }
+    // A reminder can be shown without interrupting an active task.
+    if run != nil, !due.allSatisfy(\.remind) {
+      if watches && !cancelled { leftWatch = true; stop(work) }
+      wakeLater(in: 3)
+      return
+    }
     // From here on it is crossed off: whatever happens, it is not done twice.
-    guard let v = try? JSONSerialization.jsonObject(with: Data(askLater(["take"]).utf8)) as? [String: Any], let due = Due(v) else { wakeLater(in: 60); return }
+    let args = hit.map { ["event", String($0.id)] } ?? [automatic ? "take" : "timer"]
+    if hit != nil { signals?.pending.removeFirst() }
+    guard let v = try? JSONSerialization.jsonObject(with: Data(askLater(args).utf8)) as? [String: Any], let due = Due(v) else { planLater(); return }
+    if let hit, due.kind == "file", !due.remind {
+      guard hit.inode != 0, let data = try? JSONSerialization.data(withJSONObject: [due.name, due.suffix, String(hit.inode)]) else { show("Couldn’t identify the new file."); planLater(); return }
+      laterFile = " " + String(decoding: data, as: UTF8.self)
+    }
     begin(due)
-    if run == nil { wakeLater(in: 5) }
+    laterFile = ""
+    if run == nil { planLater() }
   }
   func begin(_ due: Due) {
     if away {
@@ -75,7 +102,7 @@ extension Composer {
       reply("I could not do this at \(due.when) 😴 “\(short)”. Ask me again when you are there.", for: 60)
       return
     }
-    // In auto mode nobody is asked: up to two hours late it is done all the same, and after that it is told.
+    // This is only about lateness. Every risky step still asks.
     if autoWorks, due.late > 4 * Self.tooLate {
       reply("“\(short)” was for \(due.when), and I could not do it then 😴 Ask me again if you still want it.", for: 60)
       return
@@ -86,6 +113,8 @@ extension Composer {
       reply(said, asked: true)
       return
     }
+    dropWarm()
+    work = Work()
     unsure = false
     hearings = []
     asked = false
@@ -105,7 +134,7 @@ extension Composer {
   func laterMenu(_ all: [Due]) -> NSMenu {
     let menu = NSMenu()
     menu.autoenablesItems = false
-    for due in all.prefix(20) {
+    for due in all {
       let item = add(menu, "\(due.when) · \(String(due.text.prefix(50)))", #selector(cancelLater(_:)), String(due.id))
       item.toolTip = "Cancel this reminder or task"
     }

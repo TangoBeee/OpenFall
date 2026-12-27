@@ -493,6 +493,7 @@ fn facts_stay_out_of_history_and_obey_conflicts() {
         let mut c = Command::new();
         c.session.hearings = vec![said.into()];
         let (out, calls) = run_reply(&mut c, said, &[]);
+        assert!(c.session.began.is_none());
         assert!(calls.is_empty() && out.message.ends_with(expected), "{said}");
         assert!(!serde_json::to_string(&c.session.history).unwrap().contains("fixture plum"));
     }

@@ -202,17 +202,18 @@ extension Composer {
     }
   }
 
-  func stopRun() {
+  func stopCurrent() {
     try? pipe?.fileHandleForWriting.close()
     cancelled = true
-    settled()
+    if owner === work || owner == nil { settled() }
     added = []
     placeholder("Stopping…")
     // It ends within a second or two. If not, it is ended here: else the bar would say this, and
     // take no request, for as long as the task hangs.
     guard let stopped = run else { return }
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.stopping) { [weak self] in
-      guard let self, self.run === stopped, self.cancelled else { return }
+      guard let self, let job = self.running.first(where: { $0.run === stopped && $0.cancelled }) else { return }
+      self.work = job
       self.log("the task did not stop by itself")
       if stopped.isRunning { stopped.terminate() }
       self.ended("Stopped.", 1)
@@ -248,7 +249,7 @@ extension Composer {
       guard Ear.meaning(text, moment) == .stop else { return }
       leaveOffer()
     }
-    if run != nil && !cancelled && !held && (Ear.stepsIn(text) || now - startedAt < 3) {
+    if running.count == 1 && !cancelled && !held && (Ear.stepsIn(text) || now - startedAt < 3) {
       held = true
       tell("hold")
     }
@@ -259,12 +260,13 @@ extension Composer {
     switch meaning {
     case .stop where Ear.halfway.contains(Ear.words(text).joined(separator: " ")): break
     case .stop:
-      // Stopping never waits for a pause. What is said in the same breath is the next request:
-      // the words are written down a moment after they are said.
+      // With several tasks, wait for the name after “stop”.
+      guard running.count <= 1 && backlog.isEmpty else { return }
       ear?.drop(keeping: 0.6)
       if fed { dropWarm() }
       if !cancelled { stopRun() }
     case .request(let words) where run == nil && warmable.contains(agent) && browserTarget == nil:
+      guard Destination.split(words).count == 1 else { return }
       if warm == nil { prewarm() }
       // The waiting engine acts only on parts that are complete and certain ("open notes and …"), and on none of a
       // sentence of which nobody knows yet whether it is for it: that is for the agent to find out.
@@ -323,6 +325,10 @@ extension Composer {
     dropCheck()
     guard selection == nil, captureID == nil, live == nil else { return }
     defer { held = false }
+    if asking != nil, Answer.leaveRunning(said, running.count) {
+      if held { tell("go") }
+      return
+    }
     // To end auto mode one hearing of it is enough, whoever may be meant.
     if auto, ([said] + others).contains(where: { Self.autoWish($0) == false }) { if held { tell("go") }; if run == nil { rest() }; _ = switches("auto mode off"); return }
     if offered, let p = perhaps {
@@ -339,6 +345,21 @@ extension Composer {
         case .leave: if held { tell("go") }; leaveOffer(declined: true); return
         case .other: leaveOffer(declined: true)
         }
+      }
+    }
+    if !moment.aside && !speaker.on && (sure ?? 1) >= 0.55 && !running.isEmpty {
+      let line = Ear.bare(said)
+      let meaning = Ear.meaning(said, moment)
+      if meaning == .stop { stopRun(); return }
+      if Destination.words(line).first == "stop", meaning != .ignore && meaning != .sleep && meaning != .stop {
+        if held { tell("go") }
+        route(line, spoken: true)
+        return
+      }
+      if choice != nil && asking == nil {
+        if held { tell("go") }
+        route(line, spoken: true)
+        return
       }
     }
     if answered(said, others, sure) {
@@ -387,7 +408,7 @@ extension Composer {
       let at = now
       if !moment.aside { clickedAt = at }
       calledAt = at
-      if run != nil, !cancelled { tell("hold") }
+      if running.count == 1, !cancelled { tell("hold") }
       if run == nil || !cancelled { placeholder("Yes?") }
       DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
         guard let self, self.calledAt == at else { return }
@@ -397,7 +418,7 @@ extension Composer {
       listenOff("asked to")
       island.mark.tick()
       Bubble.announce("Stopped listening.")
-    case .stop: if !cancelled { stopRun() }
+    case .stop: stopRun()
     case .request(let words):
       // Even a very short task or a dismissal by the model gets a visible acknowledgement.
       defer {
@@ -433,7 +454,20 @@ extension Composer {
       }
       let perhaps = fromOffer || unsure
       if perhaps, Ear.talk(words) { talk = talk.suffix(9) + [now] }
-      add(line, also, perhaps: perhaps)
+      if !perhaps {
+        if held && Destination.route(line, [lastText]) != .more(0) { tell("go") }
+        route(line, spoken: true)
+      } else {
+        let jobs = running.filter { !$0.cancelled }
+        let destination = Destination.route(line, jobs.map(\.lastText))
+        if case .more(let index) = destination {
+          work = jobs[index]
+          add(line, also, perhaps: true)
+        } else if destination == .start && !jobs.isEmpty && jobs.count < 3 && warmable.contains(agent) {
+          if held { tell("go") }
+          startTask(Work(), line, true)
+        } else if held { tell("go") }
+      }
       // They see that they were heard. Whether it was meant for the task is found out by the agent.
       if perhaps, moment.sure ?? 1 >= Ear.Moment.clear, !cancelled { mention(Self.quoted(line)) }
       unsure = false

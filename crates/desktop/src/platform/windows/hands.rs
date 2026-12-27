@@ -177,6 +177,7 @@ impl Hands for Quick {
         Ok(img)
     }
     fn key(&mut self, key: &str, down: bool) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         let code = self.code(key)?;
         if !down {
             self.down.retain(|k| k.0 != code.0);
@@ -194,10 +195,12 @@ impl Hands for Quick {
         Ok(())
     }
     fn letter(&mut self, c: char) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         self.front()?;
         input::letters(c.encode_utf8(&mut [0; 4]))
     }
     fn mouse(&mut self, what: Mouse, right: bool, at: Point) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         // Whatever else there is: a button that is down has to come up again.
         if what == Mouse::Up { return self.let_go(); }
         let _px = PhysicalPixels::new();
@@ -217,11 +220,13 @@ impl Hands for Quick {
         Ok(())
     }
     fn turn(&mut self, dx: i32, dy: i32) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         self.front()?;
         self.pointer.lose();
         mouse_by(1, (dx, dy), 0)
     }
     fn wheel(&mut self, lines: i32) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         let _px = PhysicalPixels::new();
         self.front()?;
         // It goes to what is under the pointer.

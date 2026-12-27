@@ -3,7 +3,7 @@ use super::*;
 impl Desktop for Native {
     fn document_url(&self) -> Option<String> { self.window()?.string("AXDocument") }
     fn landmarks(&self, area: crate::engine::session::Area) -> Result<Vec<Node>> { landmarks::read(self, area) }
-    fn exposed(&self, at: Point) -> bool { landmarks::exposed(self.pid, at) }
+    fn exposed(&self, at: Point) -> bool { landmarks::exposed(self, at) }
     fn hands(&mut self) -> Result<Box<dyn crate::engine::session::Hands>> { Ok(Box::new(self.quick()?)) }
     fn default_browser(&self) -> Option<String> { default_browser_os() }
     fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { crate::platform::facts::answer(_fact, _stop) }
@@ -15,7 +15,7 @@ impl Desktop for Native {
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { Some(Box::new(install::Folders::new())) }
     fn let_in(&mut self, app: &str) -> bool { install::let_in(app) }
     fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { let all = resume::find(stop); all.into_iter().enumerate().map(|(i, p)| { let t = if i == 0 { resume::text(&p, stop) } else { String::new() }; (p, t) }).collect() }
-    fn path_for_window(&mut self, path: &str) -> Result<()> { self.give_path(path) }
+    fn path_for_window(&mut self, path: &str, gate: &dyn Gate) -> Result<()> { self.give_path(path, gate) }
     fn install(&mut self, file: &std::path::Path, stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { install::install(file, std::path::Path::new("/Applications"), stop) }
     fn command_line(&mut self, job: &crate::engine::shell::Job, stop: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> {
         shell::run(job, &crate::platform::folder_path("Home").ok_or("There is no home folder")?, stop)
@@ -82,15 +82,15 @@ impl Desktop for Native {
         self.focused_text_state()
     }
     fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
-        self.confirm_identity()?;
+        let _turn = self.guard(input::Input::Keyboard)?;
         self.select_range(before, range, None)
     }
     fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
-        self.confirm_identity()?;
+        let _turn = self.guard(input::Input::Keyboard)?;
         self.select_range(before, range, Some(with))
     }
     fn adjust(&mut self, index: usize, to: f64) -> Result<()> {
-        self.confirm_identity()?;
+        let _turn = self.guard(input::Input::Target)?;
         let el = &self.handles.get(index).ok_or("Control missing")?.0;
         let now = || el.get("AXValue").and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_f64());
         // The app may take a moment to move it.
@@ -117,7 +117,10 @@ impl Desktop for Native {
         if at != was { Ok(()) } else { Err("The control does not take a number".into()) }
     }
     fn perform(&mut self, index: Option<usize>, op: &Op) -> Result<()> {
-        self.confirm_identity()?;
+        let _turn = self.guard(match op {
+            Op::Type(_) | Op::Key(_) => input::Input::Keyboard,
+            _ => input::Input::Target,
+        })?;
         if self.app.as_ref().and_then(Element::pid) != Some(self.pid) {
             return Err("The app quit".into());
         }
@@ -176,7 +179,7 @@ impl Desktop for Native {
                 }
                 self.select_text(el)?;
                 if t.is_empty() {
-                    self.post_key(51, 0);
+                    self.post_key(51, 0)?;
                 } else {
                     self.type_text(t)?;
                 }
@@ -232,8 +235,10 @@ impl Desktop for Native {
         let resolved = resolve_name(name)?;
         let name = resolved.as_str();
         crate::keep_out::rules().app(name)?;
+        let background = crate::engine::acting_lock::shared();
+        let args = if background { vec!["-g", "-a", name] } else { vec!["-a", name] };
         let status = Command::new("/usr/bin/open")
-            .args(["-a", name])
+            .args(&args)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -251,7 +256,7 @@ impl Desktop for Native {
             // "reopen", which makes the app show a new window.
             if !reopened && start.elapsed() > Duration::from_millis(700) {
                 reopened = true;
-                let _ = Command::new("/usr/bin/open").args(["-a", name])
+                let _ = Command::new("/usr/bin/open").args(&args)
                     .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
             }
             if let Some((pid, owner)) = Self::find_app(name) {
@@ -312,7 +317,7 @@ impl Desktop for Native {
         Ok((masked_rgb(&png, win.rect, self.secure.rects(win.rect)?)?, win.rect))
     }
     fn held_key(&mut self, key: &str, down: bool) -> Result<()> {
-        if down { self.confirm_identity()?; }
+        let _turn = self.guard(if down { input::Input::Keyboard } else { input::Input::Release })?;
         let (code, flag) = match key {
             "shift" => (56, 0x20000), "ctrl" => (59, 0x40000),
             "alt" => (58, 0x80000), "cmd" | "meta" => (55, 0x100000),
@@ -329,8 +334,8 @@ impl Desktop for Native {
         Ok(())
     }
     fn held_mouse(&mut self, at: Option<Point>) -> Result<()> {
+        let _turn = self.guard(if at.is_some() { input::Input::Target } else { input::Input::Release })?;
         if let Some((x, y)) = at {
-            self.confirm_identity()?;
             let win = self.still_window().ok_or("No visible window")?;
             if !contains(&win.rect, x, y) { return Err("That point is outside the window".into()); }
             self.own_mouse_event(1, CGPoint { x, y }, &win, frontmost() == Some(self.pid), 1)?;
@@ -349,7 +354,7 @@ impl Desktop for Native {
     fn own_drag(&self) -> bool { !web::gecko(self.pid) }
     fn knock(&mut self, at: Point) -> Result<bool> {
         if !self.takes_own_mouse { return Ok(false); }
-        self.confirm_identity()?;
+        let _turn = self.guard(input::Input::Target)?;
         let win = self.still_window().ok_or("No visible window")?;
         // In Firefox one press is enough for the whole window. Elsewhere every page is a part of its own.
         let page = (win.number, if self.gecko { String::new() } else { self.window.clone() });
@@ -366,18 +371,22 @@ impl Desktop for Native {
         self.lent = real;
     }
     fn private_after_close(&mut self, old: &crate::platform::Identity) -> crate::engine::session::Result<()> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
         let (started, executable) = proc_info(self.pid)?;
         let current = crate::platform::Identity::new(self.pid as u32, started, executable, String::new());
         if !old.same_process(&current) || !self.in_front() || self.window().is_some() { return Err("The browser changed.".into()); }
-        self.chord(if self.gecko { "cmd+shift+p" } else { "cmd+shift+n" })
+        self.press_chord_raw(if self.gecko { "cmd+shift+p" } else { "cmd+shift+n" })
     }
     fn gecko(&self) -> bool { self.gecko }
+    fn private_focus(&self) -> Result<Option<Box<dyn std::any::Any>>> {
+        if crate::engine::acting_lock::shared() { Ok(Some(Box::new(self.borrow_focus()?))) } else { Ok(None) }
+    }
     fn in_front(&self) -> bool { frontmost() == Some(self.pid) }
     fn elsewhere(&self) -> bool {
         !window_list().iter().any(|w| w.pid == self.pid && w.layer == 0 && w.rect[2] > 1. && w.rect[3] > 1.) && self.front_window().is_some()
     }
     fn gesture(&mut self, kind: Gesture, from: Point, to: Option<Point>, gate: &dyn Gate) -> Result<()> {
-        self.confirm_identity()?;
+        let _turn = self.guard(if self.lent { input::Input::Borrow } else { input::Input::Target })?;
         if self.app.as_ref().and_then(Element::pid) != Some(self.pid) {
             return Err("The app quit".into());
         }
@@ -420,7 +429,7 @@ impl Desktop for Native {
         })
     }
     fn click_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> {
-        self.confirm_identity()?;
+        let _turn = self.guard(if borrow { input::Input::Borrow } else { input::Input::Target })?;
         if self.app.as_ref().and_then(Element::pid) != Some(self.pid) {
             return Err("The app quit".into());
         }
@@ -459,7 +468,7 @@ impl Desktop for Native {
         self.page.map(|[x0, y0, x1, y1]| [x0, y0, x1 - x0, y1 - y0])
     }
     fn reveal(&mut self, index: usize) -> Result<bool> {
-        self.confirm_identity()?;
+        let _turn = self.guard(input::Input::Target)?;
         Ok(self.handles.get(index).is_some_and(|(el, _)| el.act("AXScrollToVisible") == 0))
     }
     fn place(&mut self, index: usize) -> Option<Option<[f64; 4]>> {

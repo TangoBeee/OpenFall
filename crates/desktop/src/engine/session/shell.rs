@@ -128,6 +128,7 @@ impl Session {
         let bg_label = crate::ui::show::step_words(&Step::Run { line: line.to_string() }, text, "");
         self.show.status(&bg_label);
         self.show.state("loading");
+        let new: Vec<_> = if self.editor.is_some() { job.change.iter().filter(|p| !p.exists()).cloned().collect() } else { vec![] };
         let _tick = crate::ui::show::stretch(&bg_label);
         let ran = self.desk.command_line(&job, &|| gate.check().is_err())?;
         gate.check()?;
@@ -137,6 +138,9 @@ impl Session {
         // One of the places that were asked for is not there, and the rest was shown: that is an answer too.
         let some = !ran.late && !ran.out.is_empty() && ran.code == Some(1) && plan.programs.iter().all(|p| matches!(p.as_str(), "ls" | "du" | "find" | "stat" | "mdls"));
         let ok = ran.code == Some(0) || nothing || some;
+        if let Some(plan) = self.editor.as_mut().filter(|_| ran.code == Some(0)) {
+            for path in new.into_iter().filter(|p| p.is_file() && !p.is_symlink()).filter_map(|p| p.canonicalize().ok()) { plan.made(path); }
+        }
         let mut v = json!({"verified": ok, "output": crate::providers::redact::scrub(self.disclosure.mask(&told(&ran, &home)))});
         if shell::searches_home(line, &home) { v["note"] = json!("Home searches have a 5 second limit. Use run files {\"find\":[\"~\",\"latest report pdf\"]} then open the full path."); }
         else if ran.late { v["note"] = json!("It took too long and was stopped. Ask for less at once, such as one folder."); }

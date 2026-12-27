@@ -1,0 +1,241 @@
+import Foundation
+
+final class Work {
+  let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+  var automatic = false
+  var run: Process?, pipe: Pipe?
+  var started = 0.0, startedAt = -100.0, lastExchange = -1000.0
+  var cancelled = false, spokenRun = false, asked = false, doubted = false
+  var asks = false, plain = false, overheard = false, source = ""
+  var stands = false, watches = false, sentEarly = false, writeFailed = false
+  var task = "", question = "", lastText = "", progress = "Thinking…"
+  var added: [(line: String, unsure: Bool)] = []
+  var repeatRequest: ((String) -> Void)?
+  var recovered = Set<String>()
+  var confirmation: String?
+  var shared = false
+  var acted = 0.0, mentionedAt = -100.0
+  var pendingSince = Date.distantPast
+  func share() throws {
+    #if !CHECK_UI
+    guard !shared else { return }
+    guard let dir = run?.currentDirectoryURL else { throw CocoaError(.fileNoSuchFile) }
+    try Data().write(to: dir.appendingPathComponent("shared"), options: .atomic)
+    shared = true
+    #endif
+  }
+  var label: String {
+    let lower = lastText.lowercased()
+    if ["incognito","private","inprivate"].contains(where: lower.contains) { return "Private task" }
+    let words = lastText.split(whereSeparator: \.isWhitespace).drop(while: { ["also","meanwhile"].contains($0.lowercased()) })
+    let safe = words.prefix(3).prefix(while: { $0.allSatisfy { $0.isLetter || $0 == "-" } })
+    return safe.isEmpty ? "Task " + String(id.prefix(3)) : String(safe.joined(separator: " ").prefix(23))
+  }
+}
+
+enum Destination: Equatable {
+  case start, all, stop(Int), more(Int), which
+
+  static func split(_ line: String) -> [String] {
+    guard line.lowercased().contains("keep "), line.range(of: #"^\s*keep\s+[^"“]+?\s+and\s+keep\s+"#, options: [.regularExpression, .caseInsensitive]) != nil,
+      let join = line.range(of: #"\s+and\s+(?=keep\s+)"#, options: [.regularExpression, .caseInsensitive]) else { return [line] }
+    return [String(line[..<join.lowerBound])] + split(String(line[join.upperBound...]))
+  }
+
+  static func words(_ line: String) -> [String] {
+    line.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+  }
+  static func matches(_ line: String, _ jobs: [String]) -> [Int] {
+    let skip = Set(words("a an the in on at to of it that one this my for please and keep stop with from open search find write say send start do more"))
+    func tags(_ s: String) -> Set<String> {
+      Set(words(s).map {
+        switch $0 {
+        case "play", "playing", "games", "game": return "game"
+        case "chatting", "chat", "chats": return "chat"
+        case "scrolling": return "scroll"
+        default: return $0
+        }
+      }).subtracting(skip)
+    }
+    let want = tags(line)
+    return jobs.indices.filter { !tags(jobs[$0]).isDisjoint(with: want) }
+  }
+  // Newest action first. Never break a tie between two named tasks by recency.
+  static func route(_ line: String, _ jobs: [String]) -> Destination {
+    var w = words(line)
+    if w.first == "please" { w.removeFirst() }
+    let s = w.joined(separator: " ")
+    if ["stop", "stop all", "stop everything", "please stop", "stop please"].contains(s) { return .all }
+    guard let first = w.first, !jobs.isEmpty else { return .start }
+    if ["meanwhile","separately"].contains(first) { return .start }
+    if jobs.count == 1 && first != "stop" { return .more(0) }
+    if first == "also" { return .start }
+    let address = first == "in" ? w.prefix(while: { !["say","send","type","write","reply"].contains($0) }).joined(separator:" ") : line
+    let hits = matches(address, jobs)
+    if s == "stop both" || s == "stop them all" { return .all }
+    if first == "stop" {
+      return hits.count == 1 ? .stop(hits[0]) : .which
+    }
+    if first == "in" && address == "in" { return .which }
+    if hits.count == 1 { return .more(hits[0]) }
+    if hits.count > 1 || first == "in" { return .which }
+    if ["faster", "slower"].contains(s) {
+      let moves = jobs.indices.filter { !Set(words(jobs[$0])).isDisjoint(with: ["play","playing","game","scrolling","scroll","move","moving"]) }
+      if moves.count == 1 { return .more(moves[0]) }
+    }
+    if ["faster","slower","the other one","again","a little more","more","keep going","do it again"].contains(s) || first == "scroll" { return .more(0) }
+    let refers = !Set(w).isDisjoint(with: ["it","that","there","those","this","them","another","other"])
+    if !refers, w.count > 1, ["open","find","search","show","start","play","keep","create","look","check","calculate","read","set","write","what","when","where","how"].contains(first) { return .start }
+    return jobs.count == 1 ? .more(0) : .which
+  }
+}
+
+extension Composer {
+  var taskLine: String? {
+    guard running.count > 1 else { return nil }
+    return running.map { ($0.watches ? "◷ " : "• ") + $0.label }.joined(separator: "  ") + (backlog.isEmpty ? "" : " +\(backlog.count)")
+  }
+
+  func answerOwner(_ message: String) {
+    let previous = work
+    defer { work = previous }
+    if let owner {
+      guard owner.run != nil && !owner.cancelled else { return }
+      work = owner
+    }
+    tell(message)
+  }
+
+  func resumeTasks() {
+    while running.count < 3 && !backlog.isEmpty && (running.isEmpty || running.contains(where: { !$0.cancelled })) {
+      let next = backlog.removeFirst()
+      work = next
+      startTask(next, next.lastText, next.spokenRun)
+    }
+    if let current = running.first {
+      work = current
+      if asking == nil { placeholder(progress, filler: true) }
+    }
+    nextQuestion()
+  }
+
+  func nextQuestion() {
+    guard asking == nil, let job = running.first(where: { !$0.cancelled && $0.confirmation != nil }),
+      let json = job.confirmation else { return }
+    job.confirmation = nil
+    choice = nil
+    owner = job
+    wonder(json)
+    if asking == nil { owner = nil }
+  }
+
+  func stopRun() {
+    dropWarm()
+    backlog.removeAll()
+    unanswered.removeAll()
+    choice = nil
+    for job in running { stop(job) }
+  }
+
+  func stop(_ job: Work) {
+    backlog.removeAll { $0 === job }
+    unanswered.removeAll { $0 === job }
+    guard job.run != nil else { return }
+    let before = work
+    work = job
+    stopCurrent()
+    work = before.cancelled ? running.first(where: { !$0.cancelled }) ?? before : before
+  }
+
+  func route(_ text: String, spoken: Bool) {
+    if running.isEmpty && unanswered.isEmpty && choice == nil && !text.lowercased().contains("keep ") {
+      launch(text, nil, spoken: spoken)
+      return
+    }
+    let command = Destination.words(text).joined(separator: " ")
+    if command == "what are you watching" || command == "stop all of them" || command.hasPrefix("stop watching ") {
+      startTask(Work(), text, spoken)
+      return
+    }
+    let parts = Destination.split(text)
+    if parts.count > 1 && !unsure && choice == nil {
+      if fed { dropWarm() }
+      hearings = []
+      route(parts[0], spoken: spoken)
+      for part in parts.dropFirst() { startTask(Work(), part, spoken) }
+      return
+    }
+    unanswered.removeAll { Date().timeIntervalSince($0.pendingSince) > 600 }
+    let jobs = running.filter { !$0.cancelled }.sorted { $0.acted > $1.acted } + backlog + unanswered
+    var line = text
+    var target = Destination.route(text, jobs.map(\.lastText))
+    if target == .all { stopRun(); return }
+    if jobs.isEmpty && choice == nil && running.isEmpty {
+      launch(line, nil, spoken: spoken)
+      return
+    }
+    if !running.isEmpty && running.allSatisfy(\.cancelled) && Destination.words(text).first != "stop" {
+      startTask(Work(), text, spoken)
+      return
+    }
+    if !running.isEmpty && jobs.isEmpty {
+      return
+    }
+    if case .stop = target { choice = nil }
+    if case .start = target, !jobs.isEmpty, Destination.words(text).count > 1 { choice = nil }
+    if target == .which && unanswered.count == 1 && !running.isEmpty && ["yes","no","yeah","nope"].contains(text.lowercased()) {
+      target = .more(jobs.count - 1)
+    }
+    if let pending = choice {
+      choice = nil
+      let reply = Destination.words(text).filter { !["the","one","task"].contains($0) }
+      let ordinal = ["first", "second", "third"].firstIndex { reply == [$0] }
+      let hits = ordinal.map { [$0] } ?? Destination.matches(text, pending.jobs.map(\.lastText))
+      guard hits.count == 1, pending.jobs.indices.contains(hits[0]), let index = jobs.firstIndex(where: { $0 === pending.jobs[hits[0]] }) else {
+        show("Please say the request again."); return
+      }
+      line = pending.line
+      target = Destination.words(line).drop(while: { $0 == "please" }).first == "stop" ? .stop(index) : .more(index)
+    }
+    switch target {
+    case .all: stopRun()
+    case .stop(let n): stop(jobs[n])
+    case .which:
+      guard asking == nil else { mention("Name the task"); return }
+      choice = (line, jobs)
+      let prompt = "Which task? " + jobs.map(\.label).joined(separator: " or ") + "?"
+      reply(prompt)
+      if listening && !sounds.call && !SoundUse.muted { speaker.say(prompt) {} }
+    case .more(let n):
+      let job = jobs[n]
+      if job.run != nil {
+        work = job
+        add(line, [])
+      } else if backlog.contains(where: { $0 === job }) {
+        job.lastText += ". " + line
+      } else {
+        unanswered.removeAll { $0 === job }
+        startTask(job, line, spoken)
+      }
+    case .start:
+      startTask(Work(), line, spoken)
+    }
+  }
+
+  func startTask(_ job: Work, _ line: String, _ spoken: Bool) {
+    job.lastText = line
+    job.spokenRun = spoken
+    job.confirmation = nil
+    if running.count >= 3 || (!running.isEmpty && running.allSatisfy(\.cancelled)) {
+      backlog.append(job)
+      mention("Queued · \(backlog.count) waiting")
+      return
+    }
+    do { for other in running { try other.share() } }
+    catch { show("Couldn’t separate the tasks."); return }
+    dropWarm()
+    work = job
+    launch(line, nil, spoken: spoken)
+    if run == nil, let current = running.first { work = current }
+  }
+}

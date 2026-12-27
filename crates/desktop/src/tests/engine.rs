@@ -405,3 +405,29 @@ fn named_fields_exclude_private_and_duplicate_labels() {
     assert!(s.plain_field("city", false).is_none());
     assert!(s.plain_field("Password", true).is_none());
 }
+
+#[test]
+fn solo_note_cost() {
+    struct Count(Notes, Rc<std::cell::Cell<usize>>);
+    impl Desktop for Count {
+        fn attach(&mut self, app: Option<&str>) -> Result<()> { self.0.attach(app) }
+        fn app(&self) -> String { self.0.app() }
+        fn read(&mut self) -> Result<Vec<Node>> {
+            self.1.set(self.1.get() + 1);
+            self.0.read()
+        }
+        fn perform(&mut self, i: Option<usize>, op: &Op) -> Result<()> { self.0.perform(i, op) }
+        fn open(&mut self, name: &str) -> Result<()> { self.0.open(name) }
+    }
+    let reads = Rc::new(std::cell::Cell::new(0));
+    let waits = Waits::default();
+    let mut s = Session::new(Box::new(Count(Notes::default(), reads.clone())), true);
+    let mut model = Script {
+        replies: vec!["fill 1 \"Buy milk\"\nclick 2 expect \"Saved\"\n", "done \"Saved the note\""],
+        prompts: Default::default(),
+    };
+    let out = crate::agent::run(&mut s, &waits, "write buy milk and save", &mut model).unwrap();
+    assert!(out.ok && out.message.contains("Saved"), "{}", out.message);
+    let cost = (reads.get(), model.prompts.borrow().len(), waits.0.borrow().len());
+    assert_eq!(cost, (4, 2, 1), "solo reads, turns, waits");
+}

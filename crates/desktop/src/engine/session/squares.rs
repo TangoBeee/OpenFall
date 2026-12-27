@@ -289,7 +289,7 @@ impl Session {
         gate.check()?;
         self.check_instance()?;
         let Some(index) = self.board().and_then(|b| b.on(at).map(|s| s.index)) else { return Ok(()) };
-        self.desk.perform(Some(index), &Op::Click).map_err(|e| format!("{UNKNOWN} ({e})"))?;
+        self.deliver(Some(index), &Op::Click).map_err(|e| format!("{UNKNOWN} ({e})"))?;
         gate.sleep(Duration::from_millis(60))?;
         if let Ok(now) = self.sync_instance().and_then(|_| self.read(gate)) { self.adopt(now); }
         Ok(())

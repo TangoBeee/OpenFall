@@ -70,6 +70,103 @@ pub(crate) fn private_words(text: &str) -> bool {
 }
 
 impl Session {
+    // A finished request may live on for a check or a follow-up.
+    pub(crate) fn release_destination(&mut self) {
+        self.acting = None;
+        self.input_tab = None;
+    }
+
+    pub(super) fn check_input_tab(&self, nodes: &[Node]) -> Result<()> {
+        if self.input_tab.is_some() && self.input_tab != selected(nodes) { return Err(LOST.into()); }
+        Ok(())
+    }
+
+    // A model turn, approval or pointer animation can leave an old control index
+    // pointing into another tab. Never reuse it after a change of identity.
+    pub(super) fn input_target(&mut self, index: Option<usize>) -> Result<()> {
+        let shared = crate::engine::acting_lock::shared();
+        if shared {
+            if let Some(id) = self.instance.as_ref().filter(|_| !self.demo) {
+                let destination = stamp((id.place_id(), selected(&self.nodes)));
+                if self.acting.as_ref().is_none_or(|(held, _)| *held != destination) {
+                    // Independent fake desktops can use the same process and window numbers.
+                    #[cfg(test)]
+                    let key = stamp((destination, std::thread::current().id(), std::process::id()));
+                    #[cfg(not(test))]
+                    let key = destination;
+                    self.acting = Some((destination, crate::engine::acting_lock::reserve(key)?));
+                }
+            }
+        }
+        if self.input_tab.is_none() && !shared { return Ok(()); }
+        self.check_instance()?;
+        if self.input_tab.is_none() {
+            self.input_tab = self.history.browser.as_ref().and_then(|p| p.tab).or_else(|| selected(&self.nodes));
+        }
+        if self.input_tab.is_none() && self.nodes.iter().any(|n| n.toolbar && n.role == "tab") { return Err(LOST.into()); }
+        if self.input_tab.is_some() {
+            let live = self.desk.read()?;
+            self.check_input_tab(&live)?;
+            if let Some(i) = index {
+                if self.nodes.get(i).zip(live.get(i)).is_none_or(|(a,b)| a.key.is_empty() || a.key != b.key) {
+                    return Err("The control changed. Observe again.".into());
+                }
+            }
+            self.check_instance()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn deliver(&mut self, index: Option<usize>, op: &Op) -> Result<()> {
+        self.input_target(index)?;
+        let switch = self.input_tab.and_then(|_| match op {
+            Op::Key(k) if matches!(shortcut(k).as_str(), "cmd+t" | "ctrl+t") => Some(None),
+            Op::Click => index.and_then(|i| self.nodes.get(i))
+                .filter(|n| n.toolbar && n.role == "tab" && !n.key.is_empty())
+                .map(|n| Some(stamp(&n.key))),
+            _ => None,
+        });
+        self.desk.perform(index, op)?;
+        if let Some(target) = switch { self.follow_tab(target)?; }
+        Ok(())
+    }
+
+    fn follow_tab(&mut self, target: Option<u64>) -> Result<()> {
+        let before = self.tabs_before().ok_or(LOST)?;
+        for _ in 0..30 {
+            self.check_instance()?;
+            let live = self.desk.read()?;
+            let tab = selected(&live);
+            if tab != self.input_tab || target == tab && target.is_some() {
+                let id = self.desk.instance()?.ok_or(LOST)?;
+                self.check_instance()?;
+                let wanted = match target {
+                    Some(t) => t,
+                    None => before.added(&id, &live).ok_or(LOST)?.1,
+                };
+                if tab != Some(wanted) { return Err(LOST.into()); }
+                self.input_tab = tab;
+                if let Some(p) = &mut self.history.browser { p.tab = tab; }
+                self.adopt(live);
+                return Ok(());
+            }
+            if crate::ui::show::stopped() { return Err("Stopped".into()); }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        Err(LOST.into())
+    }
+
+    pub(super) fn guarded_gesture(&mut self, kind: Gesture, from: Point, to: Option<Point>, gate: &dyn Gate) -> Result<()> {
+        self.input_target(None)?;
+        gate.check()?;
+        self.desk.gesture(kind, from, to, gate)
+    }
+
+    pub(super) fn press_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> {
+        self.input_target(None)?;
+        self.desk.click_at(x, y, borrow)
+    }
+
     pub(super) fn tabs_before(&self) -> Option<Tabs> {
         Some(Tabs(stamp(self.instance.as_ref()?.place_id()), Tabs::keys(&self.nodes)))
     }
@@ -84,7 +181,7 @@ impl Session {
         self.adopt(nodes);
         self.on_site(host) && selected(&self.nodes) == Some(tab) && self.desk.in_front()
             && self.desk.instance().ok().flatten().map(|id| stamp(id.place_id())) == Some(win)
-            && self.desk.perform(None, &Op::Key(if cfg!(target_os="macos") { "cmd+w" } else { "ctrl+w" }.into())).is_ok()
+            && self.deliver(None, &Op::Key(if cfg!(target_os="macos") { "cmd+w" } else { "ctrl+w" }.into())).is_ok()
     }
 
     // Only the original window has a before picture. Never close by address alone.
@@ -191,7 +288,7 @@ impl Session {
     pub(super) fn fixed_tab(&self) -> bool { self.history.browser.as_ref().is_some_and(|p| p.fixed) }
 
     fn hide_place(&mut self) {
-        self.private.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.private.hidden.store(true, std::sync::atomic::Ordering::SeqCst);
         self.private_task = true;
         self.memory.off = true;
         crate::agent::diary::private_window();
@@ -238,7 +335,8 @@ impl Session {
         if !private && !tab && !matches!(low.as_str(), "new window" | "cmd+n" | "ctrl+n") { return Ok(()); }
         if !is_browser(&self.app_name()) && !self.nodes.iter().any(|n| n.toolbar && n.edit) { return Ok(()); }
         if tab {
-            if let Some(p) = &mut self.history.browser { p.tab = None; }
+            if menu && self.input_tab.is_some() { self.follow_tab(None)?; }
+            if let Some(p) = &mut self.history.browser { p.tab = self.input_tab; }
             return Ok(());
         }
         if !private && !self.placed() { return Ok(()); }
@@ -256,6 +354,7 @@ impl Session {
                     if self.desk.instance()?.as_ref() != Some(&now) { continue; }
                     if !self.desk.in_front() { continue; }
                     if private && !menu && !private_controls(&self.desk.read()?) { continue; }
+                    self.release_destination();
                     self.instance = Some(now.clone());
                     self.clear_followups();
                     self.history.browser = Some(Place { private, window: Some(stamp(now.place_id())), ..Default::default() });
@@ -365,7 +464,7 @@ impl Session {
         let before = selected(&self.nodes);
         let old: HashSet<_> = self.nodes.iter().filter(|n| n.toolbar && n.role == "tab").map(|n| stamp(&n.key)).collect();
         self.check_instance()?;
-        self.desk.perform(None, &Op::Key(if cfg!(target_os="macos") { "cmd+t" } else { "ctrl+t" }.into()))?;
+        self.deliver(None, &Op::Key(if cfg!(target_os="macos") { "cmd+t" } else { "ctrl+t" }.into()))?;
         for _ in 0..30 {
             gate.sleep(Duration::from_millis(40))?;
             let nodes = self.peek(gate)?;
@@ -417,7 +516,7 @@ mod window_place {
     }
     #[derive(Default)]
     struct State {
-        missing: bool, last: bool, marked: bool, shift: bool, writing: bool, disabled: bool,
+        borrow: bool, missing: bool, last: bool, marked: bool, shift: bool, writing: bool, disabled: bool,
         reads: usize, behind: bool, moved: bool, diverted: bool, redirects: bool, gecko: bool, local: bool,
         app: String, window: usize, tab: usize, focused: bool, bar: String, page: String,
         sent: Vec<(usize, usize)>, system: usize, lost: bool, wrong: bool,
@@ -429,7 +528,15 @@ mod window_place {
         fn resolve(&self, app: &str) -> Result<String> { Ok(app.into()) }
         fn has_app(&self, _: &str) -> bool { false }
         fn gecko(&self) -> bool { self.0.borrow().gecko }
+        fn private_focus(&self) -> Result<Option<Box<dyn std::any::Any>>> {
+            if self.0.borrow().borrow { self.0.borrow_mut().behind = false; }
+            Ok(None)
+        }
         fn in_front(&self) -> bool { !self.0.borrow().behind }
+        fn held_key(&mut self, _: &str, _: bool) -> Result<()> {
+            let _turn = crate::engine::acting_lock::focus(false)?;
+            Ok(())
+        }
         fn private_after_close(&mut self, _: &Identity) -> Result<()> {
             let mut d = self.0.borrow_mut();
             assert!(d.missing);
@@ -472,6 +579,7 @@ mod window_place {
         fn perform(&mut self, index: Option<usize>, op: &Op) -> Result<()> {
             let mut d = self.0.borrow_mut();
             match op {
+                Op::Click if d.diverted && index == Some(3) => { d.tab = 0; d.diverted = false; }
                 Op::Focus => d.focused = true,
                 Op::Fill(url) => { if d.shift { assert_eq!(index,Some(1)); } d.bar = url.clone(); if d.lost { d.window += 1; } }
                 Op::Key(k) if k == "return" => {
@@ -498,6 +606,124 @@ mod window_place {
         s.observe(None, &Allow).unwrap();
         (s,d)
     }
+    #[test]
+    fn pinned_tab_changes_only_by_intent() {
+        let (mut s,d) = setup();
+        s.input_tab = selected(&s.nodes);
+        d.borrow_mut().diverted = true;
+        s.deliver(None, &Op::Key("cmd+t".into())).unwrap();
+        assert_eq!(s.input_tab, Some(stamp("t1")));
+        s.deliver(Some(3), &Op::Click).unwrap();
+        assert_eq!(s.input_tab, Some(stamp("t0")));
+        d.borrow_mut().tab = 2;
+        assert!(s.guarded_gesture(Gesture::Hover, (1.,1.), None, &Allow).unwrap_err().contains("tab"));
+    }
+
+    #[test]
+    fn private_shortcut_borrows_first() {
+        let (mut s,d) = setup();
+        d.borrow_mut().behind = true;
+        d.borrow_mut().borrow = true;
+        s.input_tab = selected(&s.nodes);
+        s.begin_place("open a new private window");
+        let key = if cfg!(target_os="macos") { "cmd+shift+n" } else { "ctrl+shift+n" };
+        s.run(&Step::Key { keys: key.into() }, &Allow).unwrap();
+        assert!(d.borrow().marked);
+        assert!(s.input_tab.is_none());
+    }
+
+    #[test]
+    fn menu_tab_adopts_only_one_new_tab() {
+        let (mut s,d) = setup();
+        s.input_tab = selected(&s.nodes);
+        d.borrow_mut().diverted = true;
+        d.borrow_mut().tab = 1;
+        s.opened_window("New Tab", true, &Allow).unwrap();
+        assert_eq!(s.input_tab, Some(stamp("t1")));
+    }
+
+    #[test]
+    fn another_session_cannot_type_in_this_tab() {
+        crate::engine::acting_lock::with_shared(true, || {
+            let (mut first, _) = setup();
+            let (mut other, desk) = setup();
+            let enter = Op::Key("return".into());
+            first.deliver(None, &enter).unwrap();
+            assert!(other.deliver(None, &enter).is_err());
+            assert!(desk.borrow().sent.is_empty());
+            drop(first);
+            other.deliver(None, &enter).unwrap();
+        });
+    }
+
+    #[test]
+    fn solo_opens_no_reservation() {
+        crate::engine::acting_lock::with_shared(false, || {
+            let (mut s, _) = setup();
+            s.deliver(None, &Op::Key("return".into())).unwrap();
+            assert!(s.acting.is_none());
+        });
+    }
+
+    #[test]
+    fn held_input_does_not_hold_acting_turn() {
+        crate::engine::acting_lock::with_shared(true, || {
+            let (mut s, _) = setup();
+            s.hold(true, Some("shift".into()), None, "hold shift", &Allow).unwrap();
+            // Another thread must be able to take a focus turn immediately (not blocked across model/approval turns).
+            let done = std::thread::spawn(|| {
+                crate::engine::acting_lock::with_shared(true, || crate::engine::acting_lock::focus(false).is_ok())
+            }).join().unwrap();
+            assert!(done);
+            s.release_all().unwrap();
+        });
+    }
+
+    #[test]
+    fn solo_input_cost() {
+        let (mut s, desk) = setup();
+        let count = 10000;
+        let reads = desk.borrow().reads;
+        let op = Op::Key("return".into());
+        let start = Instant::now();
+        for _ in 0..count { s.desk.perform(None, &op).unwrap(); }
+        let direct = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..count { s.deliver(None, &op).unwrap(); }
+        let guarded = start.elapsed();
+        assert_eq!(desk.borrow().reads, reads);
+        eprintln!("solo fake input: direct {:?}, guarded {:?} per operation", direct/count, guarded/count);
+        assert!(guarded/count < Duration::from_micros(50));
+    }
+
+    #[test]
+    fn two_tasks_and_a_stolen_turn() {
+        let (mut a, left) = setup();
+        let (mut b, right) = setup();
+        right.borrow_mut().window = 2;
+        right.borrow_mut().tab = 3;
+        b.attach(None, &Allow).unwrap();
+        b.observe(None, &Allow).unwrap();
+        a.input_tab = selected(&a.nodes);
+        b.input_tab = selected(&b.nodes);
+        assert_ne!(a.input_tab, b.input_tab);
+        let enter = Op::Key("return".into());
+        for i in 0..200 {
+            a.deliver(Some(0), &Op::Fill(format!("left {i}"))).unwrap();
+            b.deliver(Some(0), &Op::Fill(format!("right {i}"))).unwrap();
+            left.borrow_mut().tab = 3;
+            assert!(a.deliver(None, &enter).is_err());
+            b.deliver(None, &enter).unwrap();
+            left.borrow_mut().tab = 0;
+            left.borrow_mut().window = 2;
+            assert!(a.deliver(None, &enter).is_err());
+            left.borrow_mut().window = 0;
+            a.deliver(None, &enter).unwrap();
+        }
+        assert_eq!(left.borrow().sent, vec![(0,0);200]);
+        assert_eq!(right.borrow().sent, vec![(2,3);200]);
+    }
+
     fn go(s: &mut Session) -> Result<Value> {
         s.run(&Step::Goto { url: "board.example".into(), app: Some("Leaf".into()) }, &Allow)
     }
@@ -799,7 +1025,7 @@ mod window_place {
                 Ok(Outcome { message: "secret".into(), ok: true })
             }).unwrap();
             assert!(!crate::agent::is_private());
-            assert!(!s.private_flag().load(SeqCst));
+            assert!(!s.private_flag().hidden.load(SeqCst));
         });
         let normal_thread = std::thread::spawn(move || {
             let (mut s, _) = setup();
@@ -819,7 +1045,7 @@ mod window_place {
         let (mut s, _) = setup();
         let err = with_history(&mut s, "in a private window", |_| Err("boom".into()));
         assert!(err.is_err());
-        assert!(!crate::agent::is_private() && !s.private_flag().load(SeqCst));
+        assert!(!crate::agent::is_private() && !s.private_flag().hidden.load(SeqCst));
 
         // Cleared on panic.
         let (mut s, _) = setup();
@@ -831,7 +1057,27 @@ mod window_place {
             });
         }));
         assert!(panicked.is_err());
-        assert!(!crate::agent::is_private() && !flag.load(SeqCst));
+        assert!(!crate::agent::is_private() && !flag.hidden.load(SeqCst));
+    }
+
+    #[test]
+    fn progress_belongs_to_the_session() {
+        use crate::{agent::Privacy, ui::show};
+        let (first, _) = setup();
+        let (second, _) = setup();
+        let _one = Privacy::enter(&first.private, false);
+        show::set_live("Reading");
+        {
+            let _two = Privacy::enter(&second.private, true);
+            show::set_live("Checking");
+            assert_eq!(show::answer_status("status").unwrap(), "Working in a private window.");
+        }
+        let flag = first.private_flag();
+        let reply = std::thread::spawn(move || {
+            let _watch = Privacy::share(flag);
+            show::answer_status("status").unwrap()
+        }).join().unwrap();
+        assert!(reply.starts_with("Reading"), "{reply}");
     }
 
     #[test]
@@ -849,12 +1095,12 @@ mod window_place {
             assert!(seen);
             assert_eq!(reply.as_deref(), Some("Working in a private window."));
             // Exiting the helper thread must not clear the session's flag.
-            assert!(crate::agent::is_private() && flag.load(SeqCst));
+            assert!(crate::agent::is_private() && flag.hidden.load(SeqCst));
             Ok(Outcome { message: "secret".into(), ok: true })
         }).unwrap();
         assert_eq!(out.message, "I couldn't complete the private task.");
         // While the outer task guard still covers final message and log writing, privacy stays on.
-        assert!(crate::agent::is_private() && flag.load(SeqCst));
+        assert!(crate::agent::is_private() && flag.hidden.load(SeqCst));
         assert_eq!(crate::agent::public_text("Stopped: secret"), "Stopped in a private window.");
         let f = flag.clone();
         assert!(std::thread::spawn(move || {
@@ -862,7 +1108,7 @@ mod window_place {
             crate::agent::is_private()
         }).join().unwrap());
         drop(outer);
-        assert!(!crate::agent::is_private() && !flag.load(SeqCst));
+        assert!(!crate::agent::is_private() && !flag.hidden.load(SeqCst));
     }
 
     #[test]

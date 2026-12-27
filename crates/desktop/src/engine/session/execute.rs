@@ -473,6 +473,7 @@ impl Session {
             self.show.press(r);
             if !mouse_click { self.show.release(); }
         }
+        let evidence = self.evidence(&op);
         let (sure, mut again) = (self.surely(deed), false);
         let (mut path, mut bare) = (None, None);
         if let Step::Gesture { kind, .. } = step {
@@ -619,7 +620,9 @@ impl Session {
         if !verified && !field && !again && same(&before, &after) {
             self.stalls.insert(stall);
         }
-        Ok(self.came_out(&before, after, verified, note, &app_before))
+        let mut v = self.came_out(&before, after, verified, note, &app_before);
+        self.check_key(evidence, &mut v);
+        Ok(v)
     }
 
     /// Hand it to the app. `soft`: a line break inside the text only begins a new line.

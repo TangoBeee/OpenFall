@@ -554,3 +554,23 @@ impl Session {
         Ok(json!({"verified":true,"note":"Coordinates now refer to the attached crop."}))
     }
 }
+
+impl Session {
+    pub(crate) fn pointer_position(&self) -> Option<Point> {
+        self.desk.pointer_position().filter(|&p| self.desk.exposed(p))
+    }
+    pub(crate) fn pointer_hint(&self, (x,y): Point) -> Option<String> {
+        let mut hints = vec![];
+        if let Some((_, id)) = self.nodes.iter().zip(&self.node_ids).filter_map(|(n,id)| {
+            let [a,b,w,h] = n.rect?;
+            (x >= a && x < a+w && y >= b && y < b+h).then_some((w*h, id))
+        }).min_by(|a,b| a.0.total_cmp(&b.0)) { hints.push(format!("element #{id}")); }
+        if let Some(shot) = &self.image {
+            let [a,b,w,h] = shot.rect;
+            if x >= a && x < a+w && y >= b && y < b+h {
+                hints.push(format!("pixel {} {} in the picture", ((x-a)*shot.size.0 as f64/w) as u32, ((y-b)*shot.size.1 as f64/h) as u32));
+            }
+        }
+        (!hints.is_empty()).then(|| hints.join(", "))
+    }
+}

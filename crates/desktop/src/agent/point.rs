@@ -220,3 +220,14 @@ fn location(reply: &str, nodes: &[Node], shot: Option<&Shot>) -> Option<Rect> {
         _ => None,
     }
 }
+
+pub(super) fn menu(s: &mut Session, gate: &dyn Gate) -> Result<Option<Outcome>> {
+    if s.mode != Mode::Run || !s.show_only() || s.coaching() || s.doubted { return Ok(None); }
+    let simple = guard::pointing_words(&s.user_request);
+    let Some(rest) = simple.strip_suffix(" in the menu").or_else(|| simple.strip_suffix(" on the menu")) else { return Ok(None) };
+    let Some(name) = ["show me where ", "where is ", "point at ", "highlight ", "show me "].iter().find_map(|p| rest.strip_prefix(p)) else { return Ok(None) };
+    let name = name.strip_suffix(" is").unwrap_or(name).trim_start_matches("the ");
+    if name.is_empty() || name.contains(" and ") || guard::forbids_acting(&simple) { return Ok(None); }
+    let Some(r) = s.reveal_command(name, gate)? else { return Ok(None) };
+    Target { name: name.into(), area: Some(Area::Menu), circle: false, behind: false }.mark(s, gate, r, false).map(Some)
+}

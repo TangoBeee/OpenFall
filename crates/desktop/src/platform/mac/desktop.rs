@@ -60,6 +60,18 @@ impl Desktop for Native {
     fn rebind(&mut self) -> Result<()> {
         self.rebind_window()
     }
+    fn pointer_position(&self) -> Option<Point> { Some(glide::here()) }
+    fn reveal_command(&mut self, path: &[String]) -> Option<[f64; 4]> { self.reveal_title(path) }
+    fn evidence(&self, copy: bool) -> crate::engine::session::Evidence {
+        let mut proof = crate::engine::session::Evidence::default();
+        if copy { proof.count = pasteboard_count(); }
+        else if let Some(window) = self.window() {
+            proof.window = Some(unsafe { CFHash(window.0.as_CFTypeRef()) });
+            proof.edited = window.get("AXEdited").and_then(|v| v.downcast::<CFBoolean>()).map(bool::from);
+            proof.file = document_time(&window);
+        }
+        proof
+    }
     fn commands(&mut self, fresh: bool) -> Option<Vec<crate::engine::session::Command>> { self.choices(fresh) }
     fn command(&mut self, path: &[String]) -> Result<bool> { self.choose(path) }
     fn adjust(&mut self, index: usize, to: f64) -> Result<()> {
@@ -452,4 +464,31 @@ impl Desktop for Native {
         }
         (!names.is_empty()).then(|| Node::new("", "text", &names.join(" "), ""))
     }
+}
+
+fn pasteboard_count() -> Option<isize> {
+    use objc2::{msg_send, runtime::{AnyClass, AnyObject}};
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+    let class = AnyClass::get(c"NSPasteboard")?;
+    // Only the generation number, regardless of what is on the pasteboard.
+    unsafe {
+        let board: *mut AnyObject = msg_send![class, generalPasteboard];
+        if board.is_null() { return None; }
+        Some(msg_send![board, changeCount])
+    }
+}
+
+fn document_time(window: &Element) -> Option<(std::path::PathBuf, std::time::SystemTime)> {
+    use core_foundation::{base::kCFAllocatorDefault, url::{CFURL, CFURLCreateWithString}};
+    let doc = window.string("AXDocument")?;
+    if !doc.starts_with("file:///") { return None; }
+    let text = CFString::new(&doc);
+    let path = unsafe {
+        let link = CFURLCreateWithString(kCFAllocatorDefault, text.as_concrete_TypeRef(), ptr::null());
+        if link.is_null() { return None; }
+        CFURL::wrap_under_create_rule(link).to_path()?
+    };
+    let meta = std::fs::metadata(&path).ok()?;
+    meta.is_file().then_some((path, meta.modified().ok()?))
 }

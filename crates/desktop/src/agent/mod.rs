@@ -139,9 +139,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         Err(e) => return Err(crate::providers::redact::scrub(e)),
     };
     trace(started, "observed");
+    if let Some(done) = point::menu(session, gate)? { return Ok(done); }
+    let pointing = request.len() < 64 && matches!(guard::pointing_words(request).as_str(), "what is this" | "whats this");
+    let pointer = pointing.then(|| session.pointer_position()).flatten();
     diary::add(&format!("in front: {}", session.where_it_is()));
     // Cookies, a newsletter: nobody has to think about those.
-    let mut cleared = if gate.waiting() || session.doubted { None } else { session.clear_way(gate)? };
+    let mut cleared = if pointing || gate.waiting() || session.doubted { None } else { session.clear_way(gate)? };
     if cleared.is_some() {
         view = session.observe(None, gate).map_err(crate::providers::redact::scrub)?;
         trace(started, "a notice sent away without a model");
@@ -210,6 +213,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             prompt.push_str(if crafts.0 { "\n\nA screenshot of its window is attached." } else if shown && !session.thin() { "\n\nA screenshot of the page is attached: what is to be pressed may show only there. click_at presses it." } else { "\n\nThis app shows few readable controls, so a screenshot of its window is attached." });
         }
     }
+    if let Some(at) = pointer {
+        if let Some(hint) = session.pointer_hint(at) { prompt.push_str(&format!("\nThe person is pointing at {hint}.")); }
+    }
     if placeless { prompt.push_str(&format!("\n\n{}", craft::OPENING)); }
     prompt.push_str(&crafted(session, (crafts.0 && !placeless, crafts.1)));
     let mut cells = session.mode == Mode::Run && session.sheet();
@@ -231,12 +237,13 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if game && !at_once { prompt.push_str("\n\n(A game is played with the command play: write it as soon as the game itself is in front. A start page, a menu or a list of songs, levels, characters or modes is not the game yet: choose one there yourself, any one when the request names none, press its start, and write play below that. Is the game not open yet, open it first.)"); }
     // What code did before counts as steps that worked.
     let useful_before = found.as_ref().map_or(0, |a| a.useful);
+    let mut uncertain_keys = 0;
     let (mut verified, mut unverified) = (found.as_ref().map_or(0, |a| a.steps), 0usize);
     let mut repeats = guard::Repeats::default();
     let mut loops = guard::Loops::default();
     let mut no_command = 0;
     // Turns in a row where steps ran and none worked: stop instead of looping.
-    let mut fruitless = 0;
+    let mut attempts = guard::Attempts::default();
     // Asked once whether a game is really over, and whether nothing at all had to be done.
     let (mut sure, mut idle) = (false, false);
     // How often it was sent to look further before giving up, what had worked by then, and the turn
@@ -427,7 +434,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 if stand.is_some() && now.is_some() { prompt.push_str("\n(If they want no more answered here, call done \"Okay, I stopped answering.\" with no steps.)"); }
                 if now != stand { (stand, came) = (now, false); if let Some(s) = stand { prompt.push_str(&stands::note(s, None)); } }
             }
-            fruitless = 0;
+            attempts = Default::default();
             (looked_over, retouched) = (false, 0);
         }
         // The request may only name a site: its page then shows that it is a typing test.
@@ -503,6 +510,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         let mut covered = false;
         let mut finish: Option<(bool, String)> = None;
         let mut ran = 0;
+        let mut method = None;
         // Steps this turn: drawings alone need no second look at the screen.
         let (mut drawn_now, mut other_now) = (0usize, 0usize);
         // The last step showed something the model has not seen yet: a page behind a link,
@@ -778,7 +786,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     // Three of a thing are three presses of its button.
                     let copies = guard::copies(request);
                     let times = copies.filter(|_| matches!(step, crate::engine::session::Step::Click { id, .. } if session.counts(id))).unwrap_or(1);
-                    match loops.allow(&step, &label, screen, guard::many(request) || each.several() || copies.is_some(), times) {
+                    let current = if ran > 0 && changed { guard::fingerprint(&session.rows()) } else { screen };
+                    match loops.allow(&step, &label, current, guard::many(request) || each.several() || copies.is_some(), times) {
                         _ if crafts.0 => {}
                         guard::Verdict::Fresh => {}
                         guard::Verdict::Warn => feedback.push(format!("(already did \"{}\" once in this task; if it did not move the task forward, do something else)", clip(&label, 60))),
@@ -867,6 +876,13 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         return Ok(());
                     }
                     if let Some(there) = crafts.0.then(|| session.on_paper(&step)).flatten() { step = there; }
+                    let approach = guard::method(&step);
+                    if attempts.exhausted(approach) && !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_)) {
+                        halted = true;
+                        feedback.push("That approach already failed. Use another way.".into());
+                        return Ok(());
+                    }
+                    method = Some(approach);
                     ran += 1;
                     tried = true;
                     recording.step(&act, session);
@@ -890,16 +906,20 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     let (there, was) = (session.in_sight(), (big, changed));
                     each.goes(session, &step);
                     session.passing = by_code.get() && each.passes(&step);
+                    let deeds = session.deeds;
                     let mut result = session.run(&step, gate);
                     // "Undo", "Clear" and the like: what is there now is not known any more.
                     if picture.is_none() && !looks { there_now.clear(); }
                     // Something came on top of it, and nothing was sent: was it only a notice, the step goes on.
-                    if result.as_ref().is_err_and(|e| e.contains("is no longer on screen") || e.contains("is covered by")) {
+                    if session.deeds == deeds && result.as_ref().is_err_and(|e| e.contains("is no longer on screen") || e.contains("is covered by")) {
                         if let Some(told) = session.clear_way(gate)? {
                             feedback.push(told);
                             trace(started, "a notice sent away without a model");
                             if step.retarget(&|id| session.follow(id)) { result = session.run(&step, gate); }
                         }
+                    }
+                    if session.deeds > deeds && !result.as_ref().is_ok_and(|v| v["verified"] == true) {
+                        return Err("I couldn't verify that action. It may have worked, so I stopped without retrying.".into());
                     }
                     each.went(session, result.as_ref().ok().map(|v| v["verified"] == true), by_code.get());
                     loading = session.on_the_way();
@@ -988,7 +1008,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                 }
                             // The tool or colour that is chosen in a drawing app often shows only in the picture.
                             } else if field || v["quiet"] == true || crafts.0 && matches!(step, Step::Click { .. } | Step::ClickAt { .. } | Step::Key { .. }) || matches!(&step, Step::Key { keys } if crate::platform::keys::quiet(keys)) {
-                                let what = v["note"].as_str().filter(|_| v["quiet"] == true).unwrap_or("sent; there is nothing to see from it by itself.");
+                                if v["uncertain"] == true || matches!(&step, Step::Key { keys } if crate::platform::keys::quiet(keys)) { uncertain_keys += 1; }
+                                let what = v["note"].as_str().filter(|_| v["quiet"] == true).unwrap_or("sent; effect not verified.");
                                 (useful, did) = (useful + usize::from(v["quiet"] == true), did || v["quiet"] == true);
                                 feedback.push(format!("· {label}: {what}"));
                                 return Ok(());
@@ -1579,7 +1600,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 session.finish(&msg);
                 return Ok(Outcome { message: msg, ok: false });
             } else if done && !halted {
-                recording.verified = session.mode == Mode::Run && unverified == 0;
+                recording.verified = session.mode == Mode::Run && unverified == 0 && uncertain_keys == 0;
                 // What did not get there is no example to follow.
                 if session.mode == Mode::Run && !guard::gave_up(&text) && ![guard::undone, guard::pending].iter().any(|f| f(&guard::unheld(&text, request))) && !guard::untouched(&text, request) { session.memory.worked(request, &way); }
                 // It says so against what was seen of its steps: the person has to know before they order
@@ -1594,7 +1615,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 // What they asked for next led away from the chat that was to be answered all the time.
                 let text = if stand.is_some_and(|s| s.always) && watched.is_some() && session.talks_in() != watched { stands::left(&text) } else { text };
                 let msg = if session.mode == Mode::DryRun { "Preview complete. No input sent.".into() }
-                    else { summary(&crate::providers::redact::scrub(text), verified, unverified, since(session, started)) };
+                    else if uncertain_keys > 0 && verified == 0 { "Sent the command, but I could not verify its effect.".into() }
+                    else { summary(&crate::providers::redact::scrub(text), verified, unverified + uncertain_keys, since(session, started)) };
                 session.finish(&msg);
                 return Ok(Outcome { message: msg, ok: !unseen && !unapproved });
             }
@@ -1631,8 +1653,13 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         }
         if did { worked = (turn, Instant::now()); }
         if ran > 0 && verified == verified_before && !stale && !did {
-            fruitless += 1;
-            if fruitless >= 3 {
+            attempts.failed(method.unwrap_or("another place"));
+            if attempts.count == 3 {
+                let choices = attempts.choices(offered.as_ref() == Some(&session.app_name()), model.sees());
+                if !choices.is_empty() { feedback.push(format!("Tried {} without effect. Switch to {choices}.", attempts.tried.join(", "))); }
+                else { attempts.count += 1; }
+            }
+            if attempts.count > 3 {
                 // What is there counts, also when the last touches did nothing.
                 let picture = drew && crafts.0 && craft::nothing_else(&session.user_request);
                 let msg = if picture && !session.recolours() { summary(PICTURE, verified, unverified, started) }
@@ -1643,15 +1670,15 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             }
             // Stuck on the first try: what is needed is often on screen but not in the list
             // (sites hide buttons from the accessibility tree). Show the window once.
-            if fruitless == 1 && model.sees() {
+            if attempts.count == 1 && attempts.tried.len() == 1 && model.sees() {
                 if let Ok(view) = session.run(&crate::engine::session::Step::Look, gate) {
                     if view["screenshot"] != "unavailable" {
                         feedback.push("(that did not work. A screenshot of the window is attached: if what you need is visible there but not in the list, use click_at on it.)".into());
                     }
                 }
             }
-        } else if verified > verified_before {
-            fruitless = 0;
+        } else if did {
+            attempts = Default::default();
         }
         if parsed_any {
             no_command = 0;

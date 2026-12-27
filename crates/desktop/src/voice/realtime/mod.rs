@@ -83,6 +83,7 @@ impl Screen {
 pub struct Realtime {
     ws: Shared,
     events: mpsc::Receiver<Value>,
+    buffered: std::collections::VecDeque<Value>,
     model: String,
     /// Tool calls of the last reply that still need an output item.
     pending: Vec<String>,
@@ -186,7 +187,7 @@ impl Realtime {
             let model = model.clone();
             thread::spawn(move || reader(ws, tx, barge, busy, speech, model));
         }
-        let mut rt = Self { ws, events, model, pending: vec![], server_started: false, screen: Screen::default(), barge, busy, speech, image: None, items: vec![], preview: false };
+        let mut rt = Self { ws, events, buffered: Default::default(), model, pending: vec![], server_started: false, screen: Screen::default(), barge, busy, speech, image: None, items: vec![], preview: false };
         loop {
             let ev = rt.next(gate)?;
             match ev["type"].as_str() {
@@ -233,6 +234,7 @@ impl Realtime {
                 crate::providers::failure::record(Some(crate::providers::failure::Failure { network: true, retry_after: Some(0), ..Default::default() }));
                 return Err("OpenAI Realtime stopped answering. Check the connection and try again.".into());
             }
+            if let Some(v) = self.buffered.pop_front() { self.noted(&v); return Ok(v); }
             match self.events.recv_timeout(Duration::from_millis(30)) {
                 Ok(v) if v["type"] == "openfall.closed" => return Err(crate::providers::redact::scrub(v["why"].as_str().unwrap_or("OpenAI Realtime closed the session."))),
                 Ok(v) => {

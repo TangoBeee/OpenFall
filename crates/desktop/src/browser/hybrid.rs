@@ -53,6 +53,11 @@ impl Desktop for Hybrid {
     fn place(&mut self, index: usize) -> Option<Option<[f64; 4]>> {
         if self.on_web { None } else { self.native.place(index) }
     }
+    fn pointer_position(&self) -> Option<(f64, f64)> { if self.on_web { None } else { self.native.pointer_position() } }
+    fn reveal_command(&mut self, path: &[String]) -> Option<[f64; 4]> { if self.on_web { None } else { self.native.reveal_command(path) } }
+    fn evidence(&self, copy: bool) -> crate::engine::session::Evidence {
+        if self.on_web && !copy { Default::default() } else { self.native.evidence(copy) }
+    }
     fn commands(&mut self, fresh: bool) -> Option<Vec<crate::engine::session::Command>> {
         if self.on_web { None } else { self.native.commands(fresh) }
     }

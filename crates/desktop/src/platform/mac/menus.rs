@@ -135,6 +135,18 @@ impl Native {
         if fresh || self.menus.as_ref().is_none_or(|m| m.pid != self.pid) { self.menus = Some(Menus::begin(self.pid)); }
         self.menus.as_mut()?.get(Duration::from_millis(if fresh { 1800 } else { 0 })).filter(|all| !all.is_empty()).map(<[_]>::to_vec)
     }
+    // Only a menu bar title can be pressed. Never press a menu entry, even one with children.
+    pub(super) fn reveal_title(&mut self, path: &[String]) -> Option<[f64; 4]> {
+        if path.len() != 2 || frontmost() != Some(self.pid) { return None; }
+        self.confirm_identity().ok()?;
+        let app = self.app.as_ref()?;
+        let title = at(app, &path[..1])?;
+        if title.string("AXRole")? != "AXMenuBarItem" || at(app, path)?.string("AXRole")? != "AXMenuItem" { return None; }
+        if title.act("AXPress") != 0 { return None; }
+        let item = at(app, path)?;
+        let rect = item.rect()?;
+        (frontmost() == Some(self.pid) && rect[1] > 0. && rect[2] > 0. && rect[3] > 0.).then_some(rect)
+    }
     /// Choose it. False where it is greyed out, and so nothing was done.
     pub(super) fn choose(&mut self, path: &[String]) -> Result<bool> {
         self.confirm_identity()?;

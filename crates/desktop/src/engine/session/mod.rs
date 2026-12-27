@@ -31,6 +31,8 @@ pub(crate) use consent::left_out;
 pub(crate) fn is_colour(word: &str) -> bool { palette::known(word).is_some() }
 mod execute;
 mod verify;
+mod quiet;
+pub use quiet::Evidence;
 mod pointer;
 mod sight;
 mod review;
@@ -254,6 +256,9 @@ fn made_up() -> bool { cfg!(test) && ["OPENFALL_LIVE_APP", "OPENFALL_WEB"].iter(
 pub enum Area { Screen, Dock, Menu, Desktop }
 
 pub trait Desktop {
+    fn pointer_position(&self) -> Option<Point> { None }
+    fn reveal_command(&mut self, _path: &[String]) -> Option<[f64; 4]> { None }
+    fn evidence(&self, _copy: bool) -> Evidence { Evidence::default() }
     /// Visible places outside the attached window, in global points. Never attach or reveal.
     fn landmarks(&self, _area: Area) -> Result<Vec<Node>> { Ok(vec![]) }
     fn exposed(&self, _at: Point) -> bool { !self.elsewhere() }

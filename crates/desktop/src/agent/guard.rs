@@ -122,12 +122,25 @@ pub fn safe_after_change(line: &crate::engine::lines::Line) -> bool {
 /// requests that ask for the same thing many times, are counted for each screen instead:
 /// "Next" on the next page is progress.
 #[derive(Default)]
-pub struct Loops { counts: std::collections::HashMap<(String, u64), u8>, known: std::collections::HashSet<String> }
+pub struct Loops { trail: std::collections::VecDeque<(u64, bool, u64)>, counts: std::collections::HashMap<(String, u64), u8>, known: std::collections::HashSet<String> }
 impl Loops {
     #[cfg(test)]
     pub fn check(&mut self, step: &Step, label: &str, screen: u64, many: bool) -> Verdict { self.allow(step, label, screen, many, 1) }
     /// `times` is how often the request itself asks for this very step: "put 3 of them in the cart".
     pub fn allow(&mut self, step: &Step, label: &str, screen: u64, many: bool, times: usize) -> Verdict {
+        let key = matches!(step, Step::Key { .. });
+        if times == 1 && (key || matches!(step, Step::Click { .. } | Step::ClickAt { .. })) {
+            let mut hash = DefaultHasher::new();
+            label.hash(&mut hash);
+            let here = (screen, key, hash.finish());
+            let n = self.trail.len();
+            for d in 2..=n / 2 {
+                if self.trail[n-d] == here && (1..d).any(|i| self.trail[n-i].1 != key)
+                    && (1..=d).all(|i| self.trail[n-i] == self.trail[n-d-i]) { return Verdict::Refuse; }
+            }
+            if n == 24 { self.trail.pop_front(); }
+            self.trail.push_back(here);
+        } else if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_)) { self.trail.clear(); }
         if !matches!(step, Step::Click { .. } | Step::Focus { .. } | Step::Fill { .. }) {
             return Verdict::Fresh;
         }
@@ -1254,7 +1267,7 @@ pub(crate) fn pointing_words(request: &str) -> String {
 }
 
 /// Whether the request explicitly forbids acting ("don't open it", "without clicking", "just point").
-fn forbids_acting(simple: &str) -> bool {
+pub(super) fn forbids_acting(simple: &str) -> bool {
     let r = format!(" {simple} ");
     if [" dont ", " do not ", " never ", " without "].iter().any(|prefix| r.match_indices(prefix).any(|(i,_)| {
         let rest = &r[i + prefix.len()..];
@@ -2179,4 +2192,65 @@ fn text_requests() {
     assert!(wants_text("open swiggy and search for biryani"));
     assert!(!wants_text("click the Save button"));
     assert!(!wants_text("open notes"));
+}
+
+pub fn method(step: &Step) -> &'static str {
+    match step {
+        Step::Key { .. } => "shortcut",
+        Step::Menu { .. } => "menu command",
+        Step::ClickAt { .. } | Step::GestureAt { .. } => "picture",
+        Step::Click { .. } | Step::Focus { .. } | Step::Gesture { .. } => "controls",
+        _ => "another place",
+    }
+}
+
+#[derive(Default)]
+pub struct Attempts {
+    pub tried: Vec<&'static str>,
+    pub count: usize,
+}
+impl Attempts {
+    pub fn exhausted(&self, method: &str) -> bool { self.count >= 3 && self.tried.contains(&method) }
+    pub fn failed(&mut self, method: &'static str) {
+        if !self.tried.contains(&method) {
+            self.tried.push(method);
+            if self.count >= 3 { self.count = 0; }
+        }
+        self.count += 1;
+    }
+    pub fn choices(&self, menu: bool, sees: bool) -> String {
+        [("menu command", menu), ("shortcut", true), ("picture", sees), ("controls", true), ("another place", true)]
+            .into_iter().filter_map(|(way, available)| (available && !self.tried.contains(&way)).then_some(way)).collect::<Vec<_>>().join(" or ")
+    }
+}
+
+#[test]
+fn change_approach_after_three_misses() {
+    let mut a = Attempts::default();
+    for _ in 0..3 { a.failed("controls"); }
+    assert!(a.exhausted("controls"));
+    assert_eq!(a.choices(false, false), "shortcut or another place");
+    a.failed("shortcut");
+    assert_eq!(a.count, 1);
+    a.failed("controls");
+    a.failed("shortcut");
+    assert!(a.exhausted("controls"));
+    a.failed("another place");
+    assert!(a.choices(false, false).is_empty());
+}
+
+#[test]
+fn keys_and_clicks_must_return_to_the_same_screens() {
+    let mut loops = Loops::default();
+    let key = Step::Key { keys: "enter".into() };
+    let click = Step::Click { id: 1, expect: None };
+    for page in 1..8 {
+        assert!(matches!(loops.check(&key, "enter", page, true), Verdict::Fresh));
+        loops.check(&click, "next", page + 1, true);
+    }
+    for _ in 0..2 {
+        loops.check(&key, "enter", 20, true);
+        loops.check(&click, "next", 21, true);
+    }
+    assert!(matches!(loops.check(&key, "enter", 20, true), Verdict::Refuse));
 }

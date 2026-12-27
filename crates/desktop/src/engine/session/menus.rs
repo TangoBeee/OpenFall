@@ -221,6 +221,7 @@ impl Session {
         self.asis = self.sight.as_ref().filter(|s| self.last_act.is_none_or(|t| t < s.at) && !crate::platform::is_browser(&self.app_name())).map(|s| s.shot.thumb.clone());
         let keys = Op::Key(it.keys.clone());
         if it.keys.is_empty() { self.left = None; } else { self.sets_out(&keys, None, None, &before); }
+        let evidence = self.evidence(&keys);
         let mut sent = self.desk.command(&it.path);
         // Its title is another one by now, as "Undo Typing" that became "Undo Paste": its shortcut is not.
         let renamed = |c: &Command| !it.keys.is_empty() && c.keys == it.keys && c.path[..c.path.len() - 1] == it.path[..it.path.len() - 1];
@@ -241,10 +242,11 @@ impl Session {
             // The app has taken it: what cannot be seen here may still show in the menu itself.
             let now = self.desk.commands(true).and_then(|all| all.into_iter().find(|c| c.path == it.path)).map(|c| c.on);
             quiet = true;
-            note = Some(match now { Some(on) if on != it.on => format!("It is {} now.", if on { "on" } else { "off" }), _ => "Done by the app; nothing in this window shows it.".into() });
+            note = Some(match now { Some(on) if on != it.on => format!("It is {} now.", if on { "on" } else { "off" }), _ => "The app accepted the command. Its effect is not visible.".into() });
         }
         let mut v = self.came_out(&before, after, verified, note, &app_before);
         if quiet { v["quiet"] = json!(true); }
+        self.check_key(evidence, &mut v);
         Ok(v)
     }
 
@@ -331,5 +333,17 @@ pub(super) mod tests {
         for other in ["what is the weather in Goa", "open youtube and play a song", "add a pen to my cart", "write a mail to the team", "find the cheapest phone", "show me the holiday plan"] {
             assert!(fit(other).is_empty(), "{other}: {:?}", fit(other));
         }
+    }
+}
+
+impl Session {
+    pub(crate) fn reveal_command(&mut self, name: &str, gate: &dyn Gate) -> Result<Option<[f64; 4]>> {
+        let Some(all) = self.desk.commands(false).or_else(|| self.desk.commands(true)) else { return Ok(None) };
+        let Ok(i) = pick(&all, name) else { return Ok(None) };
+        let c = &all[i];
+        if c.own || c.path.len() < 2 { return Ok(None); }
+        gate.settle()?;
+        self.check_instance()?;
+        Ok(self.desk.reveal_command(&c.path))
     }
 }

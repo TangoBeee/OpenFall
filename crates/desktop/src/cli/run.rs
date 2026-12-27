@@ -218,6 +218,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             if session.overheard { show::nothing(); }
             if let Some(note) = providers::limit::notice() { println!("{note}"); }
             println!("{}", o.message);
+            if o.ok { beside::finish(&mut session, gate, provider, model, &o.message); }
             if !o.ok {
                 std::process::exit(2)
             }
@@ -284,6 +285,9 @@ fn declined(session: &mut Session, why: String) -> session::Result<agent::Outcom
     Ok(agent::Outcome { message: message.into(), ok: true })
 }
 
+#[path = "beside.rs"]
+pub(crate) mod beside;
+
 #[path = "heard.rs"]
 mod heard;
 
@@ -291,6 +295,7 @@ pub(crate) type Warm = Option<thread::JoinHandle<session::Result<Box<dyn provide
 
 pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str, mut warm: Warm, provider: &str, early: &[agent::early::Certain], open: Option<&(String, String)>, heard: bool) -> session::Result<agent::Outcome> {
     session.user_request = text.to_string();
+    session.beside = None;
     session.private_answer = false;
     session.doubted = heard && open.is_none();
     let showing = session.show_only() || session.coaching();
@@ -321,6 +326,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             heard::Choice::Use(said) => Some(said),
         }
     } else { None };
+    let first = text;
     let text = chosen.as_deref().unwrap_or(text);
     let plainly = !session.doubted && !showing && !conflict;
     if native && !conflict {
@@ -382,6 +388,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     let mut doubt = String::new();
     let mut request = text.to_string();
     let mut left = text.to_string();
+    let mut prefix = vec![];
     // An answer to a plain question may have settled it by now.
     let plainly = !session.doubted && !showing && !conflict;
     if !plainly {
@@ -438,7 +445,10 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             };
             session.passing = false;
             match out {
-                Ok(out) if last && open.is_none() => return Ok(out),
+                Ok(out) if last && open.is_none() => {
+                    if ready.is_none() { session.beside = beside::Check::new(session, first, text, beside::Proof::Actions(done, vec![])); }
+                    return Ok(out);
+                }
                 Ok(_) => ran = done[..=i].to_vec(),
                 Err(e) if agent::over(&e) => return Err(e),
                 Err(e) if last && done.len() == 1 && open.is_none() && session.steps > before && matches!(step, agent::early::Certain::App(_) | agent::early::Certain::Keys(_)) => return Err(e),
@@ -457,6 +467,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             // An answer says more than what it opens: "yes, open Notes".
             request = agent::early::remaining(&if open.is_some() { agent::early::Split { done: split.done.clone(), rest: text.to_string() } } else { split.clone() });
         }
+        prefix = split.done;
         left = split.rest;
     } else if let Some(name) = open_app(text, |n| session.has_app(n)) {
         return agent::run_local(session, gate, &[name]);
@@ -478,7 +489,11 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
         // A resolved click or key can have taken effect even if the next observation failed.
         let result = lines.map(|lines| {
             let tiny = lines.len() == 1 && (matches!(lines[0].verb(), "click" | "scroll" | "key") || agent::shortcuts::volume_request(&left));
-            (tiny, agent::act(session, gate, &lines, &mut Default::default()))
+            let out = agent::act(session, gate, &lines, &mut Default::default());
+            if out.is_ok() && ready.is_none() {
+                session.beside = beside::Check::new(session, first, text, beside::Proof::Actions(prefix, lines));
+            }
+            (tiny, out)
         });
         match result {
             Ok((true, out)) => return out,

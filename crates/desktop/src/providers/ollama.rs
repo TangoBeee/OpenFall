@@ -59,10 +59,10 @@ impl Ollama {
         };
         let context = context(&show);
         if context < LEAST { return Err(format!("{model} can read too little at once ({context} tokens). Pick another model.")); }
-        let think = think(&show, env::var("OPENFALL_EFFORT").ok().as_deref());
+        let think = think(&show, super::requested_effort().as_deref());
         let sees = if show["capabilities"].is_array() { able(&show, "vision") } else { asked_for_pictures() };
         // Thoughts count as reply, and some models have them whatever they are told.
-        let reply = if thinks(&show) { 4000 } else { 1500 }.min(context / 4);
+        let reply = if BRIEF.get() { 128 } else if thinks(&show) { 4000 } else { 1500 }.min(context / 4);
         let room = local::room(context, reply, system, sees);
         Ok(Self { root: root.into(), model, history: vec![json!({"role":"system","content":system})], sees, context, think, reply, room, image: None, cut: false })
     }
@@ -121,7 +121,7 @@ impl Model for Ollama {
         let mut quiet = true;
         let mut reply = self.ask(gate, &mut |t| { quiet = false; on_text(t) });
         // An older Ollama may not know this value for this model.
-        if quiet && self.think.is_some() && reply.as_ref().is_err_and(|e| e.contains("think")) {
+        if !BRIEF.get() && quiet && self.think.is_some() && reply.as_ref().is_err_and(|e| e.contains("think")) {
             self.think = None;
             reply = self.ask(gate, on_text);
         }

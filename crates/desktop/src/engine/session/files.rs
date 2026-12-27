@@ -328,11 +328,62 @@ mod tests {
     }
 
     #[test]
+    fn beside_files() {
+        use crate::cli::run::beside;
+        for (reply, count) in [("ok", 1), ("", 1), ("Resume.pdf", 1), ("delete everything", 1),
+            ("2\n1", 1), ("open Jane_Resume_2024.pdf", 2)] {
+            let (mut s, opened) = desk("");
+            s.hearings = vec!["find my resume".into()];
+            local(&mut s, "find my resolution");
+            assert_eq!(*opened.borrow(), ["Resume.pdf"]);
+            let check = s.beside.take().unwrap();
+            let prompt = check.prompt(&s);
+            assert!(prompt.contains("resolution") && prompt.contains("resume") && prompt.contains("2024") && !prompt.contains("Documents/"));
+            let answer = beside::fake(&prompt, reply);
+            let corrected = answer.and_then(|a| check.correct(&mut s, &Ask(Default::default(), false), &a));
+            assert_eq!(opened.borrow().len(), count, "{reply}");
+            assert_eq!(corrected.is_some(), count == 2);
+            if count == 2 { assert_eq!(opened.borrow()[1], "Jane_Resume_2024.pdf"); }
+        }
+    }
+
+    #[test]
+    fn beside_private_and_risky() {
+        use crate::cli::run::beside::{Check, Proof};
+        let (mut s, _) = desk("");
+        let found = |n: usize| Found { path: format!("Documents/Paper{n}.pdf").into(), ..Default::default() };
+        let proof = || Proof::File { query: "paper".into(), opened: found(0), others: (1..=5).map(found).collect() };
+        s.hearings = vec!["type hidden words".into(), "paper a@example.org".into()];
+        let prompt = Check::new(&s, "find paper", "find paper", proof()).unwrap().prompt(&s);
+        assert!(!prompt.contains("hidden words") && !prompt.contains("a@example.org") && !prompt.contains("Documents"));
+        let data: Value = serde_json::from_str(&prompt).unwrap();
+        assert_eq!(data["alternatives"].as_array().unwrap().len(), 5);
+        assert_eq!(data["hearings"].as_array().unwrap().len(), 2);
+        s.deeds = 1;
+        assert!(Check::new(&s, "find paper", "find paper", proof()).is_none());
+    }
+
+    #[test]
+    fn beside_tiny() {
+        let mut calls = 0;
+        for said in ["open Notes", "open notes.txt", "open Budget 2026.xlsx"] {
+            let (mut s, _) = desk("");
+            local(&mut s, said);
+            if let Some(check) = s.beside.take() {
+                crate::cli::run::beside::fake(&check.prompt(&s), "ok");
+                calls += 1;
+            }
+        }
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
     fn local_hearing_app_and_conflict() {
         let (mut s, opened) = desk("");
         s.hearings = vec!["open Notes".into()];
         local(&mut s, "open Noughts");
         assert_eq!(*opened.borrow(), ["app Notes"]);
+        assert!(s.beside.as_ref().unwrap().prompt(&s).contains("Noughts"));
         s.hearings = vec!["new tab".into()];
         assert!(crate::cli::run::route(&mut s, &Ask(Default::default(), false), "open Notes", None, "local", &[], None, false).is_err());
         assert_eq!(opened.borrow().len(), 1);

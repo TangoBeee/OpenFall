@@ -226,7 +226,7 @@ impl Claude {
             match self.program.events.recv_timeout(Duration::from_millis(15)) {
                 Ok(Event::Gone) | Err(RecvTimeoutError::Disconnected) => return Err(FAIL.into()),
                 Ok(e) => {
-                    if env::var_os("OPENFALL_DEBUG_CLAUDE").is_some() {
+                    if !super::BRIEF.get() && env::var_os("OPENFALL_DEBUG_CLAUDE").is_some() {
                         let told = match &e { Event::Said(v) => v.to_string(), Event::Call { commands, .. } => format!("CALL {commands}"), Event::Gone => String::new() };
                         eprintln!("CLAUDE< {}", crate::providers::redact::scrub(told).chars().take(300).collect::<String>());
                     }
@@ -374,7 +374,7 @@ impl Model for Claude {
                 Heard::Nothing { begun } => {
                     crate::agent::trace(Instant::now(), if begun { "Claude Code fell silent in the middle of a reply" } else { "Claude Code gave no answer" });
                     // What it had begun to say may have been done already: the caller goes on from there.
-                    if begun { break; }
+                    if begun || super::BRIEF.get() { break; }
                     // The one that took over knows nothing of it.
                     if self.told > 0 { text = (AGAIN, None); }
                 }

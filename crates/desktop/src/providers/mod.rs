@@ -137,8 +137,20 @@ pub(crate) const EARLY: &str = "\u{0}early";
 /// Pictures for a server that does not say whether its model takes them.
 fn asked_for_pictures() -> bool { env::var("OPENFALL_VISION").is_ok_and(|v| v == "1") }
 
+// Only set on the dedicated, single-use check thread. Never change the process environment.
+thread_local! { static BRIEF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+pub(crate) fn brief(provider: &str, model: &str, system: &str, gate: &dyn Gate) -> Result<Box<dyn Model + Send>> {
+    BRIEF.set(true);
+    connect(provider, model, system, gate)
+}
+
+fn requested_effort() -> Option<String> {
+    if BRIEF.get() { Some("none".into()) } else { env::var("OPENFALL_EFFORT").ok() }
+}
+
 pub fn effort() -> String {
-    env::var("OPENFALL_EFFORT").ok().filter(|e| ["none", "minimal", "low", "medium", "high"].contains(&e.as_str())).unwrap_or_else(|| "low".into())
+    requested_effort().filter(|e| ["none", "minimal", "low", "medium", "high"].contains(&e.as_str())).unwrap_or_else(|| "low".into())
 }
 
 /// Start a provider. Slow setup (process start, handshake) happens here, so
@@ -346,7 +358,7 @@ pub(crate) fn post_stream(url: &str, headers: &[String], body: &Value, gate: &dy
     failure::record(None);
     if !headers.is_empty() { limit::check()?; }
     // A model on this computer may need many minutes to read a screen; Stop ends it at any time.
-    let most = if url.starts_with("http://") { 1800 } else { 300 };
+    let most = if BRIEF.get() { 6 } else if url.starts_with("http://") { 1800 } else { 300 };
     let mut config = format!("url = {}\nrequest = \"POST\"\nno-buffer\nsilent\nshow-error\nmax-time = {most}\nconnect-timeout = 10\n", cfg(url));
     config.push_str("header = \"content-type: application/json\"\n");
     if url.starts_with("https://") && failure::http2() {

@@ -73,6 +73,7 @@ struct Bar {
     servers: Option<(String, bool)>,
     pulling: bool,
     updates: bool,
+    checks: bool,
     /// Auto mode: nothing is asked. Whether it is on, and whether the one question before it is open.
     auto: bool,
     offers: bool,
@@ -90,7 +91,8 @@ struct Bar {
     result: String,
     /// Since when the tick is there that says it is done.
     ticked: Option<Instant>,
-    task: Option<mpsc::Receiver<End>>,
+    task: Option<mpsc::Receiver<(End, bool)>>,
+    checking: Option<mpsc::Receiver<(End, bool)>>,
     /// When to look again for what was asked for a later time, and where the one that starts was asked.
     look: Instant,
     place: String,
@@ -179,7 +181,7 @@ struct Warm {
     input: ChildStdin,
     born: Instant,
 }
-fn spawn(provider: &str, model: &str, auto: bool) -> io::Result<(Child, ChildStdin)> {
+fn spawn(provider: &str, model: &str, auto: bool, checks: bool) -> io::Result<(Child, ChildStdin)> {
     let bridge = std::env::current_exe()?;
     let agent = bridge.with_file_name(if cfg!(windows) { "openfall-runner.exe" } else { "openfall-runner" });
     let mut cmd = Command::new(agent);
@@ -194,6 +196,7 @@ fn spawn(provider: &str, model: &str, auto: bool) -> io::Result<(Child, ChildStd
         .arg(model)
         .arg(provider)
         .env("OPENFALL_BAR_STATUS", "1")
+        .env("OPENFALL_BESIDE", if checks { "1" } else { "0" })
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -367,6 +370,11 @@ impl Bar {
         if self.setup == "Ollama is not installed." {
             ui.hyperlink_to("Download Ollama", "https://ollama.com/download");
         }
+        if ui.checkbox(&mut self.checks, "Check uncertain actions with AI").changed() {
+            if preference("checks-off", !self.checks).is_err() { self.checks = !self.checks; }
+            self.drop_check();
+            if let Some(mut w) = self.warm.take() { let _ = w.child.kill(); }
+        }
         if ui.checkbox(&mut self.updates, "Check for updates daily").changed() {
             if preference("updates-off", !self.updates).is_err() {
                 self.updates = !self.updates;
@@ -391,7 +399,7 @@ impl Bar {
         if self.warm.as_ref().is_some_and(|w| w.key == key && w.born.elapsed() < Duration::from_secs(110)) {
             return;
         }
-        self.warm = spawn(&key.0, &key.1, self.auto && self.inside()).ok().map(|(child, input)| Warm { key, child, input, born: Instant::now() });
+        self.warm = spawn(&key.0, &key.1, self.auto && self.inside(), self.checks).ok().map(|(child, input)| Warm { key, child, input, born: Instant::now() });
     }
     /// Start what was asked for this time, or tell it. What there is to tell.
     fn due(&mut self) -> Option<String> {
@@ -409,10 +417,14 @@ impl Bar {
         self.submit();
         None
     }
+    fn drop_check(&mut self) {
+        if self.checking.take().is_some() { self.stop = None; }
+    }
     fn submit(&mut self) {
         if self.task.is_some() || self.draft.trim().is_empty() {
             return;
         }
+        self.drop_check();
         if let Some(on) = auto_wish(&self.draft) {
             self.draft.clear();
             if on && !self.auto { (self.offers, self.expanded) = (true, true); return; }
@@ -431,16 +443,38 @@ impl Bar {
         let key = self.key();
         let warm = self.warm.take().filter(|w| w.key == key && w.born.elapsed() < Duration::from_secs(110));
         let inside = self.inside();
+        let checks = self.checks && inside;
         let (text, place, auto) = (std::mem::take(&mut self.draft), std::mem::take(&mut self.place), self.auto && inside);
         std::thread::spawn(move || {
-            let exec = || -> io::Result<End> {
-                let (child, mut input) = match warm {
+            let exec = || -> io::Result<Option<End>> {
+                let (mut child, mut input) = match warm {
                     Some(w) => (w.child, w.input),
-                    None => spawn(&key.0, &key.1, auto)?,
+                    None => spawn(&key.0, &key.1, auto, checks)?,
                 };
                 if !place.is_empty() && inside { writeln!(input, "\u{1}place {place}")?; }
                 writeln!(input, "{}", text.replace(['\r', '\n'], " "))?;
                 input.flush()?;
+                let events = checks.then(|| {
+                    let err = child.stderr.take().unwrap();
+                    let updates = tx.clone();
+                    std::thread::spawn(move || {
+                        let mut rest = String::new();
+                        let mut shown = false;
+                        for line in io::BufReader::new(err).lines().map_while(Result::ok) {
+                            let words = |mark: &str| line.strip_prefix(mark).and_then(|v| serde_json::from_str::<String>(v).ok());
+                            if let Some(message) = words("\u{1}beside ") {
+                                shown = true;
+                                let _ = updates.send((end(true, false, &message, &rest), true));
+                            } else if let Some(message) = words("\u{1}corrected ").filter(|_| shown) {
+                                let _ = updates.send((End::Words(message), false));
+                            } else if !line.starts_with('\u{1}') || line == "\u{1}tick" || line.starts_with("\u{1}from ") || line == "\u{1}nothing" {
+                                rest.push_str(&line);
+                                rest.push('\n');
+                            }
+                        }
+                        (shown, rest)
+                    })
+                });
                 let waiter = std::thread::spawn(move || child.wait_with_output());
                 let mut stopped = false;
                 while !waiter.is_finished() {
@@ -453,9 +487,14 @@ impl Bar {
                 // Closing the runner's input is the stop signal.
                 drop(input);
                 let output = waiter.join().map_err(|_| io::Error::other("Runner closed"))??;
-                Ok(end(output.status.success(), stopped, &String::from_utf8_lossy(&output.stdout), &String::from_utf8_lossy(&output.stderr)))
+                let err = match events.map(|e| e.join()) {
+                    Some(Ok((true, _))) => return Ok(None),
+                    Some(Ok((false, err))) => err,
+                    _ => String::from_utf8_lossy(&output.stderr).into_owned(),
+                };
+                Ok(Some(end(output.status.success(), stopped, &String::from_utf8_lossy(&output.stdout), &err)))
             };
-            let _ = tx.send(exec().unwrap_or_else(|e| End::Words(e.to_string())));
+            if let Some(done) = exec().unwrap_or_else(|e| Some(End::Words(e.to_string()))) { let _ = tx.send((done, false)); }
         });
     }
 }
@@ -496,7 +535,7 @@ pub fn run(review: bool) -> Result<(), String> {
     let dir = crate::providers::config_dir();
     let first = !review && dir.as_ref().is_some_and(|d| !d.join("practiced").exists());
     let auto = !review && dir.as_ref().is_some_and(|d| d.join("auto-mode").exists());
-    let updates = !review && dir.is_some_and(|d| !d.join("updates-off").exists());
+    let updates = !review && dir.as_ref().is_some_and(|d| !d.join("updates-off").exists());
     let viewport = egui::ViewportBuilder::default()
         .with_title("Openfall")
         .with_decorations(false)
@@ -547,6 +586,8 @@ pub fn run(review: bool) -> Result<(), String> {
                 result: String::new(),
                 ticked: None,
                 task: None,
+                checking: None,
+                checks: !review && dir.is_some_and(|d| !d.join("checks-off").exists()),
                 look: Instant::now() + Duration::from_secs(5),
                 place: String::new(),
                 stop: None,

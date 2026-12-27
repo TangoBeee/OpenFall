@@ -84,9 +84,15 @@ impl eframe::App for Bar {
                     }
                     ctx.request_repaint_after(Duration::from_millis(100));
                 }
-                if let Some(Ok(end)) = self.task.as_ref().map(|rx| rx.try_recv()) {
-                    self.task = None;
-                    self.stop = None;
+                if self.checking.is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    if self.listening.is_some() || self.live.is_some() || !self.draft.is_empty() { self.drop_check(); }
+                }
+                let update = self.task.as_ref().or(self.checking.as_ref()).map(|rx| rx.try_recv());
+                if matches!(update, Some(Err(mpsc::TryRecvError::Disconnected))) { self.drop_check(); }
+                if let Some(Ok((end, checking))) = update {
+                    self.checking = self.task.take().filter(|_| checking);
+                    if !checking { self.stop = None; }
                     self.ticked = (end == End::Tick).then(Instant::now);
                     self.result = if let End::Words(text) = end { text } else { String::new() };
                     let height = if self.expanded { 260. } else if self.result.is_empty() { 46. } else { 160. };

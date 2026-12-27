@@ -222,7 +222,7 @@ impl Codex {
             }
         });
         // Codex defaults to no extra reasoning: the screen rows make most steps obvious.
-        let effort = env::var("OPENFALL_EFFORT").ok().filter(|e| ["none", "minimal", "low", "medium", "high"].contains(&e.as_str()))
+        let effort = (!super::BRIEF.get()).then(|| env::var("OPENFALL_EFFORT").ok()).flatten().filter(|e| ["none", "minimal", "low", "medium", "high"].contains(&e.as_str()))
             .or_else(|| crate::providers::models::least_effort(model))
             .or_else(|| low_effort_models().contains(&model.to_string()).then(|| "low".into()))
             .unwrap_or_else(|| "none".into());
@@ -320,7 +320,7 @@ impl Codex {
                             return Err("Codex tried to use a tool. Stopped.".into());
                         }
                     }
-                    if env::var_os("OPENFALL_DEBUG_CODEX").is_some() { eprintln!("CODEX< {}", crate::providers::redact::scrub(v.to_string()).chars().take(300).collect::<String>()); }
+                    if !super::BRIEF.get() && env::var_os("OPENFALL_DEBUG_CODEX").is_some() { eprintln!("CODEX< {}", crate::providers::redact::scrub(v.to_string()).chars().take(300).collect::<String>()); }
                     return Ok(Some(v));
                 }
                 Err(RecvTimeoutError::Disconnected) => return Err(CODEX_FAIL.into()),
@@ -396,7 +396,7 @@ impl Codex {
             };
             if msg["id"] == id {
                 if let Some(e) = msg["error"]["message"].as_str().map(codex_reason) {
-                    if effort_rejected(&e) && self.effort != "low" {
+                    if !super::BRIEF.get() && effort_rejected(&e) && self.effort != "low" {
                         // This model does not take that effort level: retry once at low.
                         self.retry_at_low(gate)?;
                         if !on_text("") { return Ok(Heard::All(streamed)); }
@@ -471,7 +471,7 @@ impl Codex {
                 "turn/completed" => {
                     let why = codex_reason(p["turn"]["error"]["message"].as_str().unwrap_or("turn did not complete"));
                     if p["turn"]["status"] != "completed" || retry_low {
-                        if (retry_low || effort_rejected(&why)) && self.effort != "low" {
+                        if !super::BRIEF.get() && (retry_low || effort_rejected(&why)) && self.effort != "low" {
                             self.retry_at_low(gate)?;
                             if !on_text("") { return Ok(Heard::All(streamed)); }
                             return self.once(user, image, wait, twice, gate, on_text);
@@ -531,13 +531,13 @@ impl Model for Codex {
         let image = self.image.take();
         let (mut text, mut picture) = (user, image.as_deref());
         for asked in 0..2 {
-            match self.once(text, picture, patience(self.usual, self.least, asked), asked == 0, gate, on_text)? {
+            match self.once(text, picture, patience(self.usual, self.least, asked), asked == 0 && !super::BRIEF.get(), gate, on_text)? {
                 Heard::All(said) => { self.talk.push((user.into(), said.clone())); return Ok(said); }
                 Heard::Nothing { took, begun } => {
                     crate::agent::trace(Instant::now(), if begun { "Codex fell silent in the middle of a reply" } else { "Codex gave no answer" });
                     self.relieved = self.other.is_some().then(|| Instant::now() + RELIEF).filter(|_| self.relieved.is_none_or(|t| t < Instant::now()));
                     // What it had begun to say may have been done already: the caller goes on from there.
-                    if begun { break; }
+                    if begun || super::BRIEF.get() { break; }
                     if took { (text, picture) = (AGAIN, None); }
                 }
             }

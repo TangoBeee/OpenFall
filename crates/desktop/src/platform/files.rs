@@ -358,6 +358,7 @@ pub fn at(path: PathBuf) -> Option<Found> {
 }
 
 /// "The last thing I downloaded" lies in that folder itself: nobody means what is deep inside of it.
+#[cfg(target_os = "macos")]
 pub fn on_top(want: &Want, stop: &dyn Fn() -> bool) -> Vec<Found> {
     let Some(dir) = want.place.as_deref().filter(|_| want.words.is_empty()).and_then(home_folder).filter(|f| *f != "Home").and_then(folder_path) else { return vec![] };
     walk(&[dir], want, 0, Duration::from_millis(1500), stop)

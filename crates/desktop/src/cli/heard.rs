@@ -111,13 +111,18 @@ pub(super) fn choose(s: &mut Session, gate: &dyn session::Gate, first: &str, fil
         let hits = s.search_files(&want, &expired);
         gate.check()?;
         let Some(best) = hits.first() else { continue };
-        if !agent::hearing::agree(&mut chosen, (best.path.clone(), next), (name, hits)) { return Ok(Choice::Conflict); }
+        if !agent::hearing::agree(&mut chosen, (best.path.clone(), next), (name, hits, said)) { return Ok(Choice::Conflict); }
     }
     gate.check()?;
-    let Some(((_, next), (query, hits))) = chosen else {
+    let Some(((_, next), (query, hits, said))) = chosen else {
         if files_allowed { s.history.file_search = None; }
         return Ok(promote(s, first, matched).map_or(Choice::Conflict, Choice::Use));
     };
     if expired() || matched.is_some() { return Ok(Choice::Conflict); }
-    Ok(s.picked_file(query, hits, next, gate)?.map_or(Choice::Conflict, Choice::Done))
+    let proof = next.is_empty().then(|| beside::Proof::File {
+        query: query.clone(), opened: hits[0].clone(), others: hits.iter().skip(1).take(5).cloned().collect(),
+    });
+    let Some(message) = s.picked_file(query, hits, next, gate)? else { return Ok(Choice::Conflict) };
+    s.beside = proof.and_then(|proof| beside::Check::new(s, first, &said, proof));
+    Ok(Choice::Done(message))
 }

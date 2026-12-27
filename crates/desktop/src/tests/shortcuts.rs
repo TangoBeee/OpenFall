@@ -1199,7 +1199,7 @@ fn followup_volume() {
     for (words, state, to) in [("louder","output volume:50, output muted:false",62), ("a little more","output volume:62, output muted:false",66), ("undo that","output volume:66, output muted:false",62)] {
         c.state.borrow_mut().sound = state;
         let (msg,calls,did) = c.with(words, &[], false);
-        assert!(calls == 0 && did.ends_with(&format!("output volume {to}'")), "{words}: {msg} {did}");
+        assert!(c.session.beside.is_none() && calls == 0 && did.ends_with(&format!("output volume {to}'")), "{words}: {msg} {did}");
     }
     c.state.borrow_mut().sound = "output volume:80, output muted:false";
     assert_eq!(c.with("more", &[], false).1, 1);
@@ -1214,4 +1214,33 @@ fn followup_model_context() {
     assert!(prompt.unwrap().contains("Last act (context only): Scroll -3"));
     c.state.borrow_mut().app = "Pine".into();
     assert!(!c.ask("a touch more").1.unwrap().contains("Last act (context only)"));
+}
+
+#[test]
+fn beside_only_after_uncertain_local_actions() {
+    use crate::cli::run::beside;
+    let mut calls = 0;
+    let mut c = Command::new();
+    for words in ["scroll down", "a bit more", "new tab", "click Save", "play/pause", "open Notes"] {
+        let (message, turns, did) = c.with(words, &[], false);
+        assert!(turns == 0 && !did.is_empty(), "{words}: {message}");
+        if let Some(check) = c.session.beside.take() {
+            calls += 1;
+            beside::fake(&check.prompt(&c.session), "ok");
+        }
+    }
+    assert_eq!(calls, 0);
+
+    let mut c = Command::new();
+    let (_, turns, did) = c.with("open Calendar and open Notes", &[], false);
+    assert_eq!(turns, 0);
+    assert!(did.ends_with("app Notes"));
+    let check = c.session.beside.take().unwrap();
+    let prompt = check.prompt(&c.session);
+    assert!(prompt.to_lowercase().contains("notes") && prompt.contains("Calendar"), "{prompt}");
+    assert!(beside::fake(&prompt, "ok").is_none());
+    assert!(check.correct(&mut c.session, &Allow, "open Notes").is_none());
+    assert_eq!(c.did(), did);
+    c.with("tell me a story", &["done \"Once upon a time.\""], false);
+    assert!(c.session.beside.is_none());
 }

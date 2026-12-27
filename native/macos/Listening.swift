@@ -239,6 +239,7 @@ extension Composer {
   }
   /// Words of a sentence that is still being said.
   func heardSoFar(_ text: String) {
+    dropCheck()
     guard selection == nil, captureID == nil, live == nil else { return }
     if speaker.on { interrupted(text); return }
     if run != nil && !cancelled && !held && (Ear.stepsIn(text) || now - startedAt < 3) {
@@ -314,6 +315,7 @@ extension Composer {
   static func oneLine(_ s: String, _ most: Int) -> String { String(s.split(whereSeparator: { $0.isNewline }).joined(separator: " ").prefix(most)) }
   /// A finished sentence, the other ways it was written down, and how sure recognition was of it.
   func heard(_ said: String, also others: [String] = [], sure: Double? = nil) {
+    dropCheck()
     guard selection == nil, captureID == nil, live == nil else { return }
     defer { held = false }
     // To end auto mode one hearing of it is enough, whoever may be meant.

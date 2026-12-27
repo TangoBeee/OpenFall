@@ -84,6 +84,25 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var started: TimeInterval = 0
 
   var pipe: Pipe?
+  var checking: (process: Process, input: Pipe)?
+  func dropCheck() {
+    try? checking?.input.fileHandleForWriting.close()
+    checking = nil
+  }
+  func checkEvent(_ status: String, from process: Process) -> Bool {
+    let parts = status.split(separator: " ", maxSplits: 1)
+    guard parts.count == 2, parts[0] == "\u{1}beside" || parts[0] == "\u{1}corrected",
+      let words = try? JSONDecoder().decode(String.self, from: Data(parts[1].utf8)) else { return false }
+    if parts[0] == "\u{1}beside" {
+      if run === process, !cancelled, let input = pipe {
+        checking = (process, input)
+        ended(words, 0)
+      }
+    } else if checking?.process === process, run == nil {
+      reply(words)
+    }
+    return true
+  }
   var token = UUID()
   var timer: Timer?
   var recording = false
@@ -235,6 +254,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   }
 
   @objc func submit() {
+    dropCheck()
     // Whatever goes on: this one is for the bar itself.
     if switches(field.stringValue) {
       field.stringValue = ""
@@ -314,6 +334,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     env["OPENFALL_NEEDS_ACCESS"] = AXIsProcessTrusted() ? nil : "1"
     env["PATH"] = commandPath
     env["OPENFALL_BAR_STATUS"] = "1"
+    env["OPENFALL_BESIDE"] = checksEnabled ? "1" : "0"
     // What only the person can allow is asked here, and they answer in words.
     env["OPENFALL_ASKS"] = "voice"
     // Apps asked to describe their pages stay ready for the next request.
@@ -344,7 +365,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
       if chunk.isEmpty { h.readabilityHandler = nil; collected.finish(); return }
       for status in collected.add(chunk) {
         DispatchQueue.main.async {
-          guard let self = self, self.run === process, !self.cancelled else { return }
+          guard let self, !self.checkEvent(status, from: process),
+            self.run === process, !self.cancelled else { return }
           if status.hasPrefix("\u{1}took ") {
             self.added.removeFirst(min(self.added.count, Int(status.dropFirst(6)) ?? 0))
             return
@@ -387,6 +409,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       let message = String(decoding: data, as: UTF8.self).trimmingCharacters(
         in: .whitespacesAndNewlines)
       guard let self = self else { return }
+      if self.checking?.process === process { self.checking = nil }
       if self.warm?.process === process { self.warm = nil }
       guard self.run === process else { return }
       self.ended(message, process.terminationStatus)
@@ -456,6 +479,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   // which listens, acts and reports back as JSON lines.
   var live: (process: Process, input: FileHandle, queue: DispatchQueue)?
   func startLive() {
+    dropCheck()
     guard let resources = Bundle.main.executableURL?.deletingLastPathComponent() else { return }
     dropWarm()
     let current = UUID()
@@ -675,6 +699,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   }
 
   func launch(_ text: String, _ snapshot: Data?, spoken:Bool = false) {
+    dropCheck()
     #if CHECK_UI
     if spoken || laterStarts { testVoiceSubmissions.append(laterPlace + text); return }
     #endif
@@ -929,7 +954,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   /// Dictation into the field: the words are shown for the person to check and send.
   func receiveSpeech(_ text:String?, final:Bool, failed:Bool, current:UUID) {
     guard recording, current == token else {return}
-    if let text, !text.isEmpty { lastTranscript = text }
+    if let text, !text.isEmpty { dropCheck(); lastTranscript = text }
     guard failed || final else {return}
     if final && !failed && !lastTranscript.isEmpty {
       field.stringValue = (base.isEmpty ? "" : base + " ") + lastTranscript

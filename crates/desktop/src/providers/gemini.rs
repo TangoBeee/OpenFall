@@ -101,7 +101,14 @@ impl Model for Gemini {
             "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
             self.model
         );
-        let body = self.request(user);
+        let mut body = self.request(user);
+        if super::BRIEF.get() {
+            body["generationConfig"] = json!({"maxOutputTokens":128});
+            if self.model.starts_with("gemini-3") {
+                let level = if self.model.contains("flash") { "minimal" } else { "low" };
+                body["generationConfig"]["thinkingConfig"] = json!({"thinkingLevel":level});
+            }
+        }
         let mut text = String::new();
         let mut usage = usage::Request::default();
         let mut cut = false;

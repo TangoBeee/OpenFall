@@ -409,6 +409,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     let login = row("Open at login","power.circle",#selector(toggleLogin))
     login.state = SMAppService.mainApp.status == .enabled ? .on : .off
     login.toolTip = "Starts out of sight, so the shortcut works right after you log in"
+    row("Check uncertain actions with AI","checkmark.circle",#selector(toggleChecks)).state = checksEnabled ? .on : .off
     row("Check for updates daily","arrow.clockwise",#selector(toggleUpdates)).state = updatesEnabled ? .on : .off
     if releaseURL != nil { row("Update available…","arrow.up.circle",#selector(openRelease)) }
     row("Close Openfall","xmark.circle",#selector(dismiss)).toolTip = closeHint
@@ -702,6 +703,13 @@ extension Composer {
         DispatchQueue.main.async { self.show("Observation unavailable.") }
       }
     }
+  }
+
+  var checksEnabled:Bool { !UserDefaults.standard.bool(forKey:"openfall.checksOff") }
+  @objc func toggleChecks() {
+    UserDefaults.standard.set(checksEnabled,forKey:"openfall.checksOff")
+    dropCheck()
+    dropWarm()
   }
 
   var updatesEnabled:Bool { !UserDefaults.standard.bool(forKey:"openfall.updatesOff") }

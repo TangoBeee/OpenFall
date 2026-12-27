@@ -1467,6 +1467,15 @@ extension Composer {
     Bubble.announce = announce
     let lines = StderrLines()
     precondition(lines.add(Data("\u{1}status Opening Notes\n\u{1}tick\n\u{1}from a.example.org\n\u{1}asks\n\u{1}took 1\nno such file\n".utf8)) == ["Opening Notes", "\u{1}tick", "\u{1}from a.example.org", "\u{1}asks", "\u{1}took 1"])
+    let checkingTask = Process(), checkingInput = Pipe()
+    run = checkingTask
+    pipe = checkingInput
+    cancelled = false
+    precondition(checkEvent("\u{1}beside \"Ready.\"", from: checkingTask))
+    precondition(run == nil && checking?.process === checkingTask)
+    dropCheck()
+    precondition(checkEvent("\u{1}corrected \"Too late.\"", from: checkingTask))
+    precondition(bubble.text != "Too late.")
     // Whatever else the engine marks is for the bar, and never part of an error.
     let more = StderrLines()
     precondition(more.add(Data("\u{1}awaits\n\u{1}awaits over\n\u{1}meant\n\u{1}nothing\nno such file\n".utf8)) == ["\u{1}awaits", "\u{1}awaits over", "\u{1}meant", "\u{1}nothing"])

@@ -48,7 +48,7 @@ impl OpenAi {
         #[allow(unused_mut)]
         let mut model = Self::build(provider, &base, model, headers, system);
         #[cfg(feature = "realtime")]
-        if model.hosted() && env::var("OPENFALL_SOCKET").map_or(true, |v| v != "off") {
+        if !BRIEF.get() && model.hosted() && env::var("OPENFALL_SOCKET").map_or(true, |v| v != "off") {
             if let Some(k) = model.headers.first().and_then(|h| h.strip_prefix("authorization: Bearer ")) {
                 let mut socket = super::socket::Socket::new(&base, k);
                 socket.warm(&model.ask_body(), &model.history);
@@ -88,7 +88,7 @@ impl OpenAi {
     /// Short replies only. Most screens make the next steps plain, and thinking about them
     /// doubles the time of a turn. The loop asks for care when something went wrong.
     /// OPENFALL_EFFORT overrides.
-    fn effort(&self) -> Option<String> { self.effort_from(env::var("OPENFALL_EFFORT").ok()) }
+    fn effort(&self) -> Option<String> { self.effort_from(super::requested_effort()) }
     fn effort_from(&self, set: Option<String>) -> Option<String> {
         // Not every server knows the field: elsewhere it is sent only when the person asks for it.
         if set.is_none() && !self.hosted() && !self.router() { return None; }
@@ -109,6 +109,7 @@ impl OpenAi {
             if self.hosted() { body["max_completion_tokens"] = json!(if self.ponder { 4000 } else { 1500 }); }
             if let Some(e) = effort { body["reasoning_effort"] = json!(e); }
         }
+        if BRIEF.get() { body[if self.hosted() { "max_completion_tokens" } else { "max_tokens" }] = json!(128); }
         for field in &self.refused { body.as_object_mut().map(|b| b.remove(*field)); }
         body
     }
@@ -251,7 +252,7 @@ impl Model for OpenAi {
                 Ok(())
             });
             match &result {
-                Err(e) if deltas.text.is_empty() && self.adapt(&body, e) => {}
+                Err(e) if !BRIEF.get() && deltas.text.is_empty() && self.adapt(&body, e) => {}
                 _ => break result,
             }
         };

@@ -610,6 +610,7 @@ pub struct Session {
     eye: Option<pointer::Eye>,
     pub private_answer: bool,
     pub history: crate::agent::Conversation,
+    pub(crate) beside: Option<crate::cli::run::beside::Check>,
     pending_files: Option<(String, Vec<crate::platform::files::Found>)>,
     /// Kept on this computer from task to task. Empty unless the bar loads it.
     pub memory: crate::agent::memory::Memory,
@@ -937,6 +938,7 @@ impl Session {
             mode: Mode::Run,
             private_answer: false,
             history: Default::default(),
+            beside: None,
             pending_files: None,
             memory: Default::default(),
             later: Default::default(),

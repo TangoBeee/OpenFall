@@ -1,4 +1,5 @@
 // GitHub owner/repository, named by the build that is published. Empty in one of your own, which then never asks.
+#[cfg(any(not(test), not(target_os = "macos")))]
 pub const REPOSITORY: &str = match option_env!("OPENFALL_REPOSITORY") {
     Some(name) => name,
     None => "",

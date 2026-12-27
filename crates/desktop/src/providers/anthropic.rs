@@ -78,7 +78,7 @@ impl Model for Anthropic {
         };
         let mut body = json!({
             "model": self.model,
-            "max_tokens": 16000,
+            "max_tokens": if super::BRIEF.get() { 128 } else { 16000 },
             "stream": true,
             "system": [{"type":"text","text":self.system,"cache_control":{"type":"ephemeral"}}],
             "cache_control": {"type":"ephemeral"},
@@ -87,7 +87,7 @@ impl Model for Anthropic {
         });
         let mut headers = vec![self.auth.clone(), "anthropic-version: 2026-10-21".into()];
         // Server-side refusal fallback on the models that support it.
-        if ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"].contains(&self.model.as_str()) {
+        if !super::BRIEF.get() && ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"].contains(&self.model.as_str()) {
             headers.push("anthropic-beta: server-side-fallback-2026-07-01".into());
             body["fallbacks"] = json!("default");
         }

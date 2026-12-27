@@ -13,6 +13,7 @@ pub fn command(args: &[String]) -> Result<()> {
     if verb != "open" {
         return Err("Expected browser open".into());
     }
+    if crate::keep_out::rules().active() { return Err(crate::keep_out::BLOCKED.into()); }
     let origin = crate::net::navigation::browser_origin(url)
         .ok_or("Expected HTTPS domain and path without credentials, query or fragment")?;
     let _lock = crate::engine::acting_lock::acquire()?;

@@ -125,6 +125,13 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
     };
     drop(input);
+    if !demo && mode == session::Mode::Run && place.is_none() && open_question.is_none() && early.is_empty() {
+        if let Some(saved) = crate::keep_out::command(&text) {
+            saved?;
+            println!("Added to your keep-out list.");
+            return Ok(());
+        }
+    }
     let mut text = agent::early::tidy(&text, &session).to_string();
     if text.is_empty() {
         return Err("Enter a request.".into());
@@ -543,6 +550,15 @@ pub(crate) fn website(session: &mut Session, gate: &mcp::Control, site: &navigat
 pub(crate) fn website_in(session: &mut Session, gate: &mcp::Control, site: &navigation::Site, browser: Option<&str>, last: bool) -> session::Result<agent::Outcome> {
     use session::Gate;
     let url = format!("https://{}/", site.host);
+    let list = crate::keep_out::rules();
+    if list.active() {
+        list.url(&url)?;
+        #[cfg(target_os = "macos")]
+        let target = browser.and_then(platform::resolve_app).or_else(platform::default_browser_os);
+        #[cfg(not(target_os = "macos"))]
+        let target = platform::default_browser_os();
+        list.app(&target.ok_or(crate::keep_out::BLOCKED)?)?;
+    }
     session.begin_acting()?;
     // Opening a page is navigation only; anything risky on the page still asks.
     if session.approve == session::Approve::All {

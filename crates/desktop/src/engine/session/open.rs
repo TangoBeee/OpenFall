@@ -250,6 +250,7 @@ impl Session {
     /// Open an https link in the named browser, else the attached browser, else the default one.
     fn goto(&mut self, raw: &str, app: Option<&str>, text: &str, gate: &dyn Gate) -> Result<Value> {
         let mut site = navigation::normalize_url(raw)?;
+        crate::keep_out::rules().url(&site.url)?;
         let said = navigation::mentioned(&self.user_request, &site.host);
         // A model writes "amazon.com" for "amazon": use the shop of the person's own country.
         let near = navigation::nearest(&site.host);
@@ -257,6 +258,7 @@ impl Session {
         if near != site.host && front && !navigation::spelled_out(&self.user_request, &site.host) {
             site.url = site.url.replacen(&site.host, &near, 1);
             site.host = near;
+            crate::keep_out::rules().url(&site.url)?;
         }
         if self.demo {
             return Err("Practice mode cannot open websites".into());
@@ -305,6 +307,7 @@ impl Session {
         // another app by the time its window comes.
         let window = browser.clone().or_else(|| self.desk.default_browser().and_then(|b| self.desk.resolve(&b).ok()));
         if let Some(b) = window.as_deref() {
+            crate::keep_out::rules().app(b)?;
             if let Some(v) = self.stay(b, &site, gate)? { return Ok(v); }
             // A tab that was only read in is led on to the next site: no row of left-over tabs.
             if self.results.is_none() && app.is_none() && self.reads_on_here(b) {
@@ -420,6 +423,7 @@ impl Session {
     /// Put an address in the browser's own address bar and go there. False when the bar did not
     /// take it exactly: a completed or shortened address would lead somewhere else.
     fn in_tab(&mut self, url: &str, gate: &dyn Gate) -> Result<bool> {
+        crate::keep_out::rules().url(url)?;
         let bar = |s: &Self| s.nodes.iter().position(|n| n.toolbar && n.edit && n.value.contains('.') && !n.value.trim().contains(' '));
         let Some(i) = bar(self) else { return Ok(false) };
         let key = self.nodes[i].key.clone();

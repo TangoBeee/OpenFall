@@ -25,6 +25,7 @@ pub(crate) fn desktop(demo: bool) -> Box<dyn Desktop> {
             // Ready by the time the first screen is read.
             std::thread::spawn(crate::capture::ocr::warm);
         }
+        let native = crate::keep_out::protect(native);
         #[cfg(feature = "realtime")]
         return Box::new(crate::browser::hybrid::Hybrid::new(native));
         #[cfg(not(feature = "realtime"))]

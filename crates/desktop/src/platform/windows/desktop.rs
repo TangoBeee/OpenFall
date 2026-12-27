@@ -73,6 +73,7 @@ impl Desktop for Native {
                 all.into_iter().nth(pick).ok_or("No app window is open")?
             }
         };
+        crate::keep_out::rules().app(&w.name)?;
         self.take(ui, w);
         self.bind()
     }
@@ -175,6 +176,7 @@ impl Desktop for Native {
     fn open(&mut self, name: &str) -> Result<()> {
         let ui = api()?;
         if let Some(w) = find(&ui, name, true) {
+            crate::keep_out::rules().app(&w.name)?;
             unsafe {
                 if IsIconic(w.hwnd) != 0 {
                     ShowWindowAsync(w.hwnd, 9); // SW_RESTORE, without waiting for an app that hangs
@@ -195,6 +197,7 @@ impl Desktop for Native {
         while Instant::now() < end {
             std::thread::sleep(Duration::from_millis(250));
             if let Some(w) = find(&ui, name, false) {
+                crate::keep_out::rules().app(&w.name)?;
                 self.take(ui, w);
                 return self.bind();
             }

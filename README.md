@@ -83,6 +83,10 @@ There is no account and no server of ours. What the AI you chose needs to see of
 
 Openfall can act in your real apps, so please read [SECURITY.md](SECURITY.md) before you rely on it. It says what leaves your computer, what is asked first and where the limits are.
 
+To keep an app or site out of reach, say or type “never touch Paper” or “stay out of vault.example” in the bar. Use the app’s actual name or the site’s domain. You can also edit `keep-out` in the Openfall settings folder, one name or domain per line. Remove entries there yourself. Each engine process reads the list at startup. Restart Openfall after editing it. An absent or empty file leaves this off.
+
+Site rules include subdomains. Openfall stops in recognized browsers when it cannot verify the page address. Some actions such as opening folders, running shell commands and following web redirects are limited while protections are on. This cannot prevent another app from redirecting a link or showing embedded content.
+
 ## Contributing
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and send a change. [Publishing](docs/releasing.md) says how the website and new versions go online.

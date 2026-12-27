@@ -38,6 +38,7 @@ impl Hybrid {
 }
 
 impl Desktop for Hybrid {
+    fn document_url(&self) -> Option<String> { if self.on_web { None } else { self.native.document_url() } }
     fn landmarks(&self, area: Area) -> Result<Vec<Node>> { self.native.landmarks(area) }
     fn exposed(&self, at: Point) -> bool { !self.on_web && self.native.exposed(at) }
     fn hands(&mut self) -> Result<Box<dyn Hands>> {

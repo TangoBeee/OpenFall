@@ -1,0 +1,285 @@
+//! One app name or site per line. Only the settings file can remove a line.
+use crate::{engine::{session::*, risk::Gesture}, platform::{self, Point}, net::navigation, capture::shot::Shot};
+use std::time::Duration;
+use std::{fs, io::Write, path::Path, sync::OnceLock};
+
+const FILE: &str = "keep-out";
+pub const BLOCKED: &str = "Blocked by your keep-out list.";
+
+#[derive(Default)]
+pub struct Rules { apps: Vec<String>, sites: Vec<String>, unreadable: bool }
+
+pub fn rules() -> &'static Rules {
+    static LIST: OnceLock<Rules> = OnceLock::new();
+    LIST.get_or_init(|| {
+        if cfg!(test) { return Rules::default(); }
+        let Some(dir) = crate::providers::config_dir() else { return Rules::default() };
+        match fs::read_to_string(dir.join(FILE)) {
+            Ok(text) => Rules::parse(&text),
+            Err(e) => Rules { unreadable: e.kind() != std::io::ErrorKind::NotFound, ..Default::default() },
+        }
+    })
+}
+
+fn host(url: &str) -> String {
+    let authority = url.split_once("://").map_or(url, |(_, a)| a).split(['/', '?', '#']).next().unwrap_or_default();
+    let name = authority.rsplit('@').next().unwrap_or_default().split(':').next().unwrap_or_default();
+    name.trim_end_matches('.').to_lowercase()
+}
+
+impl Rules {
+    fn parse(text: &str) -> Self {
+        let mut list = Self::default();
+        for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = line.to_lowercase();
+            let name = lower.strip_suffix(".app").or_else(|| lower.strip_suffix(".exe")).unwrap_or(&lower);
+            let site = if lower.contains('.') { Some(host(&lower)) } else { navigation::known(name) };
+            if let Some(site) = site { list.sites.push(site.trim_start_matches("www.").to_owned()); }
+            if !name.contains('/') { list.apps.push(name.to_owned()); }
+        }
+        list
+    }
+    pub fn active(&self) -> bool { self.unreadable || !self.apps.is_empty() || !self.sites.is_empty() }
+    pub fn sites(&self) -> bool { self.unreadable || !self.sites.is_empty() }
+
+    pub fn app(&self, name: &str) -> Result<()> {
+        if !self.active() { return Ok(()); }
+        let name = name.trim().to_lowercase();
+        let name = name.trim_end_matches(".app").trim_end_matches(".exe").to_owned();
+        if self.unreadable || name.is_empty() || self.apps.iter().any(|a| a == &name ||
+            matches!(platform::exactly(a, std::slice::from_ref(&name)), platform::Pick::One(_)) ||
+            matches!(platform::exactly(&name, std::slice::from_ref(a)), platform::Pick::One(_))) {
+            return Err(BLOCKED.into());
+        }
+        Ok(())
+    }
+    pub fn document(&self, app: &str, url: Option<String>) -> Result<()> {
+        match url {
+            Some(url) if url.starts_with("file:") && !platform::is_browser(app) => Ok(()),
+            Some(url) => self.url(&url),
+            None if platform::is_browser(app) => Err(BLOCKED.into()),
+            None => Ok(()),
+        }
+    }
+    pub fn url(&self, url: &str) -> Result<()> {
+        if !self.sites() { return Ok(()); }
+        let h = host(url);
+        if self.unreadable || h.is_empty() || h.contains(['%', '\\']) || self.sites.iter().any(|s| h == *s || h.strip_suffix(s).is_some_and(|p| p.ends_with('.'))) {
+            return Err(BLOCKED.into());
+        }
+        Ok(())
+    }
+}
+
+fn wish(text: &str) -> Option<String> {
+    let text = text.trim();
+    if !matches!(text.as_bytes().first(), Some(b'n' | b'N' | b's' | b'S' | b'p' | b'P')) { return None; }
+    let words = text.trim_end_matches(['.', '!']).to_lowercase();
+    let words = words.strip_prefix("please ").unwrap_or(&words);
+    let name = words.strip_prefix("never touch ").or_else(|| words.strip_prefix("stay out of "))?.trim();
+    let name = name.strip_prefix("my ").unwrap_or(name).trim();
+    if name.is_empty() || name.contains(['?', ',', ';']) || name.chars().any(char::is_control)
+        || name.contains(" and then ") || name.len() > 200 { return None; }
+    if name.contains('/') || name.contains('@') {
+        return navigation::normalize_url(name).ok().map(|site| site.host);
+    }
+    Some(name.into())
+}
+
+fn add(dir: &Path, name: &str) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(FILE);
+    if path.is_symlink() { return Err(std::io::ErrorKind::PermissionDenied.into()); }
+    if fs::read_to_string(&path).is_ok_and(|s| s.lines().any(|l| l.trim().eq_ignore_ascii_case(name))) { return Ok(()); }
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.create(true).append(true).open(path)?;
+    file.write_all(format!("\n{name}\n").as_bytes())
+}
+
+pub fn command(text: &str) -> Option<Result<()>> {
+    let name = wish(text)?;
+    Some(crate::providers::config_dir().and_then(|d| add(&d, &name).ok()).ok_or_else(|| "Couldn't save the keep-out list.".into()))
+}
+
+pub fn protect(inner: Box<dyn Desktop>) -> Box<dyn Desktop> {
+    if !rules().active() { return inner; }
+    Box::new(Guard { inner, rules: rules() })
+}
+
+struct Guard<'a> { inner: Box<dyn Desktop>, rules: &'a Rules }
+
+impl Guard<'_> {
+    fn here(&self) -> Result<()> {
+        let title = self.inner.app();
+        let name = title.split(" — ").next().unwrap_or_default();
+        self.rules.app(name)?;
+        if self.rules.sites() {
+            self.rules.document(name, self.inner.document_url())?;
+        }
+        Ok(())
+    }
+}
+
+// Keep the check next to the operation, even when a window changes after attachment.
+impl Desktop for Guard<'_> {
+    fn attach(&mut self, app: Option<&str>) -> Result<()> {
+        if let Some(a) = app { self.rules.app(a)?; }
+        self.inner.attach(app)?;
+        self.here()
+    }
+    fn app(&self) -> String { if self.here().is_ok() { self.inner.app() } else { String::new() } }
+    fn open(&mut self, name: &str) -> Result<()> {
+        self.rules.app(name)?;
+        if let Some(owner) = self.inner.running(name) { self.rules.app(&owner)?; }
+        self.inner.open(name)?;
+        self.here()
+    }
+    fn open_url(&mut self, url: &str, app: Option<&str>) -> Result<()> {
+        self.rules.url(url)?;
+        let browser = app.map(str::to_owned).or_else(|| self.inner.default_browser()).ok_or(BLOCKED)?;
+        self.rules.app(&browser)?;
+        if let Ok(found) = self.inner.resolve(&browser) { self.rules.app(&found)?; }
+        self.inner.open_url(url, app)
+    }
+    fn quit(&mut self, name: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
+        self.rules.app(name)?;
+        self.inner.quit(name, stop)
+    }
+    fn command_line(&mut self, job: &crate::engine::shell::Job, stop: &dyn Fn() -> bool) -> Result<platform::command::Ran> {
+        if !job.line.starts_with("files ") { return Err(BLOCKED.into()); }
+        self.inner.command_line(job, stop)
+    }
+    // Whole-screen and cross-app operations cannot be confined to the checked window.
+    fn open_folder(&mut self, _: &str) -> Result<()> { Err(BLOCKED.into()) }
+    fn show(&mut self, _: &str) -> Result<()> { Err(BLOCKED.into()) }
+    fn exposed(&self, _: platform::Point) -> bool { false }
+    fn document_url(&self) -> Option<String> { self.here().ok()?; self.inner.document_url() }
+    fn pointer_position(&self) -> Option<Point> { self.inner.pointer_position() }
+    fn reveal_command(&mut self, path: &[String]) -> Option<[f64; 4]> { self.here().ok()?; self.inner.reveal_command(path) }
+    fn evidence(&self, copy: bool) -> Evidence { if self.here().is_err() { return Default::default(); } self.inner.evidence(copy) }
+    fn instance(&self) -> Result<Option<crate::platform::Identity>> { self.here()?; self.inner.instance() }
+    fn capture_rgb(&mut self) -> Result<(crate::capture::shot::Rgb, [f64; 4])> { self.here()?; self.inner.capture_rgb() }
+    fn held_key(&mut self, key: &str, down: bool) -> Result<()> { if down { self.here()?; } self.inner.held_key(key, down) }
+    fn held_mouse(&mut self, at: Option<Point>) -> Result<()> { if at.is_some() { self.here()?; } self.inner.held_mouse(at) }
+    fn read(&mut self) -> Result<Vec<Node>> { self.here()?; self.inner.read() }
+    fn truncation(&self) -> Truncation { if self.here().is_err() { return Default::default(); } self.inner.truncation() }
+    fn rebind(&mut self) -> Result<()> { self.here()?; self.inner.rebind() }
+    fn commands(&mut self, fresh: bool) -> Option<Vec<Command>> { self.here().ok()?; self.inner.commands(fresh) }
+    fn command(&mut self, path: &[String]) -> Result<bool> { self.here()?; self.inner.command(path) }
+    fn adjust(&mut self, index: usize, to: f64) -> Result<()> { self.here()?; self.inner.adjust(index, to) }
+    fn perform(&mut self, index: Option<usize>, op: &Op) -> Result<()> { self.here()?; self.inner.perform(index, op) }
+    fn came_up(&self, since: std::time::SystemTime) -> Option<(String, bool)> { self.inner.came_up(since) }
+    fn leave(&mut self, since: std::time::SystemTime) -> bool { if self.here().is_err() { return Default::default(); } self.inner.leave(since) }
+    fn running(&self, name: &str) -> Option<String> { self.inner.running(name) }
+    fn resolve(&self, name: &str) -> Result<String> { self.inner.resolve(name) }
+    fn has_app(&self, name: &str) -> bool { self.inner.has_app(name) }
+    fn default_browser(&self) -> Option<String> { self.inner.default_browser() }
+    fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { self.inner.files(want, stop) }
+    fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { self.inner.allow_folders() }
+    fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { self.inner.resumes(stop) }
+    fn path_for_window(&mut self, path: &str) -> Result<()> { self.here()?; self.inner.path_for_window(path) }
+    fn opens_with(&self, path: &std::path::Path) -> Option<String> { self.inner.opens_with(path) }
+    fn settings(&self, words: &str) -> Option<(String, bool)> { self.inner.settings(words) }
+    fn home(&self) -> Option<std::path::PathBuf> { self.inner.home() }
+    fn read_web(&mut self, urls: &[String], time: Duration, enough: usize, stop: &dyn Fn() -> bool) -> Vec<Result<crate::net::fetch::Got>> { self.inner.read_web(urls, time, enough, stop) }
+    fn every(&mut self, want: &dyn Fn(&Node) -> bool, most: usize) -> Result<(Vec<Node>, bool)> { self.here()?; self.inner.every(want, most) }
+    fn boxes(&mut self) -> Result<Option<Vec<(Node, Vec<usize>)>>> { self.here()?; self.inner.boxes() }
+    fn bring(&mut self, want: &dyn Fn(&Node) -> bool, nth: usize) -> Result<Option<bool>> { self.here()?; self.inner.bring(want, nth) }
+    fn find(&mut self, text: &str) -> Result<Vec<Node>> { self.here()?; self.inner.find(text) }
+    fn user_idle(&self) -> Option<Duration> { self.inner.user_idle() }
+    fn capture(&mut self, full: bool) -> Result<Shot> { self.here()?; self.inner.capture(full) }
+    fn sees(&mut self) -> bool { if self.here().is_err() { return Default::default(); } self.inner.sees() }
+    fn pictured(&mut self) -> bool { if self.here().is_err() { return Default::default(); } self.inner.pictured() }
+    fn place(&mut self, index: usize) -> Option<Option<[f64; 4]>> { self.here().ok()?; self.inner.place(index) }
+    fn words(&mut self, shot: &Shot) -> Vec<(String, [f64; 4])> { if self.here().is_err() { return Default::default(); } self.inner.words(shot) }
+    fn click_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> { self.here()?; self.inner.click_at(x, y, borrow) }
+    fn own_mouse(&self) -> Option<bool> { self.here().ok()?; self.inner.own_mouse() }
+    fn own_drag(&self) -> bool { if self.here().is_err() { return Default::default(); } self.inner.own_drag() }
+    fn knock(&mut self, at: Point) -> Result<bool> { self.here()?; self.inner.knock(at) }
+    fn soft_breaks(&mut self, on: bool) { self.inner.soft_breaks(on) }
+    fn lend(&mut self, real: bool) { self.inner.lend(real) }
+    fn in_front(&self) -> bool { if self.here().is_err() { return Default::default(); } self.inner.in_front() }
+    fn moved_on(&self) -> bool { if self.here().is_err() { return true; } self.inner.moved_on() }
+    fn elsewhere(&self) -> bool { if self.here().is_err() { return true; } self.inner.elsewhere() }
+    fn bounds(&mut self) -> Option<[f64; 4]> { self.here().ok()?; self.inner.bounds() }
+    fn view(&self) -> Option<[f64; 4]> { self.here().ok()?; self.inner.view() }
+    fn reveal(&mut self, index: usize) -> Result<bool> { self.here()?; self.inner.reveal(index) }
+    fn gesture(&mut self, kind: Gesture, from: Point, to: Option<Point>, gate: &dyn Gate) -> Result<()> { self.here()?; self.inner.gesture(kind, from, to, gate) }
+    fn hit(&mut self, x: f64, y: f64) -> Option<Node> { self.here().ok()?; self.inner.hit(x, y) }
+    fn focused_text(&mut self) -> Option<FocusedText> { self.here().ok()?; self.inner.focused_text() }
+    fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> { self.here()?; self.inner.set_text_range(before, range) }
+    fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> { self.here()?; self.inner.replace_text_range(before, range, with) }
+}
+
+#[test]
+fn keep_out_before_read_or_input() {
+    struct Paper;
+    impl Desktop for Paper {
+        fn app(&self) -> String { "Paper — Draft".into() }
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn read(&mut self) -> Result<Vec<Node>> { panic!("read protected window") }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { panic!("acted there") }
+        fn open_url(&mut self, _: &str, _: Option<&str>) -> Result<()> { panic!("opened protected site") }
+    }
+    let rules = Rules::parse("Paper\nvault.example");
+    let mut d = Guard { inner: Box::new(Paper), rules: &rules };
+    assert!(d.attach(None).is_err());
+    assert!(d.open("Paper").is_err());
+    assert!(d.read().is_err());
+    assert!(d.perform(None, &Op::Type("test".into())).is_err());
+    assert!(d.perform(None, &Op::Key("return".into())).is_err());
+    assert!(d.open_url("https://inbox.vault.example/", Some("Leaf")).is_err());
+}
+
+#[test]
+fn keep_out_after_navigation() {
+    use std::{cell::Cell, rc::Rc};
+    struct Page(Rc<Cell<&'static str>>);
+    impl Desktop for Page {
+        fn app(&self) -> String { "Leaf — Paper".into() }
+        fn document_url(&self) -> Option<String> { Some(self.0.get().into()) }
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
+    }
+    let rules = Rules::parse("Paper\nhttps://www.vault.example/start");
+    let page = Rc::new(Cell::new("https://notvault.example/vault.example"));
+    let mut d = Guard { inner: Box::new(Page(page.clone())), rules: &rules };
+    d.attach(None).unwrap();
+    d.read().unwrap();
+    d.perform(None, &Op::Click).unwrap();
+    page.set("https://account.VAULT.example.:443/one");
+    assert_eq!(d.read().unwrap_err(), BLOCKED);
+    assert!(d.perform(None, &Op::Click).is_err());
+    assert!(d.perform(None, &Op::Fill("test".into())).is_err());
+    assert!(d.capture(true).is_err());
+    assert!(rules.url("https://vault.example.other.example/").is_ok());
+    assert!(!Rules::parse("  \n").active());
+    assert!(Rules::parse("Paper.app").app("Paper").is_err());
+    assert!(rules.app("PAPER.exe").is_err());
+    assert!(rules.app("Paper Mill").is_ok());
+}
+
+#[test]
+fn keep_out_only_adds_a_name_or_host() {
+    assert_eq!(wish("Never touch Paper!").as_deref(), Some("paper"));
+    assert_eq!(wish("Stay out of my Banking App.").as_deref(), Some("banking app"));
+    assert_eq!(wish("stay out of https://vault.example/area").as_deref(), Some("vault.example"));
+    for other in ["remove Paper", "allow Paper", "say never touch Paper", "never touch", "never touch Paper\nLeaf"] {
+        assert!(wish(other).is_none());
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/keep-out-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for name in ["paper", "vault.example", "paper"] { add(&dir, name).unwrap(); }
+    let path = dir.join(FILE);
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text.split_whitespace().collect::<Vec<_>>(), ["paper", "vault.example"]);
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&path.metadata().unwrap().permissions()) & 0o777, 0o600);
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}

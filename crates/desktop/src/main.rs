@@ -2,6 +2,7 @@ mod agent;
 mod capture;
 mod cli;
 mod engine;
+mod keep_out;
 mod mcp;
 mod net;
 mod platform;

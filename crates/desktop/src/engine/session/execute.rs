@@ -377,6 +377,15 @@ impl Session {
             Op::Type(_) | Op::Key(_) => focused.as_ref(),
             _ => None,
         });
+        let list = crate::keep_out::rules();
+        if list.sites() {
+            if let Some(n) = subject.filter(|n| n.role == "link" || n.toolbar) {
+                if n.value.starts_with("https://") || n.value.starts_with("http://") { list.url(&n.value)?; }
+            }
+            if let Op::Type(s) | Op::Fill(s) = &op {
+                if let Ok(site) = crate::net::navigation::normalize_url(s) { list.url(&site.url)?; }
+            }
+        }
         let (own, flagged) = (self.own(), self.ordered());
         // A person's own steps are held against what they said, each by itself (see `consent`).
         let mut verdict = risk::assess(&op, subject, &self.nodes, &self.desk.app(), flagged && !own);

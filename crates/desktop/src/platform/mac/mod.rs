@@ -274,6 +274,8 @@ impl Native {
 
     fn attach_pid(&mut self, pid: i32, name: String) -> Result<()> { self.bind_pid(pid, name, true) }
     fn bind_pid(&mut self, pid: i32, name: String, restore: bool) -> Result<()> {
+        let list = crate::keep_out::rules();
+        if !name.is_empty() { list.app(&name)?; }
         // Its settings and its questions are for the person alone.
         if proc_info(pid).is_ok_and(|(_, path)| path.file_name().is_some_and(|f| is_openfall(&f.to_string_lossy()))) { return Err("Openfall does not operate its own windows. The person does that.".into()); }
         let app = Element::app(pid).ok_or("Cannot reach that app")?;
@@ -282,13 +284,16 @@ impl Native {
         if self.pid != pid {
             self.release_web();
         }
-        self.name = app.string("AXTitle").filter(|s| !s.is_empty()).unwrap_or(name);
+        let owner = app.string("AXTitle").filter(|s| !s.is_empty()).unwrap_or(name);
+        list.app(&owner)?;
+        self.name = owner;
         self.pid = pid;
         self.app = Some(app);
         self.secure = SecureFields::default();
         self.handles.clear();
         self.trunc = Truncation::default();
         self.page = None;
+        if list.sites() { list.document(&self.name, self.document_url())?; }
         self.enable_web();
         self.takes_own_mouse = web::own_mouse(pid);
         self.gecko = self.takes_own_mouse && web::gecko(pid);
@@ -323,6 +328,7 @@ impl Native {
     }
     /// To the front with a program that is running, and on in it.
     fn go_to(&mut self, pid: i32, name: String) -> Result<()> {
+        crate::keep_out::rules().app(&name)?;
         activate_pid(pid);
         let end = Instant::now() + Duration::from_millis(1500);
         while frontmost() != Some(pid) && Instant::now() < end {

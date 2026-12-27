@@ -1,6 +1,7 @@
 use super::*;
 
 impl Desktop for Native {
+    fn document_url(&self) -> Option<String> { self.window()?.string("AXDocument") }
     fn landmarks(&self, area: crate::engine::session::Area) -> Result<Vec<Node>> { landmarks::read(self, area) }
     fn exposed(&self, at: Point) -> bool { landmarks::exposed(self.pid, at) }
     fn hands(&mut self) -> Result<Box<dyn crate::engine::session::Hands>> { Ok(Box::new(self.quick()?)) }
@@ -229,6 +230,7 @@ impl Desktop for Native {
         if let Some((pid, owner)) = apps::running(name, false) { return self.go_to(pid, owner); }
         let resolved = resolve_name(name)?;
         let name = resolved.as_str();
+        crate::keep_out::rules().app(name)?;
         let status = Command::new("/usr/bin/open")
             .args(["-a", name])
             .stdout(std::process::Stdio::null())
@@ -264,7 +266,8 @@ impl Desktop for Native {
     fn leave(&mut self, since: std::time::SystemTime) -> bool { !excluded().contains(&self.pid) && apps::leave(self.pid, since) }
     fn running(&self, name: &str) -> Option<String> { apps::open_now(name).map(|(_, name)| name) }
     fn quit(&mut self, name: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
-        let (pid, _) = apps::open_now(name).filter(|(pid, _)| !excluded().contains(pid)).ok_or("It is not open")?;
+        let (pid, owner) = apps::open_now(name).filter(|(pid, _)| !excluded().contains(pid)).ok_or("It is not open")?;
+        crate::keep_out::rules().app(&owner)?;
         apps::end(pid, Duration::from_millis(2000), stop)
     }
     fn user_idle(&self) -> Option<Duration> {

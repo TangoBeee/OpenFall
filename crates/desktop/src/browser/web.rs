@@ -145,6 +145,8 @@ pub struct Web {
 impl Web {
     /// Reconnect to Openfall's window of this browser, or start it (on `url`).
     pub fn open(name: &str, url: &str) -> Result<Self> {
+        crate::keep_out::rules().app(name)?;
+        crate::keep_out::rules().url(url)?;
         let exe = executable(name).ok_or_else(|| format!("{name} is not installed"))?;
         let dir = profile(name)?;
         if let Some(mut w) = endpoint(&dir).and_then(|(p, path)| socket(p, &path)).and_then(|ws| Self::start(ws, name).ok()) {
@@ -203,7 +205,17 @@ impl Web {
         Ok(w)
     }
 
+    fn allowed(&mut self, target: &str) -> Result<()> {
+        let list = crate::keep_out::rules();
+        if list.sites() {
+            let info = self.call_browser("Target.getTargetInfo", json!({"targetId":target}))?;
+            list.url(info["targetInfo"]["url"].as_str().unwrap_or_default())?;
+        }
+        Ok(())
+    }
+
     fn attach(&mut self, target: &str) -> Result<()> {
+        self.allowed(target)?;
         let a = self.call_browser("Target.attachToTarget", json!({"targetId":target,"flatten":true}))?;
         self.session = a["sessionId"].as_str().ok_or(LOST)?.to_string();
         self.target = target.to_string();
@@ -221,6 +233,7 @@ impl Web {
 
     /// Bring this window to the front.
     pub fn front(&mut self) {
+        if crate::keep_out::rules().sites() && self.allowed(&self.target.clone()).is_err() { return; }
         let _ = self.call_browser("Target.activateTarget", json!({"targetId":self.target}));
         if let Some(pid) = self.pid {
             crate::platform::activate_pid(pid);
@@ -228,6 +241,7 @@ impl Web {
     }
 
     pub fn navigate(&mut self, url: &str) -> Result<()> {
+        crate::keep_out::rules().url(url)?;
         self.follow()?;
         self.loading = true;
         let r = self.call("Page.navigate", json!({"url":url}))?;
@@ -339,6 +353,7 @@ impl Web {
                 self.world = None;
             }
             Some("Page.javascriptDialogOpening") if ours => {
+                crate::keep_out::rules().url(p["url"].as_str().unwrap_or_default())?;
                 // Alerts are acknowledged; a confirm or prompt is declined, never accepted.
                 let kind = p["type"].as_str().unwrap_or("");
                 self.dialog = Some(format!("{} ({})", p["message"].as_str().unwrap_or(""), if kind == "alert" { "closed" } else { "declined" }));
@@ -378,6 +393,9 @@ impl Web {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        if crate::keep_out::rules().sites() && (method.starts_with("Runtime.") || method.starts_with("Input.") || method == "Page.navigate") {
+            self.allowed(&self.target.clone())?;
+        }
         let id = self.send(method, params, true)?;
         self.wait_reply(id)
     }

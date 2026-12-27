@@ -265,6 +265,8 @@ pub struct FocusedText {
 }
 
 pub trait Desktop {
+    /// Window metadata only, before reading the page.
+    fn document_url(&self) -> Option<String> { None }
     fn pointer_position(&self) -> Option<Point> { None }
     fn reveal_command(&mut self, _path: &[String]) -> Option<[f64; 4]> { None }
     fn evidence(&self, _copy: bool) -> Evidence { Evidence::default() }

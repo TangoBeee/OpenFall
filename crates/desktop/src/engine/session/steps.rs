@@ -53,6 +53,8 @@ pub enum Step {
     CopyType,
     /// Write into a cell of a spreadsheet. Tabs and line breaks go on with the next column and row.
     Cell { at: String, text: String },
+    /// Select or replace a byte range in the focused text field without touching surrounding text.
+    TextRange { edit: bool },
     /// Choose a command by its name: of the app's own menus, or of the menu that this one thing has.
     Menu { id: Option<usize>, name: String },
     /// Run a command of the system: a line for the shell.
@@ -110,6 +112,8 @@ impl Step {
             Step::Sketch { shapes, .. } => format!("Draw {}", clip(shapes.trim(), 60)),
             Step::CopyType => "Type the words that are shown".into(),
             Step::Cell { at, .. } => format!("Fill the cell {}", clip(at, 12)),
+            Step::TextRange { edit: true } => "Edit text".into(),
+            Step::TextRange { edit: false } => "Select text".into(),
             Step::Menu { id: None, name } => format!("Choose {}", clip(name.trim(), 60)),
             Step::Menu { id: Some(id), name } => format!("{} {}", clip(name.trim(), 60), label(*id)),
             Step::Run { line } if line.starts_with("files ") => "Work with files".into(),

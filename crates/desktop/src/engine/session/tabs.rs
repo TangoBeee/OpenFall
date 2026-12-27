@@ -69,6 +69,75 @@ impl Session {
         if let Some(i) = back.filter(|_| self.title() != was) { let _ = self.desk.perform(Some(i), &Op::Click); let nodes = self.peek(gate)?; self.adopt(nodes); }
         Ok(false)
     }
+
+    /// Tabs exposed by the window itself: toolbar tabs when present, otherwise all tab nodes.
+    pub fn window_tabs(&self) -> Vec<(usize, &Node)> {
+        let toolbar_tabs = self.nodes.iter().any(|n| n.toolbar && n.role == "tab");
+        if !toolbar_tabs && crate::platform::is_browser(&self.app_name()) { return vec![]; }
+        (0..self.nodes.len())
+            .filter(|&i| {
+                let n = &self.nodes[i];
+                n.role == "tab" && (!toolbar_tabs || n.toolbar)
+            })
+            .map(|i| (self.node_ids[i], &self.nodes[i]))
+            .collect()
+    }
+    fn tab_id(&self, id: usize) -> Option<usize> {
+        let n = &self.nodes[self.index(id).ok()?];
+        (n.enabled && n.click && self.node_ids.iter().filter(|i| **i == id).count() == 1).then_some(id)
+    }
+    /// Track the currently active tab and remember the one before it.
+    pub(super) fn note_active_tab(&mut self) {
+        if !self.nodes.iter().any(|n| n.role == "tab") {
+            self.cur_tab = None;
+            self.last_tab = None;
+            return;
+        }
+        let active = {
+            let tabs = self.window_tabs();
+            let mut selected = tabs.iter().filter(|(_, n)| n.value.eq_ignore_ascii_case("selected"));
+            let title = selected.next().map(|(_,n)| n.name.clone()).unwrap_or_else(|| self.title());
+            (selected.next().is_none() && tabs.iter().filter(|(_,n)| n.name.trim() == title.trim()).count() == 1)
+                .then(|| title.trim().to_string())
+        };
+        if let Some(now) = active.filter(|n| !n.is_empty()) {
+            if self.cur_tab.as_deref() != Some(now.as_str()) {
+                self.last_scroll_down = None;
+                if let Some(prev) = self.cur_tab.replace(now) {
+                    self.last_tab = Some(prev);
+                }
+            }
+        } else { self.cur_tab = None; self.last_tab = None; }
+    }
+    /// 1-based ordinal tab id, or last tab when `ord` is None.
+    pub fn tab_nth(&self, ord: Option<usize>) -> Option<usize> {
+        let tabs = self.window_tabs();
+        match ord {
+            Some(n) => n.checked_sub(1).and_then(|i| tabs.get(i)).map(|(id, _)| *id),
+            None => tabs.last().map(|(id, _)| *id),
+        }.and_then(|id| self.tab_id(id))
+    }
+    /// Single tab matching `needle` by whole title or title part. None if 0 or >1 match.
+    pub fn tab_with(&self, needle: &str) -> Option<usize> {
+        let needle = needle.trim().to_lowercase();
+        if needle.is_empty() { return None; }
+        let tabs = self.window_tabs();
+        let exact: Vec<usize> = tabs.iter()
+            .filter(|(_, n)| n.name.trim().to_lowercase() == needle || parts(&n.name).iter().any(|p| p == &needle))
+            .map(|(id, _)| *id)
+            .collect();
+        (exact.len() == 1).then(|| exact[0]).and_then(|id| self.tab_id(id))
+    }
+    /// The tab that was active before the current one, if still uniquely listed.
+    pub fn tab_before(&self) -> Option<usize> {
+        let prev = self.last_tab.as_deref()?;
+        let tabs = self.window_tabs();
+        let hits: Vec<usize> = tabs.iter()
+            .filter(|(_, n)| n.name.trim() == prev && !n.value.eq_ignore_ascii_case("selected"))
+            .map(|(id, _)| *id)
+            .collect();
+        (hits.len() == 1).then(|| hits[0]).and_then(|id| self.tab_id(id))
+    }
 }
 
 #[cfg(test)]

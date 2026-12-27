@@ -7,7 +7,7 @@ enum Layout<'a> { Pair(&'a str, &'a str), Tile, Full, Other(Option<usize>) }
 fn request(words: &str) -> Option<Layout<'_>> {
     Some(match words {
         "tile these windows" | "tile all windows" => Layout::Tile,
-        "make it full size" | "maximize this window" => Layout::Full,
+        "make this window full size" | "maximize this window" => Layout::Full,
         "move this to the other screen" | "move this window to the other screen" => Layout::Other(None),
         _ if words.starts_with("move this to screen ") => Layout::Other(Some(words.strip_prefix("move this to screen ")?.parse::<usize>().ok()?.checked_sub(1)?)),
         _ => {
@@ -81,11 +81,15 @@ fn screens() -> Option<Vec<Rect>> {
 
 fn near(a: Rect, b: Rect) -> bool { a.into_iter().zip(b).all(|(x,y)| (x-y).abs() <= 2.) }
 
-pub(super) fn run(words: &str, gate: &dyn Gate) -> Option<Result<String>> {
+pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate) -> Option<Result<String>> {
     let words = words.trim().trim_end_matches('.').to_lowercase();
     let layout = request(&words)?;
     let wins: Vec<_> = window_list().into_iter().filter(|w| w.layer == 0 && w.pid != std::process::id() as i32 && w.rect[2] > 0. && w.rect[3] > 0.).collect();
     if matches!(layout, Layout::Full | Layout::Other(_)) && frontmost()? != wins.first()?.pid { return None; }
+    if matches!(layout, Layout::Full | Layout::Other(_)) && desk.app.is_some() {
+        desk.confirm_identity().ok()?;
+        if desk.front_window()?.number != wins.first()?.number || !near(desk.window()?.rect()?, wins[0].rect) { return None; }
+    }
     let mut jobs = vec![];
     for (i,target) in plan(layout,&wins,&screens()?)? {
         let win = &wins[i];
@@ -119,7 +123,8 @@ fn arrange_named() {
     assert_eq!(run("put elm left and oak right"),[(1,[0.,0.,600.,800.]),(0,[600.,0.,600.,800.])]);
     assert_eq!(run("move this to the other screen")[0].1,[-900.,0.,400.,300.]);
     assert_eq!(run("move this to screen 1")[0].1,[-900.,0.,400.,300.]);
-    assert_eq!(run("make it full size")[0].1,screens[1]);
+    assert!(request("make it full size").is_none());
+    assert_eq!(run("maximize this window")[0].1,screens[1]);
     assert_eq!(run("tile these windows")[2].1,[0.,400.,600.,400.]);
     wins[2].title = "Elm".into();
     assert!(plan(request("put elm left and oak right").unwrap(),&wins,&screens).is_none());

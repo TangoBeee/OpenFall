@@ -33,6 +33,7 @@ mod history;
 mod prompt;
 pub(crate) mod point;
 mod shortcuts;
+pub mod words;
 pub(crate) mod stands;
 pub(crate) mod telling;
 pub(crate) mod which;
@@ -878,6 +879,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     if let Some(there) = crafts.0.then(|| session.on_paper(&step)).flatten() { step = there; }
                     let approach = guard::method(&step);
                     if attempts.exhausted(approach) && !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_)) {
+                        method = Some(approach);
                         halted = true;
                         feedback.push("That approach already failed. Use another way.".into());
                         return Ok(());
@@ -1652,7 +1654,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             }
         }
         if did { worked = (turn, Instant::now()); }
-        if ran > 0 && verified == verified_before && !stale && !did {
+        if (ran > 0 || method.is_some()) && verified == verified_before && !stale && !did {
             attempts.failed(method.unwrap_or("another place"));
             if attempts.count == 3 {
                 let choices = attempts.choices(offered.as_ref() == Some(&session.app_name()), model.sees());
@@ -1995,7 +1997,8 @@ pub(crate) fn did_it(step: &crate::engine::session::Step) -> String {
             Some(what) => format!("Here is what came up for “{}” 🔎", clip(&what, 60)),
             None => format!("{} is open 👍", clip(url.split("://").last().and_then(|u| u.split(['/', '?', '#']).next()).unwrap_or_default().trim_start_matches("www."), 60)),
         },
-        Type { .. } | Fill { .. } | Cell { .. } => "Typed it ✍️".into(),
+        Type { .. } | Fill { .. } | Cell { .. } | TextRange { edit: true } => "Typed it ✍️".into(),
+        TextRange { edit: false } => "Selected it 👍".into(),
         _ => "Done 👍".into(),
     }
 }

@@ -7,7 +7,7 @@ impl Desktop for Native {
     fn default_browser(&self) -> Option<String> { default_browser_os() }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { files::find(want, stop) }
     fn opens_with(&self, path: &std::path::Path) -> Option<String> { apps::app_for(path) }
-    fn arrange(&mut self, words: &str, gate: &dyn Gate) -> Option<Result<String>> { arrange::run(words, gate) }
+    fn arrange(&mut self, words: &str, gate: &dyn Gate) -> Option<Result<String>> { arrange::run(self, words, gate) }
     fn settings(&self, words: &str) -> Option<(String, bool)> { settings::find(words) }
     fn show(&mut self, what: &str) -> Result<()> { apps::show(what) }
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { Some(Box::new(install::Folders::new())) }
@@ -75,6 +75,18 @@ impl Desktop for Native {
     }
     fn commands(&mut self, fresh: bool) -> Option<Vec<crate::engine::session::Command>> { self.choices(fresh) }
     fn command(&mut self, path: &[String]) -> Result<bool> { self.choose(path) }
+    fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
+        self.confirm_identity().ok()?;
+        self.focused_text_state()
+    }
+    fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
+        self.confirm_identity()?;
+        self.select_range(before, range, None)
+    }
+    fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
+        self.confirm_identity()?;
+        self.select_range(before, range, Some(with))
+    }
     fn adjust(&mut self, index: usize, to: f64) -> Result<()> {
         self.confirm_identity()?;
         let el = &self.handles.get(index).ok_or("Control missing")?.0;

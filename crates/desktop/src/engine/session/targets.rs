@@ -66,10 +66,28 @@ impl Session {
         let plays = |n: &str| matches!(n, "play" | "pause" | "resume" | "mute" | "unmute");
         (plays(names[0]) || one("play").is_some() != one("pause").is_some()).then_some(id)
     }
+    /// Play/pause toggle only when something is unambiguously known to be playing (Pause visible) or paused (Play/Resume visible).
+    pub fn media_toggle(&self) -> Option<usize> {
+        let mut hits = self.nodes.iter().zip(&self.node_ids).filter(|(n,_)| n.enabled && n.click && !n.edit
+            && matches!(norm(unkeyed(&n.name)).as_str(), "play" | "pause" | "resume"));
+        let (_, id) = hits.next()?;
+        hits.next().is_none().then_some(*id)
+    }
+    /// Direction of the last scroll in this session (true = down, false = up).
+    pub fn last_scroll_down(&self) -> Option<bool> {
+        self.last_scroll_down
+    }
     /// Is the cursor in a text field of the app or page, not in the browser's own bar?
     pub fn writing(&self) -> bool {
         let browser = crate::platform::is_browser(&self.app_name());
         self.nodes.iter().any(|n| n.edit && n.focused && !(browser && n.toolbar))
+    }
+    /// Text and selection range of the focused non-password field, when readable.
+    pub fn focused_text(&mut self) -> Option<FocusedText> {
+        if self.nodes.iter().any(|n| n.focused && n.role == "securefield") { return None; }
+        let ft = self.desk.focused_text()?;
+        (!ft.secure && ft.range.start <= ft.range.end && ft.range.end <= ft.text.len()
+            && ft.text.is_char_boundary(ft.range.start) && ft.text.is_char_boundary(ft.range.end)).then_some(ft)
     }
     pub fn holds_text(&self, id: usize) -> bool {
         self.index(id).is_ok_and(|i| !self.nodes[i].value.trim().is_empty())

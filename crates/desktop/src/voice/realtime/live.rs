@@ -35,7 +35,8 @@ impl Speech {
             }
             Some("conversation.item.input_audio_transcription.completed" | "conversation.item.input_audio_transcription.failed") => {
                 if id.is_some() && id == self.id.as_deref() {
-                    self.words = Some(ev["transcript"].as_str().unwrap_or_default().trim().into());
+                    let words = (ev["type"] == "conversation.item.input_audio_transcription.completed").then(|| ev["transcript"].as_str()).flatten();
+                    self.words = Some(words.unwrap_or_default().trim().into());
                 }
                 return true;
             }
@@ -56,7 +57,7 @@ impl Speech {
                 _ => {}
             }
         }
-        Ok(self.words.unwrap_or_default())
+        self.words.filter(|w| self.id.is_some() && !w.trim().is_empty()).ok_or_else(|| "Could not hear the request.".into())
     }
 }
 
@@ -156,6 +157,9 @@ fn calls_wait_for_the_matching_words() {
         fn check(&self) -> Result<()> { Ok(()) }
         fn ask(&self, _: &str, _: &str) -> Result<()> { panic!() }
     }
+    let mut failed = Speech { id: Some("new".into()), words: None };
+    failed.observe(&json!({"type":"conversation.item.input_audio_transcription.failed","item_id":"new","transcript":"go"}));
+    assert!(failed.resolve(&mpsc::channel().1, &mut Default::default(), &Listening).is_err());
     for heard in ["show me where", ""] {
         let mut speech = Speech::default();
         speech.observe(&json!({"type":"input_audio_buffer.committed","item_id":"new"}));
@@ -165,7 +169,7 @@ fn calls_wait_for_the_matching_words() {
             tx.send(json!({"type":"conversation.item.input_audio_transcription.completed","item_id":id,"transcript":words})).unwrap();
         }
         let mut kept = Default::default();
-        assert_eq!(speech.resolve(&rx, &mut kept, &Listening).unwrap(), heard);
+        assert_eq!(speech.resolve(&rx, &mut kept, &Listening).ok(), (!heard.is_empty()).then(|| heard.to_owned()));
         assert_eq!(kept[0]["type"], "response.output_item.done");
     }
 }

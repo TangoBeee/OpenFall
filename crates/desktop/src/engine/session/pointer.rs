@@ -32,7 +32,7 @@ pub(super) fn around([l,t,w,h]: [f64;4], target: Option<[f64;4]>) -> Option<(Poi
 }
 
 /// Looks at the window again and again after a press, until it is clear what came of it.
-pub(super) struct Eye { canvas: bool, area: Option<[f64;4]>, was: Option<Arc<Rgb>>, astir: Option<Vec<Spot>>, own: Option<[f64; 4]>, had: Option<[f64; 4]>, last: Option<Arc<Rgb>> }
+pub(super) struct Eye { area: Option<[f64;4]>, was: Option<Arc<Rgb>>, astir: Option<Vec<Spot>>, own: Option<[f64; 4]>, had: Option<[f64; 4]>, last: Option<Arc<Rgb>> }
 impl Eye {
     /// `own`: what is pressed, on the screen. What had the focus before looks different without it: that says
     /// nothing about the press, so the place of that is left out.
@@ -43,7 +43,7 @@ impl Eye {
         let part = |[x, y, w, h]: [f64; 4], edge: f64| [(x - left - edge) * sx, (y - top - edge) * sy, (x - left + w + edge) * sx, (y - top + h + edge) * sy];
         let pressed = |r: &[f64; 4]| own.is_some_and(|[x, y, w, h]| (r[0]..=r[0] + r[2]).contains(&(x + w / 2.)) && (r[1]..=r[1] + r[3]).contains(&(y + h / 2.)));
         let had = nodes.iter().filter(|n| n.focused).filter_map(|n| n.rect).find(|r| r[2] < 420. && r[3] < 130. && !pressed(r));
-        Eye { canvas: nodes.iter().any(|n| matches!(n.role.as_str(), "canvas" | "image" | "graphic") && n.rect.is_some()), area: around(shot.rect,own).and_then(|_| own.map(|r| part(r,96.))), was, astir, own: own.map(|r| part(r, 5.)), had: had.map(|r| part(r, 8.)), last: None }
+        Eye { area: around(shot.rect,own).and_then(|_| own.map(|r| part(r,96.))), was, astir, own: own.map(|r| part(r, 5.)), had: had.map(|r| part(r, 8.)), last: None }
     }
     /// Does something look different now beside what was pressed, and does that itself? None where the two
     /// pictures cannot be compared. `end`: this is the last look.
@@ -57,13 +57,12 @@ impl Eye {
             .partition(|s| !s.caret() && own.is_some_and(|o| s.within(o)));
         // Something moves here by itself, or it is not known whether it does: then only what holds still counts.
         let moves = self.astir.as_ref().map(|a| !a.is_empty());
-        // A tiny mark elsewhere (a tick or a cut on a canvas) counts only if it stays put.
+        // A change away from the press counts only if it stays put.
         let local = |s: &Spot| self.area.is_none_or(|[l,t,r,b]| s.at[0] as f64 <= r && s.at[1] as f64 <= b && s.at[2] as f64 >= l && s.at[3] as f64 >= t);
         let nearby = far.iter().any(local);
-        let small = self.canvas || far.iter().map(|s| s.pixels).sum::<usize>() <= was.w * was.h * 3 / 1000;
         let other = nearby && (moves == Some(false) || end && moves.is_none()) ||
-            (nearby || small && !far.is_empty()) && self.last.replace(now.clone()).and_then(|l| news(&l, now))
-                .is_some_and(|stirs| apart(far, &stirs).iter().any(|s| local(s) || small));
+            !far.is_empty() && self.last.replace(now.clone()).and_then(|l| news(&l, now))
+                .is_some_and(|stirs| !apart(far, &stirs).is_empty());
         Some((other, !near.is_empty()))
     }
     /// Something moved there before the press already, or something else had the focus: then a rough look at the
@@ -617,6 +616,7 @@ fn distant_motion_is_not_a_click() {
     assert!(was.thumb.diff(&far.thumb,None) > 0.002);
     assert_eq!(was.thumb.diff(&far.thumb,area),0.);
     assert_eq!(eye.look(&far,true),Some((false,false)));
+    assert_eq!(eye.look(&far,true),Some((true,false)));
     assert!(was.thumb.diff(&near.thumb,area) > 0.002);
     assert_eq!(eye.look(&near,true),Some((true,false)));
 }

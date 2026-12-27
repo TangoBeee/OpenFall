@@ -113,6 +113,67 @@ impl Native {
     pub(super) fn cursor_in(&self) -> Option<Element> {
         self.app.as_ref().and_then(|a| a.get("AXFocusedUIElement")).and_then(Element::from).filter(Element::writes)
     }
+    fn is_secure(el: &Element) -> bool {
+        el.string("AXRole").as_deref() == Some("AXSecureTextField")
+            || el.string("AXSubrole").as_deref() == Some("AXSecureTextField")
+    }
+    fn utf16_to_byte(text: &str, u16_off: usize) -> Option<usize> {
+        let mut units = 0usize;
+        for (byte_idx, ch) in text.char_indices() {
+            if units == u16_off { return Some(byte_idx); }
+            units += ch.len_utf16();
+        }
+        (units == u16_off).then_some(text.len())
+    }
+    pub(super) fn focused_text_state(&self) -> Option<crate::engine::session::FocusedText> {
+        let el = self.app.as_ref().and_then(|a| a.get("AXFocusedUIElement")).and_then(Element::from)?;
+        if Self::is_secure(&el) {
+            return Some(crate::engine::session::FocusedText { field: 0, text: String::new(), range: 0..0, secure: true });
+        }
+        if !el.writes() { return None; }
+        let text = el.string("AXValue")?;
+        let [loc, len]: [isize; 2] = axvalue(&el.get("AXSelectedTextRange"), 4)?;
+        if loc < 0 || len < 0 { return None; }
+        let start = Self::utf16_to_byte(&text, loc as usize)?;
+        let end = Self::utf16_to_byte(&text, loc.checked_add(len)? as usize)?;
+        Some(crate::engine::session::FocusedText { field: unsafe { CFHash(el.0.as_CFTypeRef()) }, text, range: start..end, secure: false })
+    }
+    pub(super) fn select_range(&self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: Option<&str>) -> Result<()> {
+        let el = self.app.as_ref().and_then(|a| a.get("AXFocusedUIElement")).and_then(Element::from)
+            .ok_or("No focused text field")?;
+        if Self::is_secure(&el) { return Err("Never edit password fields".into()); }
+        if !el.writes() { return Err("Focused control is not editable".into()); }
+        let text = el.string("AXValue").ok_or("No readable text")?;
+        if unsafe { CFHash(el.0.as_CFTypeRef()) } != before.field || text != before.text { return Err("Focused text changed".into()); }
+        if with.is_some() && !el.settable("AXSelectedText") { return Err("Cannot replace just the selection".into()); }
+        if range.start > range.end || range.end > text.len()
+            || !text.is_char_boundary(range.start) || !text.is_char_boundary(range.end) {
+            return Err("Text range out of bounds".into());
+        }
+        let loc = text[..range.start].encode_utf16().count() as isize;
+        let len = text[range.start..range.end].encode_utf16().count() as isize;
+        let raw: [isize; 2] = [loc, len];
+        let set = unsafe {
+            let v = AXValueCreate(4, raw.as_ptr().cast());
+            !v.is_null() && el.set("AXSelectedTextRange", &CFType::wrap_under_create_rule(v as CFTypeRef)) == 0
+        };
+        if !set { return Err("Could not set text selection range".into()); }
+        let began = Instant::now();
+        loop {
+            if axvalue::<[isize; 2]>(&el.get("AXSelectedTextRange"), 4) == Some(raw) { break; }
+            if began.elapsed() >= Duration::from_millis(60) { return Err("Text selection did not take effect".into()); }
+            thread::sleep(Duration::from_millis(6));
+        }
+        if let Some(with) = with {
+            let focused = self.cursor_in().ok_or("Focus moved")?;
+            if focused.0 != el.0 || Self::is_secure(&el) || el.string("AXValue").as_ref() != Some(&text)
+                || axvalue::<[isize; 2]>(&el.get("AXSelectedTextRange"), 4) != Some(raw) {
+                return Err("Selection changed".into());
+            }
+            if el.set("AXSelectedText", &CFString::new(with).as_CFType()) != 0 { return Err("Could not replace selection".into()); }
+        }
+        Ok(())
+    }
     /// After a press on a text field: the cursor is there, or in the field that the press opened, or it
     /// is put there now. One that `had` it before the press, such as the browser's own address bar,
     /// says nothing about that press.
@@ -323,4 +384,10 @@ impl Native {
         self.post_key(code, flags);
         Ok(())
     }
+}
+
+#[test]
+fn selection_offsets_skip_surrogate_halves() {
+    assert_eq!(Native::utf16_to_byte("a🍎b", 2), None);
+    assert_eq!(Native::utf16_to_byte("a🍎b", 3), Some(5));
 }

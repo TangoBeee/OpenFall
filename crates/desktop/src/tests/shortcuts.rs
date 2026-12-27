@@ -35,7 +35,17 @@ struct State { app: String, site: String, focus: &'static str, filled: Vec<(Stri
     /// What this computer says of its sound, where that can be asked for.
     sound: &'static str,
     /// The apps that are open besides, and the one of them that asks about unsaved work first.
-    open: Vec<&'static str>, unsaved: &'static str }
+    open: Vec<&'static str>, unsaved: &'static str,
+    /// Focused text field content, selection range, and whether rich-text formatting stayed intact.
+    text: Option<crate::engine::session::FocusedText>,
+    formatting_kept: bool,
+    /// Tabs exposed by the window itself, and which one is currently selected.
+    tabs: Vec<String>,
+    active_tab: usize,
+    /// Omit the default "Play" button from the mock page.
+    no_play: bool,
+    /// Simulated vertical scroll offset of the page.
+    scroll_y: f64 }
 impl State {
     fn visit(&mut self, url: &str) {
         self.site = url.trim_start_matches("https://").trim_end_matches('/').into();
@@ -115,13 +125,16 @@ impl Desktop for Computer {
             (n.click, n.edit) = (matches!(role, "button" | "link"), role == "textfield");
             n.focused = n.edit && s.focus == name;
             n.toolbar = web && matches!(name, "Address" | "Find in page");
-            n.rect = Some([20., 40. * out.len() as f64 + 60., 200., 24.]);
+            let y = 40. * out.len() as f64 + 60. - if n.toolbar { 0. } else { s.scroll_y };
+            n.rect = Some([20., y, 200., 24.]);
             out.push(n);
         };
         if web { put("textfield", "Address"); }
         if s.finding { put("textfield", "Find in page"); }
         for (role, name) in [("button", "Save"), ("button", "Play"), ("link", "Sign in"), ("button", "Sign in"), ("link", "Pricing"), ("link", "Blue shirts"),
-            ("link", "First video of the week"), ("textfield", "Search"), ("textfield", "Comment"), ("textfield", "Note")] { if !(s.down && name == "Search") { put(role, name); } }
+            ("link", "First video of the week"), ("textfield", "Search"), ("textfield", "Comment"), ("textfield", "Note")] {
+            if !(s.down && name == "Search") && !(s.no_play && name == "Play") { put(role, name); }
+        }
         put("text", &format!("{} changes", s.log.len()));
         if !s.says.is_empty() { put("text", s.says); }
         for name in &s.has { put("button", name); }
@@ -132,6 +145,13 @@ impl Desktop for Computer {
             if s.late.get() == 0 { for i in 1..6 { put("link", &format!("Result {i}: {q}")); } }
             else { for t in ["Results for", "About", "Sort"] { put("text", &format!("{t} {q}")); } s.late.set(s.late.get() - 1); }
         }
+        for (i, title) in s.tabs.iter().enumerate() {
+            let mut n = Node::new(format!("tab {title}"), "tab", title, if i == s.active_tab { "selected" } else { "" });
+            n.click = true;
+            n.toolbar = web;
+            n.rect = Some([20. + 120. * i as f64, 12., 110., 24.]);
+            out.push(n);
+        }
         Ok(out)
     }
     fn truncation(&self) -> Truncation { let s = self.0.borrow(); Truncation { below: if s.results.is_some() && s.late.get() == 0 { 9 } else { 0 }, above: usize::from(s.down), ..Default::default() } }
@@ -139,6 +159,27 @@ impl Desktop for Computer {
         let rows = self.read()?;
         let n = rows.iter().find(|n| n.rect.is_some_and(|[a, b, w, h]| x == a + w/2. && y == b + h/2.)).ok_or("Missed control")?;
         self.0.borrow_mut().log.push(format!("{kind:?} {}", n.name));
+        Ok(())
+    }
+    fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
+        self.0.borrow().text.clone()
+    }
+    fn set_text_range(&mut self, _before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
+        let mut s = self.0.borrow_mut();
+        let ft = s.text.as_mut().ok_or("No focused text")?;
+        if ft.secure { return Err("Never edit password fields".into()); }
+        ft.range = range.clone();
+        s.log.push(format!("select_range {}..{}", range.start, range.end));
+        Ok(())
+    }
+    fn replace_text_range(&mut self, _before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
+        let mut s = self.0.borrow_mut();
+        let ft = s.text.as_mut().ok_or("No focused text")?;
+        if ft.secure { return Err("Never edit password fields".into()); }
+        ft.text.replace_range(range.clone(), with);
+        let end = range.start + with.len();
+        ft.range = range.start..end;
+        s.log.push(format!("replace_range {}..{}", range.start, range.end));
         Ok(())
     }
     fn perform(&mut self, at: Option<usize>, op: &Op) -> Result<()> {
@@ -153,13 +194,22 @@ impl Desktop for Computer {
             Op::Focus => format!("focus {name}"),
         });
         match op {
+            Op::Click => {
+                if let Some(i) = s.tabs.iter().position(|t| t == &name) {
+                    s.active_tab = i;
+                }
+            }
             Op::Focus => s.focus = if name == "Address" { "Address" } else { s.focus },
             Op::Fill(t) if name == "Address" => s.bar = Some(t.clone()),
             Op::Key(k) if k == "return" => if let Some(to) = s.bar.take() { s.down = false; s.visit(&to) },
-            Op::Scroll(..0) => s.down = false,
+            Op::Scroll(n) => {
+                if *n < 0 { s.down = false; }
+                s.scroll_y += if *n > 0 { 120. } else { -120. };
+            }
             Op::Fill(t) => {
                 // What is written in has the cursor.
                 s.focus = ["Search", "Comment", "Note"].into_iter().find(|f| *f == name).unwrap_or(s.focus);
+                s.formatting_kept = false;
                 s.filled.push((name, t.clone()));
             }
             Op::Key(k) if k.ends_with("+f") => (s.finding, s.focus) = (true, "Find in page"),
@@ -810,4 +860,293 @@ fn a_spoken_role_separates_equal_names() {
     c.state.borrow_mut().has.push("Save button");
     assert!(c.ask("click Save button").1.is_some());
     assert!(c.state.borrow().log.is_empty());
+}
+
+#[test]
+fn focused_text_range_commands_run_without_model() {
+    use crate::engine::session::FocusedText;
+    let init = |text: &str, range: std::ops::Range<usize>, secure: bool| {
+        let c = Command::new();
+        {
+            let mut s = c.state.borrow_mut();
+            s.app = "Notes".into();
+            s.focus = "Note";
+            s.formatting_kept = true;
+            s.text = Some(FocusedText { field: 1, text: text.into(), range, secure });
+        }
+        c
+    };
+
+    let mut c = init("draft", 0..0, false);
+    c.session.attach(None, &Allow).unwrap();
+    let lines = crate::agent::sure(&mut c.session, &Allow, "replace draft by final").unwrap();
+    c.state.borrow_mut().text.as_mut().unwrap().text = "other".into();
+    assert!(crate::agent::act(&mut c.session, &Allow, &lines, &mut Default::default()).is_err());
+    assert!(c.did().is_empty());
+
+    let mut c = init("draft", 0..0, false);
+    for req in ["show me how to replace draft by final", "preview replace draft by final"] {
+        let _ = c.ask(req);
+        assert!(c.did().is_empty());
+    }
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "draft");
+
+    // 1. Select the second paragraph
+    let mut c = init("First paragraph.\n\nSecond paragraph here.\n\nThird paragraph.", 0..0, false);
+    let (out, asked) = c.say("select the second paragraph");
+    assert!(asked.is_none() && out.unwrap().ok);
+    let ft = c.state.borrow().text.clone().unwrap();
+    assert_eq!(&ft.text[ft.range], "Second paragraph here.");
+
+    // 2. Select the word X (word boundary: ignores "catalog")
+    let mut c = init("The cat sat by the catalog.", 0..0, false);
+    let (out, asked) = c.say("select the word cat");
+    assert!(asked.is_none() && out.unwrap().ok);
+    let ft = c.state.borrow().text.clone().unwrap();
+    assert_eq!(&ft.text[ft.range], "cat");
+
+    // 3. Replace X by Y (rest of text and formatting stay)
+    let mut c = init("Send the draft tomorrow.", 0..0, false);
+    let (out, asked) = c.say("replace draft by final");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Send the final tomorrow.");
+    assert!(c.state.borrow().formatting_kept);
+
+    // 4. Insert X before/after Y
+    let mut c = init("Meet at noon.", 0..0, false);
+    let (out, asked) = c.say("insert \"sharp \" before \"noon\"");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Meet at sharp noon.");
+    assert!(c.state.borrow().formatting_kept);
+
+    let (out, asked) = c.say("insert \" today\" after \"noon\"");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Meet at sharp noon today.");
+
+    // 5. Make this upper case (only on non-empty selection)
+    let mut c = init("Hello quiet world.", 6..11, false);
+    let (out, asked) = c.say("make this upper case");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Hello QUIET world.");
+    assert!(c.state.borrow().formatting_kept);
+
+    // Empty selection -> left to model
+    let mut c = init("Hello quiet world.", 6..6, false);
+    assert!(c.say("make this upper case").1.is_some());
+    assert!(c.did().is_empty());
+
+    // Non-single match (2 matches or 0 matches) -> left to model
+    let mut c = init("cat and cat", 0..0, false);
+    assert!(c.say("select the word cat").1.is_some());
+    assert!(c.say("replace cat by dog").1.is_some());
+    assert!(c.say("insert big before cat").1.is_some());
+    assert!(c.say("replace wolf by dog").1.is_some());
+    assert!(c.did().is_empty());
+
+    // Password field -> never touched, left to model
+    let mut c = init("secret pass", 0..6, true);
+    assert!(c.say("select the word secret").1.is_some());
+    assert!(c.say("replace secret by open").1.is_some());
+    assert!(c.say("make this upper case").1.is_some());
+    assert!(c.did().is_empty());
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "secret pass");
+
+    // Unreadable range -> left to model
+    let mut c = Command::new();
+    assert!(c.say("replace draft by final").1.is_some());
+    assert!(c.did().is_empty());
+}
+
+#[test]
+fn tab_navigation_uses_listed_tabs_and_never_closes() {
+    let mut c = Command::new();
+    {
+        let mut s = c.state.borrow_mut();
+        s.tabs = vec!["Inbox - Mail".into(), "Roadmap - Docs".into(), "Weather".into(), "Notes - Docs".into()];
+        s.active_tab = 0;
+    }
+
+    // "go to the third tab"
+    let (out, asked) = c.say("go to the third tab");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().active_tab, 2);
+
+    // "back to the tab before" -> back to tab 0 ("Inbox - Mail")
+    let (out, asked) = c.say("back to the tab before");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().active_tab, 0);
+
+    // "the tab with X" -> unique match
+    let (out, asked) = c.say("the tab with Roadmap");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().active_tab, 1);
+
+    // "the last tab"
+    let (out, asked) = c.say("the last tab");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().active_tab, 3);
+
+    // Ambiguous "the tab with Docs" (matches Roadmap - Docs and Notes - Docs) -> left to model
+    let log_before = c.state.borrow().log.len();
+    assert!(c.say("the tab with Docs").1.is_some());
+    assert_eq!(c.state.borrow().log.len(), log_before);
+
+    // Never closes tabs (all go to model, nothing clicked)
+    for req in ["close the third tab", "close the last tab", "close the tab with Weather"] {
+        let before = c.state.borrow().log.len();
+        assert!(c.say(req).1.is_some(), "{req}");
+        assert_eq!(c.state.borrow().log.len(), before, "{req}");
+    }
+}
+
+#[test]
+fn scroll_followups_and_media_play_pause_require_known_state() {
+    // Before any scroll: follow-ups go to the model.
+    let mut c = Command::new();
+    for req in ["a bit back", "go on scrolling", "to the end", "a bit more"] {
+        assert!(c.say(req).1.is_some(), "should go to model before scroll: {req}");
+    }
+    assert!(c.did().is_empty());
+
+    // After scrolling down a bit more: follow-ups work without the model.
+    let (out, asked) = c.say("scroll down a bit more");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.did(), "scroll 1000"); // HALF = 1000
+
+    let (out, asked) = c.say("go on scrolling");
+    assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+    assert!(c.did().ends_with("scroll 1"), "{}", c.did());
+
+    let (out, asked) = c.say("a bit back");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert!(c.did().ends_with("scroll -1000"), "{}", c.did());
+
+    // After scrolling up, "a bit back" goes down again.
+    let (out, asked) = c.say("a bit back");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert!(c.did().ends_with("scroll 1000"), "{}", c.did());
+
+    // "to the end" jumps to the bottom.
+    let (out, asked) = c.say("to the end");
+    assert!(asked.is_none() && out.unwrap().ok);
+    let end_key = if cfg!(target_os = "macos") { "key cmd+down" } else { "key ctrl+end" };
+    assert!(c.did().ends_with(end_key), "{}", c.did());
+
+    let _ = c.say("play/pause");
+    let before = c.did();
+    assert!(c.say("a bit more").1.is_some());
+    assert_eq!(c.did(), before);
+
+    // Media play/pause toggle:
+    // 1. Default page has only "Play" (known paused) -> toggles Play.
+    let mut c = Command::new();
+    let (out, asked) = c.say("play/pause");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.did(), "click Play");
+
+    // 2. Only "Pause (k)" visible (known playing) -> toggles Pause.
+    let mut c = Command::new();
+    { let mut s = c.state.borrow_mut(); s.no_play = true; s.has.push("Pause (k)"); }
+    let (out, asked) = c.say("play/pause");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.did(), "click Pause (k)");
+
+    // 3. Both "Play" and "Pause (k)" visible (ambiguous state) -> left to model.
+    let mut c = Command::new();
+    c.state.borrow_mut().has.push("Pause (k)");
+    assert!(c.say("play/pause").1.is_some());
+    assert!(c.did().is_empty());
+
+    let mut c = Command::new();
+    c.state.borrow_mut().has.push("Resume");
+    assert!(c.say("play/pause").1.is_some());
+    assert!(c.did().is_empty());
+
+    // 4. Neither playing nor paused (no Play/Pause button) -> left to model.
+    let mut c = Command::new();
+    c.state.borrow_mut().no_play = true;
+    assert!(c.say("play/pause").1.is_some());
+    assert!(c.say("toggle playback").1.is_some());
+    assert!(c.did().is_empty());
+}
+
+#[test]
+fn multilingual_simple_commands_run_without_model() {
+    // Open across all 5 languages (Hindi Dev & Latin, Spanish, French, German, Portuguese)
+    for req in ["Notes खोलो", "Notes kholo", "abre Notes", "ouvre Notes", "öffne Notes", "abrir Notes"] {
+        let mut c = Command::new();
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert_eq!(c.did(), "app Notes", "{req}");
+    }
+
+    // Close app across all 5 languages
+    for req in ["Calendar बंद करो", "Calendar band karo", "cierra Calendar", "ferme Calendar", "schließe Calendar", "fechar Calendar"] {
+        let mut c = Command::new();
+        c.state.borrow_mut().open.push("Calendar");
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert_eq!(c.did(), "quit Calendar", "{req}");
+    }
+
+    // Scroll down across all 5 languages
+    for req in ["नीचे स्क्रॉल करो", "niche scroll karo", "desplazar hacia abajo", "défiler vers le bas", "nach unten scrollen", "rolar para baixo"] {
+        let mut c = Command::new();
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert_eq!(c.did(), "scroll 1", "{req}");
+    }
+
+    // Click by name across all 5 languages
+    for req in ["Save पर क्लिक करो", "Save pe click karo", "haz clic en Save", "clique sur Save", "klicke auf Save", "clica em Save"] {
+        let mut c = Command::new();
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert_eq!(c.did(), "click Save", "{req}");
+    }
+
+    // Tabs across all 5 languages (new tab + third tab)
+    for req in ["नया टैब", "naya tab", "nueva pestaña", "nouvel onglet", "neuer Tab", "nova aba"] {
+        let mut c = Command::new();
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert_eq!(c.did(), cmd("t"), "{req}");
+    }
+    for req in ["तीसरा टैब", "teesra tab", "tercera pestaña", "troisième onglet", "dritter Tab", "terceira aba"] {
+        let mut c = Command::new();
+        c.state.borrow_mut().tabs = vec!["Mail".into(), "Docs".into(), "Weather".into()];
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert_eq!(c.state.borrow().active_tab, 2, "{req}");
+    }
+
+    // Volume across all 5 languages (macOS)
+    #[cfg(target_os = "macos")]
+    for req in ["आवाज़ बढ़ाओ", "awaz badhao", "subir el volumen", "augmenter le volume", "Lautstärke erhöhen", "aumentar o volume"] {
+        let mut c = Command::new();
+        c.state.borrow_mut().sound = "output volume:40, input volume:50, alert volume:100, output muted:false";
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert!(c.did().contains("set volume output volume 52"), "{req}: {}", c.did());
+    }
+
+    // Ambiguous words go to the model
+    for req in ["para", "band", "son", "auf", "chalu", "roko", "alto"] {
+        let mut c = Command::new();
+        assert!(c.say(req).1.is_some(), "ambiguous word should go to model: {req}");
+        assert!(c.did().is_empty(), "{req}");
+    }
+}
+
+#[test]
+fn tab_names_are_not_fragments_or_instructions() {
+    let mut c = Command::new();
+    c.state.borrow_mut().tabs = vec!["Today".into(), "Cartography".into(), "Show me the weather".into()];
+    for req in ["the tab with Art", "show me the weather tab", "preview the second tab"] {
+        let _ = c.ask(req);
+        assert!(c.did().is_empty(), "{req}");
+    }
+    c.state.borrow_mut().tabs = vec!["Same".into(), "Same".into()];
+    c.session.observe(None, &Allow).unwrap();
+    assert!(c.session.tab_nth(Some(2)).is_none());
 }

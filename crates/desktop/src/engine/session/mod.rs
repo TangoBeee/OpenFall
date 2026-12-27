@@ -255,6 +255,15 @@ fn made_up() -> bool { cfg!(test) && ["OPENFALL_LIVE_APP", "OPENFALL_WEB"].iter(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Area { Screen, Dock, Menu, Desktop }
 
+/// Text and selection range of the currently focused editable field, in UTF-8 byte offsets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FocusedText {
+    pub field: usize,
+    pub text: String,
+    pub range: std::ops::Range<usize>,
+    pub secure: bool,
+}
+
 pub trait Desktop {
     fn pointer_position(&self) -> Option<Point> { None }
     fn reveal_command(&mut self, _path: &[String]) -> Option<[f64; 4]> { None }
@@ -465,6 +474,18 @@ pub trait Desktop {
     /// The accessibility element at a global point, if the app exposes one.
     fn hit(&mut self, _x: f64, _y: f64) -> Option<Node> {
         None
+    }
+    /// Full text and selected byte range of the focused editable field, if readable.
+    fn focused_text(&mut self) -> Option<FocusedText> {
+        None
+    }
+    /// Select a byte range in the currently focused text field.
+    fn set_text_range(&mut self, _before: &crate::engine::session::FocusedText, _range: std::ops::Range<usize>) -> Result<()> {
+        Err("Text range selection unavailable".into())
+    }
+    /// Replace only a byte range in the currently focused text field, leaving surrounding text and formatting intact.
+    fn replace_text_range(&mut self, _before: &crate::engine::session::FocusedText, _range: std::ops::Range<usize>, _with: &str) -> Result<()> {
+        Err("Range text editing unavailable".into())
     }
 }
 
@@ -693,6 +714,12 @@ pub struct Session {
     opened: HashSet<String>,
     /// What the pages in the tabs that this task opened call themselves. In memory only.
     our_tabs: HashSet<String>,
+    /// The active tab when last read, and the one before it, for "back to the tab before".
+    cur_tab: Option<String>,
+    pub(crate) pending_range: Option<(FocusedText, std::ops::Range<usize>, Option<String>)>,
+    last_tab: Option<String>,
+    /// Direction of the last scroll (true = down, false = up), for follow-ups like "a bit back".
+    last_scroll_down: Option<bool>,
     /// Files that were found to be the person's resume, whatever they are called.
     resumes: Vec<std::path::PathBuf>,
     /// The programs that were installed for this request, by name.
@@ -958,6 +985,10 @@ impl Session {
             last_act: None,
             opened: HashSet::new(),
             our_tabs: HashSet::new(),
+            cur_tab: None,
+            pending_range: None,
+            last_tab: None,
+            last_scroll_down: None,
             resumes: vec![],
             brought: vec![],
             begun: None,
@@ -1029,12 +1060,20 @@ impl Session {
     pub fn join(&mut self, gate: &dyn Gate) {
         if !self.attached || self.desk.moved_on() { let _ = self.attach(None, gate); }
     }
+    fn clear_followups(&mut self) {
+        self.cur_tab = None;
+        self.last_tab = None;
+        self.last_scroll_down = None;
+        self.pending_range = None;
+    }
     fn on_attached(&mut self, gate: &dyn Gate) -> Result<()> {
         self.attached = false;
         // An app that is just starting has its window a moment after its name: what the system side holds
         // on to and what is noted here have to be the same one.
         let _ = self.desk.rebind();
-        self.instance = self.desk.instance()?;
+        let instance = self.desk.instance()?;
+        if instance != self.instance { self.clear_followups(); }
+        self.instance = instance;
         self.clear_badges();
         self.ocr.clear();
         self.sight = None;
@@ -1044,6 +1083,7 @@ impl Session {
         self.entry = None;
         self.nodes.clear();
         self.node_ids.clear();
+        self.fresh = None;
         let title = self.desk.app();
         let name = title.split(" — ").next().unwrap_or(&title).to_owned();
         if self.consent_per_app && !self.demo && !self.allowed.contains(&name) {
@@ -1072,6 +1112,7 @@ impl Session {
             if self.instance.as_ref().zip(live.as_ref()).is_some_and(|(a, b)| a.window_moved(b)) {
                 self.desk.rebind()?;
                 self.instance = self.desk.instance()?;
+                self.clear_followups();
                 self.rebound.set(true);
                 self.nodes.clear();
                 self.node_ids.clear();
@@ -1185,6 +1226,7 @@ impl Session {
         self.node_ids = nodes.iter().map(|n| n.key.clone()).collect::<Vec<_>>().iter().map(|k| self.id_of(k)).collect();
         self.docked = targets::docked(&nodes);
         self.nodes = nodes;
+        self.note_active_tab();
     }
     fn index(&self, id: usize) -> Result<usize> {
         self.node_ids

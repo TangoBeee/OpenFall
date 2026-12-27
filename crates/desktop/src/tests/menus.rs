@@ -138,6 +138,10 @@ fn the_model_is_told_which_commands_fit_and_code_takes_the_plain_ones() {
 
 #[test]
 fn quiet_keys_have_independent_evidence() {
+    let (s, _) = viewer("save");
+    let mut v = serde_json::json!({"verified":true,"note":"Sheet opened"});
+    s.check_key(Some((false, Default::default())), &mut v);
+    assert_eq!(v["note"], "Sheet opened");
     for (k, proof) in [("cmd+c", "pasteboard"), ("cmd+s", "unsaved")] {
         let (mut s, app) = viewer("press the shortcut");
         app.borrow_mut().evidence = true;

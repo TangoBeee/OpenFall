@@ -129,7 +129,7 @@ impl Loops {
     /// `times` is how often the request itself asks for this very step: "put 3 of them in the cart".
     pub fn allow(&mut self, step: &Step, label: &str, screen: u64, many: bool, times: usize) -> Verdict {
         let key = matches!(step, Step::Key { .. });
-        if times == 1 && (key || matches!(step, Step::Click { .. } | Step::ClickAt { .. })) {
+        if times == 1 && !(many && matches!(step, Step::ClickAt { .. })) && (key || matches!(step, Step::Click { .. } | Step::ClickAt { .. })) {
             let mut hash = DefaultHasher::new();
             label.hash(&mut hash);
             let here = (screen, key, hash.finish());
@@ -2206,17 +2206,20 @@ pub fn method(step: &Step) -> &'static str {
 
 #[derive(Default)]
 pub struct Attempts {
+    // Everything up to this index failed in an earlier round.
+    spent: usize,
     pub tried: Vec<&'static str>,
     pub count: usize,
 }
 impl Attempts {
-    pub fn exhausted(&self, method: &str) -> bool { self.count >= 3 && self.tried.contains(&method) }
+    pub fn exhausted(&self, method: &str) -> bool { self.tried[..self.spent].contains(&method) }
     pub fn failed(&mut self, method: &'static str) {
         if !self.tried.contains(&method) {
             self.tried.push(method);
             if self.count >= 3 { self.count = 0; }
         }
         self.count += 1;
+        if self.count == 3 { self.spent = self.tried.len(); }
     }
     pub fn choices(&self, menu: bool, sees: bool) -> String {
         [("menu command", menu), ("shortcut", true), ("picture", sees), ("controls", true), ("another place", true)]
@@ -2230,8 +2233,11 @@ fn change_approach_after_three_misses() {
     for _ in 0..3 { a.failed("controls"); }
     assert!(a.exhausted("controls"));
     assert_eq!(a.choices(false, false), "shortcut or another place");
+    a.failed("controls");
+    assert_eq!(a.count, 4);
     a.failed("shortcut");
     assert_eq!(a.count, 1);
+    assert!(a.exhausted("controls"));
     a.failed("controls");
     a.failed("shortcut");
     assert!(a.exhausted("controls"));
@@ -2253,4 +2259,13 @@ fn keys_and_clicks_must_return_to_the_same_screens() {
         loops.check(&click, "next", 21, true);
     }
     assert!(matches!(loops.check(&key, "enter", 20, true), Verdict::Refuse));
+}
+
+#[test]
+fn many_picture_steps() {
+    let mut loops = Loops::default();
+    for _ in 0..4 {
+        assert!(matches!(loops.check(&Step::ClickAt { x: 30, y: 40, label: "slide".into() }, "slide", 1, true), Verdict::Fresh));
+        assert!(matches!(loops.check(&Step::Key { keys: "right".into() }, "right", 1, true), Verdict::Fresh));
+    }
 }

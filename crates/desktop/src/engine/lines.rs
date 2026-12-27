@@ -580,6 +580,7 @@ impl Line {
             "run" => Step::Run { line: text },
             "web" => Step::Web { what: text },
             "cell" => Step::Cell { at: extra.first().cloned().ok_or("Which cell?")?, text },
+            "edit_range" | "select_range" => Step::TextRange { edit: verb == "edit_range" },
             "sketch" => {
                 let n = |i: usize| extra.get(i).and_then(|s| s.parse().ok()).ok_or("sketch needs x y w h");
                 Step::Sketch { area: [n(0)?, n(1)?, n(2)?, n(3)?], shapes: text }

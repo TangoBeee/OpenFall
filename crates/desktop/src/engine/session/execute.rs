@@ -5,7 +5,7 @@ impl Session {
     fn writes(&self, step: &Step) -> bool {
         let field = match step {
             Step::Fill { id, .. } | Step::Type { id: Some(id), .. } => self.index(*id).ok(),
-            Step::Type { id: None, .. } => self.nodes.iter().position(|n| n.edit && n.focused),
+            Step::Type { id: None, .. } | Step::TextRange { edit: true } => self.nodes.iter().position(|n| n.edit && n.focused),
             _ => return false,
         };
         !field.is_some_and(|i| crate::engine::risk::lookup_field(&self.nodes[i]))
@@ -40,7 +40,7 @@ impl Session {
         let pick = match step {
             Step::Click { id, .. } => self.index(*id).ok().map(|i| self.nodes[i].name.clone()),
             Step::ClickAt { label, .. } => Some(label.clone()),
-            Step::Open { .. } | Step::Goto { .. } => { self.tool = None; self.sketched.forget(); None }
+            Step::Open { .. } | Step::Goto { .. } => { self.tool = None; self.sketched.forget(); self.last_scroll_down = None; None }
             Step::Look => { self.sketched.looked(); None }
             _ => None,
         };
@@ -48,6 +48,18 @@ impl Session {
         let set = if let Step::Fill { id, text: to } = step { self.set(*id, to, &text, gate) } else { None };
         let mut result = match set { Some(done) => done, None => self.run_inner(step, &text, gate) };
         if let Some(name) = pick.filter(|_| result.is_ok()) { self.tool_chosen(&name); }
+        if self.mode == Mode::Run && result.is_ok() {
+            match step {
+                Step::Scroll { down, .. } => self.last_scroll_down = Some(*down),
+                Step::Key { keys } => match keys.to_lowercase().as_str() {
+                    "cmd+down" | "ctrl+end" => self.last_scroll_down = Some(true),
+                    "cmd+up" | "ctrl+home" => self.last_scroll_down = Some(false),
+                    _ => self.last_scroll_down = None,
+                },
+                Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } => {}
+                _ => self.last_scroll_down = None,
+            }
+        }
         self.follow_our_tab(step, &page_before);
         // Those may bring another conversation up; the others tell it themselves (see `keeps_to`).
         self.led |= matches!(step, Step::Open { .. } | Step::Goto { .. } | Step::ClickAt { .. } | Step::GestureAt { .. } | Step::Gesture { .. } | Step::Menu { .. } | Step::Quit { .. } | Step::Run { .. } | Step::Select(_));
@@ -95,6 +107,7 @@ impl Session {
             Step::Sketch { .. } => "sketch",
             Step::CopyType => "copytype",
             Step::Cell { .. } => "cell",
+            Step::TextRange { .. } => "text_range",
             Step::Menu { .. } => "menu",
             Step::Run { .. } => "run",
             Step::Web { .. } => "web",
@@ -184,6 +197,10 @@ impl Session {
         if let Step::Sketch { area, shapes } = step { return self.sketch(*area, shapes, gate); }
         if let Step::CopyType = step { return self.copytype(gate); }
         if let Step::Cell { at, text: what } = step { return self.cell(at, what, text, gate); }
+        if let Step::TextRange { edit } = step {
+            let (before, range, with) = self.pending_range.take().filter(|(_,_,r)| r.is_some() == *edit).ok_or("No pending selection.")?;
+            return self.text_range(before, range, with.as_deref(), text, gate);
+        }
         match step {
             Step::Menu { id: None, name } => return self.command(name, text, gate),
             Step::Menu { id: Some(id), name } if self.seen(*id).is_some() => return self.own_command(*id, name, text, gate),
@@ -392,7 +409,11 @@ impl Session {
             if let Some(field) = sends.filter(|f| risk::asked_to_send(f, &self.desk.app(), &self.user_request, &self.hearings)) {
                 if if own { !again } else { self.sent.insert(format!("{}\n{}", field.name, field.value), 0).is_none() } { verdict = Risk::Safe; }
             }
-            if matches!(&op, Op::Key(k) if risk::heard(&self.user_request, &self.hearings, |said| risk::asked_to_close(k, &self.desk.app(), said) || risk::asked_to_bin(k, &self.desk.app(), said))) { verdict = Risk::Safe; }
+            if matches!(&op, Op::Key(k) if risk::heard(&self.user_request, &self.hearings, |said| {
+                let norm = crate::agent::words::normalize(said);
+                let s = norm.as_deref().unwrap_or(said);
+                risk::asked_to_close(k, &self.desk.app(), s) || risk::asked_to_bin(k, &self.desk.app(), said)
+            })) { verdict = Risk::Safe; }
         }
         verdict = self.with_held(verdict);
         let shell = risk::is_terminal(&self.app_name().to_lowercase());
@@ -835,6 +856,44 @@ impl Session {
             gate.sleep(Duration::from_millis(150))?;
         }
         Ok(())
+    }
+
+    /// Select or replace a byte range in the focused non-password field, leaving the rest and its formatting intact.
+    fn text_range(&mut self, before_ft: FocusedText, range: std::ops::Range<usize>, replace: Option<&str>, label: &str, gate: &dyn Gate) -> Result<Value> {
+        if self.nodes.iter().any(|n| n.focused && n.role == "securefield") {
+            return Err("Never edit password fields.".into());
+        }
+        let (start, end) = (range.start, range.end);
+        if self.show_only() || self.coaching() { return Err("Only showing the steps.".into()); }
+        if before_ft.secure {
+            return Err("Never edit password fields.".into());
+        }
+        if start > end || end > before_ft.text.len()
+            || !before_ft.text.is_char_boundary(start) || !before_ft.text.is_char_boundary(end) {
+            return Err("Text range is out of bounds.".into());
+        }
+        let before_nodes = self.nodes.clone();
+        if let Some(with) = replace {
+            let bar = self.nodes.iter().find(|n| n.focused && n.edit).cloned();
+            let verdict = self.with_held(risk::assess(&Op::Type(with.into()), bar.as_ref(), &self.nodes, &self.desk.app(), self.ordered() && !(self.own() && self.said_that(with))));
+            if self.mode != Mode::Run { return self.preview(&before_nodes, &verdict, gate); }
+            if !self.demo { self.begin_acting()?; }
+            self.allowed(verdict, None, with, "Edit text in the focused field".into(), label, gate)?;
+            gate.check()?;
+            if self.focused_text().as_ref() != Some(&before_ft) { return Err("The focused text changed.".into()); }
+            self.desk.replace_text_range(&before_ft, start..end, with)?;
+            let expected = format!("{}{}{}", &before_ft.text[..start], with, &before_ft.text[end..]);
+            let verified = self.desk.focused_text().is_some_and(|after| !after.secure && after.field == before_ft.field && after.text == expected);
+            return Ok(json!({"verified": verified, "note": if verified { "Text updated." } else { "Read-back did not match expected text." }}));
+        }
+        if self.mode != Mode::Run { return self.preview(&before_nodes, &Risk::Safe, gate); }
+        if !self.demo { self.begin_acting()?; }
+        self.allowed(Risk::Safe, None, "", "Select text in the focused field".into(), label, gate)?;
+        gate.check()?;
+        if self.focused_text().as_ref() != Some(&before_ft) { return Err("The focused text changed.".into()); }
+        self.desk.set_text_range(&before_ft, start..end)?;
+        let verified = self.desk.focused_text().is_some_and(|after| !after.secure && after.field == before_ft.field && after.range == (start..end) && after.text == before_ft.text);
+        Ok(json!({"verified": verified, "note": if verified { "Text selected." } else { "Read-back selection did not match." }}))
     }
 }
 

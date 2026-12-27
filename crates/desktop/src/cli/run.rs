@@ -360,8 +360,13 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
         // Clauses code can do with certainty run now; only the rest waits on a model.
         let split = |s: &Session, text: &str| {
             let split = agent::early::split(text, true, s);
+            if !split.done.is_empty() { return split; }
+            if let Some(en) = agent::words::normalize(text) {
+                let norm = agent::early::split(&en, true, s);
+                if !norm.done.is_empty() && norm.rest.is_empty() { return norm; }
+            }
             // "YouTube", and nothing else: they want it open.
-            let alone = (split.done.is_empty() && open.is_none()).then(|| agent::early::alone(text, s)).flatten();
+            let alone = open.is_none().then(|| agent::early::alone(text, s)).flatten();
             match alone { Some(step) => agent::early::Split { done: vec![step], rest: String::new() }, None => split }
         };
         let agent::early::Split { mut done, mut rest } = split(session, text);
@@ -429,7 +434,17 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     }
     // One more thing that code can do alone, but only when all it needs is plainly there.
     if open.is_none() && doubt.is_empty() && plainly {
-        match agent::sure(session, gate, &left).and_then(|lines| agent::act(session, gate, &lines, &mut Default::default())) {
+        let lines = match agent::sure(session, gate, &left) {
+            Err(e) if !agent::over(&e) => {
+                gate.check()?;
+                match agent::words::normalize(&left) {
+                    Some(en) => agent::sure(session, gate, &en).or(Err(e)),
+                    None => Err(e),
+                }
+            }
+            other => other,
+        };
+        match lines.and_then(|lines| agent::act(session, gate, &lines, &mut Default::default())) {
             Err(e) if !agent::over(&e) => {
                 gate.check()?;
                 doubt = e;

@@ -15,6 +15,10 @@ pub struct Recording {
 }
 impl Recording {
     pub fn step(&mut self, line: &Line, session: &Session) {
+        if matches!(line.verb(), "edit_range" | "select_range") {
+            self.enabled = false;
+            self.steps.clear();
+        }
         if !self.enabled {
             return;
         }

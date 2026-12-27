@@ -13,6 +13,41 @@ fn light(said: &str) -> String {
     said.split_whitespace().filter(|w| !matches!(*w, "the" | "this" | "that" | "my" | "current" | "it" | "here" | "just" | "a" | "an")).collect::<Vec<_>>().join(" ")
 }
 
+fn way_cmd(way: Way) -> String {
+    let mac = cfg!(target_os = "macos");
+    let key = |on_mac: &str, elsewhere: &str| if mac { format!("key cmd+{on_mac}") } else { format!("key {elsewhere}") };
+    match way {
+        Way::Top => key("up", "ctrl+home"),
+        Way::Bottom => key("down", "ctrl+end"),
+        Way::Down(n) => format!("scroll down {n}"),
+        Way::Up(n) => format!("scroll up {n}"),
+    }
+}
+
+/// Follow-ups to the last scroll in this session. None when nothing was scrolled yet.
+fn scroll_followup(said: &str, last_down: Option<bool>) -> Option<Way> {
+    let down = last_down?;
+    let same = |n| if down { Way::Down(n) } else { Way::Up(n) };
+    let opp = |n| if down { Way::Up(n) } else { Way::Down(n) };
+    Some(match said.trim() {
+        "a bit more" | "bit more" | "a little more" | "little more" | "a little bit more" | "slightly more"
+            | "scroll a bit more" | "scroll a little more" | "scroll a little bit more" => same(0),
+        "go on scrolling" | "keep scrolling" | "continue scrolling" | "scroll more" | "scroll some more" => same(1),
+        "a bit back" | "bit back" | "a little back" | "little back" | "a little bit back"
+            | "back a bit" | "back a little" | "scroll back a bit" | "scroll a bit back" | "scroll back a little" => opp(0),
+        "scroll back" => opp(1),
+        "to the end" | "all the way to the end" => Way::Bottom,
+        "to the top" | "to the start" | "to the beginning" => Way::Top,
+        "all the way" => if down { Way::Bottom } else { Way::Top },
+        _ => return None,
+    })
+}
+
+fn is_media_toggle(light: &str) -> bool {
+    matches!(light, "play pause" | "play/pause" | "pause/play" | "pause play" | "play or pause" | "pause or play"
+        | "toggle play" | "toggle pause" | "toggle playback" | "toggle media" | "toggle video" | "toggle music")
+}
+
 /// Phrases that stand for keys. True: meant that way only in a browser (the keys for "reload"
 /// write a reply in some mail apps). False: only outside one, where a page has its own button.
 fn fixed(said: &str) -> Option<(String, Option<bool>)> {
@@ -20,7 +55,7 @@ fn fixed(said: &str) -> Option<(String, Option<bool>)> {
     let key = |on_mac: &str, elsewhere: &str| if mac { format!("key cmd+{on_mac}") } else { format!("key {elsewhere}") };
     let same = |k: &str| key(k, &format!("ctrl+{k}"));
     if let Some(way) = scrolled(said) {
-        return Some((match way { Way::Top => key("up", "ctrl+home"), Way::Bottom => key("down", "ctrl+end"), Way::Down(n) => format!("scroll down {n}"), Way::Up(n) => format!("scroll up {n}") }, None));
+        return Some((way_cmd(way), None));
     }
     // "Go to the next tab", "switch back to the previous tab".
     let light = light(said);
@@ -204,7 +239,266 @@ fn volume(session: &mut Session, gate: &dyn Gate, sound: Sound) -> Result<Line> 
 /// The request without its politeness.
 fn plain(request: &str) -> &str {
     let r = request.trim().trim_end_matches(['.', '!']).trim();
-    if r.to_ascii_lowercase().starts_with("please ") { r[7..].trim_start() } else { r }
+    if r.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("please ")) { r[7..].trim_start() } else { r }
+}
+
+/// Ordinal word or number ("first", "2nd", "3") as 1-based index.
+fn ordinal(word: &str) -> Option<usize> {
+    const ORDS: [&str; 10] = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"];
+    if let Some(i) = ORDS.iter().position(|w| *w == word) { return Some(i + 1); }
+    let digits = word.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let n = digits.parse::<usize>().ok().filter(|n| (1..=100).contains(n))?;
+    let suffix = match (n % 100, n % 10) { (11..=13, _) => "th", (_,1) => "st", (_,2) => "nd", (_,3) => "rd", _ => "th" };
+    (word == digits || word.strip_prefix(digits) == Some(suffix)).then_some(n)
+}
+
+fn strip_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix)).then(|| &s[prefix.len()..])
+}
+
+fn has_clause_sep(s: &str) -> bool {
+    let l = s.to_lowercase();
+    l.contains([',', ';', '?', '\n']) || l.split_whitespace().any(|w| matches!(w, "and" | "then" | "if" | "unless" | "except" | "but" | "or" | "instead" | "without" | "not"))
+}
+
+fn split_ci_once<'a>(s: &'a str, seps: &[&str]) -> Option<(&'a str, &'a str, usize)> {
+    let mut found = None;
+    for (i, _) in s.char_indices() {
+        for (si, sep) in seps.iter().enumerate() {
+            if s[i..].get(..sep.len()).is_some_and(|h| h.eq_ignore_ascii_case(sep)) {
+                if found.is_some() { return None; }
+                found = Some((&s[..i], &s[i + sep.len()..], si));
+            }
+        }
+    }
+    found
+}
+
+fn unquote_arg(s: &str) -> Option<&str> {
+    let s = s.trim();
+    if let Some((inner, more)) = quoted(s) {
+        return (!inner.is_empty() && more.is_empty()).then_some(inner);
+    }
+    (!s.is_empty() && !s.contains(['"', '“', '”']) && !has_clause_sep(s)).then_some(s)
+}
+
+#[derive(Debug, PartialEq)]
+enum TextCmd<'a> {
+    Paragraph(Option<usize>),
+    Word(&'a str),
+    Replace { find: &'a str, with: &'a str, word: bool },
+    Insert { text: &'a str, anchor: &'a str, before: bool, word: bool },
+    Case { upper: bool },
+}
+
+fn parse_text_cmd(raw: &str) -> Option<TextCmd<'_>> {
+    let first = raw.split_whitespace().next()?;
+    if !["make","uppercase","upper","lowercase","lower","to","select","highlight","replace","insert"].iter().any(|w| first.eq_ignore_ascii_case(w)) { return None; }
+    let low = raw.to_lowercase();
+    if matches!(low.as_str(), "make this upper case" | "make this uppercase" | "make it upper case" | "make it uppercase"
+        | "make the selection upper case" | "make the selection uppercase" | "make selection upper case" | "make selection uppercase"
+        | "uppercase this" | "upper case this" | "to upper case" | "to uppercase") {
+        return Some(TextCmd::Case { upper: true });
+    }
+    if matches!(low.as_str(), "make this lower case" | "make this lowercase" | "make it lower case" | "make it lowercase"
+        | "make the selection lower case" | "make the selection lowercase" | "make selection lower case" | "make selection lowercase"
+        | "lowercase this" | "lower case this" | "to lower case" | "to lowercase") {
+        return Some(TextCmd::Case { upper: false });
+    }
+    if let Some(rest) = strip_ci(raw, "select ").or_else(|| strip_ci(raw, "highlight ")) {
+        let rest = rest.trim();
+        let bare = strip_ci(rest, "the ").unwrap_or(rest).trim();
+        let bare_low = bare.to_lowercase();
+        if bare_low == "last paragraph" { return Some(TextCmd::Paragraph(None)); }
+        if let Some(ord) = bare_low.strip_suffix(" paragraph").and_then(|o| ordinal(o.trim())) {
+            return Some(TextCmd::Paragraph(Some(ord)));
+        }
+        if let Some(ord) = bare_low.strip_prefix("paragraph ").and_then(|o| ordinal(o.trim())) {
+            return Some(TextCmd::Paragraph(Some(ord)));
+        }
+        if let Some(w) = strip_ci(bare, "word ") {
+            return unquote_arg(w).map(TextCmd::Word);
+        }
+    }
+    if let Some(rest) = strip_ci(raw, "replace ") {
+        let rest = rest.trim();
+        let (rest, word) = match strip_ci(rest, "the word ").or_else(|| strip_ci(rest, "word ")) {
+            Some(r) => (r.trim(), true),
+            None => (rest, false),
+        };
+        let (find, with_raw) = if let Some((f, after)) = quoted(rest) {
+            let after = strip_ci(after, "by ").or_else(|| strip_ci(after, "with "))?;
+            (f, after)
+        } else {
+            let (f, w, _) = split_ci_once(rest, &[" by ", " with "])?;
+            if f.split_whitespace().count() != 1 { return None; }
+            (unquote_arg(f)?, w)
+        };
+        let with = unquote_arg(with_raw)?;
+        if quoted(with_raw.trim()).is_none() && with.split_whitespace().count() != 1 { return None; }
+        return (!find.is_empty()).then_some(TextCmd::Replace { find, with, word });
+    }
+    if let Some(rest) = strip_ci(raw, "insert ") {
+        let rest = rest.trim();
+        let (text, anchor_raw, before) = if let Some((t, after)) = quoted(rest) {
+            if let Some(a) = strip_ci(after, "before ") { (t, a, true) }
+            else if let Some(a) = strip_ci(after, "after ") { (t, a, false) }
+            else { return None; }
+        } else {
+            let (t, a, si) = split_ci_once(rest, &[" before ", " after "])?;
+            (unquote_arg(t)?, a, si == 0)
+        };
+        let (anchor_raw, word) = match strip_ci(anchor_raw.trim(), "the word ").or_else(|| strip_ci(anchor_raw.trim(), "word ")) {
+            Some(r) => (r, true),
+            None => (anchor_raw, false),
+        };
+        let anchor = unquote_arg(anchor_raw)?;
+        if quoted(rest).is_none() && text.split_whitespace().count() != 1 || quoted(anchor_raw.trim()).is_none() && anchor.split_whitespace().count() != 1 { return None; }
+        return (!text.is_empty()).then_some(TextCmd::Insert { text, anchor, before, word });
+    }
+    None
+}
+
+/// Exact single match in `haystack`, respecting word boundaries when `word_only` or alphanumeric ends.
+fn single_match(haystack: &str, needle: &str, word_only: bool) -> Option<std::ops::Range<usize>> {
+    if needle.is_empty() { return None; }
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\u{300}'..='\u{36f}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}');
+    let left_b = word_only || needle.chars().next().is_some_and(is_word);
+    let right_b = word_only || needle.chars().next_back().is_some_and(is_word);
+    let mut hit = None;
+    for (start, _) in haystack.match_indices(needle) {
+        let end = start + needle.len();
+        if left_b && haystack[..start].chars().next_back().is_some_and(is_word) { continue; }
+        if right_b && haystack[end..].chars().next().is_some_and(is_word) { continue; }
+        if hit.is_some() { return None; }
+        hit = Some(start..end);
+    }
+    hit
+}
+
+/// Byte ranges of non-empty paragraphs: blank-line separated when blank lines exist, else one per non-empty line.
+fn paragraph_range(text: &str, ord: Option<usize>) -> Option<std::ops::Range<usize>> {
+    let mut lines = vec![];
+    let mut at = 0usize;
+    for raw_line in text.split('\n') {
+        let end = at + raw_line.len();
+        let trimmed_end = if raw_line.ends_with('\r') { end - 1 } else { end };
+        let blank = text[at..trimmed_end].trim().is_empty();
+        lines.push((at, trimmed_end, blank));
+        at = end + 1;
+    }
+    let first_nb = lines.iter().position(|l| !l.2)?;
+    let last_nb = lines.iter().rposition(|l| !l.2)?;
+    let has_blank_sep = lines[first_nb..=last_nb].iter().any(|l| l.2);
+    let mut paras = vec![];
+    if has_blank_sep {
+        let mut cur: Option<(usize, usize)> = None;
+        for &(s, e, blank) in &lines[first_nb..=last_nb] {
+            if blank {
+                if let Some((ps, pe)) = cur.take() { paras.push(ps..pe); }
+            } else {
+                cur = Some(match cur { Some((ps, _)) => (ps, e), None => (s, e) });
+            }
+        }
+        if let Some((ps, pe)) = cur { paras.push(ps..pe); }
+    } else {
+        for &(s, e, blank) in &lines[first_nb..=last_nb] {
+            if !blank { paras.push(s..e); }
+        }
+    }
+    match ord {
+        Some(n) => n.checked_sub(1).and_then(|i| paras.get(i).cloned()),
+        None => paras.last().cloned(),
+    }
+}
+
+fn text_range_line(session: &mut Session, request: &str, look: &mut dyn FnMut(&mut Session) -> Result<()>) -> Result<Option<Line>> {
+    let Some(cmd) = parse_text_cmd(plain(request)) else { return Ok(None); };
+    look(session)?;
+    let Some(ft) = session.focused_text() else { return Ok(None); };
+    let (range, replace) = match cmd {
+        TextCmd::Paragraph(ord) => (match paragraph_range(&ft.text, ord) { Some(r) => r, None => return Ok(None) }, None),
+        TextCmd::Word(w) => (match single_match(&ft.text, w, true) { Some(r) => r, None => return Ok(None) }, None),
+        TextCmd::Replace { find, with, word } => (match single_match(&ft.text, find, word) { Some(r) => r, None => return Ok(None) }, Some(with.to_string())),
+        TextCmd::Insert { text, anchor, before, word } => {
+            let Some(r) = single_match(&ft.text, anchor, word) else { return Ok(None); };
+            let pos = if before { r.start } else { r.end };
+            (pos..pos, Some(text.to_string()))
+        }
+        TextCmd::Case { upper } => {
+            if ft.range.is_empty() { return Ok(None); }
+            let sel = &ft.text[ft.range.clone()];
+            let out = if upper { sel.to_uppercase() } else { sel.to_lowercase() };
+            (ft.range.clone(), Some(out))
+        }
+    };
+    let verb = if replace.is_some() { "edit_range" } else { "select_range" };
+    session.pending_range = Some((ft, range, replace));
+    Ok(Some(Line::Act { verb: verb.into(), target: None, text: None, expect: None, extra: vec![] }))
+}
+
+#[derive(Debug, PartialEq)]
+enum TabCmd<'a> {
+    Nth(usize),
+    Last,
+    Before,
+    With(&'a str),
+}
+
+fn parse_tab_cmd(raw: &str) -> Option<TabCmd<'_>> {
+    if !raw.as_bytes().windows(3).any(|s| s.eq_ignore_ascii_case(b"tab")) { return None; }
+    let low = raw.to_lowercase();
+    if low.split_whitespace().any(|w| matches!(w, "close" | "shut" | "remove" | "delete" | "kill" | "reopen" | "restore" | "new" | "another" | "duplicate" | "pin" | "mute")) {
+        return None;
+    }
+    let rest = ["go back to ", "switch back to ", "back to ", "go to ", "switch to ", "move to ", "jump to "]
+        .iter()
+        .find_map(|p| strip_ci(raw, p))
+        .unwrap_or(raw)
+        .trim();
+    let bare = strip_ci(rest, "the ").unwrap_or(rest).trim();
+    let bare_low = bare.to_lowercase();
+    if matches!(bare_low.as_str(), "tab before" | "previous tab i was on" | "tab i was on before" | "tab i was on" | "last tab i was on") {
+        return Some(TabCmd::Before);
+    }
+    if bare_low == "last tab" {
+        return Some(TabCmd::Last);
+    }
+    if let Some(ord) = bare_low.strip_suffix(" tab").and_then(|o| ordinal(o.trim())) {
+        return Some(TabCmd::Nth(ord));
+    }
+    if let Some(num) = bare_low.strip_prefix("tab ") {
+        let num = num.trim();
+        if let Some(n) = number(num).filter(|n| *n > 0).map(usize::from).or_else(|| ordinal(num)) {
+            return Some(TabCmd::Nth(n));
+        }
+    }
+    for prefix in ["tab with ", "tab called ", "tab named ", "tab for "] {
+        if let Some(x) = strip_ci(bare, prefix) {
+            return unquote_arg(x).map(TabCmd::With);
+        }
+    }
+    if rest == raw { return None; }
+    if let Some(x) = bare.get(..bare.len().checked_sub(4)?).filter(|_| bare[bare.len() - 4..].eq_ignore_ascii_case(" tab")) {
+        let x = unquote_arg(x)?;
+        let xl = x.to_lowercase();
+        if !matches!(xl.as_str(), "next" | "previous" | "current" | "this" | "that" | "active" | "open" | "closed" | "private" | "incognito")
+            && (1..=4).contains(&x.split_whitespace().count()) {
+            return Some(TabCmd::With(x));
+        }
+    }
+    None
+}
+
+fn tab_line(session: &mut Session, request: &str, look: &mut dyn FnMut(&mut Session) -> Result<()>) -> Result<Option<usize>> {
+    let Some(cmd) = parse_tab_cmd(plain(request)) else { return Ok(None); };
+    look(session)?;
+    Ok(match cmd {
+        TabCmd::Nth(n) => session.tab_nth(Some(n)),
+        TabCmd::Last => session.tab_nth(None),
+        TabCmd::Before => session.tab_before(),
+        TabCmd::With(x) => session.tab_with(x),
+    })
 }
 
 /// Text in quotes, and what is said after it.
@@ -328,6 +622,7 @@ fn pressed(said: &str) -> Option<(String, u8)> {
 /// screen as it is now. The error says what was in doubt. Nothing has been sent then, so the
 /// model can take over.
 pub fn sure(session: &mut Session, gate: &dyn Gate, request: &str) -> Result<Vec<Line>> {
+    session.pending_range = None;
     if super::guard::show_only(request) || super::guard::wants_preview(request) {
         return Err(String::new());
     }
@@ -372,6 +667,9 @@ fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut boo
     // The same keys do something else in a browser than in other apps.
     let elsewhere = fixed(&said).and_then(|(_, only)| only).is_some_and(|browser| browser != is_browser(&session.app_name()));
     let Some(lines) = local(request).filter(|_| !elsewhere) else {
+        if let Some(way) = scroll_followup(&said, session.last_scroll_down()) { return commands(&[way_cmd(way)]); }
+        if let Some(line) = text_range_line(session, request, &mut look)? { return Ok(vec![line]); }
+        if let Some(id) = tab_line(session, request, &mut look)? { return Ok(press(id)); }
         if let Some(file) = session.file_called(&said) { return commands(&[format!("open {}", serde_json::to_string(&file).unwrap())]); }
         // "Zoom in", "New private window": the app has a command of just that name.
         let menu = |name: String| commands(&[format!("menu {}", serde_json::to_string(&name).unwrap())]);
@@ -404,6 +702,8 @@ fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut boo
             // "Pause the video", with the button "Pause (k)" in view.
             let player = plays(&light);
             if !player.is_empty() { if let Some(id) = session.player(player) { return Ok(press(id)); } }
+            // "Play/pause", only when something is unambiguously known to be playing or paused.
+            if is_media_toggle(&light) { if let Some(id) = session.media_toggle() { return Ok(press(id)); } }
             // "Save it", on a page that has a button for that.
             if elsewhere && light.starts_with("save") { if let Some(id) = session.only_control(&light).or_else(|| session.only_control("save")) { return Ok(press(id)); } }
         }
@@ -489,4 +789,12 @@ mod tests {
         for text in ["hello", "Good morning", "\"my name\"", "“it’s 5, ok?”"] { assert!(literal(text).is_some(), "{text}"); }
         for described in ["my name", "a reply saying thanks", "today's date", "one two three four", "\"hello\" and press enter", ""] { assert!(literal(described).is_none(), "{described}"); }
     }
+}
+
+#[test]
+fn ambiguous_local_commands() {
+    assert!(ordinal("2st").is_none());
+    assert!(parse_tab_cmd("show me the weather tab").is_none());
+    assert!(parse_text_cmd("replace draft with final unless locked").is_none());
+    assert!(single_match("e\u{301}", "e", true).is_none());
 }

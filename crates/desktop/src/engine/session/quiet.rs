@@ -32,6 +32,7 @@ impl Session {
     pub(super) fn check_key(&self, was: Option<(bool, Evidence)>, v: &mut Value) {
         let Some((copy, was)) = was else { return };
         let proof = was.change(&self.desk.evidence(copy));
+        if proof.is_none() && v["verified"] == true { return; }
         v["verified"] = json!(proof.is_some());
         v["note"] = json!(proof.unwrap_or("Sent, but I could not verify the effect."));
         if proof.is_none() { v["quiet"] = json!(true); v["uncertain"] = json!(true); }

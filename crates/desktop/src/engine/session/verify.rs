@@ -35,6 +35,7 @@ impl Session {
         let mut cap = caps(self).0;
         // In an app that draws itself the picture is all that can tell of an effect.
         let (mut drawn, mut slid) = (self.drawn.take(), None::<crate::capture::shot::Thumb>);
+        let mut settled = false;
         let mut asis = self.asis.take();
         let aim = target.filter(|_| !drag && matches!(op, Op::Click)).and_then(|n| n.rect);
         let mut area = None;
@@ -175,7 +176,7 @@ impl Session {
                     break;
                 }
                 // A photo that was turned: the picture alone tells of that.
-                if matches!(op, Op::Click) && drawn.is_none() && was.diff(&p, area) > 0.002 { (drawn, slid, other) = (Some(was), Some(p), true); }
+                if matches!(op, Op::Click) && drawn.is_none() && click_change(&was, &p, area) { (drawn, slid, other) = (Some(was), Some(p), true); }
             }
             if let Some(eye) = eye.as_mut().filter(|_| !changed && expect.is_none() && !nav) {
                 if let Some((other, itself)) = self.desk.capture(false).ok().and_then(|now| eye.look(&now, false)) {
@@ -190,15 +191,17 @@ impl Session {
             }
             // There and quiet: what still slides into its place would swallow the next key.
             if let Some(was) = drawn.as_ref().filter(|_| !changed && !other && expect.is_none()) {
-                let p = self.desk.capture(false).ok().map(|p| { area = super::pointer::around(p.rect, aim); p.thumb }).filter(|p| was.diff(p, area) > 0.002);
-                let rests = p.as_ref().zip(slid.as_ref()).is_some_and(|(p, l)| if still || area.is_some() { l.diff(p, area) <= 0.002 } else { l.like(p) });
+                let p = self.desk.capture(false).ok().map(|p| { area = super::pointer::around(p.rect, aim); p.thumb }).filter(|p| click_change(was, p, area));
+                let distant = area.is_some() && p.as_ref().is_some_and(|p| was.diff(p, area) <= 0.002);
+                let rests = p.as_ref().zip(slid.as_ref()).is_some_and(|(p, l)| if !distant && (still || area.is_some()) { l.diff(p, area) <= 0.002 } else { l.like(p) });
                 slid = p;
-                if rests || still && slid.is_some() && elapsed() >= 600 {
+                if rests || !distant && still && slid.is_some() && elapsed() >= 600 {
+                    settled = true;
                     last = Some(now);
                     break;
                 }
                 // One that goes on moving by itself proves nothing.
-                if !still && elapsed() >= 600 { (drawn, slid) = (None, None); }
+                if (!still || distant) && elapsed() >= 600 { (drawn, slid) = (None, None); }
             }
             // One that has something to say after all.
             if changed { (drawn, slid) = (None, None); }
@@ -213,7 +216,7 @@ impl Session {
             }
         }
         let now = last.unwrap_or_else(|| before.to_vec());
-        if slid.is_some() || seen.is_some() { return Ok((now, true, Some("The picture changed; look to see it.".into()))); }
+        if settled || seen.is_some() { return Ok((now, true, Some("The picture changed; look to see it.".into()))); }
         let changed = effect(self, &now);
         let had = !changed && self.left.as_ref().is_some_and(|l| l.had_all(self.truncation.loading));
         let note = match (op, expect) {
@@ -669,4 +672,17 @@ mod tests {
         let v = s.run(&Step::Key { keys: "enter".into() }, &Allow).unwrap();
         assert!(v["note"].as_str().unwrap().contains("Search button"), "{v}");
     }
+}
+
+fn click_change(was: &crate::capture::shot::Thumb, p: &crate::capture::shot::Thumb, area: Option<((f64,f64),f64)>) -> bool {
+    was.diff(p, area) > 0.002 || area.is_some() && was.diff(p, None) > 0.002
+}
+
+#[test]
+fn distant_click_candidate() {
+    use crate::capture::shot::Thumb;
+    let was = Thumb { w: 400, h: 40, px: vec![0;16000] };
+    let mut now = was.clone();
+    for row in now.px.chunks_mut(400) { row[300..350].fill(255); }
+    assert!(click_change(&was,&now,Some(((0.05,0.5),0.1))));
 }

@@ -266,6 +266,17 @@ impl Desktop for Hybrid {
     fn hit(&mut self, x: f64, y: f64) -> Option<Node> {
         if self.on_web { None } else { self.native.hit(x, y) }
     }
+    fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
+        if self.on_web { None } else { self.native.focused_text() }
+    }
+    fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
+        if self.on_web { return Err("Text range selection unavailable in separate web window".into()); }
+        self.native.set_text_range(before, range)
+    }
+    fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
+        if self.on_web { return Err("Range text editing unavailable in separate web window".into()); }
+        self.native.replace_text_range(before, range, with)
+    }
 }
 
 #[cfg(test)]

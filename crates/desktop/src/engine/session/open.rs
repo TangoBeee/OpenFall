@@ -122,6 +122,10 @@ impl Session {
         // By its name, as the one in front, or with others: "close all my apps".
         let named = risk::words(&risk::folded(&format!("{app} {name}")));
         let told = !self.ordered() && risk::heard(&self.user_request, &self.hearings, |said| {
+            let norm = crate::agent::words::normalize(said);
+            if let Some(en) = &norm {
+                return en.strip_prefix("close ").is_some_and(|target| target.eq_ignore_ascii_case(&app) && risk::asked_to_close(key, &app, en));
+            }
             let said_so = risk::words(&risk::folded(said));
             let has = |w: &str| said_so.contains(&format!(" {w} "));
             risk::asked_to_close(key, &app, said) && (front || ["all", "every", "everything", "apps", "both", "them", "these", "those"].iter().any(|w| has(w)) || named.split_whitespace().any(|w| w.len() > 1 && has(w)))

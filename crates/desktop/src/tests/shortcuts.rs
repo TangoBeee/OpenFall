@@ -1244,3 +1244,16 @@ fn beside_only_after_uncertain_local_actions() {
     c.with("tell me a story", &["done \"Once upon a time.\""], false);
     assert!(c.session.beside.is_none());
 }
+
+#[test]
+fn named_fields_need_no_model() {
+    check(&[("fill in Comment Jade, Note jade@example.org and Search Lima", "fill Comment=Jade, fill Note=jade@example.org, fill Search=Lima", "")]);
+    let mut c = Command::new();
+    c.state.borrow_mut().filled.push(("Note".into(), "Old".into()));
+    assert!(c.say("fill in Comment Jade and Note Lime").1.is_some());
+    assert_eq!(c.did(), "");
+    assert!(c.say("fill in Comment Jade and Note with Lime").1.is_none());
+    assert_eq!(c.did(), "fill Comment=Jade, fill Note=Lime");
+    left_to_the_model(&["fill in Comment Jade and Missing Lima", "fill in Comment Jade and Comment Lime",
+        "fill in Comment Salt and Pepper, Note Blue", "fill in Comment Jade, Note Blue and submit"]);
+}

@@ -1980,6 +1980,12 @@ fn act_inner(session: &mut Session, gate: &dyn Gate, lines: &[Line], recording: 
             crate::engine::session::Step::Fill { .. } => "Fill field".into(),
             _ => crate::providers::redact::scrub(step.describe(&|id| session.label(id))),
         };
+        // An earlier fill may have filled this one in for us.
+        if let (crate::engine::session::Step::Fill { id, .. }, Line::Act { extra, .. }) = (&step, parsed) {
+            if extra.first().is_some_and(|name| session.plain_field(name, false) != Some(*id)) {
+                return Err("The field changed before it could be filled.".into());
+            }
+        }
         recording.step(parsed, session);
         let v = session.run(&step, gate)?;
         last = did_it(&step);

@@ -345,3 +345,63 @@ fn review_redrawn_switch() {
         assert!(e.contains(if state == "off" { "Reached dispatch" } else { "switch changed" }), "{e}");
     }
 }
+
+#[derive(Default)]
+struct Waits(RefCell<Vec<Duration>>);
+impl Gate for Waits {
+    fn check(&self) -> Result<()> { Ok(()) }
+    fn ask(&self, _: &str, _: &str) -> Result<()> { panic!() }
+    fn sleep(&self, d: Duration) -> Result<()> { self.0.borrow_mut().push(d); Ok(()) }
+}
+
+#[test]
+fn ready_field_skips_first_wait() {
+    for late in [false, true] {
+        let old = Node { focused: true, edit: true, ..Node::new("box", "textfield", "City", "") };
+        let mut later = vec![vec![Node { value: "Lima".into(), ..old.clone() }]];
+        if late { later.insert(0, vec![old.clone()]); }
+        let mut s = frames(old.clone(), later);
+        let waits = Waits::default();
+        assert!(s.settle(&[old.clone()], &Op::Fill("Lima".into()), Some(&old), None, false, &waits).unwrap().1);
+        assert_eq!(*waits.0.borrow(), if late { vec![Duration::from_millis(10)] } else { vec![] });
+    }
+}
+
+#[test]
+fn ready_switch_skips_second_read() {
+    let old = Node { click: true, ..Node::new("grid", "switch", "Grid", "off") };
+    let mut s = frames(old.clone(), vec![vec![Node { value: "on".into(), ..old.clone() }]]);
+    let waits = Waits::default();
+    assert!(s.settle(&[old.clone()], &Op::Click, Some(&old), None, false, &waits).unwrap().1);
+    assert!(waits.0.borrow().is_empty());
+}
+
+#[test]
+fn ready_focus_skips_wait() {
+    let field = Node { edit: true, focused: true, ..Node::new("box", "textfield", "City", "") };
+    let mut s = frames(fruit("Pear"), vec![vec![field.clone()]]);
+    let waits = Waits::default();
+    s.until_typable(None, &waits).unwrap();
+    assert!(waits.0.borrow().is_empty());
+    let old = Node { key: "old".into(), ..field.clone() };
+    let mut s = frames(old.clone(), vec![vec![old.clone()], vec![field]]);
+    s.until_typable(Some(&old), &waits).unwrap();
+    assert_eq!(*waits.0.borrow(), vec![Duration::from_millis(40)]);
+}
+
+#[test]
+fn ready_window_skips_wait() {
+    let mut s = frames(fruit("Pear"), vec![vec![fruit("Pear")]]);
+    let waits = Waits::default();
+    s.wait_front(None, "Other".into(), None, &waits).unwrap();
+    assert!(waits.0.borrow().is_empty());
+}
+
+#[test]
+fn named_fields_exclude_private_and_duplicate_labels() {
+    let mut s = notes();
+    let field = |key, label| Node { edit: true, ..Node::new(key, "textfield", label, "") };
+    s.adopt(vec![field("a","City"), field("b","City:"), field("c","Password")]);
+    assert!(s.plain_field("city", false).is_none());
+    assert!(s.plain_field("Password", true).is_none());
+}

@@ -677,6 +677,32 @@ fn pressed(said: &str) -> Option<(String, u8)> {
     keys::parse(key).is_ok().then(|| (key.to_string(), times))
 }
 
+// One plain word per value. A second word could be another instruction.
+fn fields(session: &Session, rest: &str) -> Option<Vec<Line>> {
+    let mut lines = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut parts = rest.split(" and ");
+    let first = parts.next()?;
+    let last = parts.next();
+    if parts.next().is_some() || last.is_some_and(|s| s.contains(',')) { return None; }
+    for part in first.trim_end_matches(',').split(',').chain(last) {
+        let part = part.trim();
+        let (label, value, replace) = match part.split_once(" with ") {
+            Some((label, value)) => (label, value, true),
+            None => { let (label, value) = part.rsplit_once(' ')?; (label, value, false) }
+        };
+        let label = label.trim_end_matches([':', '=']);
+        if label.split_whitespace().any(|w| w.eq_ignore_ascii_case("and"))
+            || !value.chars().all(|c| c.is_alphanumeric() || "@._+-".contains(c))
+            || !value.chars().any(char::is_alphanumeric) || value.eq_ignore_ascii_case("and") { return None; }
+        let id = session.plain_field(label, replace)?;
+        if !ids.insert(id) { return None; }
+        let extra = if replace { vec![] } else { vec![label.into()] };
+        lines.push(Line::Act { verb: "fill".into(), target: Some(Target::Id(id)), text: Some(literal(value)?.into()), expect: None, extra });
+    }
+    (lines.len() > 1).then_some(lines)
+}
+
 /// The steps for a request code can do by itself, with every control it names found on the
 /// screen as it is now. The error says what was in doubt. Nothing has been sent then, so the
 /// model can take over.
@@ -684,6 +710,13 @@ pub fn sure(session: &mut Session, gate: &dyn Gate, request: &str) -> Result<Vec
     session.pending_range = None;
     if super::guard::show_only(request) || super::guard::wants_preview(request) {
         return Err(String::new());
+    }
+    let r = plain(request);
+    if let Some(rest) = strip_ci(r, "fill in ").or_else(|| strip_ci(r, "fill ")) {
+        if !rest.contains(['"', '“']) && (rest.contains(',') || rest.contains(" and ")) {
+            session.look_first(gate)?;
+            return fields(session, rest).ok_or_else(String::new);
+        }
     }
     let (mut doubt, mut read) = (None, false);
     // "Hey, click save now": first as it was said, for a button may be called "Save now".

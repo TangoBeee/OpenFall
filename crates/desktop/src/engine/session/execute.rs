@@ -592,7 +592,7 @@ impl Session {
                 };
                 done.map_err(|e| format!("{UNKNOWN} ({e})"))?;
                 if let Op::Type(_) = op {
-                    gate.sleep(Duration::from_millis(350))?;
+                    self.until_typable(focused.as_ref(), gate)?;
                     self.hand_over(None, &op, soft).map_err(|e| format!("{UNKNOWN} ({e})"))?;
                 }
                 self.last_act = Some(Instant::now());
@@ -780,13 +780,23 @@ impl Session {
     }
 
     /// After a click on what only looks like a field: until the real one has the cursor.
-    fn until_typable(&mut self, had: Option<&Node>, gate: &dyn Gate) -> Result<()> {
+    pub(super) fn until_typable(&mut self, had: Option<&Node>, gate: &dyn Gate) -> Result<()> {
         let begun = Instant::now();
-        while begun.elapsed() < Duration::from_millis(350) {
-            gate.sleep(Duration::from_millis(40))?;
-            let Ok(now) = self.read(gate) else { gate.check()?; continue };
-            if now.iter().any(|n| n.focused && n.edit && !n.toolbar && had.is_none_or(|h| h.key != n.key)) { break; }
+        let limit = Duration::from_millis(350);
+        loop {
+            if let Ok(now) = self.read(gate) {
+                if let Some(n) = now.iter().find(|n| n.focused && n.edit) {
+                    if risk::secret(n) { return Err("Cannot type into a private field.".into()); }
+                    if !n.toolbar && had.is_none_or(|h| h.key != n.key) { break; }
+                }
+            }
+            gate.check()?;
+            let left = limit.saturating_sub(begun.elapsed());
+            if left.is_zero() { break; }
+            gate.sleep(left.min(Duration::from_millis(40)))?;
         }
+        gate.check()?;
+        self.check_instance()?;
         Ok(())
     }
 

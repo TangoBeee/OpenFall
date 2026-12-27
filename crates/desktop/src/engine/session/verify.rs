@@ -96,13 +96,22 @@ impl Session {
                     && n.role != "combobox" && !load::searches(n) && !values::searches(n)).map(|n| (n, t)),
             _ => None,
         };
+        let toggle = target.filter(|n| !nav && expect.is_none() && matches!(op, Op::Click)
+            && matches!(n.role.as_str(), "switch" | "checkbox" | "radio" | "button")
+            && matches!(n.value.as_str(), "on" | "off" | "true" | "false" | "1" | "0"));
+        let mut immediate = toggle.is_some() || typing.is_some() || matches!(op, Op::Fill(_)) && target.is_some();
         let mut round = 0;
         while round < delays.len() || (nav && elapsed() < cap) {
             // Once something has changed, only one more look is needed.
             let d = Duration::from_millis(if came || still && slid.is_some() || seen.is_some() { 30 } else if slid.is_some() { 120 } else { delays.get(round).copied().unwrap_or(300) });
-            round += 1;
+            let first = std::mem::take(&mut immediate);
             let need = |s: &Self| s.left.as_ref().map_or(STILL, |l| l.still(s.truncation.loading));
-            gate.sleep(match &watch { Some(w) => w.rest(need(self), took), None if web => d.min(Duration::from_millis(100)), None => d })?;
+            if first {
+                gate.check()?;
+            } else {
+                round += 1;
+                gate.sleep(match &watch { Some(w) => w.rest(need(self), took), None if web => d.min(Duration::from_millis(100)), None => d })?;
+            }
             let looked = Instant::now();
             // A sheet or new window of the same app is the step's effect: follow it.
             let now = match self.sync_instance().and_then(|_| self.read(gate)) {
@@ -128,6 +137,8 @@ impl Session {
                     now.iter().any(|x| x.key == n.key && holds(x))
                         || (!now.iter().any(|x| x.key == n.key) && now.iter().any(|x| x.edit && x.focused && holds(x)))
                 }
+                (Op::Click, Some(n)) if toggle.is_some() => now.iter().any(|x| x.key == n.key && x.role == n.role && x.name == n.name
+                    && matches!((n.value.as_str(), x.value.as_str()), ("on","off") | ("off","on") | ("true","false") | ("false","true") | ("0","1") | ("1","0"))),
                 (Op::Focus, Some(n)) => now.iter().any(|x| x.key == n.key && x.focused),
                 // Clicking a text field puts the cursor there; that is its effect even when
                 // it already had it.
@@ -142,6 +153,7 @@ impl Session {
                 && x.name == n.name && inserted(&n.value, t, &x.value))) {
                 return Ok((now, true, None));
             }
+            if first { continue; }
             if let Some(l) = &last {
                 for (a, b) in l.iter().zip(&now) {
                     if a.key == b.key && !a.same_view(b) {
@@ -656,7 +668,7 @@ mod tests {
             *g.0.get_mut() = 0;
             let v = s.run(&Step::Type { id: None, text: t.into() }, &g).unwrap();
             assert_eq!(v["verified"], true);
-            assert_eq!(*g.0.get_mut(), 1);
+            assert_eq!(*g.0.get_mut(), 0);
         }
     }
 

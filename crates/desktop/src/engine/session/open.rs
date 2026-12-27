@@ -76,13 +76,14 @@ impl Session {
             self.shot = None;
             let deadline = Instant::now() + Duration::from_secs(60);
             while Instant::now() < deadline {
-                gate.sleep(Duration::from_millis(250))?;
+                gate.check()?;
                 if self.desk.attach(None).is_ok() && self.app_name().eq_ignore_ascii_case(name) {
                     self.on_attached(gate)?;
                     let mut v = self.observe(None, gate)?;
                     v["verified"] = json!(true);
                     return Ok(v);
                 }
+                gate.sleep(Duration::from_millis(250))?;
             }
             return Err("Requested app did not become active".into());
         }
@@ -485,7 +486,7 @@ impl Session {
         let secs = Duration::from_secs;
         let (began, mut seen, mut again) = (Instant::now(), false, false);
         while began.elapsed() < secs(12) {
-            gate.sleep(Duration::from_millis(60))?;
+            gate.check()?;
             if !seen && !again && began.elapsed() > secs(6) {
                 again = true;
                 if let Some(u) = url {
@@ -499,6 +500,7 @@ impl Session {
                     break;
                 }
             }
+            gate.sleep(Duration::from_millis(60))?;
         }
         if !seen {
             return Err("The window did not come to the front".into());

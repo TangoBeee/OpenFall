@@ -92,6 +92,13 @@ impl Session {
         (!ft.secure && ft.range.start <= ft.range.end && ft.range.end <= ft.text.len()
             && ft.text.is_char_boundary(ft.range.start) && ft.text.is_char_boundary(ft.range.end)).then_some(ft)
     }
+    pub(crate) fn plain_field(&self, label: &str, replace: bool) -> Option<usize> {
+        let label = norm(label);
+        let mut hits = self.nodes.iter().zip(&self.node_ids).filter(|(n, _)| n.edit && norm(n.name.trim_end_matches([':', '*', ' '])) == label);
+        let (n, &id) = hits.next()?;
+        (hits.next().is_none() && n.enabled && !n.toolbar && matches!(n.role.as_str(), "textfield" | "textarea" | "textbox")
+            && !crate::engine::risk::secret(n) && (replace || n.value.is_empty())).then_some(id)
+    }
     pub fn holds_text(&self, id: usize) -> bool {
         self.index(id).is_ok_and(|i| !self.nodes[i].value.trim().is_empty())
     }

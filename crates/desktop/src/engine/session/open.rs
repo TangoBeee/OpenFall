@@ -17,6 +17,9 @@ impl Session {
     /// `open "X"`: a link, a well-known folder, a page of the settings, an app, or a file of theirs.
     pub(super) fn open_any(&mut self, app: &str, text: &str, gate: &dyn Gate) -> Result<Value> {
         self.release_all()?;
+        if self.pending_files.is_some() || platform::files::path(app).is_some() && !app.ends_with(".app") && !app.eq_ignore_ascii_case("/Applications") {
+            if let Some(v) = self.open_file(app, "", text, gate)? { return Ok(v); }
+        }
         let own = self.their_browser(app);
         let name = own.as_deref().unwrap_or(app).trim();
         // "/Applications/OBS.app" is OBS.

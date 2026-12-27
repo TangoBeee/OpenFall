@@ -129,3 +129,4 @@ fn arrange_named() {
     wins[2].title = "Elm".into();
     assert!(plan(request("put elm left and oak right").unwrap(),&wins,&screens).is_none());
 }
+pub(in crate::platform) fn recognizes(words: &str) -> bool { request(words).is_some() }

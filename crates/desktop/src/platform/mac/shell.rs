@@ -89,7 +89,8 @@ pub(crate) fn run(job: &Job, home: &Path, stop: &dyn Fn() -> bool) -> Result<Ran
     if let Some(user) = std::env::var_os("USER") { c.env("USER", &user).env("LOGNAME", user); }
     #[cfg(test)]
     if std::env::var_os("SHELL_RULES").is_some() { eprintln!("{rules}\n{line}"); }
-    let ran = command::run(&mut c, LONGEST, MOST, stop).map_err(|e| e.to_string());
+    let limit = if crate::engine::shell::searches_home(&job.line, &home) { Duration::from_secs(5) } else { LONGEST };
+    let ran = command::run(&mut c, limit, MOST, stop).map_err(|e| e.to_string());
     let _ = std::fs::remove_dir_all(&scratch);
     let ran = ran?;
     if ran.code == Some(0) {

@@ -5,7 +5,14 @@ use std::{fs::{self, File}, io::{self, Read}, path::{Path,PathBuf}, time::Durati
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
-    Folder(String), Move(String, String), Rename(String, String), Copy(String, String), Find(String, String),
+    Folder(String), Move(String, String), Rename(String, String), Copy(String, String), Find(Search),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub enum Search {
+    Plain(String, String),
+    Ordered { folder: String, query: String, kind: String, order: String, limit: usize },
 }
 
 impl Action {
@@ -21,7 +28,7 @@ impl Action {
     fn args(&self) -> (&str,Option<&str>) {
         match self {
             Self::Folder(a) => (a,None),
-            Self::Move(a,b) | Self::Rename(a,b) | Self::Copy(a,b) | Self::Find(a,b) => (a,Some(b)),
+            Self::Move(a,b) | Self::Rename(a,b) | Self::Copy(a,b) | Self::Find(Search::Plain(a,b) | Search::Ordered { folder: a, query: b, .. }) => (a,Some(b)),
         }
     }
 
@@ -53,16 +60,34 @@ impl Action {
         };
         let (a,b) = self.args();
         let from = path(a)?;
-        if let Self::Find(_,query) = self {
+        if let Self::Find(search) = self {
             let root = from.canonicalize()?;
             if root != home { allowed(&root,&home)?; }
-            let want = files::want(query).ok_or(io::ErrorKind::InvalidInput)?;
-            let all = files::walk_if(&[root], &want, 8, Duration::from_millis(1500), stop, &|p| !p.is_symlink() && allowed(p,&home).is_ok());
+            let (want, limit) = match search {
+                Search::Plain(_, query) => (files::want(query), 20),
+                Search::Ordered { query, kind, order, limit, .. } => {
+                    if !matches!(order.as_str(), "latest" | "newest" | "oldest" | "biggest") || !(1..=50).contains(limit) { return denied(); }
+                    let kind = if kind == "any" { "" } else { kind };
+                    (files::want(&format!("{order} {kind} {query}")), *limit)
+                }
+            };
+            let want = want.ok_or(io::ErrorKind::InvalidInput)?;
+            let all = if home == root && super::folder_path("Home").as_deref() == Some(&home) {
+                #[cfg(target_os = "macos")]
+                let found = super::mac::files::names(&want, stop);
+                #[cfg(not(target_os = "macos"))]
+                let found = files::by_hand(&want, stop);
+                found
+            } else {
+                files::walk_if(&[root.clone()], &want, 8, Duration::from_millis(1500), stop, &|p| !p.is_symlink() && allowed(p,&home).is_ok())
+            };
             let hits = files::rank(&want,all,&home,files::now()).into_iter().filter_map(|f| {
+                if f.path.ancestors().take_while(|p| *p != root).any(Path::is_symlink) { return None; }
                 let p = f.path.canonicalize().ok()?;
+                if !p.starts_with(&root) { return None; }
                 allowed(&p,&home).ok()?;
                 Some(p.display().to_string())
-            }).take(20).collect::<Vec<_>>();
+            }).take(limit).collect::<Vec<_>>();
             return Ok(if hits.is_empty() { "No matches found in the search.".into() } else { hits.join("\n") });
         }
         let dest = path(b.unwrap_or(a))?;
@@ -259,7 +284,10 @@ fn tree(from: &Path,to: &Path,home: &Path,take: bool,stop: &dyn Fn() -> bool) ->
 
 pub fn run(line: &str, home: &Path, stop: &dyn Fn() -> bool) -> Result<Ran> {
     let action = Action::parse(line.strip_prefix("files ").ok_or("Unsupported command.")?)?;
-    let out = action.apply(home,stop).map_err(|e| match e.kind() {
+    let out = if matches!(action, Action::Find(_)) {
+        let root = home.to_owned();
+        files::bounded(stop, move |stop| action.apply(&root, stop)).ok_or("File search timed out.")?
+    } else { action.apply(home, stop) }.map_err(|e| match e.kind() {
         io::ErrorKind::Other if e.to_string() == PARTIAL => PARTIAL,
         io::ErrorKind::Other if e.to_string() == CLEANUP => CLEANUP,
         io::ErrorKind::AlreadyExists => "That name already exists. Nothing was overwritten.",
@@ -302,6 +330,9 @@ fn typed_files_stay_inside_and_never_replace() {
     step(r#"{"move":["final.txt","Notes/final.txt"]}"#).unwrap();
     assert!(String::from_utf8(step(r#"{"find":["~","report.txt"]}"#).unwrap().out).unwrap().contains("report.txt"));
     fs::write(home.join("Notes/report.txt"),"two").unwrap();
+    fs::write(home.join("Notes/report2.txt"),"a larger report").unwrap();
+    let found = step(r#"{"find":{"folder":"~","query":"report","kind":"txt","order":"biggest","limit":1}}"#).unwrap();
+    assert!(String::from_utf8(found.out).unwrap().ends_with("report2.txt"));
     for op in [r#"{"copy":["Notes/final.txt","Notes/report.txt"]}"#,r#"{"move":["Notes/final.txt","Notes/report.txt"]}"#,r#"{"folder":"../bad"}"#,r#"{"folder":"~/.config"}"#,r#"{"folder":"~/Library"}"#,r#"{"delete":"Notes"}"#] { assert!(step(op).is_err()); }
     assert_eq!(fs::read(home.join("Notes/report.txt")).unwrap(),b"two");
     #[cfg(unix)] {

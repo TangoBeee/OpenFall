@@ -53,6 +53,7 @@ impl Desktop for Native {
     fn view(&self) -> Option<[f64; 4]> { self.page }
     fn soft_breaks(&mut self, on: bool) { self.soft = on; }
     fn default_browser(&self) -> Option<String> { default_browser_os() }
+    fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { crate::platform::facts::answer(_fact, _stop) }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { crate::platform::files::by_hand(want, stop) }
     fn settings(&self, words: &str) -> Option<(String, bool)> { crate::platform::pages::pick(&crate::platform::pages::windows(), words) }
     fn show(&mut self, what: &str) -> Result<()> { show(what) }

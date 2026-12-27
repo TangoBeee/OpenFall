@@ -6,6 +6,7 @@ impl Desktop for Native {
     fn exposed(&self, at: Point) -> bool { landmarks::exposed(self.pid, at) }
     fn hands(&mut self) -> Result<Box<dyn crate::engine::session::Hands>> { Ok(Box::new(self.quick()?)) }
     fn default_browser(&self) -> Option<String> { default_browser_os() }
+    fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { crate::platform::facts::answer(_fact, _stop) }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { files::find(want, stop) }
     fn opens_with(&self, path: &std::path::Path) -> Option<String> { apps::app_for(path) }
     fn arrange(&mut self, words: &str, gate: &dyn Gate) -> Option<Result<String>> { arrange::run(self, words, gate) }

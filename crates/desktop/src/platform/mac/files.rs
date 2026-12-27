@@ -8,13 +8,16 @@ use crate::platform::{command, files::{self, Found, Kind, Want}};
 fn query(want: &Want) -> String {
     let named = |pattern: String| format!("kMDItemFSName == '{pattern}'cd");
     let mut all: Vec<String> = want.words.iter().map(|w| named(format!("*{}*", if w.len() > 3 { w.trim_end_matches('s') } else { w }))).collect();
+    if want.latest && want.words.len() == 1 && matches!(want.words[0].as_str(), "resume" | "cv") {
+        all = vec!["(kMDItemFSName == '*resume*'cd || kMDItemFSName == '*cv*'cd || kMDItemFSName == '*curriculum*vitae*'cd)".into()];
+    }
     if let Some(end) = &want.ending { all.push(named(format!("*.{end}"))); }
     match want.kind {
         Kind::Of(ends) => all.push(format!("({})", ends.iter().map(|e| named(format!("*.{e}"))).collect::<Vec<_>>().join(" || "))),
         Kind::Folder => all.push("kMDItemContentTypeTree == 'public.folder'".into()),
         Kind::Any | Kind::File => {}
     }
-    if want.latest { all.push("(kMDItemDateAdded >= $time.today(-120) || kMDItemFSContentChangeDate >= $time.today(-120))".into()); }
+    if all.is_empty() { all.push(named("*".into())); }
     all.join(" && ")
 }
 
@@ -38,40 +41,64 @@ fn entry(line: &str) -> Option<Found> {
     Some(Found { path: rest.into(), used: when[0], changed: when[1], added: when[2], ..Default::default() })
 }
 
-fn indexed(want: &Want, stop: &dyn Fn() -> bool) -> Vec<Found> {
+fn indexed(want: &Want, inside: bool, stop: &dyn Fn() -> bool) -> Vec<Found> {
     let Some(home) = crate::platform::folder_path("Home") else { return vec![] };
     let within = want.place.as_deref().and_then(crate::platform::home_folder).and_then(crate::platform::folder_path).unwrap_or(home);
     let mut c = Command::new("/usr/bin/mdfind");
-    c.arg("-onlyin").arg(within);
+    c.arg("-onlyin").arg(&within);
     for told in TOLD { c.args(["-attr", told]); }
-    let Ok(ran) = command::run(c.arg(query(want)), Duration::from_secs(4), 8_000_000, stop) else { return vec![] };
-    String::from_utf8_lossy(&ran.out).lines().filter_map(entry).map(|mut f| { f.folder = f.path.is_dir(); f }).collect()
+    let mut q = query(want);
+    if inside { q = q.replace("kMDItemFSName", "kMDItemTextContent").replace("kMDItemTextContent == '*.", "kMDItemFSName == '*."); }
+    let Ok(ran) = command::run(c.arg(q), Duration::from_millis(1600), 8_000_000, stop) else { return vec![] };
+    String::from_utf8_lossy(&ran.out).lines().take_while(|_| !stop()).filter_map(entry).filter_map(|mut f| {
+        let rest = f.path.strip_prefix(&within).ok()?;
+        if rest.components().any(|c| !matches!(c, std::path::Component::Normal(_))) || files::excluded(rest, want.latest) { return None; }
+        let meta = f.path.symlink_metadata().ok()?;
+        if meta.is_symlink() { return None; }
+        f.inside = inside;
+        f.folder = meta.is_dir();
+        f.size = meta.len();
+        Some(f)
+    }).collect()
 }
 
 /// What this name may mean, the likeliest first.
 pub(super) fn find(want: &Want, stop: &dyn Fn() -> bool) -> Vec<Found> {
+    search(want, true, stop)
+}
+
+pub(in crate::platform) fn names(want: &Want, stop: &dyn Fn() -> bool) -> Vec<Found> {
+    search(want, false, stop)
+}
+
+fn search(want: &Want, contents: bool, stop: &dyn Fn() -> bool) -> Vec<Found> {
+    let owned = want.clone();
+    files::bounded(stop, move |stop| search_inner(&owned, contents, stop)).unwrap_or_default()
+}
+
+fn search_inner(want: &Want, contents: bool, stop: &dyn Fn() -> bool) -> Vec<Found> {
     let Some(home) = crate::platform::folder_path("Home") else { return vec![] };
+    let start = std::time::Instant::now();
+    let expired = || start.elapsed() >= Duration::from_millis(2850) || stop();
     let ranked = |all| files::rank(want, all, &home, files::now());
-    let top = ranked(files::on_top(want, stop));
-    if !top.is_empty() { return top; }
-    let hits = ranked(indexed(want, stop));
-    if hits.first().is_some_and(|f| f.fit < 3) || stop() { return hits; }
-    // The index may be off, or silent about what it may not tell. One folder after the other: for
-    // each of them the system asks the person when it is new.
-    let mut all = hits;
-    for dir in files::usual(want.place.as_deref()) {
-        all.extend(files::walk(&[dir], want, 8, Duration::from_millis(1500), stop));
-        all = ranked(all);
-        if all.first().is_some_and(|f| f.fit < 3) || stop() { break; }
+    let mut all = files::on_top(want, &expired);
+    if !expired() { all.extend(indexed(want, false, &expired)); }
+    let mut hits = ranked(all);
+    if hits.is_empty() && !expired() {
+        hits = ranked(files::walk(&files::usual(want.place.as_deref()), want, 8, Duration::from_millis(450), &expired));
     }
-    all
+    if contents && hits.is_empty() && want.kind != Kind::File && want.latest && !want.words.is_empty() && !expired() {
+        hits = ranked(indexed(want, true, &expired));
+    }
+    hits
 }
 
 #[test]
 fn the_index_is_asked_and_understood() {
     let want = files::want("my Tax Reports 2026.xlsx").unwrap();
     assert_eq!(query(&want), "kMDItemFSName == '*tax*'cd && kMDItemFSName == '*report*'cd && kMDItemFSName == '*2026*'cd && kMDItemFSName == '*.xlsx'cd");
-    assert!(query(&files::want("latest pdf").unwrap()).starts_with("(kMDItemFSName == '*.pdf'cd) && (kMDItemDateAdded >= "));
+    assert_eq!(query(&files::want("latest pdf").unwrap()), "(kMDItemFSName == '*.pdf'cd)");
+    assert!(query(&files::want("latest resume").unwrap()).contains("*cv*"));
     assert_eq!((seconds("1970-01-02 00:00:01 +0000"), seconds("2026-12-24 06:01:07 +0000"), seconds("(null)")), (86_401, 1_798_092_067, 0));
     let f = entry("/Users/me/A   b = c.pdf   kMDItemLastUsedDate = (null)   kMDItemFSContentChangeDate = 1970-01-02 00:00:00 +0000   kMDItemDateAdded = 1970-01-03 00:00:00 +0000").unwrap();
     assert_eq!((f.path.to_str(), f.used, f.changed, f.added), (Some("/Users/me/A   b = c.pdf"), 0, 86_400, 172_800));

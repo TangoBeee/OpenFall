@@ -3,6 +3,7 @@
 use super::*;
 use crate::{capture::shot::Shot, engine::session::{Area, Node}};
 
+#[derive(PartialEq)]
 pub(crate) struct Target {
     name: String,
     area: Option<Area>,
@@ -19,6 +20,11 @@ pub(crate) fn target(request: &str) -> Option<Target> {
     const VERBS: &[&str] = &["point", "highlight", "circle", "show me", "show where", "where is", "wheres", "where are", "where can i find",
         "draw a circle around", "draw an arrow pointing at", "draw an arrow at", "draw an arrow to", "put an arrow over", "draw a box around"];
     let simple = guard::pointing_words(request);
+    let simple = if let Some(name) = simple.strip_suffix(" then point").or_else(|| simple.strip_suffix(" then point it")) {
+        format!("point at {name}")
+    } else if let Some(name) = early::trim_fillers(&simple).strip_prefix("point it ") {
+        format!("point at {name}")
+    } else { simple };
     let padded_all = format!(" {simple} ");
     // Multi-target, labeled, directional, menu, coaching, or follow-up requests go through the full engine.
     if [" and ", " labeled ", " labelled ", " with label ", " saying ", " from ", " middle of ", " center of ", " centre of ",
@@ -75,6 +81,28 @@ pub(crate) fn target(request: &str) -> Option<Target> {
         _ => name,
     };
     Some(Target { name: name.into(), area, behind, circle: verb.contains("circle") })
+}
+
+pub(crate) fn heard(s: &mut Session, gate: &dyn Gate) -> Option<Target> {
+    let mut choices = vec![];
+    for t in std::iter::once(&s.user_request).chain(&s.hearings).filter_map(|h| target(h)) {
+        if !choices.contains(&t) { choices.push(t); }
+    }
+    if choices.len() < 2 || s.doubted { return choices.into_iter().next(); }
+    let mut hit = None;
+    let mut window = None;
+    for t in choices {
+        let found = match t.area {
+            Some(area) => t.find(&s.landmarks(area).unwrap_or_default(), area != Area::Screen),
+            None => t.find(window.get_or_insert_with(|| s.visible_controls(gate).unwrap_or_default()), false),
+        };
+        match found {
+            Found::None => continue,
+            Found::One(rect) => if !hearing::agree(&mut hit, (rect, t.circle), t) { return None; },
+            _ => return None,
+        }
+    }
+    hit.map(|(_, t)| t)
 }
 
 type Rect = [f64; 4];

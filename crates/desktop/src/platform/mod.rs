@@ -5,6 +5,8 @@ pub(crate) mod setting;
 pub(crate) mod file_step;
 pub(crate) mod command;
 pub(crate) mod files;
+#[cfg(not(target_os = "macos"))]
+mod index;
 pub(crate) mod pages;
 pub(crate) mod rhythm;
 #[cfg(any(windows, target_os = "linux", test))]
@@ -349,4 +351,12 @@ fn live_hands_here() {
     std::thread::sleep(Duration::from_millis(400));
     hands.free().expect("nor is what was let go of");
     assert!(hands.mouse(Mouse::Move, false, (x + w + 5000., y)).is_err(), "nothing outside of the window");
+}
+
+pub(crate) mod facts;
+pub(crate) fn layout_requested(_said: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    return mac::arrange::recognizes(_said);
+    #[cfg(not(target_os = "macos"))]
+    false
 }

@@ -80,6 +80,7 @@ impl Desktop for Hybrid {
     fn has_app(&self, name: &str) -> bool {
         self.native.has_app(name)
     }
+    fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { self.native.local_fact(_fact, _stop) }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> {
         self.native.files(want, stop)
     }

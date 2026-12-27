@@ -210,7 +210,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         session.ahead = None;
         warm = connect();
     };
-    agent::diary::end(&outcome, session.overheard);
+    agent::diary::end(&outcome, session.overheard || session.private_answer);
     if session.history.save(demo).is_err() { eprintln!("Could not update conversation history."); }
     match outcome {
         Ok(o) => {
@@ -284,14 +284,18 @@ fn declined(session: &mut Session, why: String) -> session::Result<agent::Outcom
     Ok(agent::Outcome { message: message.into(), ok: true })
 }
 
+#[path = "heard.rs"]
+mod heard;
+
 pub(crate) type Warm = Option<thread::JoinHandle<session::Result<Box<dyn providers::Model + Send>>>>;
 
 pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str, mut warm: Warm, provider: &str, early: &[agent::early::Certain], open: Option<&(String, String)>, heard: bool) -> session::Result<agent::Outcome> {
     session.user_request = text.to_string();
+    session.private_answer = false;
     session.doubted = heard && open.is_none();
     let showing = session.show_only() || session.coaching();
     if showing {
-        if let Some(target) = agent::point::target(text) {
+        if let Some(target) = agent::point::heard(session, gate) {
             let mut model = None;
             return target.show(session, gate, |prompt, shot| {
                 if model.is_none() { model = joined(warm.take()).ok(); }
@@ -307,7 +311,29 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
         || session.history.last_request().is_some_and(platform::names_browser);
     // Whether it was meant for Openfall at all is for the agent to say: until then nothing is done about it.
     // `hearing::taken` does what is left out here.
-    let plainly = !session.doubted && !showing;
+    let plain = !session.doubted && !showing && open.is_none() && session.mode == session::Mode::Run;
+    let native = plain && early.is_empty() && !session.demo && !session.consent_per_app && !gate.talking() && !gate.waiting();
+    let mut conflict = false;
+    let chosen = if native || plain && !session.hearings.is_empty() {
+        match heard::choose(session, gate, text, native)? {
+            heard::Choice::Done(message) => { session.finish(&message); return Ok(agent::Outcome { message, ok: true }); }
+            heard::Choice::Conflict => { conflict = true; None }
+            heard::Choice::Use(said) => Some(said),
+        }
+    } else { None };
+    let text = chosen.as_deref().unwrap_or(text);
+    let plainly = !session.doubted && !showing && !conflict;
+    if native && !conflict {
+        if let Some(fact) = platform::facts::asked(text) {
+            let message = session.fact(fact, gate)?;
+            session.finish("Answered locally.");
+            return Ok(agent::Outcome { message, ok: true });
+        }
+    }
+    session.memory.about = open.map_or(text, |(task, _)| task).to_string();
+    if let Some((_, question)) = open { session.memory.answered(question, text); }
+    // A question that has nothing to do with the screen: nobody has to look at it, and nothing opens.
+    if plainly { if let Some(done) = agent::ask::known(session, gate, text, open).map_err(providers::redact::scrub)? { return Ok(done); } }
     if plainly && session.mode == session::Mode::Run && !session.demo {
         if open.is_none() && early.is_empty() && !gate.talking() && !gate.waiting() {
             if session.approve == session::Approve::Risky && !session.consent_per_app {
@@ -345,12 +371,8 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     if plainly && agent::opening::refuses(text) {
         if let Some((wish, _)) = session.history.last_request().and_then(agent::opening::wish) { session.memory.not_that(&wish.name()); }
     }
-    session.memory.about = open.map_or(text, |(task, _)| task).to_string();
-    if let Some((_, question)) = open { session.memory.answered(question, text); }
-    // A question that has nothing to do with the screen: nobody has to look at it, and nothing opens.
-    if plainly { if let Some(done) = agent::ask::known(session, gate, text, open).map_err(providers::redact::scrub)? { return Ok(done); } }
     let mut ready = None;
-    if !showing && open.is_none() && provider != "local" && agent::ask::fits(session, text) {
+    if !conflict && !showing && open.is_none() && provider != "local" && agent::ask::fits(session, text) {
         let found = agent::ask::ahead(session, gate, text, heard).map_err(providers::redact::scrub)?;
         let mut model = joined(warm.take())?;
         if let Some(done) = agent::ask::run(session, gate, text, heard, found, model.as_mut()).map_err(providers::redact::scrub)? { return Ok(done); }
@@ -361,7 +383,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     let mut request = text.to_string();
     let mut left = text.to_string();
     // An answer to a plain question may have settled it by now.
-    let plainly = !session.doubted && !showing;
+    let plainly = !session.doubted && !showing && !conflict;
     if !plainly {
     } else if session.mode == session::Mode::Run {
         // Clauses code can do with certainty run now; only the rest waits on a model.
@@ -406,6 +428,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             };
             // "Open YouTube and Gmail": the next one is opened beside it at once.
             session.passing = matches!((step, done.get(i + 1)), (agent::early::Certain::Site { .. }, Some(agent::early::Certain::Site { .. })));
+            let before = session.steps;
             let out = if i < skip {
                 let message = format!("Done: {}.", step.describe());
                 if last { session.show.end(&message); }
@@ -418,6 +441,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
                 Ok(out) if last && open.is_none() => return Ok(out),
                 Ok(_) => ran = done[..=i].to_vec(),
                 Err(e) if agent::over(&e) => return Err(e),
+                Err(e) if last && done.len() == 1 && open.is_none() && session.steps > before && matches!(step, agent::early::Certain::App(_) | agent::early::Certain::Keys(_)) => return Err(e),
                 // Nothing was sent: the model does it, and all that comes after it.
                 Err(e) => {
                     gate.check()?;
@@ -445,18 +469,22 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             Err(e) if !agent::over(&e) => {
                 gate.check()?;
                 match agent::words::normalize(&left) {
-                    Some(en) => agent::sure(session, gate, &en).or(Err(e)),
-                    None => Err(e),
+                    Some(en) if en != left => agent::sure(session, gate, &en).or(Err(e)),
+                    _ => Err(e),
                 }
             }
             other => other,
         };
-        match lines.and_then(|lines| agent::act(session, gate, &lines, &mut Default::default())) {
-            Err(e) if !agent::over(&e) => {
-                gate.check()?;
-                doubt = e;
-            }
-            done => return done,
+        // A resolved click or key can have taken effect even if the next observation failed.
+        let result = lines.map(|lines| {
+            let tiny = lines.len() == 1 && (matches!(lines[0].verb(), "click" | "scroll" | "key") || agent::shortcuts::volume_request(&left));
+            (tiny, agent::act(session, gate, &lines, &mut Default::default()))
+        });
+        match result {
+            Ok((true, out)) => return out,
+            Ok((_, Ok(out))) => return Ok(out),
+            Ok((_, Err(e))) | Err(e) if !agent::over(&e) => { gate.check()?; doubt = e; }
+            Ok((_, Err(e))) | Err(e) => return Err(e),
         }
     }
     if open.is_none() && plainly && !session.show_only() && !session.coaching() {

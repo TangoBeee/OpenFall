@@ -276,3 +276,10 @@ mod tests {
         assert_eq!(all, ["open Slack\nsend hi to Anya\nand Ben"]);
     }
 }
+
+// Compare what would happen, even when the words differ. A second distinct match needs judgment.
+pub(crate) fn agree<K: PartialEq, T>(best: &mut Option<(K, T)>, key: K, value: T) -> bool {
+    if let Some((old, _)) = best { return *old == key; }
+    *best = Some((key, value));
+    true
+}

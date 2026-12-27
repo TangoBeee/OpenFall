@@ -25,6 +25,13 @@ fn short(full: &str) -> &str {
 }
 
 impl Session {
+    pub(crate) fn harmless_click(&self, id: usize) -> bool {
+        self.index(id).is_ok_and(|i| {
+            let node = &self.nodes[i];
+            node.click && !node.edit && self.with_held(risk::assess(&Op::Click, Some(node), &self.nodes, &self.desk.app(), self.ordered())) == Risk::Safe
+        })
+    }
+
     /// The one control that carries exactly this label. None when there are two, or when only a
     /// part of a name, a place in a list or words in a picture fit: a model has to judge those.
     pub fn only(&self, label: &str, field: bool) -> Option<usize> {

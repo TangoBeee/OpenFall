@@ -17,6 +17,54 @@ const COMES: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 6 });
 const FIRST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 
 impl Session {
+    pub(crate) fn search_files(&mut self, want: &Want, stop: &dyn Fn() -> bool) -> Vec<Found> {
+        self.desk.files(want, stop)
+    }
+
+    pub(crate) fn picked_file(&mut self, query: String, mut hits: Vec<Found>, follow: &str, gate: &dyn Gate) -> Result<Option<String>> {
+        use std::hash::{Hash, Hasher};
+        let id = |f: &Found| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            f.path.hash(&mut h);
+            h.finish()
+        };
+        let previous = self.history.file_search.as_ref().and_then(|(_, _, key)| hits.iter().position(|f| id(f) == *key));
+        let first = hits.first().ok_or("No matching file")?;
+        let tell = |f: &Found| format!("{} ({})", self.disclosure.mask(&called(f)), ago(f.changed.max(f.added)));
+        let index = match follow {
+            "check" => {
+                let Some(i) = previous else { return Ok(None) };
+                let latest = hits.iter().max_by_key(|f| f.changed.max(f.added)).unwrap_or(first);
+                let yes = hits[i].changed.max(hits[i].added) == latest.changed.max(latest.added);
+                return Ok(Some(format!("{} {} is newest among the matches.", if yes { "Yes." } else { "No." }, tell(latest))));
+            }
+            "other" => match previous { Some(0) => 1, Some(_) => 0, None => return Ok(None) },
+            "before" => match previous { Some(i) => i + 1, None => return Ok(None) },
+            "newer" if previous == Some(0) => {
+                let newer = hits.iter().find(|f| f.changed.max(f.added) > first.changed.max(first.added));
+                return Ok(Some(newer.map_or_else(|| "I found no newer match.".into(), |f| format!("Newer project copy: {}.", tell(f)))));
+            }
+            "newer" if previous.is_none() => return Ok(None),
+            _ => 0,
+        };
+        if index >= hits.len() { return Ok(Some("I found no other match.".into())); }
+        let chosen = hits.remove(index);
+        if chosen.folder || files::doubtful(&chosen.path, chosen.folder, None) { return Ok(None); }
+        let mut others = hits.iter().filter(|f| !f.project).take(3).map(tell).collect::<Vec<_>>();
+        if let Some(copy) = hits.iter().find(|f| f.project && f.changed.max(f.added) > chosen.changed.max(chosen.added)) {
+            others.push(format!("newer project copy {}", tell(copy)));
+        }
+        let mut message = format!("Opened {}.", tell(&chosen));
+        if !others.is_empty() { message.push_str(&format!(" Also found {}.", others.join(", "))); }
+        let key = id(&chosen);
+        self.pending_files = Some((query.clone(), vec![chosen]));
+        let result = self.run(&Step::Open { app: query.clone() }, gate);
+        self.pending_files = None;
+        if result?["verified"] != true { return Err("I could not verify that the file opened.".into()); }
+        self.history.file_search = Some((std::time::SystemTime::now(), crate::engine::disclosure::Disclosure::history(&query), key));
+        Ok(Some(message))
+    }
+
     /// "Bluetooth settings", "settings: night shift". None when no page of the settings is meant.
     pub(super) fn open_setting(&mut self, name: &str, text: &str, gate: &dyn Gate) -> Result<Option<Value>> {
         let Some(words) = pages::asked(name).filter(|w| !w.is_empty() && !self.demo) else { return Ok(None) };
@@ -66,9 +114,11 @@ impl Session {
     pub(super) fn open_file(&mut self, name: &str, miss: &str, text: &str, gate: &dyn Gate) -> Result<Option<Value>> {
         if self.demo { return Ok(None); }
         let ours = !self.consent_per_app;
-        let (mut hits, sure) = match files::path(name) {
-            Some(path) => (vec![files::at(path).ok_or_else(|| format!("There is nothing at {name:?}. Give its name alone, and it is looked for."))?], true),
-            None => {
+        let prepared = self.pending_files.take().filter(|(query, _)| query == name);
+        let (mut hits, sure) = match (prepared, files::path(name)) {
+            (Some((_, hits)), _) => (hits, true),
+            (_, Some(path)) => (vec![files::at(path).ok_or_else(|| format!("There is nothing at {name:?}. Give its name alone, and it is looked for."))?], true),
+            (_, None) => {
                 let Some(want) = files::want(name) else { return Ok(None) };
                 self.show.status(&format!("Looking for {name}"));
                 self.show.state("loading");
@@ -270,6 +320,75 @@ mod tests {
         let out = s.run(&Step::Open { app: name.into() }, &gate);
         let opened = opened.borrow().clone();
         (out, opened, gate.0.into_inner())
+    }
+
+    fn local(s: &mut Session, said: &str) -> String {
+        crate::cli::run::route(s, &Ask(Default::default(), false), said, None, "local", &[], None, false).unwrap().message
+    }
+
+    #[test]
+    fn local_hearing_app_and_conflict() {
+        let (mut s, opened) = desk("");
+        s.hearings = vec!["open Notes".into()];
+        local(&mut s, "open Noughts");
+        assert_eq!(*opened.borrow(), ["app Notes"]);
+        s.hearings = vec!["new tab".into()];
+        assert!(crate::cli::run::route(&mut s, &Ask(Default::default(), false), "open Notes", None, "local", &[], None, false).is_err());
+        assert_eq!(opened.borrow().len(), 1);
+    }
+
+    #[test]
+    fn local_hearing_find_paper() {
+        let (mut s, opened) = desk("");
+        s.hearings = vec!["Can you find my resume".into()];
+        assert!(local(&mut s, "Can you find my resolution?").contains("2024"));
+        assert_eq!(*opened.borrow(), ["Resume.pdf"]);
+    }
+
+    #[test]
+    fn local_hearing_latest_question() {
+        let (mut s, opened) = desk("");
+        local(&mut s, "find my latest resume");
+        assert!(local(&mut s, "is this the latest?").starts_with("Yes"));
+        assert!(local(&mut s, "is the latest resume?").starts_with("Yes"));
+        assert_eq!(opened.borrow().len(), 1);
+    }
+
+    #[test]
+    fn local_hearing_newer_download() {
+        let (mut s, opened) = desk("");
+        local(&mut s, "my resume");
+        s.desk = Box::new(Shelf { opened: opened.clone(), files: vec![("Documents/Resume.pdf",40), ("Downloads/Blue CV.pdf",1)], ..Default::default() });
+        local(&mut s, "I think there is one more, this is not the latest one");
+        local(&mut s, "the one before");
+        assert_eq!(*opened.borrow(), ["Resume.pdf", "Blue CV.pdf", "Resume.pdf"]);
+    }
+
+    #[test]
+    fn local_hearing_file_conflict_and_veto() {
+        for other in ["open budget 2026.xlsx", "do not open it"] {
+            let (mut s, opened) = desk("");
+            s.hearings = vec![other.into()];
+            let _ = crate::cli::run::route(&mut s, &Ask(Default::default(), false), "find my resume", None, "local", &[], None, false);
+            assert!(opened.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn local_hearing_full_path_keeps_approval() {
+        let path = std::env::temp_dir().join(format!("Silver Plan {}.pdf", std::process::id()));
+        std::fs::write(&path, b"sample").unwrap();
+        let name = path.to_str().unwrap();
+        let (mut s, opened) = desk("open the plan");
+        s.approve = Approve::All;
+        let gate = Ask(Default::default(), false);
+        let step = Step::Open { app: name.into() };
+        assert!(s.run(&step, &gate).is_err());
+        assert_eq!(gate.0.borrow().len(), 1);
+        assert!(opened.borrow().is_empty());
+        s.run(&step, &Ask(Default::default(), true)).unwrap();
+        assert_eq!(opened.borrow().len(), 1);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

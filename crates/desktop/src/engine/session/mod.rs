@@ -348,6 +348,7 @@ pub trait Desktop {
         crate::platform::open_folder_os(folder)
     }
     /// The person's files and folders that a name may mean, the likeliest first.
+    fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { None }
     fn files(&mut self, _want: &crate::platform::files::Want, _stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { vec![] }
     /// As long as what this gives is kept, the system's question for a folder of the person is answered with yes.
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { None }
@@ -606,7 +607,9 @@ pub struct Session {
     dragged: Option<measure::Drag>,
     /// The picture right before a press on a button, where only that tells what it did.
     eye: Option<pointer::Eye>,
+    pub private_answer: bool,
     pub history: crate::agent::Conversation,
+    pending_files: Option<(String, Vec<crate::platform::files::Found>)>,
     /// Kept on this computer from task to task. Empty unless the bar loads it.
     pub memory: crate::agent::memory::Memory,
     /// What waits for its time. In no file unless the bar loads it.
@@ -933,7 +936,9 @@ impl Session {
             #[cfg(feature = "realtime")]
             browser: None,
             mode: Mode::Run,
+            private_answer: false,
             history: Default::default(),
+            pending_files: None,
             memory: Default::default(),
             later: Default::default(),
             asked_in: None,
@@ -1159,6 +1164,13 @@ impl Session {
 
     pub fn arrange(&mut self, words: &str, gate: &dyn Gate) -> Option<Result<String>> {
         self.desk.arrange(words, gate)
+    }
+    pub(crate) fn fact(&mut self, fact: crate::platform::facts::Fact, gate: &dyn Gate) -> Result<String> {
+        gate.check()?;
+        self.private_answer = true;
+        let result = self.desk.local_fact(fact, &|| gate.check().is_err());
+        gate.check()?;
+        Ok(result.unwrap_or_else(|| "I couldn't read that here.".into()))
     }
     pub fn finish(&mut self, text: &str) {
         if self.badges.as_ref().is_some_and(|(t,_)| t.elapsed() < Duration::from_secs(20)) {

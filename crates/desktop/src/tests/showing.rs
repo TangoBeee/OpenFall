@@ -147,7 +147,11 @@ fn forbids_acting_prevents_opening_app_while_in_app_still_opens() {
 fn an_alternative_hearing_stops_conflicting_shortcuts() {
     let mut c = desktop();
     c.session.hearings = vec!["Point at Save".into()];
-    let p = reply(&mut c, "Point at safe", &["point #2"]);
+    assert!(reply(&mut c, "Point at safe", &[]).is_empty());
+    marks(&c, &["point"]);
+    let mut c = desktop();
+    c.session.hearings = vec!["Point at Save".into()];
+    let p = reply(&mut c, "Point at Play", &["point #2\ndone \"Here\""]);
     assert!(p[0].contains("also heard as \"Point at Save\""), "{}", p[0]);
     marks(&c, &["point"]);
     for (said, other) in [("Click Save", "Show me where to click Save"), ("Open Notes", "Show me where to open Notes")] {
@@ -437,4 +441,37 @@ fn model_only_pointing_blocks_actions_even_on_a_canvas() {
     marks(&c, &["draw"]);
     c.session.user_request = "Open Notes\nPoint at Save and explain it".into();
     assert!(c.session.run(&Step::Web { what: "help".into() }, &Allow).unwrap_err().starts_with("Blocked"));
+}
+
+#[test]
+fn ten_small_requests() {
+    for (said, other) in [
+        ("Open Notes", ""), ("Click Save", ""), ("Click Play", ""), ("scroll down", ""), ("scroll up", ""),
+        ("Find pricing on this page", ""), ("Point at Save", ""), ("Point at Play", ""),
+        ("What is 6 plus 7?", ""), ("scroll dawn", "scroll down"),
+    ] {
+        let mut c = desktop();
+        if !other.is_empty() { c.session.hearings.push(other.into()); }
+        let start = std::time::Instant::now();
+        let (out, calls) = run_reply(&mut c, said, &["done \"Fallback\""]);
+        println!("BENCH {said} {} {}", calls.len(), start.elapsed().as_micros());
+        assert!(calls.is_empty() && out.ok, "{said}");
+        if !other.is_empty() { assert!(c.did().starts_with("scroll ")); }
+    }
+}
+
+#[test]
+fn facts_stay_out_of_history_and_obey_conflicts() {
+    for (said, expected) in [("what's on my clipboard?", "Clipboard"), ("battery level", "Battery"),
+        ("free disk space", "Disk"), ("which app uses the most memory?", "Memory")] {
+        let mut c = Command::new();
+        c.session.hearings = vec![said.into()];
+        let (out, calls) = run_reply(&mut c, "unclear phrase", &[]);
+        assert!(calls.is_empty() && out.message.ends_with(expected), "{said}");
+        assert!(!serde_json::to_string(&c.session.history).unwrap().contains("fixture plum"));
+    }
+    let mut c = Command::new();
+    c.session.hearings = vec!["battery level".into()];
+    assert!(!reply(&mut c, "open Notes", &["done \"No change\""]).is_empty());
+    assert!(c.did().is_empty());
 }

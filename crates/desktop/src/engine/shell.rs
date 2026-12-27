@@ -392,7 +392,25 @@ pub fn wants_moved(said: &str) -> bool {
     plainly(said).split(|c: char| !c.is_alphanumeric()).any(|w| WORDS.contains(&w))
 }
 
-/// What a line may do, for the system that runs it.
+pub fn searches_home(line: &str, home: &Path) -> bool {
+    let mut words = line.split_whitespace().map(|w| w.trim_matches(['"', '\'']));
+    while let Some(w) = words.next() {
+        if w.rsplit('/').next() == Some("find") {
+            let root = words.find(|w| !matches!(*w, "-L" | "-H" | "-P")).unwrap_or(".");
+            let root = root.trim_end_matches('/');
+            if matches!(root, "~" | "$HOME" | "${HOME}" | ".") || Path::new(root) == home { return true; }
+        }
+    }
+    false
+}
+
+#[test]
+fn local_hearing_shell_search_scope() {
+    let home = Path::new("/home/test");
+    for line in ["find $HOME -name x", "find ~", "find /home/test/", "find ."] { assert!(searches_home(line, home)); }
+    assert!(!searches_home("find ~/Downloads", home));
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Job {
     pub line: String,

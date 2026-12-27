@@ -32,7 +32,7 @@ pub mod play;
 mod history;
 mod prompt;
 pub(crate) mod point;
-mod shortcuts;
+pub(crate) mod shortcuts;
 pub mod words;
 pub(crate) mod stands;
 pub(crate) mod telling;
@@ -110,7 +110,7 @@ pub fn plan(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut d
     let supplied = session.user_request.is_empty() && (guard::show_only(request) || guard::wants_preview(request));
     if supplied { session.user_request = request.into(); }
     let mode = session.mode;
-    let result = if let Some(target) = point::target(&session.user_request) {
+    let result = if let Some(target) = point::heard(session, gate) {
         target.show(session, gate, |prompt, shot| point::reply(model, gate, prompt, shot))
     } else {
         plan_inner(session, gate, request, model, recording)

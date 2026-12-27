@@ -136,7 +136,8 @@ impl Session {
         let some = !ran.late && !ran.out.is_empty() && ran.code == Some(1) && plan.programs.iter().all(|p| matches!(p.as_str(), "ls" | "du" | "find" | "stat" | "mdls"));
         let ok = ran.code == Some(0) || nothing || some;
         let mut v = json!({"verified": ok, "output": crate::providers::redact::scrub(self.disclosure.mask(&told(&ran, &home)))});
-        if ran.late { v["note"] = json!("It took too long and was stopped. Ask for less at once, such as one folder."); }
+        if shell::searches_home(line, &home) { v["note"] = json!("Home searches have a 5 second limit. Use run files {\"find\":[\"~\",\"latest report pdf\"]} then open the full path."); }
+        else if ran.late { v["note"] = json!("It took too long and was stopped. Ask for less at once, such as one folder."); }
         else if !ok && String::from_utf8_lossy(&ran.err).contains("not permitted") { v["note"] = json!("It was not allowed that: a command changes nothing that is there, and reads only what the request names. Say it another way, or do it by hand."); }
         else if ran.out.is_empty() && ran.err.is_empty() { v["note"] = json!(if nothing { "It found nothing." } else { "Done. It said nothing, which is how such commands say that all went well." }); }
         Ok(v)

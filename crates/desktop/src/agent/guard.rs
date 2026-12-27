@@ -1302,7 +1302,7 @@ pub fn names_screen_place(request: &str) -> bool {
 /// "show me flights to Delhi") stays false unless it forbids acting, names a screen place, or names a UI control.
 pub fn show_only(request: &str) -> bool {
     let simple = pointing_words(request);
-    if forbids_acting(&simple) { return true; }
+    if forbids_acting(&simple) || simple.ends_with(" then point") || simple.ends_with(" then point it") { return true; }
     let Some(&s) = super::opening::less_and_less(&simple).last() else { return false };
     if matches!(s, "show me that" | "show me it") && simple.ends_with(" again") { return true; }
     const UI: &[&str] = &[

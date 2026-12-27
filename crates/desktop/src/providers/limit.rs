@@ -18,7 +18,7 @@ fn amount(s: &str) -> Option<f64> {
     s.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.)
 }
 
-fn parse(words: &str) -> Option<f64> {
+pub(crate) fn parse(words: &str) -> Option<f64> {
     let s = words.trim().to_lowercase();
     Some(match s.trim_end_matches('.') {
         "turn off the daily spending limit" => 0.,

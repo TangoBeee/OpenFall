@@ -150,3 +150,14 @@ fn only_showing_reads_surfaces_and_missing_marks_expire() {
     let step = crate::engine::lines::parse("point #1").unwrap().unwrap().step(&|_,_| unreachable!()).unwrap();
     assert!(s.run(&step, &Allow).unwrap_err().contains("missing"));
 }
+
+#[test]
+fn local_hearing_dock_after_garbled_point() {
+    let mut s = Session::new(Box::new(screen(Area::Dock)), true);
+    s.hearings = vec!["Finch in my dog. Can you point it?".into(), "Finch in my dock then point".into()];
+    let log = Arc::new(Mutex::new(vec![]));
+    s.show = Show::recorded(log.clone());
+    let out = crate::cli::run::route(&mut s, &Allow, "Finch in my dog. Canvas point it?", None, "local", &[], None, false).unwrap();
+    assert!(out.ok);
+    assert!(log.lock().unwrap().iter().any(|(_, v)| v["ev"] == "draw"));
+}

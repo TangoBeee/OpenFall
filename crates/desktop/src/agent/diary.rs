@@ -96,7 +96,10 @@ fn with(f: impl FnOnce(&mut Task)) { NOW.with(|n| if let Ok(mut n) = n.try_borro
 /// A task begins. `how`: spoken or typed, and which agent. `doubted`: heard by the open microphone,
 /// so nothing is written before it is clear that it was meant.
 pub(crate) fn begin(session: &Session, off: bool, how: &str, asked: &str, doubted: bool) {
-    if session.demo || off { return; }
+    if session.demo || off || session.history.file_search.is_some() || std::iter::once(asked).chain(session.hearings.iter().map(String::as_str)).any(|h| {
+        let said = super::early::trim_fillers(h);
+        crate::platform::facts::asked(said).is_some() || crate::platform::files::request(said).is_some() || said.strip_prefix("open ").is_some_and(|name| crate::platform::files::path(name).is_some())
+    }) { return; }
     if let Some(dir) = dir() { begin_in(&dir, how, asked, &session.hearings, doubted); }
 }
 pub(crate) fn begin_in(dir: &Path, how: &str, asked: &str, others: &[String], doubted: bool) {

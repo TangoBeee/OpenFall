@@ -671,13 +671,18 @@ fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut boo
         if let Some(line) = text_range_line(session, request, &mut look)? { return Ok(vec![line]); }
         if let Some(id) = tab_line(session, request, &mut look)? { return Ok(press(id)); }
         if let Some(file) = session.file_called(&said) { return commands(&[format!("open {}", serde_json::to_string(&file).unwrap())]); }
+        if !session.demo && session.user_request.trim().eq_ignore_ascii_case(request.trim()) {
+            if let Some(what) = crate::platform::setting::requested(request) {
+                return commands(&[format!("run setting {what}")]);
+            }
+        }
+        let light = light(&said);
+        if cfg!(target_os = "macos") { if let Some(sound) = sound(&light) { return volume(session, gate, sound).map(|line| vec![line]); } }
         // "Zoom in", "New private window": the app has a command of just that name.
         let menu = |name: String| commands(&[format!("menu {}", serde_json::to_string(&name).unwrap())]);
         if let Some(name) = session.command_called(&said, gate) { return menu(name); }
-        let light = light(&said);
         if let Some(name) = ends(&said).filter(|_| !session.demo) { if let Some(app) = is_to_end(session, name, &mut look)? { return commands(&[format!("quit {}", serde_json::to_string(&app).unwrap())]); } }
         let few = said.split_whitespace().count() < 5 && !said.contains(['"', '“', ',', '?']);
-        if cfg!(target_os = "macos") { if let Some(sound) = sound(&light) { return volume(session, gate, sound).map(|line| vec![line]); } }
         if let Some((name, state)) = said.strip_prefix("turn on ").map(|n| (n, "on"))
             .or_else(|| said.strip_prefix("turn off ").map(|n| (n, "off"))) {
             let name = name.trim();
@@ -687,11 +692,6 @@ fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut boo
                 if let Some(id) = session.named_switch(name) {
                     return Ok(vec![Line::Act { verb: "fill".into(), target: Some(Target::Id(id)), text: Some(state.into()), expect: None, extra: vec![] }]);
                 }
-            }
-        }
-        if !session.demo && session.user_request.trim().eq_ignore_ascii_case(request.trim()) {
-            if let Some(what) = crate::platform::setting::requested(request) {
-                return commands(&[format!("run setting {what}")]);
             }
         }
         // "Compose", "skip ad", "sign in": a button or a link of just that name. "Yes" and "OK" answer a question
@@ -798,3 +798,4 @@ fn ambiguous_local_commands() {
     assert!(parse_text_cmd("replace draft with final unless locked").is_none());
     assert!(single_match("e\u{301}", "e", true).is_none());
 }
+pub(crate) fn volume_request(said: &str) -> bool { cfg!(target_os = "macos") && sound(&light(said)).is_some() }

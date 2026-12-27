@@ -57,6 +57,9 @@ impl State {
 }
 struct Computer(Rc<RefCell<State>>);
 impl Desktop for Computer {
+    fn local_fact(&self, fact: crate::platform::facts::Fact, _: &dyn Fn() -> bool) -> Option<String> {
+        Some(format!("fixture plum {fact:?}"))
+    }
     fn has_app(&self, name: &str) -> bool { matches!(exactly(name, &apps()), Pick::One(_)) }
     fn resolve(&self, name: &str) -> Result<String> {
         match rank(name, &apps()) { Pick::One(n) => Ok(n), other => Err(pick_error(name, other, &apps())) }
@@ -1149,4 +1152,12 @@ fn tab_names_are_not_fragments_or_instructions() {
     c.state.borrow_mut().tabs = vec!["Same".into(), "Same".into()];
     c.session.observe(None, &Allow).unwrap();
     assert!(c.session.tab_nth(Some(2)).is_none());
+}
+
+#[test]
+fn failed_single_launch_is_not_replayed_by_a_model() {
+    let mut c = Command::new();
+    c.state.borrow_mut().broken = true;
+    let (out, prompt) = c.ask("Open Notes");
+    assert!(out.is_err() && prompt.is_none());
 }

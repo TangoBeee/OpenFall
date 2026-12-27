@@ -43,7 +43,7 @@ const FILLERS: [&str; 16] = [
 ];
 const SEPARATORS: [&str; 6] = [" and then ", ", and ", " then ", " and ", ", ", "; "];
 
-pub(super) fn trim_fillers(s: &str) -> &str {
+pub(crate) fn trim_fillers(s: &str) -> &str {
     let mut s = s.trim().trim_start_matches(|c: char| c == ',' || c.is_whitespace());
     loop {
         let lower = s.to_ascii_lowercase();

@@ -527,7 +527,7 @@ mod web;
 pub(crate) use web::release_for as release_apps;
 mod focus;
 
-mod arrange;
+pub(super) mod arrange;
 mod layout;
 pub use layout::*;
 
@@ -540,7 +540,7 @@ mod glide;
 use capture::*;
 
 mod apps;
-mod files;
+pub(super) mod files;
 mod install;
 mod resume;
 mod settings;

@@ -104,12 +104,16 @@ pub(super) fn launch(name: &str) -> Result<()> {
         return Err("That app name has characters Openfall will not launch".into());
     }
     if let Some(e) = entry(&entries(), name) {
+        let list = crate::keep_out::rules();
+        list.app(&e.name)?;
+        if !e.exec.is_empty() { list.app(&e.exec)?; }
         // One takes the id, the other only the file.
         if quiet(Command::new("gtk-launch").arg(&e.id)) || quiet(Command::new("gio").arg("launch").arg(&e.path)) {
             return Ok(());
         }
     }
     let bin = name.to_lowercase().replace(' ', "-");
+    crate::keep_out::rules().app(&bin)?;
     if in_path(&bin) && quiet(&mut Command::new(&bin)) {
         return Ok(());
     }

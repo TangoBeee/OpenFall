@@ -20,9 +20,11 @@ realtime = ["dep:tungstenite", "dep:rustls"]
 # Microphone capture for live voice on Windows and Linux (Linux needs libasound2-dev to build).
 mic = ["realtime", "dep:cpal"]
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os="macos")'.dependencies]
 accessibility-sys = "0.2"
-libc = "0.2"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSArray", "NSDictionary", "NSString", "NSGeometry", "objc2-core-foundation"] }
 core-foundation = "0.10"

@@ -57,6 +57,10 @@ pub(super) struct Found {
     name: String,
     title: String,
 }
+pub(crate) fn front_app() -> Option<String> {
+    window(&connect().ok()?, |_, _, s| s & ACTIVE != 0).ok()?.map(|w| w.name)
+}
+
 /// The first window that is `want`ed, by the name of its app, its title and its state.
 pub(super) fn window(bus: &Connection, want: impl Fn(&str, &str, u32) -> bool) -> Result<Option<Found>> {
     for (app, app_name) in apps(bus)? {

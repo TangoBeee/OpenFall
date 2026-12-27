@@ -142,6 +142,15 @@ pub struct Web {
     pub soft: bool,
 }
 
+fn checks_site(method: &str) -> bool {
+    method.starts_with("Runtime.") || method.starts_with("Input.") || matches!(method, "Page.navigate" | "Page.createIsolatedWorld")
+}
+
+#[test]
+fn keep_out_before_isolated_world() {
+    assert!(checks_site("Page.createIsolatedWorld"));
+}
+
 impl Web {
     /// Reconnect to Openfall's window of this browser, or start it (on `url`).
     pub fn open(name: &str, url: &str) -> Result<Self> {
@@ -393,7 +402,7 @@ impl Web {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        if crate::keep_out::rules().sites() && (method.starts_with("Runtime.") || method.starts_with("Input.") || method == "Page.navigate") {
+        if crate::keep_out::rules().sites() && checks_site(method) {
             self.allowed(&self.target.clone())?;
         }
         let id = self.send(method, params, true)?;
@@ -422,6 +431,7 @@ impl Web {
             }));
             match r {
                 Ok(r) if r.get("exceptionDetails").is_none() => return Ok(r["result"]["value"].clone()),
+                Err(e) if e == crate::keep_out::BLOCKED => return Err(e),
                 // The document changed under us: install again in the new one.
                 _ => self.world = None,
             }

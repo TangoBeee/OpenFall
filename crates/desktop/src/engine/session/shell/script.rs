@@ -332,6 +332,17 @@ mod tests {
         assert_eq!(fs::read(d.join("skystone5")).unwrap(),b"old");
     }
     #[test]
+    fn file_undo_script_batch() {
+        use file_step::undo::Wish;
+        let (mut s,g,d) = desk("undo",6);
+        let home = d.parent().unwrap();
+        Wish::On.run(home,&g,|| Ok(())).unwrap();
+        assert!(s.script(&g,&mut batch(),false).unwrap().unwrap().ok);
+        for _ in 0..6 { Wish::Undo.run(home,&g,|| Ok(())).unwrap(); }
+        for i in 0..6 { assert_eq!(fs::read(d.join(format!("stone{i}"))).unwrap(),b"blue"); }
+        assert_eq!(g.0.get(),6);
+    }
+    #[test]
     fn script_batch_verified_asks_once_over_fifty() {
         for n in [6,50,51] {
             let (mut s,g,d) = desk(&format!("batch{n}"),n);

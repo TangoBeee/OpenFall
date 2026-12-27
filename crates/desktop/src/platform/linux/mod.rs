@@ -103,6 +103,7 @@ use rules::*;
 
 mod tree;
 use tree::*;
+pub(crate) use tree::front_app;
 
 mod input;
 

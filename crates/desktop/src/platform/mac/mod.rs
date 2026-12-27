@@ -551,3 +551,7 @@ pub use apps::*;
 
 mod landmarks;
 mod desktop;
+
+pub(crate) fn front_app() -> Option<String> {
+    Native::in_use().map(|(_, name)| name)
+}

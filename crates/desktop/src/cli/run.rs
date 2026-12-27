@@ -125,13 +125,9 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
     };
     drop(input);
-    if !demo && mode == session::Mode::Run && place.is_none() && open_question.is_none() && early.is_empty() {
-        if let Some(saved) = crate::keep_out::command(&text) {
-            saved?;
-            println!("Added to your keep-out list.");
-            return Ok(());
-        }
-    }
+    let (keep_out,file_wish) = if !demo && !heard && mode == session::Mode::Run && place.is_none() && open_question.is_none() && early.is_empty() {
+        (crate::keep_out::wish(&text), platform::file_step::undo::wish(&text))
+    } else { (None,None) };
     let mut text = agent::early::tidy(&text, &session).to_string();
     if text.is_empty() {
         return Err("Enter a request.".into());
@@ -169,6 +165,28 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
         watcher.closed.store(true, SeqCst);
     });
+    if keep_out.is_some() || file_wish.is_some() {
+        use session::Gate;
+        gate.hear_out()?;
+        gate.check()?;
+        if direct_request(heard,&gate) {
+            if let Some(name) = keep_out {
+                crate::keep_out::save(&name)?;
+                println!("Added to your keep-out list.");
+                return Ok(());
+            }
+            let wish = file_wish.unwrap();
+            let home = platform::folder_path("Home").ok_or("There is no home folder")?;
+            let check = || {
+                let list = crate::keep_out::rules();
+                if list.active() { list.check_undo(&session.app_name(), platform::front_app)?; }
+                Ok(())
+            };
+            let message = wish.run(&home,gate.as_ref(),check)?;
+            println!("{message}");
+            return Ok(());
+        }
+    }
     if !shown {
         session.show = show::Show::start();
     }
@@ -680,5 +698,34 @@ mod tests {
             assert!(navigation::parse(text).is_none_or(|s| s.remainder), "{text}");
             assert!(agent::local(text).is_none(), "{text}");
         }
+    }
+}
+
+fn direct_request(heard: bool, gate: &mcp::Control) -> bool {
+    use session::Gate;
+    if heard || gate.waiting() { return false; }
+    // end() counts a continuation before the watcher queues it.
+    let speech = gate.speech.lock().unwrap();
+    speech.on.is_none() && speech.changed.is_none() && speech.own == 0
+}
+
+#[test]
+fn keep_out_direct_request_only() {
+    let gate = mcp::Control::default();
+    assert!(direct_request(false,&gate));
+    assert!(!direct_request(true,&gate));
+}
+
+#[test]
+fn keep_out_no_partial_sentence() {
+    let gate = mcp::Control::default();
+    for guess in [true,false] {
+        *gate.speech.lock().unwrap() = mcp::Speech::start("never touch Paper",guess);
+        assert!(!direct_request(false,&gate));
+        gate.speech.lock().unwrap().end("never touch Paper and then wait");
+        assert!(!direct_request(false,&gate));
+        *gate.speech.lock().unwrap() = mcp::Speech::start("never touch Paper",guess);
+        gate.speech.lock().unwrap().end("never touch Paper");
+        assert!(direct_request(false,&gate));
     }
 }

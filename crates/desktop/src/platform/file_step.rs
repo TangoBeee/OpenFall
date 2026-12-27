@@ -1,3 +1,4 @@
+pub(crate) mod undo;
 use super::{command::Ran, files, Result};
 use crate::engine::shell::Plan;
 use std::{fs::{self, File}, io::{self, Read}, path::{Path,PathBuf}, time::Duration};
@@ -95,7 +96,9 @@ impl Action {
         let to = parent.join(dest.file_name().ok_or(io::ErrorKind::InvalidInput)?);
         allowed(&to,&home)?;
         if to.try_exists()? || to.is_symlink() { return Err(io::ErrorKind::AlreadyExists.into()); }
+        let history = undo::History::load(&home,false)?;
         if stop() { return denied(); }
+        let mut old = None;
         if matches!(self,Self::Folder(_)) {
             fs::create_dir(&to)?;
         } else {
@@ -105,10 +108,17 @@ impl Action {
             if matches!(self,Self::Rename(..)) && from.parent() != Some(&parent) { return denied(); }
             let transfer = |take| if from.is_dir() { tree(&from,&to,&home,take,stop) } else { duplicate(&from,&to,take,stop) };
             if matches!(self,Self::Copy(..)) { transfer(false)?; }
-            else if let Err(e) = exclusive(&from,&to) {
-                if e.kind() != io::ErrorKind::CrossesDevices { return Err(e); }
-                transfer(true)?;
+            else {
+                if let Err(e) = exclusive(&from,&to) {
+                    if e.kind() != io::ErrorKind::CrossesDevices { return Err(e); }
+                    transfer(true)?;
+                }
+                old = Some(from);
             }
+        }
+        if let Some(mut history) = history {
+            history.note(&home,&to,old,matches!(self,Self::Folder(_)),stop)
+                .map_err(|_| io::Error::other(undo::UNSAVED))?;
         }
         Ok(to.display().to_string())
     }
@@ -288,6 +298,7 @@ pub fn run(line: &str, home: &Path, stop: &dyn Fn() -> bool) -> Result<Ran> {
         let root = home.to_owned();
         files::bounded(stop, move |stop| action.apply(&root, stop)).ok_or("File search timed out.")?
     } else { action.apply(home, stop) }.map_err(|e| match e.kind() {
+        io::ErrorKind::Other if e.to_string() == undo::UNSAVED => undo::UNSAVED,
         io::ErrorKind::Other if e.to_string() == PARTIAL => PARTIAL,
         io::ErrorKind::Other if e.to_string() == CLEANUP => CLEANUP,
         io::ErrorKind::AlreadyExists => "That name already exists. Nothing was overwritten.",
@@ -393,4 +404,18 @@ fn folders_copy_and_move_only_after_every_file_matches() {
     assert!(!src.exists() && dest.join("Parts/Empty").is_dir());
     assert_eq!(fs::read(dest.join("Parts/two")).unwrap(),b"second");
     fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn file_undo_is_opt_in() {
+    let home = std::env::temp_dir().join(format!("undo-opt-{}",std::process::id()));
+    fs::create_dir_all(&home).unwrap();
+    let setting = home.join(".file-undo");
+    run(r#"files {"folder":"First"}"#,&home,&|| false).unwrap();
+    assert!(!setting.exists());
+    fs::write(&setting,"on\n").unwrap();
+    run(r#"files {"folder":"Second"}"#,&home,&|| false).unwrap();
+    let saved = fs::read_to_string(&setting).unwrap();
+    fs::remove_dir_all(home).unwrap();
+    assert!(saved.contains("Second") && !saved.contains("First"));
 }

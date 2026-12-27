@@ -99,6 +99,7 @@ pub fn resolve_name(name: &str) -> Result<String> {
 
 /// Launch a Start Menu shortcut through the shell, or a registered program by name.
 pub(super) fn launch(name: &str) -> Result<()> {
+    crate::keep_out::rules().app(name)?;
     if bad(name) {
         return Err("That app name has characters Openfall will not pass to Windows".into());
     }

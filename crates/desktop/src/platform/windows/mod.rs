@@ -325,3 +325,8 @@ mod hands;
 /// Bring the app with this process id to the front (the browser does it itself here).
 #[cfg_attr(not(feature = "realtime"), allow(dead_code))]
 pub fn activate_pid(_pid: i32) {}
+
+pub(crate) fn front_app() -> Option<String> {
+    let fg = unsafe { GetForegroundWindow() };
+    windows(&api().ok()?, false).into_iter().find(|w| w.hwnd == fg).map(|w| w.name)
+}

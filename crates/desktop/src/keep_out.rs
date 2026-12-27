@@ -33,7 +33,8 @@ impl Rules {
         for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
             let lower = line.to_lowercase();
             let name = lower.strip_suffix(".app").or_else(|| lower.strip_suffix(".exe")).unwrap_or(&lower);
-            let site = if lower.contains('.') { Some(host(&lower)) } else { navigation::known(name) };
+            let site = if name.contains('.') || lower.contains("://") { Some(host(&lower)) }
+                else if name == lower { navigation::known(name) } else { None };
             if let Some(site) = site { list.sites.push(site.trim_start_matches("www.").to_owned()); }
             if !name.contains('/') { list.apps.push(name.to_owned()); }
         }
@@ -53,6 +54,10 @@ impl Rules {
         }
         Ok(())
     }
+    pub(crate) fn check_undo(&self, attached: &str, front: impl Fn() -> Option<String>) -> Result<()> {
+        self.app(attached)?;
+        self.app(&front().ok_or(BLOCKED)?)
+    }
     pub fn document(&self, app: &str, url: Option<String>) -> Result<()> {
         match url {
             Some(url) if url.starts_with("file:") && !platform::is_browser(app) => Ok(()),
@@ -71,7 +76,7 @@ impl Rules {
     }
 }
 
-fn wish(text: &str) -> Option<String> {
+pub(crate) fn wish(text: &str) -> Option<String> {
     let text = text.trim();
     if !matches!(text.as_bytes().first(), Some(b'n' | b'N' | b's' | b'S' | b'p' | b'P')) { return None; }
     let words = text.trim_end_matches(['.', '!']).to_lowercase();
@@ -81,7 +86,9 @@ fn wish(text: &str) -> Option<String> {
     if name.is_empty() || name.contains(['?', ',', ';']) || name.chars().any(char::is_control)
         || name.contains(" and then ") || name.len() > 200 { return None; }
     if name.contains('/') || name.contains('@') {
-        return navigation::normalize_url(name).ok().map(|site| site.host);
+        let host = navigation::normalize_url(name).ok()?.host;
+        // Keep an explicit URL distinguishable from an app with the same suffix.
+        return Some(if host.ends_with(".app") || host.ends_with(".exe") { format!("https://{host}") } else { host });
     }
     Some(name.into())
 }
@@ -98,9 +105,8 @@ fn add(dir: &Path, name: &str) -> std::io::Result<()> {
     file.write_all(format!("\n{name}\n").as_bytes())
 }
 
-pub fn command(text: &str) -> Option<Result<()>> {
-    let name = wish(text)?;
-    Some(crate::providers::config_dir().and_then(|d| add(&d, &name).ok()).ok_or_else(|| "Couldn't save the keep-out list.".into()))
+pub(crate) fn save(name: &str) -> Result<()> {
+    crate::providers::config_dir().and_then(|d| add(&d, name).ok()).ok_or_else(|| "Couldn't save the keep-out list.".into())
 }
 
 pub fn protect(inner: Box<dyn Desktop>) -> Box<dyn Desktop> {
@@ -133,6 +139,7 @@ impl Desktop for Guard<'_> {
     fn open(&mut self, name: &str) -> Result<()> {
         self.rules.app(name)?;
         if let Some(owner) = self.inner.running(name) { self.rules.app(&owner)?; }
+        if let Ok(found) = self.inner.resolve(name) { self.rules.app(&found)?; }
         self.inner.open(name)?;
         self.here()
     }
@@ -219,7 +226,8 @@ fn keep_out_before_read_or_input() {
     impl Desktop for Paper {
         fn app(&self) -> String { "Paper — Draft".into() }
         fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
-        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn open(&mut self, _: &str) -> Result<()> { panic!("launched protected app") }
+        fn resolve(&self, _: &str) -> Result<String> { Ok("Paper".into()) }
         fn read(&mut self) -> Result<Vec<Node>> { panic!("read protected window") }
         fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { panic!("acted there") }
         fn open_url(&mut self, _: &str, _: Option<&str>) -> Result<()> { panic!("opened protected site") }
@@ -228,6 +236,7 @@ fn keep_out_before_read_or_input() {
     let mut d = Guard { inner: Box::new(Paper), rules: &rules };
     assert!(d.attach(None).is_err());
     assert!(d.open("Paper").is_err());
+    assert_eq!(d.open("Quill").unwrap_err(), BLOCKED);
     assert!(d.read().is_err());
     assert!(d.perform(None, &Op::Type("test".into())).is_err());
     assert!(d.perform(None, &Op::Key("return".into())).is_err());
@@ -282,4 +291,25 @@ fn keep_out_only_adds_a_name_or_host() {
     assert_eq!(std::os::unix::fs::PermissionsExt::mode(&path.metadata().unwrap().permissions()) & 0o777, 0o600);
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn keep_out_app_extensions() {
+    let site = wish("never touch https://paper.app/path").unwrap();
+    assert!(Rules::parse(&site).url("https://paper.app").is_err());
+    for app in ["Paper.app", "Quill.exe"] {
+        let list = Rules::parse(app);
+        assert!(!list.sites());
+        assert!(list.app(app).is_err());
+    }
+}
+
+#[test]
+fn keep_out_file_undo_front_changes() {
+    let list = Rules::parse("Paper");
+    let front = std::cell::Cell::new("Leaf");
+    let check = || list.check_undo("Leaf", || Some(front.get().into()));
+    check().unwrap();
+    front.set("Paper");
+    assert_eq!(check().unwrap_err(), BLOCKED);
 }

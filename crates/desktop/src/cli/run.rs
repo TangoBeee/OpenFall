@@ -315,6 +315,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     session.user_request = text.to_string();
     session.beside = None;
     session.private_answer = false;
+    session.file_answer = false;
     session.doubted = heard && open.is_none();
     let showing = session.show_only() || session.coaching();
     if showing {
@@ -339,7 +340,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     let mut conflict = false;
     let chosen = if native || plain && !session.hearings.is_empty() {
         match heard::choose(session, gate, text, native)? {
-            heard::Choice::Done(message) => { session.finish(&message); return Ok(agent::Outcome { message, ok: true }); }
+            heard::Choice::Done(message) => { session.file_answer = true; session.finish(&message); return Ok(agent::Outcome { message, ok: true }); }
             heard::Choice::Conflict => { conflict = true; None }
             heard::Choice::Use(said) => Some(said),
         }

@@ -448,7 +448,7 @@ fn ten_small_requests() {
     for (said, other) in [
         ("Open Notes", ""), ("Click Save", ""), ("Click Play", ""), ("scroll down", ""), ("scroll up", ""),
         ("Find pricing on this page", ""), ("Point at Save", ""), ("Point at Play", ""),
-        ("What is 6 plus 7?", ""), ("scroll dawn", "scroll down"),
+        ("What is 6 plus 7?", ""), ("Scroll down", "scroll down"),
     ] {
         let mut c = desktop();
         if !other.is_empty() { c.session.hearings.push(other.into()); }
@@ -461,12 +461,22 @@ fn ten_small_requests() {
 }
 
 #[test]
+fn unclear_first_hearing_cannot_authorize_a_shortcut() {
+    for (said, other) in [("scroll dawn", "scroll down"), ("unclear phrase", "what's on my clipboard?")] {
+        let mut c = desktop();
+        c.session.hearings.push(other.into());
+        let (out, calls) = run_reply(&mut c, said, &["done \"No change\""]);
+        assert!(!calls.is_empty() && c.did().is_empty() && !out.message.contains("fixture plum"), "{said}");
+    }
+}
+
+#[test]
 fn facts_stay_out_of_history_and_obey_conflicts() {
     for (said, expected) in [("what's on my clipboard?", "Clipboard"), ("battery level", "Battery"),
         ("free disk space", "Disk"), ("which app uses the most memory?", "Memory")] {
         let mut c = Command::new();
         c.session.hearings = vec![said.into()];
-        let (out, calls) = run_reply(&mut c, "unclear phrase", &[]);
+        let (out, calls) = run_reply(&mut c, said, &[]);
         assert!(calls.is_empty() && out.message.ends_with(expected), "{said}");
         assert!(!serde_json::to_string(&c.session.history).unwrap().contains("fixture plum"));
     }

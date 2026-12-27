@@ -188,7 +188,9 @@ pub fn request(said: &str) -> Option<(String, Want)> {
         matches!(w, "online" | "web" | "news" | "phone" | "and" | "then" | "or" | "not" | "don't" | "send" | "delete" | "buy" | "pay" | "template")) { return None; }
     let mut w = want(rest)?;
     let paper = PAPERS.contains(&w.words.join(" ").as_str());
-    let named = rest.starts_with("my ") && rest != lower && (w.latest || lower.starts_with("find ")) && !w.words.is_empty();
+    let media = matches!(w.kind, Kind::Of(l) if l == VIDEOS || l == AUDIO);
+    if media && w.place.is_none() && w.ending.is_none() { return None; }
+    let named = !w.words.is_empty() && (w.kind == Kind::File || w.place.as_deref().and_then(home_folder).is_some() || media);
     if !paper && !named && !w.certain() && !(w.latest && matches!(w.kind, Kind::Of(_))) { return None; }
     if rest == lower && !paper && !w.latest { return None; }
     if paper {
@@ -197,11 +199,14 @@ pub fn request(said: &str) -> Option<(String, Want)> {
     }
     if w.kind == Kind::Folder { return None; }
     if w.kind == Kind::Any && w.place.is_none() { w.kind = Kind::File; }
-    w.latest = true;
     Some((rest.to_string(), w))
 }
 
 impl Want {
+    pub(super) fn paper(&self) -> bool {
+        (self.latest || self.kind == Kind::Of(DOCS)) && self.words.len() == 1 && matches!(self.words[0].as_str(), "resume" | "cv")
+    }
+
     /// Do its words say themselves that it is a file or a folder of the person's, and not an app or
     /// something on the screen? "The second video" may be on the page in front.
     pub fn certain(&self) -> bool {
@@ -284,7 +289,7 @@ pub(super) fn fit(want: &Want, path: &Path, folder: bool) -> Option<u8> {
     let stem = path.file_stem()?.to_string_lossy().into_owned();
     let names = parts(if folder && !known_ending(&ending) { path.file_name()?.to_str().unwrap_or(&stem) } else { &stem });
     let whole = names.concat();
-    if want.latest && want.words.len() == 1 && matches!(want.words[0].as_str(), "resume" | "cv") {
+    if want.paper() {
         return (names.iter().any(|n| PAPERS.contains(&n.as_str())) || whole.contains("curriculumvitae")).then_some(0);
     }
     let near = want.words.iter().map(|w| {
@@ -334,14 +339,14 @@ pub fn rank(want: &Want, all: Vec<Found>, home: &Path, now: u64) -> Vec<Found> {
         if want.latest {
             let time = f.changed.max(f.added);
             let order = if want.biggest { u64::MAX - f.size } else if want.oldest { if time == 0 { u64::MAX } else { time } } else { u64::MAX - time };
-            return (f.project as u8, order, Reverse(time), f.path.clone());
+            return (f.project as u8, f.fit, order, Reverse(time), f.path.clone());
         }
         let days = |t: u64| (now.saturating_sub(t) / 86_400).min(3000);
         let stem = parts(&f.path.file_stem().unwrap_or_default().to_string_lossy()).concat();
         let deep = f.path.strip_prefix(home).unwrap_or(&f.path).components().count() as u64;
         // A name that is just these words is worth two months, and each folder further down two weeks.
         let score = days(f.used.max(f.changed).max(f.added)) + if stem == named { 0 } else { 60 } + deep.saturating_sub(2) * 15;
-        (f.fit, score, Reverse(f.used.max(f.changed)), f.path.clone())
+        (0, f.fit, score, Reverse(f.used.max(f.changed)), f.path.clone())
     });
     out.dedup_by(|a, b| a.path == b.path);
     out
@@ -495,6 +500,20 @@ mod tests {
         assert_eq!(best("invoice", &[("Downloads/invoice-0231.pdf", 40), ("Downloads/invoice-0232.pdf", 8), ("Documents/Invoices/", 1)])[0], "Downloads/invoice-0232.pdf");
         assert_eq!(best("Invoices", &[("Downloads/invoice-0232.pdf", 80), ("Documents/Invoices/", 1)])[0], "Documents/Invoices");
     }
+    #[test]
+    fn repair_file_cues() {
+        for said in ["find my hotel","show me the latest video","latest movie","latest song"] {
+            assert!(request(said).is_none(),"{said}");
+        }
+        assert!(!request("find my tax file").unwrap().1.latest);
+        assert!(request("find my latest video in downloads").is_some());
+    }
+
+    #[test]
+    fn repair_latest_fit() {
+        assert_eq!(best("latest tax file", &[("Tax.pdf",30),("syntax.txt",1)])[0],"Tax.pdf");
+    }
+
     #[test]
     fn local_hearing_order_and_wrong_friends() {
         for said in ["find my phone", "find a resume template online", "latest news"] { assert!(request(said).is_none()); }

@@ -8,7 +8,7 @@ use crate::platform::{command, files::{self, Found, Kind, Want}};
 fn query(want: &Want) -> String {
     let named = |pattern: String| format!("kMDItemFSName == '{pattern}'cd");
     let mut all: Vec<String> = want.words.iter().map(|w| named(format!("*{}*", if w.len() > 3 { w.trim_end_matches('s') } else { w }))).collect();
-    if want.latest && want.words.len() == 1 && matches!(want.words[0].as_str(), "resume" | "cv") {
+    if want.paper() {
         all = vec!["(kMDItemFSName == '*resume*'cd || kMDItemFSName == '*cv*'cd || kMDItemFSName == '*curriculum*vitae*'cd)".into()];
     }
     if let Some(end) = &want.ending { all.push(named(format!("*.{end}"))); }
@@ -80,17 +80,40 @@ fn search_inner(want: &Want, contents: bool, stop: &dyn Fn() -> bool) -> Vec<Fou
     let Some(home) = crate::platform::folder_path("Home") else { return vec![] };
     let start = std::time::Instant::now();
     let expired = || start.elapsed() >= Duration::from_millis(2850) || stop();
-    let ranked = |all| files::rank(want, all, &home, files::now());
     let mut all = files::on_top(want, &expired);
     if !expired() { all.extend(indexed(want, false, &expired)); }
-    let mut hits = ranked(all);
-    if hits.is_empty() && !expired() {
-        hits = ranked(files::walk(&files::usual(want.place.as_deref()), want, 8, Duration::from_millis(450), &expired));
-    }
+    let mut hits = merge(want, all, &home, &expired, || files::usual(want.place.as_deref()));
     if contents && hits.is_empty() && want.kind != Kind::File && want.latest && !want.words.is_empty() && !expired() {
-        hits = ranked(indexed(want, true, &expired));
+        hits = files::rank(want, indexed(want, true, &expired), &home, files::now());
     }
     hits
+}
+
+fn merge(want: &Want, all: Vec<Found>, home: &std::path::Path, expired: &dyn Fn() -> bool, roots: impl FnOnce() -> Vec<std::path::PathBuf>) -> Vec<Found> {
+    let mut hits = files::rank(want, all, home, files::now());
+    if expired() || !hits.is_empty() && !want.latest { return hits; }
+    let budget = if hits.is_empty() { 450 } else { 100 };
+    let extra = files::walk(&roots(), want, 8, Duration::from_millis(budget), expired);
+    if extra.is_empty() { return hits; }
+    // Keep the index's date added when both searches found the same path.
+    let seen = hits.iter().map(|f| f.path.as_path()).collect::<std::collections::HashSet<_>>();
+    let extra = extra.into_iter().filter(|f| !seen.contains(f.path.as_path())).collect::<Vec<_>>();
+    if extra.is_empty() { return hits; }
+    hits.extend(extra);
+    files::rank(want, hits, home, files::now())
+}
+
+#[test]
+fn repair_stale_index() {
+    let dir = std::env::temp_dir().join(format!("index-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let new = dir.join("Map_new.pdf");
+    std::fs::write(&new, b"new").unwrap();
+    let old = Found { path:dir.join("Map.pdf"),changed:1,..Default::default() };
+    let hits = merge(&files::want("latest Map pdf").unwrap(), vec![old], &dir, &|| false, || vec![dir.clone()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(hits[0].path,new);
+    assert_eq!(hits.len(),2);
 }
 
 #[test]

@@ -239,11 +239,13 @@ final class Composer: NSObject, NSTextFieldDelegate {
     return NSScreen.screens.first { displayID($0) == id } ?? NSScreen.screens.first
   }
   func controlTextDidBeginEditing(_ obj: Notification) {
+    dropCheck()
     notice.close()
     prewarm()
   }
   func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
     if selector == #selector(NSResponder.cancelOperation(_:)) {
+      dropCheck()
       if live != nil { stopLive() } else if recording { endSpeech() }
       if asking == nil { show("") }
       field.stringValue = ""
@@ -840,6 +842,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     DispatchQueue.main.asyncAfter(deadline: .now() + Ghost.leaves) { NSApp.terminate(nil) }
   }
   @objc func toggleMic() {
+    dropCheck()
     if live != nil {
       stopLive()
       show("Live voice stopped.")

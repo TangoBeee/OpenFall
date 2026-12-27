@@ -6,61 +6,36 @@ enum Match {
     Open(Vec<Certain>),
     Answer(String),
     Command(Vec<String>),
-    Control(usize),
     Fact(platform::facts::Fact),
     Other(String),
 }
 
-fn evidence(s: &mut Session, gate: &dyn session::Gate, said: &str) -> Option<Match> {
+fn evidence(s: &mut Session, said: &str) -> Match {
     let normalized = agent::words::normalize(said);
     let said = normalized.as_deref().unwrap_or(said);
-    if let Some(fact) = platform::facts::asked(said) { return Some(Match::Fact(fact)); }
+    if let Some(fact) = platform::facts::asked(said) { return Match::Fact(fact); }
     let lower = early::trim_fillers(said).to_lowercase();
     if crate::net::live::ask(agent::guard::question(said), &crate::net::live::Here::new()).is_some()
         || providers::limit::parse(said).is_some() || platform::setting::requested(said).is_some()
         || agent::later::mentions(said) || agent::cart::recognizes(said) || platform::layout_requested(&lower)
         || lower.split_whitespace().any(|w| matches!(w, "remember" | "forget" | "reminders" | "timer" | "scheduled"))
         || agent::shortcuts::volume_request(&lower) {
-        return Some(Match::Other(lower));
+        return Match::Other(lower);
     }
     let split = early::split(said, true, s);
     if !split.done.is_empty() {
         // An agreed site can open while lookup still requires agreement on the search text.
         let search = matches!(split.done.as_slice(), [Certain::Site { .. }]) && agent::lookup::lookup(&split.rest).is_some();
-        return Some(if split.rest.is_empty() || search { Match::Open(split.done) } else { Match::Other(lower) });
+        return if split.rest.is_empty() || search { Match::Open(split.done) } else { Match::Other(lower) };
     }
-    if let Some(app) = early::alone(said, s) { return Some(Match::Open(vec![app])); }
+    if let Some(app) = early::alone(said, s) { return Match::Open(vec![app]); }
     if let Some(answer) = agent::answer::known(agent::guard::question(said), &crate::net::live::Here::new()) {
-        return Some(Match::Answer(answer));
+        return Match::Answer(answer);
     }
 
-    if let Some(label) = lower.strip_prefix("click ") {
-        s.look_first(gate).ok()?;
-        return s.only(label, false).map(Match::Control);
-    }
-    if let Some(lines) = agent::local(said) { return Some(Match::Command(lines)); }
-    if agent::lookup::lookup(said).is_some() { return Some(Match::Other(lower)); }
-    if lower.split_whitespace().count() < 5 && !s.demo && s.look_first(gate).is_ok() {
-        if let Some(id) = s.only_control(&lower) { return Some(Match::Control(id)); }
-        if let Some(path) = s.command_called(&lower, gate) { return Some(Match::Other(path)); }
-    }
-    None
-}
-
-// Only promote a complete, harmless alternative. Leave the original words on the session for risk checks.
-fn promote(s: &Session, first: &str, best: Option<(Match, String)>) -> Option<String> {
-    match best {
-        None => Some(first.into()),
-        Some((_, said)) if said == first => Some(said),
-        Some((Match::Answer(_) | Match::Fact(_), said)) => Some(said),
-        Some((Match::Control(id), said)) if s.harmless_click(id) => Some(said),
-        Some((Match::Open(steps), said)) if matches!(&steps[..], [Certain::App(_)]) => Some(said),
-        Some((Match::Open(steps), said)) if matches!(&steps[..], [Certain::Keys(_)]) && agent::local(&said).is_some_and(|l| l.iter().all(|c| c.starts_with("scroll "))) => Some(said),
-        Some((Match::Open(steps), said)) if matches!(&steps[..], [Certain::Keys(_)])
-            && matches!(early::trim_fillers(&said).to_lowercase().as_str(), "new tab" | "next tab" | "previous tab" | "new window") => Some(said),
-        Some((Match::Command(lines), said)) if lines.iter().all(|l| l.starts_with("scroll ")) => Some(said),
-        _ => None,
-    }
+    if let Some(lines) = agent::local(said) { return Match::Command(lines); }
+    // Resolve controls and menus once in the ordinary shortcut path, only for agreed words.
+    Match::Other(lower)
 }
 
 fn follow(s: &str) -> &'static str {
@@ -78,12 +53,15 @@ pub(super) enum Choice { Use(String), Conflict, Done(String) }
 
 pub(super) fn choose(s: &mut Session, gate: &dyn session::Gate, first: &str, files_allowed: bool) -> session::Result<Choice> {
     use platform::files;
+    if !s.hearings.is_empty() && std::iter::once(first).chain(s.hearings.iter().map(String::as_str)).any(|h| {
+        agent::guard::gives_up(h) || h.split_whitespace().any(|w| matches!(w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase().as_str(), "not" | "never" | "don't" | "don’t" | "dont"))
+    }) { return Ok(Choice::Conflict); }
     let mut chosen = None;
     let mut scanned = Vec::new();
     let mut matched = None;
     let start = std::time::Instant::now();
     let expired = || start.elapsed().as_millis() >= 2900 || gate.check().is_err();
-    for said in std::iter::once(first.to_string()).chain(s.hearings.clone()) {
+    for said in std::iter::once(first.to_string()).chain(s.hearings.clone().into_iter().filter(|h| !h.eq_ignore_ascii_case(first))) {
         let clean = early::trim_fillers(&said).to_lowercase();
         let mut next = follow(&clean);
         if files_allowed && agent::words::follow(&clean) == Some(agent::words::Follow::Next)
@@ -96,33 +74,52 @@ pub(super) fn choose(s: &mut Session, gate: &dyn session::Gate, first: &str, fil
             else { next = ""; clean.clone() }
         } else { clean.clone() };
         let Some((name, mut want)) = files_allowed.then(|| files::request(&query)).flatten() else {
-            if !s.hearings.is_empty() {
-                if agent::guard::gives_up(&said) { return Ok(Choice::Conflict); }
-                if let Some(hit) = evidence(s, gate, &said) {
-                    if !agent::hearing::agree(&mut matched, hit, said) { return Ok(Choice::Conflict); }
-                }
+            if chosen.is_some() || !s.hearings.is_empty() && !agent::hearing::agree(&mut matched, evidence(s, &said), ()) {
+                return Ok(Choice::Conflict);
             }
             continue;
         };
-        if expired() { return Ok(Choice::Conflict); }
-        if !next.is_empty() { want.oldest = false; want.biggest = false; }
+        if matched.is_some() || expired() { return Ok(Choice::Conflict); }
+        if !next.is_empty() { want.latest = true; want.oldest = false; want.biggest = false; }
         if scanned.contains(&(want.clone(), next)) { continue; }
         scanned.push((want.clone(), next));
         let hits = s.search_files(&want, &expired);
         gate.check()?;
-        let Some(best) = hits.first() else { continue };
+        let Some(best) = hits.first() else {
+            if !s.hearings.is_empty() { return Ok(Choice::Conflict); }
+            continue;
+        };
         if !agent::hearing::agree(&mut chosen, (best.path.clone(), next), (name, hits, said)) { return Ok(Choice::Conflict); }
     }
     gate.check()?;
     let Some(((_, next), (query, hits, said))) = chosen else {
         if files_allowed { s.history.file_search = None; }
-        return Ok(promote(s, first, matched).map_or(Choice::Conflict, Choice::Use));
+        return Ok(Choice::Use(first.into()));
     };
-    if expired() || matched.is_some() { return Ok(Choice::Conflict); }
+    if expired() { return Ok(Choice::Conflict); }
     let proof = next.is_empty().then(|| beside::Proof::File {
         query: query.clone(), opened: hits[0].clone(), others: hits.iter().skip(1).take(5).cloned().collect(),
     });
     let Some(message) = s.picked_file(query, hits, next, gate)? else { return Ok(Choice::Conflict) };
     s.beside = proof.and_then(|proof| beside::Check::new(s, first, &said, proof));
     Ok(Choice::Done(message))
+}
+
+#[test]
+fn repair_observations() {
+    use std::rc::Rc;
+    use std::cell::Cell;
+    struct Count(Rc<Cell<usize>>);
+    impl session::Desktop for Count {
+        fn attach(&mut self, _: Option<&str>) -> session::Result<()> { Ok(()) }
+        fn open(&mut self, _: &str) -> session::Result<()> { unreachable!() }
+        fn app(&self) -> String { "Desk".into() }
+        fn read(&mut self) -> session::Result<Vec<session::Node>> { self.0.set(self.0.get()+1); Ok(vec![]) }
+        fn perform(&mut self, _: Option<usize>, _: &session::Op) -> session::Result<()> { unreachable!() }
+    }
+    let reads = Rc::new(Cell::new(0));
+    let mut s = Session::new(Box::new(Count(reads.clone())), false);
+    s.hearings.push("explain these".into());
+    let _ = choose(&mut s, &mcp::Control::default(), "explain this", false);
+    assert_eq!(reads.get(),0);
 }

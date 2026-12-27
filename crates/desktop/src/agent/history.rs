@@ -76,8 +76,13 @@ pub struct Conversation {
     pub(crate) current: Option<crate::engine::session::repeat::Change>,
     #[serde(skip)]
     pub(crate) volume: Option<(i16,i16)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "private_search")]
     pub file_search: Option<(std::time::SystemTime, String, u64)>,
+}
+
+// A follow-up may reuse the search words. Keep a full filename in memory only.
+fn private_search(search: &Option<(std::time::SystemTime, String, u64)>) -> bool {
+    search.as_ref().is_none_or(|(_, query, _)| query.contains('.'))
 }
 
 impl Conversation {
@@ -144,10 +149,11 @@ impl Conversation {
         }
         let outcome = match result {
             Err(_) => "Stopped".into(),
+            Ok(_) if session.file_answer => if self.change.is_some() { "Opened a file." } else { "Checked files." }.into(),
             Ok(o) if session.entered => if o.ok { "Text step requested".into() } else { "Incomplete".into() },
             Ok(o) => Disclosure::history(&o.message),
         };
-        let task = if session.entered {
+        let task = if session.file_answer { "Find a file".into() } else if session.entered {
             let lower = request.to_lowercase();
             if lower.contains("draft") { "Draft text in current app" }
             else if lower.contains("search") { "Search in current app" }
@@ -158,7 +164,7 @@ impl Conversation {
         self.turns.push((task, outcome));
         if self.turns.len() > 4 { self.turns.remove(0); }
         self.badges = session.badge_ticket();
-        self.screen = session.screen_summary();
+        self.screen = if session.file_answer { String::new() } else { session.screen_summary() };
         let named = crate::net::navigation::named(request).into_iter().find(|host| session.is_at(host));
         if named.is_some() || !self.still_there(session) { self.place = named; }
     }

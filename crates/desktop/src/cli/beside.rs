@@ -58,8 +58,6 @@ impl Check {
     }
 
     pub(crate) fn correct(self, s: &mut Session, gate: &dyn Gate, answer: &str) -> Option<String> {
-        let quiet = Quiet(gate);
-        let gate = &quiet;
         gate.check().ok()?;
         // Model text never becomes a command or the person's authorization.
         match self.proof {
@@ -87,11 +85,16 @@ impl Check {
     }
 }
 
+#[test]
+fn repair_deadline() {
+    assert!(Quiet(&mcp::Control::default(), Instant::now()).check().is_err());
+}
+
 // A correction that needs permission cannot run in the background.
-struct Quiet<'a>(&'a dyn Gate);
+struct Quiet<'a>(&'a dyn Gate, Instant);
 impl Gate for Quiet<'_> {
     fn check(&self) -> session::Result<()> {
-        if self.0.murmur() || self.0.holding() { return Err("Cancelled".into()); }
+        if Instant::now() >= self.1 || self.0.murmur() || self.0.holding() { return Err("Cancelled".into()); }
         self.0.check()
     }
     fn ask(&self, _: &str, _: &str) -> session::Result<()> { Err("Approval required".into()) }
@@ -110,17 +113,15 @@ fn ask(model: &mut dyn providers::Model, gate: &dyn Gate, prompt: &str) -> Optio
 }
 
 fn wait(gate: &dyn Gate, until: Instant, call: impl FnOnce() -> Option<String> + Send + 'static) -> Option<String> {
-    Quiet(gate).check().ok()?;
-    if Instant::now() >= until { return None; }
+    let quiet = Quiet(gate, until);
+    quiet.check().ok()?;
     let (send, receive) = std::sync::mpsc::channel();
     thread::Builder::new().spawn(move || { let _ = send.send(call()); }).ok()?;
     loop {
-        let quiet = Quiet(gate);
-        let gate = &quiet;
-        gate.check().ok()?;
+        quiet.check().ok()?;
         let left = until.checked_duration_since(Instant::now())?;
         match receive.recv_timeout(left.min(Duration::from_millis(25))) {
-            Ok(value) if Instant::now() < until && Quiet(gate).check().is_ok() => return value,
+            Ok(value) if quiet.check().is_ok() => return value,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             _ => return None,
         }
@@ -140,16 +141,17 @@ pub(super) fn finish(s: &mut Session, gate: Arc<mcp::Control>, provider: String,
     let prompt = check.prompt(s);
     let g = gate.clone();
     let reply = wait(&*gate, until, move || {
-        Quiet(&*g).check().ok()?;
+        Quiet(&*g, until).check().ok()?;
         providers::limit::check().ok()?;
-        let quiet = Quiet(&*g);
+        let quiet = Quiet(&*g, until);
         let mut m = providers::brief(&provider, &model, SYSTEM, &quiet).ok()?;
         quiet.check().ok()?;
         ask(m.as_mut(), &quiet, &prompt)
     });
     let Some(answer) = reply else { gate.closed.store(true, SeqCst); return };
-    if let Some(line) = check.correct(s, &*gate, &answer) {
-        if Quiet(&*gate).check().is_err() { return; }
+    let quiet = Quiet(&*gate, until);
+    if let Some(line) = check.correct(s, &quiet, &answer) {
+        if quiet.check().is_err() { return; }
         let _ = s.history.save(s.demo);
         eprintln!("\u{1}corrected {}", serde_json::json!(line));
     }
@@ -191,6 +193,6 @@ fn beside_late_or_replaced() {
 fn beside_only_when_enabled() {
     assert!(enabled("stand-in", Some("1")));
     assert!(!enabled("stand-in", None) && !enabled("stand-in", Some("0")) && !enabled("local", Some("1")));
-    assert!(Quiet(&mcp::Control::default()).ask("Confirm", "test").is_err());
+    assert!(Quiet(&mcp::Control::default(), Instant::now()+LIMIT).ask("Confirm", "test").is_err());
     assert_eq!(LIMIT, Duration::from_secs(6));
 }

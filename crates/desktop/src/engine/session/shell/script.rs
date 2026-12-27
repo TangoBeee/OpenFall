@@ -117,6 +117,7 @@ impl Session {
                 file_step::allowed(&dest,home).ok()?;
                 let parent = dest.parent()?;
                 if parent != home && !file_step::checked(parent,home).ok()? { return None; }
+                if from.parent() != Some(parent) || shell::named(&dest,None,home,&self.user_request).is_none() { ready.ask = true; }
                 if dest.try_exists().ok()? || dest.is_symlink() { return None; }
                 format!("files {}",json!({(c.op):[c.from,to]}))
             } else {
@@ -144,7 +145,10 @@ impl Session {
     pub(crate) fn script(&mut self, gate: &dyn Gate, model: &mut dyn Model, exhausted: bool) -> Result<Option<Outcome>> {
         let early = bulk(&self.user_request).is_some();
         if !exhausted && !early || exhausted && early { return Ok(None); }
-        if exhausted && !shell::about(&self.user_request) && !self.user_request.contains('/') && !self.user_request.contains('.') { return Ok(None); }
+        if exhausted && !shell::about(&self.user_request) && !self.user_request.contains('/') && !self.user_request.split_whitespace().any(|word| {
+            word.trim_matches(|c: char| !c.is_alphanumeric()).rsplit_once('.').is_some_and(|(stem,end)|
+                plain(stem) && end.starts_with(char::is_alphabetic) && end.chars().all(char::is_alphanumeric))
+        }) { return Ok(None); }
         if self.mode!=Mode::Run || self.demo || self.user_request.is_empty() || self.show_only() || self.coaching() ||
             self.doubted || gate.waiting() || crate::keep_out::rules().active() { return Ok(None); }
         gate.settle()?;
@@ -269,6 +273,27 @@ mod tests {
     fn batch() -> Reply {
         if cfg!(windows) { reply("Get-ChildItem Pebbles -File | Rename-Item -NewName { 'sky' + $_.Name }","Get-ChildItem Pebbles") }
         else { reply(r#"for f in Pebbles/*; do mv "$f" "Pebbles/sky${f##*/}"; done"#,"ls Pebbles") }
+    }
+    #[test]
+    fn repair_destination() {
+        let (mut s,_,d) = desk("destination",1);
+        s.user_request = "move Pebbles/stone0".into();
+        let home = d.parent().unwrap();
+        fs::create_dir_all(home.join("Other")).unwrap();
+        let (op,test) = if cfg!(windows) { ("Move-Item","Test-Path") } else { ("mv","test -f") };
+        let script = Script { change:"Move".into(),script:format!("{op} Pebbles/stone0 Other/stone0"),check:format!("{test} Other/stone0") };
+        assert!(s.prepare_script(&script,home,&|| false).unwrap().ask);
+    }
+    #[test]
+    fn repair_period() {
+        let (mut s,g,_) = desk("period",1);
+        let mut m = Reply(0,"NONE".into());
+        s.user_request = "Explain the chart.".into();
+        s.script(&g,&mut m,true).unwrap();
+        assert_eq!(m.0,0);
+        s.user_request = "Inspect chart.ext.".into();
+        s.script(&g,&mut m,true).unwrap();
+        assert_eq!(m.0,1);
     }
     #[test]
     fn script_only_after_exhaustion_or_many_like_changes() {

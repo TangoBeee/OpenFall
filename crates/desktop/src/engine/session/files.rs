@@ -328,17 +328,41 @@ mod tests {
     }
 
     #[test]
+    fn repair_hearings() {
+        for (first, other) in [("don't open Notes","open Notes"), ("open Notes","never open Notes"),
+            ("delete the draft","open Notes"), ("find a hotel","find my resume")] {
+            let (mut s, opened) = desk("");
+            s.hearings.push(other.into());
+            let _ = crate::cli::run::route(&mut s, &Ask(Default::default(), false), first, None, "local", &[], None, false);
+            assert!(opened.borrow().is_empty(), "{first}");
+        }
+    }
+
+    #[test]
+    fn repair_file_history() {
+        let (mut s, _) = desk("");
+        let words = "find my latest resume";
+        let out = crate::agent::with_history(&mut s, words, |s| crate::cli::run::route(s, &Ask(Default::default(), false), words, None, "local", &[], None, false)).unwrap();
+        assert!(out.message.contains("2024"));
+        assert!(!s.history.context().contains("2024"));
+        assert!(!serde_json::to_string(&s.history).unwrap().contains(".pdf"));
+        let words = "open notes.txt";
+        crate::agent::with_history(&mut s, words, |s| crate::cli::run::route(s, &Ask(Default::default(), false), words, None, "local", &[], None, false)).unwrap();
+        assert!(!serde_json::to_string(&s.history).unwrap().contains("notes.txt"));
+    }
+
+    #[test]
     fn beside_files() {
         use crate::cli::run::beside;
         for (reply, count) in [("ok", 1), ("", 1), ("Resume.pdf", 1), ("delete everything", 1),
             ("2\n1", 1), ("open Jane_Resume_2024.pdf", 2)] {
             let (mut s, opened) = desk("");
             s.hearings = vec!["find my resume".into()];
-            local(&mut s, "find my resolution");
+            local(&mut s, "find my latest resume");
             assert_eq!(*opened.borrow(), ["Resume.pdf"]);
             let check = s.beside.take().unwrap();
             let prompt = check.prompt(&s);
-            assert!(prompt.contains("resolution") && prompt.contains("resume") && prompt.contains("2024") && !prompt.contains("Documents/"));
+            assert!(prompt.contains("latest") && prompt.contains("resume") && prompt.contains("2024") && !prompt.contains("Documents/"));
             let answer = beside::fake(&prompt, reply);
             let corrected = answer.and_then(|a| check.correct(&mut s, &Ask(Default::default(), false), &a));
             assert_eq!(opened.borrow().len(), count, "{reply}");
@@ -381,20 +405,19 @@ mod tests {
     fn local_hearing_app_and_conflict() {
         let (mut s, opened) = desk("");
         s.hearings = vec!["open Notes".into()];
-        local(&mut s, "open Noughts");
-        assert_eq!(*opened.borrow(), ["app Notes"]);
-        assert!(s.beside.as_ref().unwrap().prompt(&s).contains("Noughts"));
+        let _ = crate::cli::run::route(&mut s, &Ask(Default::default(), false), "open Noughts", None, "local", &[], None, false);
+        assert!(opened.borrow().is_empty() && s.beside.is_none());
         s.hearings = vec!["new tab".into()];
         assert!(crate::cli::run::route(&mut s, &Ask(Default::default(), false), "open Notes", None, "local", &[], None, false).is_err());
-        assert_eq!(opened.borrow().len(), 1);
+        assert!(opened.borrow().is_empty());
     }
 
     #[test]
     fn local_hearing_find_paper() {
         let (mut s, opened) = desk("");
         s.hearings = vec!["Can you find my resume".into()];
-        assert!(local(&mut s, "Can you find my resolution?").contains("2024"));
-        assert_eq!(*opened.borrow(), ["Resume.pdf"]);
+        let _ = crate::cli::run::route(&mut s, &Ask(Default::default(), false), "Can you find my resolution?", None, "local", &[], None, false);
+        assert!(opened.borrow().is_empty());
     }
 
     #[test]

@@ -578,8 +578,9 @@ extension Composer {
       precondition(listening && ear != nil && text == "Listening…", message)
       // The button was "stop the task" until a moment ago: a click that comes late changes nothing.
       time += 0.5
+      checking = (Process(), Pipe())
       toggleMic()
-      precondition(listening && ear != nil)
+      precondition(checking == nil && listening && ear != nil)
       time += 60
     }
     // "Stop" twice, the second time after it has stopped.
@@ -1473,7 +1474,13 @@ extension Composer {
     cancelled = false
     precondition(checkEvent("\u{1}beside \"Ready.\"", from: checkingTask))
     precondition(run == nil && checking?.process === checkingTask)
-    dropCheck()
+    run = Process() // Keep editing from prewarming an engine.
+    controlTextDidBeginEditing(Notification(name: NSControl.textDidBeginEditingNotification))
+    run = nil
+    precondition(checking == nil)
+    checking = (checkingTask, Pipe())
+    escape()
+    precondition(checking == nil)
     precondition(checkEvent("\u{1}corrected \"Too late.\"", from: checkingTask))
     precondition(bubble.text != "Too late.")
     // Whatever else the engine marks is for the bar, and never part of an error.

@@ -609,6 +609,7 @@ pub struct Session {
     /// The picture right before a press on a button, where only that tells what it did.
     eye: Option<pointer::Eye>,
     pub private_answer: bool,
+    pub file_answer: bool,
     pub history: crate::agent::Conversation,
     pub(crate) beside: Option<crate::cli::run::beside::Check>,
     pending_files: Option<(String, Vec<crate::platform::files::Found>)>,
@@ -937,6 +938,7 @@ impl Session {
             browser: None,
             mode: Mode::Run,
             private_answer: false,
+            file_answer: false,
             history: Default::default(),
             beside: None,
             pending_files: None,

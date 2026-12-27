@@ -24,6 +24,15 @@ impl Command {
     fn title(&self) -> &str { self.path.last().map_or("", String::as_str) }
     /// "File > Export as PDF…"
     fn place(&self) -> String { clip(&flat(&self.path.join(" > ")), 120) }
+    // Some menu bars give no shortcut. Judge the title as well, without inventing a key to press.
+    fn title_key(&self, app: &str) -> Option<&'static str> {
+        match self.says().first()?.as_str() {
+            "close" => Some("ctrl+w"),
+            "exit" | "quit" => Some("ctrl+q"),
+            "paste" if risk::is_terminal(&app.to_lowercase()) => Some("ctrl+v"),
+            _ => None,
+        }
+    }
     fn says(&self) -> Vec<String> { words(self.title()) }
 }
 
@@ -257,12 +266,14 @@ impl Session {
         let focused = self.nodes.iter().find(|n| n.focused);
         let by_name = risk::assess(&Op::Click, Some(&item(it)), &self.nodes, &app, flagged);
         let by_keys = if it.keys.is_empty() { Risk::Safe } else { risk::assess(&Op::Key(it.keys.clone()), focused, &self.nodes, &app, flagged) };
+        let title_key = it.title_key(&app).map_or(Risk::Safe, |k| risk::assess(&Op::Key(k.into()), focused, &self.nodes, &app, flagged));
         let asks = it.title().ends_with('…') || it.title().ends_with("...");
         match (by_name, by_keys) {
             (Risk::Block(why), _) | (_, Risk::Block(why)) => Risk::Block(why),
-            _ if asks && !flagged => Risk::Safe,
+            _ if matches!(title_key, Risk::Block(_)) => title_key,
+            _ if asks && !flagged && title_key == Risk::Safe => Risk::Safe,
             (Risk::Ask(why), _) | (_, Risk::Ask(why)) => Risk::Ask(why),
-            _ => Risk::Safe,
+            _ => title_key,
         }
     }
     /// Did the person ask for just this, in so many words?
@@ -274,7 +285,7 @@ impl Session {
             || risk::asked_for(&n, &app, &self.nodes, &self.user_request, &self.hearings) && !risk::spares(&self.user_request, &n, None);
         let keys = it.keys.is_empty() || safe(risk::assess(&Op::Key(it.keys.clone()), self.nodes.iter().find(|n| n.focused), &self.nodes, &app, false))
             || risk::heard(&self.user_request, &self.hearings, |said| risk::asked_to_close(&it.keys, &app, said) || risk::asked_to_bin(&it.keys, &app, said));
-        name && keys
+        name && keys && it.title_key(&app).is_none_or(|k| risk::heard(&self.user_request, &self.hearings, |said| risk::asked_to_close(k, &app, said)))
     }
 }
 

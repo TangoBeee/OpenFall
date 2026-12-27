@@ -28,17 +28,34 @@ pub(super) mod native {
             self.pending = Some(rx);
             let _ = std::thread::Builder::new().spawn(move || { let _ = tx.send(read().unwrap_or_default()); });
         }
-        pub fn get(&mut self) -> Vec<Command> {
+        pub fn cached(&mut self) -> Option<Vec<Command>> {
             if let Some(all) = self.pending.as_ref().and_then(|rx| rx.try_recv().ok()) { self.ready = Some(all); self.pending = None; }
-            self.ready.clone().unwrap_or_default()
+            self.ready.as_ref().filter(|all| !all.is_empty()).cloned()
         }
+    }
+
+    // AT-SPI gives mnemonic;menu sequence;accelerator. Only the last is a shortcut.
+    fn shortcut(binding: &str) -> String {
+        let key = binding.rsplit(';').next().unwrap_or_default().trim().to_lowercase();
+        key.split(['<', '>', '+']).map(str::trim).filter(|s| !s.is_empty()).map(|s| match s {
+            "primary" | "control" | "ctl" => "ctrl", "mod1" => "alt", "backspace" | "back_space" => "backspace", _ => s,
+        }).collect::<Vec<_>>().join("+")
+    }
+
+    #[test]
+    fn desktop_accelerators() {
+        assert_eq!(shortcut("Ctrl + W"), "ctrl+w");
+        assert_eq!(shortcut("Alt+F4"), "alt+f4");
+        assert_eq!(shortcut("q;<Alt>F:q;<Control>q"), "ctrl+q");
+        assert_eq!(shortcut(";;<Primary><Shift>V"), "ctrl+shift+v");
+        assert_eq!(shortcut("x;<Alt>F:x;"), "");
     }
 
     pub enum Part { Frame, Bar, Group, Entry(String, bool, bool, bool) }
     use Part::*;
 
     // Only descend through window furniture to a menu bar. A document can have menus of its own.
-    pub fn read<T>(root: T, mut inspect: impl FnMut(&T) -> Option<(Part, Vec<T>)>) -> Option<Vec<(Command,T)>> {
+    pub fn read<T>(root: T, mut inspect: impl FnMut(&T) -> Option<(Part, Vec<T>)>, binding: impl Fn(&T) -> Option<String>) -> Option<Vec<(Command,T)>> {
         let start = std::time::Instant::now();
         let mut stack = vec![(root, 0, None::<Vec<String>>)];
         let mut out = vec![];
@@ -54,7 +71,8 @@ pub(super) mod native {
                     let Some(p) = &mut path else { continue };
                     p.push(name.trim().into());
                     if p.len() > 1 && !branch && children.is_empty() {
-                        out.push((Command { own: whose(p), path:p.clone(), enabled, on, ..Default::default() },el));
+                        let keys = binding(&el).as_deref().map(shortcut).unwrap_or_default();
+                        out.push((Command { keys, own: whose(p), path:p.clone(), enabled, on, ..Default::default() },el));
                     }
                 }
                 _ => continue,
@@ -76,14 +94,14 @@ pub(super) mod native {
         let mut menu = Snapshot::default();
         let (send,wait) = mpsc::channel();
         menu.begin(move || { wait.recv().ok()?; Some(vec![Command::default()]) });
-        assert!(menu.get().is_empty());
+        assert!(menu.cached().is_none());
         send.send(()).unwrap();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while menu.get().is_empty() {
+        while menu.cached().is_none() {
             assert!(std::time::Instant::now() < end);
             std::thread::yield_now();
         }
-        assert_eq!(menu.get().len(),1);
+        assert_eq!(menu.cached().unwrap().len(),1);
     }
 
     #[test]
@@ -93,7 +111,8 @@ pub(super) mod native {
             2 => (Bar, vec![3]), 3 => (Entry("Vista".into(),true,false,true), vec![4]),
             4 => (Group, vec![5,6,7]),
             _ => (Entry(if *i == 7 {"Otro"} else {"Más"}.into(),*i != 7,true,false), vec![])
-        })).unwrap();
+        }), |_| Some("Ctrl+W".into())).unwrap();
+        assert_eq!(all[0].0.keys, "ctrl+w");
         assert_eq!(all.len(),3);
         assert!(unique(all.clone(), &["Vista".into(),"Más".into()]).is_err());
         assert_eq!(unique(all.clone(), &all[2].0.path).unwrap(),None);

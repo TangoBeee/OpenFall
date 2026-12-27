@@ -26,14 +26,14 @@ impl Native {
                 below.push(child);
             }
             Some((part,below))
-        })
+        }, |el| unsafe { el.as_ref().CurrentAcceleratorKey().ok().map(|key| key.to_string()) })
     }
 }
 
 impl Desktop for Native {
     fn in_front(&self) -> bool { (unsafe { GetForegroundWindow() }) == self.hwnd }
     fn commands(&mut self, fresh: bool) -> Option<Vec<Choice>> {
-        if !fresh { return Some(self.menus.get()); }
+        if !fresh { return self.menus.cached(); }
         self.confirm_identity().ok()?;
         Some(self.menu_items()?.into_iter().map(|(c,_)| c).collect())
     }

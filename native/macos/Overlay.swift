@@ -825,21 +825,28 @@ final class Overlay: NSObject, NSApplicationDelegate {
   var mark: Panel? {
     willSet {
       if mark != nil {
-        for menu in markedMenus { AXUIElementPerformAction(menu, kAXCancelAction as CFString) }
+        cancelMenus(markedMenus)
         markedMenus.removeAll()
       }
     }
   }
   var markedMenus = [AXUIElement]()
 
+  func cancelMenus(_ menus: [AXUIElement]) {
+    for menu in menus { AXUIElementPerformAction(menu, kAXCancelAction as CFString) }
+  }
+
   // Keep the actual menus under the mark. Escape could reach a different window by now.
   func menusUnderMark(_ shape: [String: Any]) -> [AXUIElement] {
     guard let pid = shape["menuPid"] as? Int32, let r = shape["rect"] as? [Double], r.count == 4 else { return [] }
+    let app = AXUIElementCreateApplication(pid)
+    guard AXUIElementSetMessagingTimeout(app, 0.2) == .success else { return [] }
     var hit: AXUIElement?
-    guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), Float(r[0]+r[2]/2),
+    guard AXUIElementCopyElementAtPosition(app, Float(r[0]+r[2]/2),
       Float(r[1]+r[3]/2), &hit) == .success, var item = hit else { return [] }
     var menus = [AXUIElement]()
     for _ in 0..<16 {
+      guard AXUIElementSetMessagingTimeout(item, 0.2) == .success else { break }
       var role: CFTypeRef?
       guard AXUIElementCopyAttributeValue(item, kAXRoleAttribute as CFString, &role) == .success else { break }
       if role as? String == "AXMenu" { menus.append(item) }
@@ -882,11 +889,12 @@ final class Overlay: NSObject, NSApplicationDelegate {
   // A window spanning separate Spaces may be clipped to one screen. Give this
   // mark its own panel wholly on the target screen, independent of the cursor.
   func locate(_ shape: [String: Any]) {
+    let menus = menusUnderMark(shape)
     guard let r = screenRect(shape["rect"]),
-          let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: r.midX, y: r.midY)) }) else { return }
+          let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: r.midX, y: r.midY)) }) else { cancelMenus(menus); return }
     let plate = stage.note(shape["text"] as? String ?? "", color: inkDefault, bottomLeft: .zero)
     let (ring, label) = markFrames(r, plate.bounds.size, screen.frame)
-    guard !ring.isNull else { return }
+    guard !ring.isNull else { cancelMenus(menus); return }
     let frame = ring.union(label).insetBy(dx: -4, dy: -4).integral.intersection(screen.frame)
     let panel = layerPanel(frame)
     let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
@@ -903,7 +911,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
     layer.addSublayer(plate)
     mark?.orderOut(nil)
     mark = panel
-    markedMenus = menusUnderMark(shape)
+    markedMenus = menus
     panel.orderFrontRegardless()
     DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self, weak panel] in
       guard let self, let panel, self.mark === panel else { return }
@@ -1103,6 +1111,8 @@ final class Overlay: NSObject, NSApplicationDelegate {
   }
 
   func quit() {
+    mark?.orderOut(nil)
+    mark = nil
     stage.badges([])
     stage.hide(after: 0)
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { NSApp.terminate(nil) }

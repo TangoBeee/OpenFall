@@ -22,6 +22,9 @@ impl Native {
                 _ => return None,
             };
             Some((part, p.call("GetChildren", &()).ok()?))
+        }, |id| {
+            let n = action(bus,id,16)?;
+            proxy(bus,id,ACTION).ok()?.call("GetKeyBinding", &(n,)).ok()
         })
     }
 }
@@ -29,7 +32,7 @@ impl Native {
 impl Desktop for Native {
     fn in_front(&self) -> bool { self.win.as_ref().and_then(|w| proxy(self.bus().ok()?,w,ACCESS).ok()).is_some_and(|p| state(&p) & ACTIVE != 0) }
     fn commands(&mut self, fresh: bool) -> Option<Vec<Choice>> {
-        if !fresh { return Some(self.menus.get()); }
+        if !fresh { return self.menus.cached(); }
         self.confirm_identity().ok()?;
         Some(self.menu_items()?.into_iter().map(|(c,_)| c).collect())
     }
@@ -140,7 +143,7 @@ impl Desktop for Native {
                         }
                     }
                     let focused = self.focus(&h.id);
-                    if h.edit && !h.direct { focused.and_then(|_| self.wait_for_focus(&h.id))?; }
+                    before_typing(h.edit, focused, || self.wait_for_focus(&h.id))?;
                 }
                 self.type_text(text)
             }

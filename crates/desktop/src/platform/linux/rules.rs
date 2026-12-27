@@ -1,6 +1,17 @@
 //! Rules for Linux that need no bus, so that they are tested on every system.
 use crate::{engine::session::Result, platform::keys::Key};
 
+pub(super) fn before_typing(edit: bool, focused: Result<()>, wait: impl FnOnce() -> Result<()>) -> Result<()> {
+    if edit { focused?; wait()?; }
+    Ok(())
+}
+
+#[test]
+fn direct_insert_fallback_needs_focus() {
+    assert!(before_typing(true, Err("failed".into()), || panic!()).is_err());
+    assert!(before_typing(true, Ok(()), || Err("wrong field".into())).is_err());
+}
+
 // AtspiStateType: which bit a state is, in the first word and in the second.
 pub(super) const ACTIVE: u32 = 1 << 1;
 pub(super) const CHECKED: u32 = 1 << 4;

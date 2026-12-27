@@ -4,7 +4,7 @@ use super::*;
 /// A picture viewer: "Export as PDF…" opens a window of its own, "Show Toolbar" only gets a tick, and
 /// "Rotate Left" turns the picture. What its menus say is as old as the last time they were read.
 #[derive(Default)]
-struct Viewer { revealed: Vec<String>, evidence: bool, asked: bool, sheet: bool, turned: usize, bar: bool, undo: &'static str, log: Vec<String>, known: Vec<Command> }
+struct Viewer { terminal: bool, revealed: Vec<String>, evidence: bool, asked: bool, sheet: bool, turned: usize, bar: bool, undo: &'static str, log: Vec<String>, known: Vec<Command> }
 struct App(Rc<RefCell<Viewer>>);
 fn command(way: &str, keys: &str) -> Command {
     Command { path: way.trim_start_matches('-').split(" > ").map(Into::into).collect(), keys: keys.into(), enabled: !way.starts_with('-'), ..Default::default() }
@@ -14,13 +14,13 @@ impl App {
         let v = self.0.borrow();
         let mut bar = command("View > Show Toolbar", "");
         bar.on = v.bar;
-        vec![command("Tools > Layout > Align Edges", ""), command("File > Export as PDF…", ""), command("File > Close Window", "cmd+w"), command(&format!("Edit > {}", v.undo), "cmd+z"), command("Edit > Copy", "cmd+c"),
+        vec![command("File > Close", ""), command("File > Exit", ""), command("File > Quit", ""), command("Edit > Paste", ""), command("File > Salir", "alt+f4"), command("Tools > Layout > Align Edges", ""), command("File > Export as PDF…", ""), command("File > Close Window", "cmd+w"), command(&format!("Edit > {}", v.undo), "cmd+z"), command("Edit > Copy", "cmd+c"),
             command("Edit > Delete Picture", "cmd+backspace"), bar, command("Tools > Rotate Left", "cmd+l"), command("-Tools > Crop", "cmd+k"), command("Viewer > Quit Viewer", "cmd+q"), command("Viewer > Empty Bin…", "cmd+shift+backspace")]
     }
 }
 impl Desktop for App {
     fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
-    fn app(&self) -> String { "Viewer — cat.png".into() }
+    fn app(&self) -> String { if self.0.borrow().terminal { "Terminal".into() } else { "Viewer — cat.png".into() } }
     fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
     fn perform(&mut self, _: Option<usize>, op: &Op) -> Result<()> { self.0.borrow_mut().log.push(format!("{op:?}")); Ok(()) }
     fn read(&mut self) -> Result<Vec<Node>> {
@@ -86,6 +86,20 @@ fn a_menu_command_is_one_step_and_its_effect_is_seen() {
     app.borrow_mut().undo = "Undo Crop";
     s.run(&menu("Undo Rotate"), &Allow).unwrap();
     assert_eq!(app.borrow().log.last().unwrap(), "Edit > Undo Crop");
+}
+
+#[test]
+fn native_menu_risk_without_shortcuts() {
+    let mut ran = vec![];
+    for name in ["Close", "Exit", "Quit", "Paste", "Salir"] {
+        let (mut s, app) = viewer("rotate the picture");
+        app.borrow_mut().terminal = name == "Paste";
+        let gate = Ask::new(false);
+        let result = s.run(&menu(name), &gate);
+        if !app.borrow().log.is_empty() { ran.push(name); }
+        else { assert!(result.is_err_and(|e| e.starts_with("Not sent") || e.starts_with("Denied")), "{name}"); }
+    }
+    assert!(ran.is_empty(), "{ran:?}");
 }
 
 #[test]

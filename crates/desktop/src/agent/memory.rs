@@ -315,10 +315,10 @@ impl Memory {
     pub fn corrected_with_ticket(&mut self, said: &str, ticket: &mut Option<PathBuf>) -> Result<bool, String> {
         if self.off || crate::engine::acting_lock::shared() { return Ok(false); }
         let Some(clean) = correction_phrase(said) else { return Ok(false) };
+        crate::engine::session::Session::claim_ticket(ticket)?;
         if let Some(pos) = self.corrections.iter().position(|c| alike(&c.text, &clean).0 >= 0.6) {
             let seen = self.corrections[pos].seen.saturating_add(1);
             if seen >= 2 {
-                crate::engine::session::Session::claim_ticket(ticket)?;
                 self.corrections.remove(pos);
                 self.facts.retain(|f| !contradicts(f, &clean));
                 self.facts.push(clean);
@@ -692,5 +692,14 @@ mod tests {
         let before = m.facts().len();
         assert_eq!(m.command("forget that").as_deref(), Some("Forgotten."));
         assert_eq!(m.facts().len(), before - 1);
+    }
+
+    #[test]
+    fn correction_requires_ticket_before_saving() {
+        let path = std::env::temp_dir().join(format!("openfall-corr-ticket-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut m = Memory::at(path.clone());
+        assert!(m.corrected_with_ticket("no, use Firefox instead", &mut Some(std::env::temp_dir())).is_err());
+        assert!(m.corrections.is_empty() && !path.exists());
     }
 }

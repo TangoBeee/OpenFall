@@ -91,9 +91,11 @@ pub(super) fn taken(session: &mut crate::engine::session::Session) -> Result<Opt
             if let Some(told) = session.later.command_with_ticket(&said, chrono::Local::now(), &mut session.ticket)? { return Ok(Some(told)); }
         }
     }
-    if let Some(told) = session.memory.command_with_ticket(&said, &mut session.ticket)? { return Ok(Some(told)); }
-    if !session.private_task && !session.memory.notice_with_ticket(&said, &mut session.ticket)? {
-        session.memory.corrected_with_ticket(&said, &mut session.ticket)?;
+    if !session.private_task {
+        if let Some(told) = session.memory.command_with_ticket(&said, &mut session.ticket)? { return Ok(Some(told)); }
+        if !session.memory.notice_with_ticket(&said, &mut session.ticket)? {
+            session.memory.corrected_with_ticket(&said, &mut session.ticket)?;
+        }
     }
     if super::opening::refuses(&said) {
         if let Some((wish, _)) = session.history.last_request().and_then(super::opening::wish) { session.memory.not_that(&wish.name(), &mut session.ticket)?; }
@@ -279,6 +281,14 @@ mod tests {
         assert_eq!(all, ["open Slack\nsend hi to Anya"]);
         grow(&mut all, "open Slack\nsend hi to Ana", "and Ben", &[]);
         assert_eq!(all, ["open Slack\nsend hi to Anya\nand Ben"]);
+    }
+    #[test]
+    fn private_task_never_saves_memory_command() {
+        let mut s = crate::engine::session::Session::new(Box::<crate::platform::Notes>::default(), false);
+        s.private_task = true;
+        s.user_request = "remember that I like cedar".into();
+        assert_eq!(taken(&mut s).unwrap(), None);
+        assert!(s.memory.facts().is_empty());
     }
 }
 

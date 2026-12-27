@@ -290,7 +290,7 @@ fn search(request: &str, low: &str) -> Option<String> {
     let query = ["busca ", "busque ", "cherche ", "recherche ", "suche nach ", "procure por ", "pesquise por ", "खोजो ", "khojo "]
         .into_iter().find_map(|head| low.strip_prefix(head).and_then(|_| request.get(head.len()..)))
         .or_else(|| [" सर्च करो", " खोजो", " search karo", " khojo"].into_iter()
-            .find_map(|tail| low.strip_suffix(tail).and_then(|q| request.get(..q.len()))))?;
+            .find_map(|tail| low.strip_suffix(tail).and_then(|_| request.len().checked_sub(tail.len())).and_then(|n| request.get(..n))))?;
     // A localized conjunction can introduce a second command. Accept a single query token.
     if query.is_empty() || !query.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '\u{900}'..='\u{903}' | '\u{93a}'..='\u{94f}')) { return None; }
     if ["mat", "मत", "nahi", "nahin", "नहीं", "no", "não", "nao", "nicht", "pas", "it", "this", "eso", "ça", "isso", "das", "ये", "यह"].contains(&query.to_lowercase().as_str()) { return None; }
@@ -395,6 +395,7 @@ mod tests {
         for request in ["mat search karo", "busca Quartz y cierra", "pausa si puedes", "ne reviens pas", "3 minute ka timer mat lagao"] {
             assert!(normalize(request).is_none(), "{request}");
         }
+        assert_eq!(normalize("İstanbul search karo").as_deref(), Some("search for İstanbul"));
     }
 
     #[test]

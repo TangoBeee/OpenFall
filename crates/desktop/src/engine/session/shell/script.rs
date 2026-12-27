@@ -36,8 +36,10 @@ fn bulk(request: &str) -> Option<(usize,&str,&str,&str)> {
 fn instructions(request: &str) -> String {
     let forms = if cfg!(windows) {
         "PowerShell: Move-Item A B, Copy-Item A B. Check Test-Path B. Batch: Get-ChildItem DIR -File | Rename-Item -NewName { 'PREFIX' + $_.Name } ; check Get-ChildItem DIR"
-    } else {
+    } else if cfg!(target_os = "macos") {
         "sh: mv A B, cp A B (check test -f B); batch rename: for f in DIR/*; do mv \"$f\" \"DIR/PREFIX${f##*/}\"; done (check ls DIR); convert: for f in DIR/*.EXT; do sips -s format FMT \"$f\" --out \"OUT/${f%.*}.FMT\"; done (or textutil -convert FMT \"$f\" -output \"OUT/${f%.*}.FMT\") (check ls OUT); resize: for f in DIR/*.EXT; do sips -Z PX \"$f\" --out \"OUT/${f##*/}\"; done (check ls OUT); join: cat DIR/*.EXT > OUT (check test -f OUT); sort by date: for f in DIR/*; do cp \"$f\" \"OUT/$(date -r \"$f\" +%Y-%m-%d)/${f##*/}\"; done (check ls OUT); count: wc -l|-w|-c DIR/*.EXT > OUT (check test -f OUT); list table: ls -l DIR/*.EXT > OUT (check test -f OUT)"
+    } else {
+        "sh: mv A B, cp A B (check test -f B); batch rename: for f in DIR/*; do mv \"$f\" \"DIR/PREFIX${f##*/}\"; done (check ls DIR); join: cat DIR/*.EXT > OUT (check test -f OUT); sort by date: for f in DIR/*; do cp \"$f\" \"OUT/$(date -r \"$f\" +%Y-%m-%d)/${f##*/}\"; done (check ls OUT); count: wc -l|-w|-c DIR/*.EXT > OUT (check test -f OUT); list table: ls -l DIR/*.EXT > OUT (check test -f OUT)"
     };
     let forms = if bulk(request).is_some_and(|(_,_,_,after)| !after.is_empty()) {
         forms.replace("'PREFIX' + $_.Name","$_.Name + 'SUFFIX'").replace("PREFIX${f##*/}","${f##*/}SUFFIX")
@@ -122,6 +124,7 @@ fn check_out_dir(home: &Path, out: &str) -> Option<bool> {
 
 impl Script {
     fn widened(&self, home: &Path, request: &str, stop: &dyn Fn() -> bool) -> Option<Vec<StepItem>> {
+        if cfg!(windows) { return None; }
         let line = self.script.trim();
         if line.contains('\n') { return None; }
         let ok_file_check = |out: &str| self.check == if cfg!(windows) { format!("Test-Path {out}") } else { format!("test -f {out}") };
@@ -187,8 +190,10 @@ impl Script {
             return Some(items);
         }
         // Convert: sips -s format FMT "$f" --out "OUT/${f%.*}.FMT" or textutil -convert FMT "$f" -output "OUT/${f%.*}.FMT"
-        let convert = body.strip_prefix("sips -s format ").map(|r| ("sips", r))
-            .or_else(|| body.strip_prefix("textutil -convert ").map(|r| ("textutil", r)));
+        let convert = if cfg!(target_os = "macos") {
+            body.strip_prefix("sips -s format ").map(|r| ("sips", r))
+                .or_else(|| body.strip_prefix("textutil -convert ").map(|r| ("textutil", r)))
+        } else { None };
         if let Some((tool, after)) = convert {
             let (fmt, tail) = after.split_once(' ')?;
             if !FORMATS.contains(&fmt) { return None; }
@@ -216,26 +221,28 @@ impl Script {
             return Some(items);
         }
         // Resize: sips -Z PX "$f" --out "OUT/${f##*/}"
-        if let Some(after) = body.strip_prefix("sips -Z ") {
-            let (px_s, tail) = after.split_once(' ')?;
-            let px: u32 = px_s.parse().ok()?;
-            if !(16..=16384).contains(&px) { return None; }
-            let out = tail.strip_prefix(r#""$f" --out ""#)?.strip_suffix(r#"/${f##*/}""#)?;
-            if !ok_dir_check(out) { return None; }
-            let (dir, files) = scan_glob(home, pat, request, false, stop)?;
-            if out == dir { return None; }
-            let need_out = check_out_dir(home, out)?;
-            let mut items = vec![];
-            if need_out { items.push(StepItem::Folder(out.into())); }
-            for f in files {
-                let name = Path::new(&f).file_name()?.to_str()?;
-                let to = format!("{out}/{name}");
-                let dest = home.join(&to);
-                file_step::allowed(&dest, home).ok()?;
-                if dest.try_exists().ok()? || dest.is_symlink() { return None; }
-                items.push(StepItem::Command { op: "resized", line: format!("sips -Z {px} ~/{f} --out ~/{to}"), out: Some(to) });
+        if cfg!(target_os = "macos") {
+            if let Some(after) = body.strip_prefix("sips -Z ") {
+                let (px_s, tail) = after.split_once(' ')?;
+                let px: u32 = px_s.parse().ok()?;
+                if !(16..=16384).contains(&px) { return None; }
+                let out = tail.strip_prefix(r#""$f" --out ""#)?.strip_suffix(r#"/${f##*/}""#)?;
+                if !ok_dir_check(out) { return None; }
+                let (dir, files) = scan_glob(home, pat, request, false, stop)?;
+                if out == dir { return None; }
+                let need_out = check_out_dir(home, out)?;
+                let mut items = vec![];
+                if need_out { items.push(StepItem::Folder(out.into())); }
+                for f in files {
+                    let name = Path::new(&f).file_name()?.to_str()?;
+                    let to = format!("{out}/{name}");
+                    let dest = home.join(&to);
+                    file_step::allowed(&dest, home).ok()?;
+                    if dest.try_exists().ok()? || dest.is_symlink() { return None; }
+                    items.push(StepItem::Command { op: "resized", line: format!("sips -Z {px} ~/{f} --out ~/{to}"), out: Some(to) });
+                }
+                return Some(items);
             }
-            return Some(items);
         }
         None
     }
@@ -360,6 +367,10 @@ impl Session {
                         let dest = home.join(o);
                         file_step::allowed(&dest, home).ok()?;
                         if dest.try_exists().ok()? || dest.is_symlink() { return None; }
+                        let parent = dest.parent()?;
+                        let rel_parent = parent.strip_prefix(home).ok().map(|p| p.to_string_lossy().to_lowercase());
+                        let planned_dir = rel_parent.is_some_and(|p| dirs.contains(&p));
+                        if !planned_dir && shell::named(&dest, None, home, &self.user_request).is_none() { ready.ask = true; }
                     }
                     let plan = shell::plan(&line).ok()?;
                     if plan.unknown.is_some() || plan.changes.is_some() || plan.trashes || plan.moves { return None; }
@@ -700,6 +711,7 @@ mod tests {
         assert!(!expired(Instant::now()));
         assert!(expired(Instant::now()-Duration::from_secs(20)));
     }
+    #[cfg(not(windows))]
     #[test]
     fn script_widened_local_jobs_verify_undo_and_scope() {
         use file_step::undo::Wish;
@@ -785,14 +797,28 @@ mod tests {
         let mut m_sort = reply(r#"for f in Notes/*.txt; do cp "$f" "Sorted/$(date -r "$f" +%Y-%m-%d)/${f##*/}"; done"#, "ls Sorted");
         assert!(s_sort.script(&g, &mut m_sort, true).unwrap().unwrap().ok);
 
-        let mut s_conv = mk("convert images in Notes to jpeg", false);
-        let mut m_conv = reply(r#"for f in Notes/*.txt; do sips -s format jpeg "$f" --out "Converted/${f%.*}.jpeg"; done"#, "ls Converted");
-        assert!(s_conv.script(&g, &mut m_conv, true).unwrap().unwrap().ok);
+        #[cfg(target_os = "macos")]
+        {
+            let mut s_conv = mk("convert images in Notes to jpeg", false);
+            let mut m_conv = reply(r#"for f in Notes/*.txt; do sips -s format jpeg "$f" --out "Converted/${f%.*}.jpeg"; done"#, "ls Converted");
+            assert!(s_conv.script(&g, &mut m_conv, true).unwrap().unwrap().ok);
 
-        let mut s_res = mk("resize images in Notes", false);
-        let mut m_res = reply(r#"for f in Notes/*.txt; do sips -Z 800 "$f" --out "Resized/${f##*/}"; done"#, "ls Resized");
-        assert!(s_res.script(&g, &mut m_res, true).unwrap().unwrap().ok);
+            let mut s_res = mk("resize images in Notes", false);
+            let mut m_res = reply(r#"for f in Notes/*.txt; do sips -Z 800 "$f" --out "Resized/${f##*/}"; done"#, "ls Resized");
+            assert!(s_res.script(&g, &mut m_res, true).unwrap().unwrap().ok);
+        }
 
         let _ = fs::remove_dir_all(&home);
+    }
+    #[cfg(not(windows))]
+    #[test]
+    fn widened_unnamed_destination_asks_before_writing() {
+        let (mut s, _, d) = desk("wide-dest", 2);
+        let home = d.parent().unwrap();
+        fs::create_dir_all(home.join("Other")).unwrap();
+        s.user_request = "join the files in Pebbles".into();
+        let script = Script { change: "Join".into(), script: "cat Pebbles/* > Other/joined.txt".into(), check: "test -f Other/joined.txt".into() };
+        assert!(s.prepare_script(&script, home, &|| false).unwrap().ask);
+        let _ = fs::remove_dir_all(home);
     }
 }

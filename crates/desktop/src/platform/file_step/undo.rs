@@ -359,14 +359,21 @@ impl Wish {
                     if undone > 0 { let _ = h.save(); }
                     return Ok(if undone == 0 { CHANGED.into() } else { format!("Undid {undone} of {count} changes, then stopped: {CHANGED}") });
                 }
-                gate.check()?;
+                if let Err(e) = gate.check() {
+                    if undone > 0 { let _ = h.save(); }
+                    return Err(e);
+                }
                 if gate.waiting() {
                     if undone > 0 { let _ = h.save(); }
                     return Err("Cancelled.".into());
                 }
-                match &h.acts[idx].old {
-                    Some(old) => exclusive(&h.acts[idx].path,old).map_err(|_| "Couldn't safely move it back. Nothing more was moved.")?,
-                    None => trash(&h.acts[idx].path,&home).map_err(|_| "Couldn't safely move it to the Trash.")?,
+                let step = match &h.acts[idx].old {
+                    Some(old) => exclusive(&h.acts[idx].path,old).map_err(|_| "Couldn't safely move it back. Nothing more was moved."),
+                    None => trash(&h.acts[idx].path,&home).map_err(|_| "Couldn't safely move it to the Trash."),
+                };
+                if let Err(e) = step {
+                    if undone > 0 { let _ = h.save(); }
+                    return Err(e.into());
                 }
                 h.acts.remove(idx);
                 undone += 1;
@@ -676,6 +683,31 @@ mod tests {
         assert!(History::load(&h, false).unwrap().unwrap().acts.is_empty());
         let after = fs::read_to_string(&record).unwrap();
         assert!(!after.contains("Final.txt") && !after.contains("Report.txt"), "{after}");
+        fs::remove_dir_all(h).unwrap();
+    }
+
+    #[test]
+    fn undo_all_saves_progress_when_interrupted_midway() {
+        struct StopAfter(std::cell::Cell<usize>);
+        impl Gate for StopAfter {
+            fn check(&self) -> Result<()> {
+                let n = self.0.get();
+                self.0.set(n + 1);
+                if n >= 5 { Err("Interrupted".into()) } else { Ok(()) }
+            }
+            fn ask(&self, _: &str, _: &str) -> Result<()> { Ok(()) }
+        }
+        let h = sandbox("partial");
+        fs::write(h.join("a.txt"), "one").unwrap();
+        step(&h, r#"{"rename":["a.txt","b.txt"]}"#);
+        step(&h, r#"{"copy":["b.txt","c.txt"]}"#);
+        let gate = StopAfter(std::cell::Cell::new(0));
+        assert!(Wish::UndoAll.run(&h, &gate, || Ok(())).is_err());
+        // c.txt was already trashed; history on disk must drop it so b.txt can still be undone.
+        assert!(!h.join("c.txt").exists() && h.join("b.txt").exists());
+        assert_eq!(History::load(&h, false).unwrap().unwrap().acts.len(), 1);
+        say(&h, "undo what you did");
+        assert!(h.join("a.txt").exists() && !h.join("b.txt").exists());
         fs::remove_dir_all(h).unwrap();
     }
 }

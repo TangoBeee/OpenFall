@@ -187,6 +187,7 @@ impl Desktop for Native {
         let ui = api()?;
         if let Some(w) = find(&ui, name, true) {
             crate::keep_out::rules().app(&w.name)?;
+            let _turn = crate::engine::acting_lock::focus(false)?;
             unsafe {
                 if IsIconic(w.hwnd) != 0 {
                     ShowWindowAsync(w.hwnd, 9); // SW_RESTORE, without waiting for an app that hangs

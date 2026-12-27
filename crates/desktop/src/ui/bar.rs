@@ -1,7 +1,10 @@
 use eframe::egui::{self, Color32, ViewportCommand};
 use crate::agent::telling::{end, End};
+use super::tasks::{Answer, Confirm, TaskCmd, Tasks};
 use std::{
+    collections::HashMap,
     io::{self, BufRead, Read, Write},
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -62,7 +65,24 @@ fn preference(name: &str, set: bool) -> io::Result<()> {
 }
 
 /// What the bar has to say to a task that is under way.
-enum Tell { Stop, Auto(bool) }
+enum Tell { Stop, Auto(bool), More(String), Wire(String) }
+
+enum TaskEvent {
+    Status(String),
+    Acted,
+    Confirm(Confirm),
+    Settled(usize),
+    Watch(bool),
+    Timer,
+    Done(End, bool, Option<String>),
+}
+
+struct TaskProc {
+    tx: mpsc::Sender<Tell>,
+    rx: mpsc::Receiver<TaskEvent>,
+    dir: PathBuf,
+}
+
 struct Bar {
     events: mpsc::Receiver<Event>,
     send: mpsc::Sender<Event>,
@@ -79,9 +99,22 @@ struct Bar {
     /// Auto mode: nothing is asked. Whether it is on, and whether the one question before it is open.
     auto: bool,
     offers: bool,
+    /// Automatic tasks: saved tasks and events can start while the bar is open (off by default).
+    automatic: bool,
+    offers_automatic: bool,
+    signals: crate::ui::later::Signals,
+    later_probe: crate::ui::later::NativeProbe,
+    last_later_poll: Instant,
+    waiting_tasks: Vec<crate::agent::later::Task>,
+    late_question: Option<(String, String)>,
     release: Option<String>,
     summon: super::summon::Shortcut,
     shortcut: &'static str,
+    resident: bool,
+    pending_summon: bool,
+    summon_seen: String,
+    focus_input: bool,
+    _bar_lock: Option<std::fs::File>,
     save_failed: bool,
     agents: serde_json::Value,
     provider: String,
@@ -93,9 +126,9 @@ struct Bar {
     result: String,
     /// Since when the tick is there that says it is done.
     ticked: Option<Instant>,
-    task: Option<mpsc::Receiver<(End, bool, Option<String>)>>,
-    checking: Option<mpsc::Receiver<(End, bool, Option<String>)>>,
-    stop: Option<mpsc::Sender<Tell>>,
+    tasks: Tasks,
+    procs: HashMap<String, TaskProc>,
+    checking: Option<(mpsc::Receiver<TaskEvent>, mpsc::Sender<Tell>)>,
     warm: Option<Warm>,
     edit: Option<(Instant,String)>,
     live: Option<Live>,
@@ -180,9 +213,21 @@ struct Warm {
     key: (String, String),
     child: Child,
     input: ChildStdin,
+    dir: PathBuf,
     born: Instant,
 }
-fn spawn(provider: &str, model: &str, auto: bool, checks: bool) -> io::Result<(Child, ChildStdin)> {
+fn make_task_dir(id: &str, shared: bool) -> io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("openfall-task-{}-{id}", std::process::id()));
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.recursive(true).create(&dir)?;
+    if shared {
+        std::fs::write(dir.join("shared"), b"")?;
+    }
+    Ok(dir)
+}
+fn spawn(provider: &str, model: &str, auto: bool, checks: bool, starts: bool, id: &str, dir: &Path) -> io::Result<(Child, ChildStdin)> {
     let bridge = std::env::current_exe()?;
     let agent = bridge.with_file_name(if cfg!(windows) { "openfall-runner.exe" } else { "openfall-runner" });
     let mut cmd = Command::new(agent);
@@ -196,15 +241,19 @@ fn spawn(provider: &str, model: &str, auto: bool, checks: bool) -> io::Result<(C
         .arg("--desktop")
         .arg(model)
         .arg(provider)
+        .env("OPENFALL_TASK", id)
+        .env("OPENFALL_CLAIM", dir.join("claimed"))
+        .env("OPENFALL_ASKS", "voice")
         .env("OPENFALL_BAR_STATUS", "1")
         .env("OPENFALL_BESIDE", if checks { "1" } else { "0" })
-        .current_dir(std::env::temp_dir())
+        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let mut input = child.stdin.take().ok_or_else(|| io::Error::other("No runner input"))?;
     // The first thing it hears. It believes this only from the bar that started it.
+    if starts { writeln!(input, "\u{1}starts")?; }
     if auto { writeln!(input, "\u{1}auto on")?; }
     Ok((child, input))
 }
@@ -259,9 +308,144 @@ impl Bar {
         self.offers = false;
         if preference("auto-mode", on).is_err() { self.setup = "Could not save auto mode.".into(); }
         self.auto = on;
-        // A task that is under way hears of it too: its next step asks again, or no more.
-        if let Some(task) = &self.stop { let _ = task.send(Tell::Auto(on)); }
-        if let Some(mut w) = self.warm.take() { let _ = w.child.kill(); }
+        // Every task that is under way hears of it too: its next step asks again, or no more.
+        for proc in self.procs.values() { let _ = proc.tx.send(Tell::Auto(on)); }
+        if let Some((_, tx)) = &self.checking { let _ = tx.send(Tell::Auto(on)); }
+        self.drop_warm();
+    }
+    fn drop_warm(&mut self) {
+        if let Some(mut w) = self.warm.take() {
+            let _ = w.child.kill();
+            let _ = std::fs::remove_dir_all(&w.dir);
+        }
+    }
+    fn set_automatic(&mut self, on: bool) {
+        self.offers_automatic = false;
+        if !self.procs.is_empty() || self.live.is_some() {
+            self.result = "Finish the current task first.".into();
+            return;
+        }
+        if on && !self.inside() {
+            self.result = "Choose a built-in agent first.".into();
+            return;
+        }
+        if preference("automatic-tasks", on).is_err() {
+            self.setup = "Could not save automatic tasks setting.".into();
+            return;
+        }
+        if on {
+            let mut l = crate::agent::later::Later::load();
+            if let Err(e) = l.resume(chrono::Local::now()) {
+                self.setup = format!("Could not resume automatic tasks: {e}");
+                return;
+            }
+        }
+        self.automatic = on;
+        self.signals = crate::ui::later::Signals::default();
+        self.drop_warm();
+        self.refresh_waiting();
+    }
+    fn automatic_mode(&mut self, ui: &mut egui::Ui) {
+        if self.offers_automatic {
+            ui.heading("Turn on Automatic tasks?");
+            ui.label("Saved tasks can start while Openfall is open. Openfall still asks before risky steps, even in auto mode.");
+            ui.horizontal(|ui| {
+                if ui.button("Turn On").clicked() { self.set_automatic(true); }
+                if ui.button("Cancel").clicked() { self.offers_automatic = false; }
+            });
+            return;
+        }
+        let mut on = self.automatic;
+        if ui.checkbox(&mut on, "Automatic tasks").changed() {
+            if on { self.offers_automatic = true; } else { self.set_automatic(false); }
+        }
+    }
+    fn refresh_waiting(&mut self) {
+        let later = crate::agent::later::Later::load();
+        self.waiting_tasks = if self.automatic {
+            later.all().to_vec()
+        } else {
+            later.all().iter().filter(|t| t.timer()).cloned().collect()
+        };
+        if self.automatic {
+            self.signals.sync(&self.waiting_tasks, &self.later_probe);
+        }
+    }
+    fn poll_later(&mut self, ctx: &egui::Context) {
+        if self.request.is_some() || self.last_later_poll.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_later_poll = Instant::now();
+        self.refresh_waiting();
+        let now = chrono::Local::now();
+        let now_unix = now.timestamp();
+        let now_mono = self.started.elapsed().as_secs_f64();
+        let busy_automatic = self.tasks.running.iter().any(|w| w.automatic && !w.cancelled);
+        if self.automatic {
+            self.signals.poll(&self.later_probe, now_unix, now_mono, busy_automatic);
+        }
+        let idle = self.procs.is_empty()
+            && self.live.is_none()
+            && self.listening.is_none()
+            && self.tasks.asking.is_none()
+            && self.late_question.is_none()
+            && self.draft.is_empty()
+            && !super::shortcut::in_call();
+        if !idle {
+            return;
+        }
+        let mut later = crate::agent::later::Later::load();
+        let mut file_id = None;
+        let due = if self.automatic {
+            if let Some(hit) = self.signals.pop_valid(&self.later_probe) {
+                file_id = (hit.file_id != 0).then_some(hit.file_id);
+                later.claim_due(now, Some(hit.id))
+            } else {
+                later.take(now)
+            }
+        } else {
+            later.take_timer(now)
+        };
+        let Some(due) = due else { return };
+        if due.event.is_some() && !due.remind {
+            self.signals.mark_fired(&due, now_mono);
+        }
+        let when = due.label(now);
+        let late = (now_unix - due.at).max(0);
+        match crate::ui::later::begin_action(&due, &when, late, self.auto && self.inside(), self.inside(), file_id) {
+            crate::ui::later::BeginAction::Remind(msg) => {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                self.result = msg;
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+            }
+            crate::ui::later::BeginAction::Refuse(msg) => {
+                self.result = msg;
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+            }
+            crate::ui::later::BeginAction::AskLate { text, question } => {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                self.late_question = Some((text, question));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+            }
+            crate::ui::later::BeginAction::Run { text, place, file_event } => {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                let short: String = text.chars().take(120).collect();
+                self.result = format!("⏰ {short}");
+                let cmds = self.tasks.start_task(&text, false);
+                for cmd in cmds {
+                    if let TaskCmd::Start { id, line, shared, .. } = cmd {
+                        if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id == id) {
+                            w.automatic = true;
+                        }
+                        self.spawn_task_with(id, line, shared, true, place.clone(), file_event.clone());
+                    } else {
+                        self.apply_cmds(vec![cmd]);
+                    }
+                }
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+            }
+        }
+        self.refresh_waiting();
     }
     /// One question before it is on, and none before it is off.
     fn auto_mode(&mut self, ui: &mut egui::Ui) {
@@ -374,7 +558,7 @@ impl Bar {
         if ui.checkbox(&mut self.checks, "Check uncertain actions with AI").changed() {
             if preference("checks-off", !self.checks).is_err() { self.checks = !self.checks; }
             self.drop_check();
-            if let Some(mut w) = self.warm.take() { let _ = w.child.kill(); }
+            self.drop_warm();
         }
         #[cfg(feature = "realtime")]
         if ui.checkbox(&mut self.ext, "Browser extension (optional)").changed() {
@@ -410,51 +594,124 @@ impl Bar {
         (self.provider.clone(), self.model.clone())
     }
     fn prewarm(&mut self) {
-        if self.task.is_some() || self.draft.trim().is_empty() {
+        if !self.procs.is_empty() || self.draft.trim().is_empty() {
             return;
         }
         let key = self.key();
         if self.warm.as_ref().is_some_and(|w| w.key == key && w.born.elapsed() < Duration::from_secs(110)) {
             return;
         }
-        self.warm = spawn(&key.0, &key.1, self.auto && self.inside(), self.checks).ok().map(|(child, input)| Warm { key, child, input, born: Instant::now() });
+        self.drop_warm();
+        let Ok(dir) = make_task_dir("warm", false) else { return };
+        let inside = self.inside();
+        self.warm = spawn(&key.0, &key.1, self.auto && inside, self.checks, self.automatic && inside, "warm", &dir)
+            .ok()
+            .map(|(child, input)| Warm { key, child, input, dir, born: Instant::now() });
     }
     fn drop_check(&mut self) {
-        if self.checking.take().is_some() { self.stop = None; }
+        if let Some((_, tx)) = self.checking.take() {
+            let _ = tx.send(Tell::Stop);
+        }
     }
     fn submit(&mut self) {
-        if self.task.is_some() || self.draft.trim().is_empty() {
+        let text = std::mem::take(&mut self.draft);
+        self.submit_text(text, false);
+    }
+    fn submit_text(&mut self, text: String, spoken: bool) {
+        if text.trim().is_empty() {
             return;
         }
         self.drop_check();
-        if let Some(on) = auto_wish(&self.draft) {
-            self.draft.clear();
+        if let Some(on) = auto_wish(&text) {
             if on && !self.auto { (self.offers, self.expanded) = (true, true); return; }
             if !on { self.set_auto(false); }
             self.result = format!("Auto mode is {}.", if on { "on" } else { "off" });
             return;
         }
         if let Some(live) = self.live.as_mut() {
-            live.send(&std::mem::take(&mut self.draft));
+            live.send(&text);
             return;
         }
+        let cmds = self.tasks.route(&text, spoken);
+        self.apply_cmds(cmds);
+    }
+    fn apply_cmds(&mut self, cmds: Vec<TaskCmd>) {
+        for cmd in cmds {
+            match cmd {
+                TaskCmd::Share(id) => {
+                    if let Some(proc) = self.procs.get(&id) {
+                        let _ = std::fs::write(proc.dir.join("shared"), b"");
+                    }
+                }
+                TaskCmd::Stop(id) => {
+                    if let Some(proc) = self.procs.get(&id) {
+                        let _ = proc.tx.send(Tell::Stop);
+                    }
+                }
+                TaskCmd::More { id, line } => {
+                    if let Some(proc) = self.procs.get(&id) {
+                        let _ = proc.tx.send(Tell::More(line));
+                    }
+                }
+                TaskCmd::Answer { id, n, answer } => {
+                    if let (Some(proc), Some(wire)) = (self.procs.get(&id), answer.wire(n)) {
+                        let _ = proc.tx.send(Tell::Wire(wire));
+                    }
+                }
+                TaskCmd::Say(msg) => {
+                    self.result = msg;
+                }
+                TaskCmd::Start { id, line, spoken: _, shared } => {
+                    self.spawn_task(id, line, shared);
+                }
+            }
+        }
+    }
+    fn spawn_task(&mut self, id: String, text: String, shared: bool) {
+        self.spawn_task_with(id, text, shared, false, None, None);
+    }
+    fn spawn_task_with(&mut self, id: String, text: String, shared: bool, fired: bool, place: Option<String>, file_event: Option<String>) {
         let (tx, rx) = mpsc::channel();
         let (cancel, stop) = mpsc::channel();
-        self.task = Some(rx);
-        self.stop = Some(cancel);
         let key = self.key();
-        let warm = self.warm.take().filter(|w| w.key == key && w.born.elapsed() < Duration::from_secs(110));
+        let warm = (!shared && !fired && self.procs.is_empty())
+            .then(|| self.warm.take().filter(|w| w.key == key && w.born.elapsed() < Duration::from_secs(110)))
+            .flatten();
+        let dir = match warm.as_ref() {
+            Some(w) => w.dir.clone(),
+            None => match make_task_dir(&id, shared) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.result = format!("Could not separate tasks: {e}");
+                    let _ = self.tasks.on_finished(&id);
+                    return;
+                }
+            },
+        };
         let inside = self.inside();
-        let checks = self.checks && inside;
-        let edit = self.edit.take().filter(|_| inside);
-        let (text, auto) = (std::mem::take(&mut self.draft), self.auto && inside);
+        let checks = self.checks && inside && !shared && !fired;
+        let edit = (!shared && !fired).then(|| self.edit.take().filter(|_| inside)).flatten();
+        let auto = self.auto && inside && !fired;
+        let starts = self.automatic && inside && !fired;
+        self.procs.insert(id.clone(), TaskProc { tx: cancel, rx, dir: dir.clone() });
+        let run_id = id.clone();
         std::thread::spawn(move || {
-            let exec = || -> io::Result<Option<(End,Option<String>)>> {
+            let exec = || -> io::Result<Option<(End, Option<String>)>> {
                 let (mut child, mut input) = match warm {
                     Some(w) => (w.child, w.input),
-                    None => spawn(&key.0, &key.1, auto, checks)?,
+                    None => spawn(&key.0, &key.1, auto, checks, starts, &run_id, &dir)?,
                 };
-                if let Some((_,data)) = edit.filter(|(until,_)| *until > Instant::now()) {
+                if fired {
+                    if let Some(ev) = file_event {
+                        writeln!(input, "\u{1}fired {ev}")?;
+                    } else {
+                        writeln!(input, "\u{1}fired")?;
+                    }
+                    if let Some(p) = place {
+                        writeln!(input, "\u{1}place {p}")?;
+                    }
+                }
+                if let Some((_, data)) = edit.filter(|(until, _)| *until > Instant::now()) {
                     writeln!(input, "\u{1}edit {data}")?;
                 }
                 writeln!(input, "{}", text.replace(['\r', '\n'], " "))?;
@@ -470,11 +727,30 @@ impl Bar {
                             let words = |mark: &str| line.strip_prefix(mark).and_then(|v| serde_json::from_str::<String>(v).ok());
                             if let Some(data) = line.strip_prefix("\u{1}edit ") {
                                 proof = Some(data.to_owned());
+                            } else if let Some(msg) = line.strip_prefix("\u{1}status ") {
+                                let _ = updates.send(TaskEvent::Status(msg.to_owned()));
+                            } else if line == "\u{1}acted" {
+                                let _ = updates.send(TaskEvent::Acted);
+                            } else if line == "\u{1}watch-start" {
+                                let _ = updates.send(TaskEvent::Watch(true));
+                            } else if line == "\u{1}watch-stop" {
+                                let _ = updates.send(TaskEvent::Watch(false));
+                            } else if line == "\u{1}timer" {
+                                let _ = updates.send(TaskEvent::Timer);
+                            } else if let Some(json) = line.strip_prefix("\u{1}confirm ") {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+                                    if let (Some(n), Some(q)) = (v["n"].as_u64(), v["question"].as_str()) {
+                                        let about = v["about"].as_str().unwrap_or_default().to_owned();
+                                        let _ = updates.send(TaskEvent::Confirm(Confirm { n: n as usize, question: q.to_owned(), about }));
+                                    }
+                                }
+                            } else if let Some(n) = line.strip_prefix("\u{1}settled ").and_then(|s| s.trim().parse::<usize>().ok()) {
+                                let _ = updates.send(TaskEvent::Settled(n));
                             } else if let Some(message) = words("\u{1}beside ") {
                                 shown = true;
-                                let _ = updates.send((end(true, false, &message, &rest), true, proof.take()));
+                                let _ = updates.send(TaskEvent::Done(end(true, false, &message, &rest), true, proof.take()));
                             } else if let Some(message) = words("\u{1}corrected ").filter(|_| shown) {
-                                let _ = updates.send((End::Words(message), false, None));
+                                let _ = updates.send(TaskEvent::Done(End::Words(message), false, None));
                             } else if !line.starts_with('\u{1}') || line == "\u{1}tick" || line.starts_with("\u{1}from ") || line == "\u{1}nothing" {
                                 rest.push_str(&line);
                                 rest.push('\n');
@@ -488,7 +764,9 @@ impl Bar {
                 while !waiter.is_finished() {
                     match stop.recv_timeout(Duration::from_millis(60)) {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Ok(Tell::Auto(on)) => if inside { let _ = writeln!(input, "\u{1}auto {}", if on { "on" } else { "off" }); },
+                        Ok(Tell::Auto(on)) => if inside { let _ = writeln!(input, "\u{1}auto {}", if on { "on" } else { "off" }); let _ = input.flush(); },
+                        Ok(Tell::More(more)) => { let _ = writeln!(input, "\u{1}more {}", more.replace(['\r', '\n'], " ")); let _ = input.flush(); }
+                        Ok(Tell::Wire(wire)) => { let _ = writeln!(input, "{wire}"); let _ = input.flush(); }
                         _ => { stopped = true; break; }
                     }
                 }
@@ -500,17 +778,151 @@ impl Bar {
                 let proof = proof.filter(|_| output.status.success() && !stopped);
                 Ok(Some((end(output.status.success(), stopped, &String::from_utf8_lossy(&output.stdout), &err), proof)))
             };
-            if let Some((done,proof)) = exec().unwrap_or_else(|e| Some((End::Words(e.to_string()),None))) { let _ = tx.send((done, false, proof)); }
+            let done = exec().unwrap_or_else(|e| Some((End::Words(e.to_string()), None)));
+            let _ = std::fs::remove_dir_all(&dir);
+            if let Some((done, proof)) = done {
+                let _ = tx.send(TaskEvent::Done(done, false, proof));
+            }
         });
+    }
+    fn poll_tasks(&mut self, ctx: &egui::Context) -> bool {
+        let mut changed = false;
+        let ids: Vec<String> = self.procs.keys().cloned().collect();
+        let mut finished = Vec::new();
+        for id in ids {
+            let mut events = Vec::new();
+            let mut disconnected = false;
+            if let Some(proc) = self.procs.get(&id) {
+                loop {
+                    match proc.rx.try_recv() {
+                        Ok(ev) => events.push(ev),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => { disconnected = true; break; }
+                    }
+                }
+            }
+            for ev in events {
+                changed = true;
+                match ev {
+                    TaskEvent::Status(s) => {
+                        if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id == id) {
+                            w.progress = s;
+                        }
+                    }
+                    TaskEvent::Acted => self.tasks.on_acted(&id),
+                    TaskEvent::Watch(on) => {
+                        if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id == id) {
+                            w.watches = on;
+                        }
+                    }
+                    TaskEvent::Confirm(c) => self.tasks.on_confirm(&id, c),
+                    TaskEvent::Settled(n) => self.tasks.on_settled(&id, n),
+                    TaskEvent::Timer => {
+                        self.last_later_poll = Instant::now() - Duration::from_secs(2);
+                    }
+                    TaskEvent::Done(done, checking, proof) => {
+                        finished.push((id.clone(), done, checking, proof));
+                    }
+                }
+            }
+            if disconnected && !finished.iter().any(|(fid, ..)| fid == &id) {
+                finished.push((id, End::Nothing, false, None));
+            }
+        }
+        for (id, done, checking, proof) in finished {
+            let proc = self.procs.remove(&id);
+            if self.tasks.running.len() == 1 {
+                self.edit = proof.and_then(|data| {
+                    let expires = data.split_once(' ')?.0.parse::<u64>().ok()?;
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+                    let remaining = Duration::from_millis(expires).checked_sub(now)?.min(Duration::from_secs(180));
+                    ctx.request_repaint_after(remaining);
+                    Some((Instant::now() + remaining, data))
+                });
+            }
+            if checking {
+                if let Some(p) = proc {
+                    self.checking = Some((p.rx, p.tx));
+                }
+            }
+            let resume = self.tasks.on_finished(&id);
+            self.apply_cmds(resume);
+            self.ticked = (done == End::Tick && self.procs.is_empty()).then(Instant::now);
+            if let End::Words(text) = done {
+                self.result = text;
+            } else if self.procs.is_empty() {
+                self.result.clear();
+            }
+            changed = true;
+        }
+        if let Some((rx, _)) = &self.checking {
+            match rx.try_recv() {
+                Ok(TaskEvent::Done(done, _, _)) => {
+                    self.checking = None;
+                    if let End::Words(text) = done {
+                        self.result = text;
+                    }
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.checking = None,
+                _ => {}
+            }
+        }
+        changed
+    }
+    fn on_summon(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        let voice_ready = (cfg!(feature = "mic") && self.provider == "realtime") || super::shortcut::whisper_ready();
+        match super::shortcut::summon_mode(
+            cfg!(feature = "mic"),
+            super::shortcut::mic_available(),
+            super::shortcut::in_call(),
+            voice_ready,
+        ) {
+            super::shortcut::SummonMode::Listen => {
+                if cfg!(feature = "mic") && self.provider == "realtime" {
+                    if self.live.is_none() {
+                        match Live::start(&self.model) {
+                            Ok(live) => {
+                                self.live = Some(live);
+                                self.result = "Listening…".into();
+                                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                            }
+                            Err(e) => {
+                                self.focus_input = true;
+                                self.result = format!("Could not start voice: {e}");
+                                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                            }
+                        }
+                    }
+                } else if self.listening.is_none() {
+                    let (tx, rx) = mpsc::channel();
+                    self.listening = Some(rx);
+                    self.result.clear();
+                    std::thread::spawn(move || { let _ = tx.send(crate::voice::whisper::dictate()); });
+                }
+            }
+            super::shortcut::SummonMode::Type { reason } => {
+                self.focus_input = true;
+                self.result = reason.into();
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., if self.expanded { 260. } else { 160. })));
+            }
+        }
     }
 }
 impl Drop for Bar {
     fn drop(&mut self) {
-        if let Some(mut w) = self.warm.take() {
-            let _ = w.child.kill();
+        self.drop_warm();
+        for proc in self.procs.values() {
+            let _ = proc.tx.send(Tell::Stop);
         }
         if let Some(live) = self.live.take() {
             live.stop();
+        }
+        drop(self._bar_lock.take());
+        if self.resident && self.shortcut != "Off" {
+            super::shortcut::spawn_agent();
         }
     }
 }
@@ -533,14 +945,31 @@ fn check_update(tx: mpsc::Sender<Event>, ctx: egui::Context) {
 }
 
 pub fn run(review: bool) -> Result<(), String> {
+    run_with(review, false)
+}
+
+pub fn run_summoned() -> Result<(), String> {
+    if super::shortcut::bar_running() {
+        if let Some(dir) = crate::providers::config_dir() {
+            let _ = super::shortcut::signal_summon(&dir);
+        }
+        return Ok(());
+    }
+    run_with(false, true)
+}
+
+fn run_with(review: bool, summoned: bool) -> Result<(), String> {
     let request = if review {
         Some(serde_json::from_reader(io::stdin().take(16384)).map_err(|e| e.to_string())?)
     } else {
         None
     };
+    let bar_lock = if review { None } else { super::shortcut::try_lock("bar.lock") };
     let dir = crate::providers::config_dir();
     let first = !review && dir.as_ref().is_some_and(|d| !d.join("practiced").exists());
     let auto = !review && dir.as_ref().is_some_and(|d| d.join("auto-mode").exists());
+    let automatic = !review && dir.as_ref().is_some_and(|d| d.join("automatic-tasks").exists());
+    let resident = !review && dir.as_ref().is_some_and(|d| d.join("shortcut-after-quit").exists());
     let updates = !review && dir.as_ref().is_some_and(|d| !d.join("updates-off").exists());
     let viewport = egui::ViewportBuilder::default()
         .with_title("Openfall")
@@ -572,6 +1001,11 @@ pub fn run(review: bool) -> Result<(), String> {
             if !review { summon.set(shortcut); }
             Ok(Box::new(Bar {
                 shortcut, summon,
+                resident,
+                pending_summon: summoned && !review,
+                summon_seen: String::new(),
+                focus_input: false,
+                _bar_lock: bar_lock,
                 save_failed: false,
                 agents,
                 provider,
@@ -581,6 +1015,13 @@ pub fn run(review: bool) -> Result<(), String> {
                 practice: first.then_some(0),
                 send, events, updates, auto,
                 offers: false,
+                automatic,
+                offers_automatic: false,
+                signals: crate::ui::later::Signals::default(),
+                later_probe: crate::ui::later::NativeProbe,
+                last_later_poll: Instant::now() - Duration::from_secs(2),
+                waiting_tasks: Vec::new(),
+                late_question: None,
                 preview: None,
                 preview_at: None,
                 setup: String::new(),
@@ -591,12 +1032,12 @@ pub fn run(review: bool) -> Result<(), String> {
                 draft: String::new(),
                 result: String::new(),
                 ticked: None,
-                task: None,
+                tasks: Tasks::default(),
+                procs: HashMap::new(),
                 checking: None,
                 checks: !review && dir.is_some_and(|d| !d.join("checks-off").exists()),
                 #[cfg(feature = "realtime")]
                 ext: crate::browser::bridge::state_dir().ok().is_some_and(|d| crate::browser::bridge::status(&d) != crate::browser::bridge::Status::Off),
-                stop: None,
                 warm: None,
                 edit: Default::default(),
                 live: None,

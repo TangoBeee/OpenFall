@@ -175,6 +175,18 @@ impl Held {
         let now = self.c.get_property(false, self.root, self.active, AtomEnum::WINDOW, 0, 1).ok().and_then(|q| q.reply().ok());
         now.is_some_and(|p| p.value32().and_then(|mut v| v.next()) == Some(self.id))
     }
+    pub fn bring_front(&self) -> bool {
+        if self.front() { return true; }
+        let ask = ClientMessageEvent::new(32, self.id, self.active, [2u32, 0, 0, 0, 0]);
+        if self.c.send_event(false, self.root, Mask::SUBSTRUCTURE_REDIRECT | Mask::SUBSTRUCTURE_NOTIFY, ask).ok().and_then(|c| c.check().ok()).is_none() {
+            return false;
+        }
+        for _ in 0..10 {
+            if self.front() { return true; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        self.front()
+    }
     /// Where its inside is now. None once it is closed.
     pub fn place(&self) -> Option<[f64; 4]> {
         let (size, at) = (self.c.get_geometry(self.id).ok()?, self.c.translate_coordinates(self.id, self.root, 0, 0).ok()?);

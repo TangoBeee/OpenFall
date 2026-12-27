@@ -108,7 +108,17 @@ fn within(r: &Area, p: Pt) -> bool {
 }
 
 impl Quick {
-    fn front(&self) -> Result<()> { if unsafe { GetForegroundWindow() } == self.hwnd { Ok(()) } else { Err(AWAY.into()) } }
+    fn front(&self) -> Result<()> {
+        if unsafe { GetForegroundWindow() } == self.hwnd { return Ok(()); }
+        if crate::engine::acting_lock::shared() {
+            unsafe { SetForegroundWindow(self.hwnd) };
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_millis(10));
+                if unsafe { GetForegroundWindow() } == self.hwnd { return Ok(()); }
+            }
+        }
+        Err(AWAY.into())
+    }
     fn look(&mut self) -> Result<()> {
         let now = frame_of(self.hwnd).filter(|_| owner(self.hwnd) == self.pid).ok_or("The window is gone")?;
         if now[2..] != self.win[2..] { return Err("The window moved".into()); }

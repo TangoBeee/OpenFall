@@ -4,19 +4,39 @@ impl eframe::App for Bar {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
         if self.edit.as_ref().is_some_and(|(until,_)| *until <= Instant::now()) { self.edit = None; }
-        let summoned = self.summon.pressed();
-        if summoned {
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        let signal = crate::providers::config_dir()
+            .is_some_and(|d| crate::ui::shortcut::take_summon_signal(&d, &mut self.summon_seen));
+        let summoned = self.summon.pressed() || signal || std::mem::take(&mut self.pending_summon);
+        if summoned && self.request.is_none() {
+            self.on_summon(ctx);
+        }
+        self.poll_later(ctx);
+        if self.automatic || !self.waiting_tasks.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        // First typed key while listening ends listening immediately and is kept in the draft.
+        if self.listening.is_some() {
+            let typed: String = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::Text(t) | egui::Event::Paste(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            let mut active = true;
+            if crate::ui::shortcut::interrupt_listening_with_typed(&mut active, &mut self.draft, &typed) {
+                self.listening = None;
+                self.focus_input = true;
+            }
         }
         if std::mem::take(&mut self.place_bar) { self.monitor(ctx, None); }
         if let Some(Ok(result)) = self.listening.as_ref().map(|rx| rx.try_recv()) {
             self.listening = None;
             match result {
                 Ok(text) => {
-                    let draft = std::mem::replace(&mut self.draft, text);
-                    self.submit();
-                    self.draft = draft;
+                    self.submit_text(text, true);
                 }
                 Err(e) => {
                     self.result = format!("{e} Use whisper.cpp or Realtime for voice.");
@@ -82,27 +102,18 @@ impl eframe::App for Bar {
                     ctx.request_repaint_after(Duration::from_millis(50));
                     if self.listening.is_some() || self.live.is_some() || !self.draft.is_empty() { self.drop_check(); }
                 }
-                let update = self.task.as_ref().or(self.checking.as_ref()).map(|rx| rx.try_recv());
-                if matches!(update, Some(Err(mpsc::TryRecvError::Disconnected))) { self.drop_check(); }
-                if let Some(Ok((end, checking, proof))) = update {
-                    if self.task.is_some() && self.stop.is_some() {
-                        self.edit = proof.and_then(|data| {
-                            let expires = data.split_once(' ')?.0.parse::<u64>().ok()?;
-                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
-                            let remaining = Duration::from_millis(expires).checked_sub(now)?.min(Duration::from_secs(180));
-                            ctx.request_repaint_after(remaining);
-                            Some((Instant::now() + remaining, data))
-                        });
-                    }
-                    self.checking = self.task.take().filter(|_| checking);
-                    if !checking { self.stop = None; }
-                    self.ticked = (end == End::Tick).then(Instant::now);
-                    self.result = if let End::Words(text) = end { text } else { String::new() };
-                    let height = if self.expanded { 260. } else if self.result.is_empty() { 46. } else { 160. };
+                let tasks_changed = self.poll_tasks(ctx);
+                if !self.procs.is_empty() {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                if tasks_changed {
+                    let height = if self.expanded { 260. }
+                        else if self.tasks.asking.is_some() || !self.tasks.running.is_empty() || !self.result.is_empty() { 160. }
+                        else { 46. };
                     ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., height)));
                 }
                 // The tick is there for a moment, and the next task does not wait for it.
-                if self.task.is_some() || self.ticked.is_some_and(|t| t.elapsed() > Duration::from_millis(1600)) { self.ticked = None; }
+                if !self.procs.is_empty() || self.ticked.is_some_and(|t| t.elapsed() > Duration::from_millis(1600)) { self.ticked = None; }
                 if self.ticked.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
                 ui.horizontal(|ui| {
                     // Amber while auto mode is on.
@@ -127,25 +138,24 @@ impl eframe::App for Bar {
                         ui.label("Listening…");
                         if ui.button("Cancel").clicked() { self.listening = None; }
                         ctx.request_repaint_after(Duration::from_millis(100));
-                    } else if self.task.is_some() {
-                        ui.label("Working…");
-                        if ui.button("Stop").clicked() {
-                            if let Some(sender) = self.stop.take() {
-                                let _ = sender.send(Tell::Stop);
-                            }
-                        }
-                        ctx.request_repaint_after(Duration::from_millis(100));
                     } else if self.practice.is_some() || self.preview.is_some() {
                         ui.label("Local only · Nothing sent");
                     } else if self.pulling {
                         ui.label(&self.setup);
                     } else {
+                        let hint = if self.tasks.asking.is_some() {
+                            "Type yes or no…"
+                        } else if !self.procs.is_empty() {
+                            "Ask another task, or stop…"
+                        } else {
+                            "Ask Openfall…"
+                        };
                         let edit = ui.add(
                             egui::TextEdit::singleline(&mut self.draft)
-                                .hint_text("Ask Openfall…")
+                                .hint_text(hint)
                                 .desired_width(205.),
                         );
-                        if summoned { edit.request_focus(); }
+                        if std::mem::take(&mut self.focus_input) { edit.request_focus(); }
                         if edit.changed() {
                             self.prewarm()
                         }
@@ -153,8 +163,8 @@ impl eframe::App for Bar {
                             || ui.button("Send").clicked()
                         {
                             self.submit();
-                            // It was about auto mode: there is a question, or an answer at once.
-                            if self.task.is_none() && self.live.is_none() && (self.offers || !self.result.is_empty()) {
+                            let tall = self.expanded || self.offers || !self.result.is_empty() || !self.tasks.running.is_empty() || self.tasks.asking.is_some();
+                            if tall {
                                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., if self.expanded { 260. } else { 160. })));
                             }
                         }
@@ -199,8 +209,29 @@ impl eframe::App for Bar {
                             if self.live.is_none() && self.listening.is_none() {
                                 self.auto_mode(ui);
                                 if self.offers { return; }
+                                self.automatic_mode(ui);
+                                if self.offers_automatic { return; }
                             }
-                            if self.task.is_none() && self.live.is_none() && self.listening.is_none() {
+                            if !self.waiting_tasks.is_empty() {
+                                ui.separator();
+                                ui.small("Waiting tasks & timers:");
+                                let now = chrono::Local::now();
+                                let mut cancel_id = None;
+                                for t in &self.waiting_tasks {
+                                    ui.horizontal(|ui| {
+                                        let short: String = t.text.chars().take(36).collect();
+                                        ui.small(drawable(ctx, &format!("{} · {short}", t.label(now))));
+                                        if ui.small_button("Cancel").clicked() {
+                                            cancel_id = Some(t.id);
+                                        }
+                                    });
+                                }
+                                if let Some(id) = cancel_id {
+                                    let _ = crate::agent::later::Later::load().cancel(id);
+                                    self.refresh_waiting();
+                                }
+                            }
+                            if self.procs.is_empty() && self.live.is_none() && self.listening.is_none() {
                                 self.tools(ui);
                                 if self.practice.is_some() || self.preview.is_some() || self.pulling { return; }
                             }
@@ -221,7 +252,15 @@ impl eframe::App for Bar {
                             if self.save_failed {
                                 ui.label("Could not save shortcut.");
                             }
-                            ui.small(self.summon.status);
+                            ui.small(&self.summon.status);
+                            if ui.checkbox(&mut self.resident, "Keep shortcut active after closing & at login").changed() {
+                                let saved = preference("shortcut-after-quit", self.resident).is_ok()
+                                    && crate::ui::shortcut::set_autostart(self.resident).is_ok();
+                                if !saved {
+                                    self.resident = !self.resident;
+                                    self.setup = "Could not update login shortcut setting.".into();
+                                }
+                            }
                             ui.separator();
                             if let Some(agents) = self.agents.as_array() {
                                 for entry in agents {
@@ -270,10 +309,69 @@ impl eframe::App for Bar {
                                 }
                             }
                         });
-                } else if !self.result.is_empty() {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.label(drawable(ctx, &self.result));
-                    });
+                } else {
+                    if let Some((text, question)) = self.late_question.clone() {
+                        ui.separator();
+                        ui.label(drawable(ctx, &question));
+                        ui.horizontal(|ui| {
+                            if ui.button("Skip").clicked() {
+                                self.late_question = None;
+                            }
+                            if ui.button("Run now").clicked() {
+                                self.late_question = None;
+                                self.submit_text(text, false);
+                            }
+                        });
+                    }
+                    if let Some((asking, prompt)) = self.tasks.display_question().map(|(a, p)| (a.clone(), p)) {
+                        ui.separator();
+                        ui.label(drawable(ctx, &prompt));
+                        if !asking.confirm.about.is_empty() {
+                            ui.small(drawable(ctx, &asking.confirm.about));
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Deny").clicked() {
+                                let cmds = self.tasks.answer_active(Answer::No);
+                                self.apply_cmds(cmds);
+                            }
+                            if ui.button("Allow once").clicked() {
+                                let cmds = self.tasks.answer_active(Answer::Yes { softly: false });
+                                self.apply_cmds(cmds);
+                            }
+                        });
+                    }
+                    if !self.tasks.running.is_empty() || !self.tasks.backlog.is_empty() {
+                        ui.separator();
+                        let mut stop_id: Option<String> = None;
+                        let mut stop_all = false;
+                        for w in &self.tasks.running {
+                            ui.horizontal(|ui| {
+                                let mark = if w.watches { "◷" } else { "•" };
+                                ui.label(drawable(ctx, &format!("{mark} {} · {}", w.label(), w.progress)));
+                                if !w.cancelled && ui.button("Stop").clicked() {
+                                    stop_id = Some(w.id.clone());
+                                }
+                            });
+                        }
+                        if !self.tasks.backlog.is_empty() {
+                            ui.small(format!("Queued: {}", self.tasks.backlog.len()));
+                        }
+                        if self.tasks.active_count() > 1 && ui.button("Stop all").clicked() {
+                            stop_all = true;
+                        }
+                        if stop_all {
+                            let cmds = self.tasks.stop_all();
+                            self.apply_cmds(cmds);
+                        } else if let Some(id) = stop_id {
+                            let cmds = self.tasks.stop_one(&id);
+                            self.apply_cmds(cmds);
+                        }
+                    }
+                    if !self.result.is_empty() {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.label(drawable(ctx, &self.result));
+                        });
+                    }
                 }
             }
         });

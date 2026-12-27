@@ -64,7 +64,9 @@ fn cut(page: Area, window: Area) -> Option<Area> {
 fn within(r: &Area, (x, y): (f64, f64)) -> bool { x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3] }
 
 impl Quick {
-    fn front(&self) -> Result<()> { if self.x.front() { Ok(()) } else { Err(AWAY.into()) } }
+    fn front(&self) -> Result<()> {
+        if self.x.front() || (crate::engine::acting_lock::shared() && self.x.bring_front()) { Ok(()) } else { Err(AWAY.into()) }
+    }
     /// Our own pointer is the person's: it goes back to where it was in the end.
     fn put(&mut self, p: (i16, i16)) -> Result<()> {
         if self.back.is_none() { self.back = self.x.pointer(); }

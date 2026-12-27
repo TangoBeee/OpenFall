@@ -1,38 +1,43 @@
-// Alt and Space, with optional Control or Shift. No grabs in a Wayland session.
-fn modifiers(name: &str) -> Option<(u32,u16)> {
+// Alt and Space, with optional Control or Shift.
+fn modifiers(name: &str) -> Option<(u32, u16)> {
     Some(match name {
-        "Alt-Space" => (1,8),
-        "Ctrl-Alt-Space" => (3,12),
-        "Shift-Alt-Space" => (5,9),
+        "Alt-Space" => (1, 8),
+        "Ctrl-Alt-Space" => (3, 12),
+        "Shift-Alt-Space" => (5, 9),
         _ => return None,
     })
 }
 
-#[cfg(not(target_os="macos"))]
+#[cfg(not(target_os = "macos"))]
 mod worker {
     use std::{sync::mpsc, time::Duration};
     use eframe::egui;
 
+    pub type Poll = Box<dyn FnMut() -> Result<bool, ()> + Send>;
+
     pub struct Shortcut {
         keys: mpsc::Sender<&'static str>,
-        events: mpsc::Receiver<Option<&'static str>>,
-        pub status: &'static str,
+        events: mpsc::Receiver<Option<String>>,
+        pub status: String,
     }
 
     impl Shortcut {
         pub fn new(ctx: egui::Context) -> Self {
-            let (keys,rx) = mpsc::channel::<&'static str>();
-            let (tx,events) = mpsc::channel();
+            let (keys, rx) = mpsc::channel::<&'static str>();
+            let (tx, events) = mpsc::channel();
             std::thread::spawn(move || {
                 let mut poll: Option<Poll> = None;
                 loop {
                     let event = match rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(name) => {
                             drop(poll.take());
-                            let Some(pair) = super::modifiers(name) else { continue };
-                            match bind(pair) {
-                                Ok(read) => { poll = Some(read); Some("Global shortcut active while the bar is running.") }
-                                Err(reason) => Some(reason),
+                            if name == "Off" {
+                                Some("Global shortcut off.".into())
+                            } else {
+                                match bind_global(name) {
+                                    Ok((read, note)) => { poll = Some(read); Some(note) }
+                                    Err(reason) => Some(reason),
+                                }
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -41,7 +46,7 @@ mod worker {
                             match read() {
                                 Ok(false) => continue,
                                 Ok(true) => None,
-                                Err(_) => { drop(poll.take()); Some("Shortcut connection lost.") }
+                                Err(_) => { drop(poll.take()); Some("Shortcut connection lost.".into()) }
                             }
                         }
                     };
@@ -49,10 +54,10 @@ mod worker {
                     ctx.request_repaint();
                 }
             });
-            Self { keys, events, status: "" }
+            Self { keys, events, status: String::new() }
         }
         pub fn set(&mut self, key: &'static str) {
-            self.status = if key == "Off" { "Global shortcut off." } else { "Registering shortcut…" };
+            self.status = if key == "Off" { "Global shortcut off.".into() } else { "Registering shortcut…".into() };
             let _ = self.keys.send(key);
         }
         pub fn pressed(&mut self) -> bool {
@@ -64,58 +69,147 @@ mod worker {
         }
     }
 
-    type Poll = Box<dyn FnMut() -> Result<bool, ()>>;
     const BUSY: &str = "Shortcut unavailable or already in use. Try another combination.";
 
+    pub fn bind_global(name: &str) -> Result<(Poll, String), String> {
+        let pair = super::modifiers(name).ok_or_else(|| "Global shortcut off.".to_owned())?;
+        bind(name, pair)
+    }
+
     #[cfg(windows)]
-    fn bind((mods,_): (u32,u16)) -> Result<Poll,&'static str> {
+    fn bind(_name: &str, (mods, _): (u32, u16)) -> Result<(Poll, String), String> {
         use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
-        #[link(name="user32")]
+        #[link(name = "user32")]
         extern "system" {
             fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, key: u32) -> i32;
             fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
         }
         struct Held;
-        impl Drop for Held { fn drop(&mut self) { unsafe { UnregisterHotKey(0,1); } } }
-        if unsafe { RegisterHotKey(0,1,mods | 0x4000,0x20) } == 0 { return Err(BUSY); }
+        impl Drop for Held { fn drop(&mut self) { unsafe { UnregisterHotKey(0, 1); } } }
+        if unsafe { RegisterHotKey(0, 1, mods | 0x4000, 0x20) } == 0 { return Err(BUSY.into()); }
         let held = Held;
-        Ok(Box::new(move || {
+        Ok((Box::new(move || {
             let _keep = &held;
             let mut message = MSG::default();
-            Ok(unsafe { PeekMessageW(&mut message,None,WM_HOTKEY,WM_HOTKEY,PM_REMOVE) }.as_bool())
-        }))
+            Ok(unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool())
+        }), "Global shortcut active.".into()))
     }
 
-    #[cfg(target_os="linux")]
-    fn bind((_,mods): (u32,u16)) -> Result<Poll,&'static str> {
-        use x11rb::{connection::Connection,protocol::{Event,xproto::{ConnectionExt,GrabMode,ModMask}}};
-        if crate::platform::wayland() { return Err("Wayland does not support this shortcut here. Use a desktop shortcut."); }
-        let (c,i) = x11rb::connect(None).map_err(|_| "Global shortcuts need X11.")?;
+    #[cfg(target_os = "linux")]
+    fn bind(name: &str, (_, mods): (u32, u16)) -> Result<(Poll, String), String> {
+        if crate::platform::wayland() {
+            return bind_wayland_portal(name).map(|p| (p, "Global shortcut active (Wayland portal).".into())).map_err(|_| {
+                let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("openfall"));
+                super::super::shortcut::wayland_hint(&exe)
+            });
+        }
+        use x11rb::{connection::Connection, protocol::{Event, xproto::{ConnectionExt, GrabMode, ModMask}}};
+        let (c, i) = x11rb::connect(None).map_err(|_| "Global shortcuts need X11.".to_owned())?;
         let setup = c.setup();
         let first = setup.min_keycode;
-        let keys = c.get_keyboard_mapping(first,setup.max_keycode-first+1).map_err(|_| BUSY)?.reply().map_err(|_| BUSY)?;
-        let space = keys.keysyms.chunks(keys.keysyms_per_keycode.max(1) as usize).position(|row| row[0] == 32).ok_or(BUSY)? as u8 + first;
-        for lock in [0,2,16,18] {
-            c.grab_key(false,setup.roots[i].root,ModMask::from(mods | lock),space,GrabMode::ASYNC,GrabMode::ASYNC)
-                .map_err(|_| BUSY)?.check().map_err(|_| BUSY)?;
+        let keys = c.get_keyboard_mapping(first, setup.max_keycode - first + 1).map_err(|_| BUSY.to_owned())?.reply().map_err(|_| BUSY.to_owned())?;
+        let space = keys.keysyms.chunks(keys.keysyms_per_keycode.max(1) as usize).position(|row| row[0] == 32).ok_or_else(|| BUSY.to_owned())? as u8 + first;
+        for lock in [0, 2, 16, 18] {
+            c.grab_key(false, setup.roots[i].root, ModMask::from(mods | lock), space, GrabMode::ASYNC, GrabMode::ASYNC)
+                .map_err(|_| BUSY.to_owned())?.check().map_err(|_| BUSY.to_owned())?;
         }
-        Ok(Box::new(move || {
+        Ok((Box::new(move || {
             let mut hit = false;
             while let Some(event) = c.poll_for_event().map_err(|_| ())? {
-                if matches!(event,Event::KeyPress(e) if e.detail == space) { hit = true; }
+                if matches!(event, Event::KeyPress(e) if e.detail == space) { hit = true; }
             }
             Ok(hit)
+        }), "Global shortcut active.".into()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bind_wayland_portal(name: &str) -> Result<Poll, ()> {
+        use futures_lite::{future, StreamExt};
+        use std::collections::HashMap;
+        use zbus::{
+            blocking::{Connection, MessageIterator, Proxy},
+            zvariant::{OwnedObjectPath, OwnedValue, Value},
+            MatchRule,
+        };
+        let trigger = super::super::shortcut::portal_trigger(name).ok_or(())?;
+        let bus = Connection::session().map_err(|_| ())?;
+        let p = Proxy::new(&bus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.GlobalShortcuts").map_err(|_| ())?;
+        fn call_req<T: serde::Serialize + zbus::zvariant::DynamicType>(
+            bus: &Connection,
+            p: &Proxy<'_>,
+            method: &str,
+            args: &T,
+        ) -> Result<HashMap<String, OwnedValue>, ()> {
+            let rule = MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender("org.freedesktop.portal.Desktop").map_err(|_| ())?
+                .interface("org.freedesktop.portal.Request").map_err(|_| ())?
+                .member("Response").map_err(|_| ())?
+                .build();
+            let mut responses = MessageIterator::for_match_rule(rule, bus, None).map_err(|_| ())?.into_inner();
+            let path: OwnedObjectPath = p.call(method, args).map_err(|_| ())?;
+            future::block_on(future::or(
+                async {
+                    while let Some(msg) = responses.next().await {
+                        let msg = msg.map_err(|_| ())?;
+                        if msg.header().path() != Some(&*path) { continue; }
+                        let (code, props): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize().map_err(|_| ())?;
+                        return if code == 0 { Ok(props) } else { Err(()) };
+                    }
+                    Err(())
+                },
+                async {
+                    async_io::Timer::after(Duration::from_secs(5)).await;
+                    Err(())
+                },
+            ))
+        }
+        let mut props = call_req(&bus, &p, "CreateSession", &(HashMap::from([("session_handle_token", Value::from("openfall_summon"))]),))?;
+        let session_str = String::try_from(props.remove("session_handle").ok_or(())?).map_err(|_| ())?;
+        let session = OwnedObjectPath::try_from(session_str).map_err(|_| ())?;
+        let opts = HashMap::from([
+            ("description", Value::from("Summon Openfall")),
+            ("preferred_trigger", Value::from(trigger)),
+        ]);
+        call_req(&bus, &p, "BindShortcuts", &(&session, vec![("summon", opts)], "", HashMap::<&str, Value>::new()))?;
+        let (tx, rx) = mpsc::channel::<()>();
+        let bus_bg = bus.clone();
+        let session_bg = session.clone();
+        std::thread::spawn(move || {
+            let Ok(p) = Proxy::new(&bus_bg, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.GlobalShortcuts") else { return };
+            let Ok(mut signals) = p.receive_signal("Activated") else { return };
+            for msg in &mut signals {
+                let Ok((s, id, _, _)): Result<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>), _> = msg.body().deserialize() else { continue };
+                if s == session_bg && id == "summon" && tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        struct Guard(Connection);
+        impl Drop for Guard { fn drop(&mut self) { let _ = self.0.clone().close(); } }
+        let guard = Guard(bus);
+        Ok(Box::new(move || {
+            let _keep = &guard;
+            let mut hit = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(()) => hit = true,
+                    Err(mpsc::TryRecvError::Empty) => return Ok(hit),
+                    Err(mpsc::TryRecvError::Disconnected) => return Err(()),
+                }
+            }
         }))
     }
 }
-#[cfg(not(target_os="macos"))]
-pub use worker::Shortcut;
+
+#[cfg(not(target_os = "macos"))]
+pub use worker::{bind_global, Poll, Shortcut};
 
 #[test]
 fn summon_keys_are_exact() {
-    assert_eq!(modifiers("Ctrl-Alt-Space"),Some((3,12)));
-    assert_eq!(modifiers("Shift-Alt-Space"),Some((5,9)));
-    assert_eq!(modifiers("Alt-Space"),Some((1,8)));
-    assert_eq!(modifiers("Off"),None);
-    assert_eq!(modifiers("Space"),None);
+    assert_eq!(modifiers("Ctrl-Alt-Space"), Some((3, 12)));
+    assert_eq!(modifiers("Shift-Alt-Space"), Some((5, 9)));
+    assert_eq!(modifiers("Alt-Space"), Some((1, 8)));
+    assert_eq!(modifiers("Off"), None);
+    assert_eq!(modifiers("Space"), None);
 }

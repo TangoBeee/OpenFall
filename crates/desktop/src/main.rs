@@ -102,6 +102,10 @@ fn run() -> Result<(), String> {
         #[cfg(not(target_os = "macos"))]
         Some("--review") => ui::run(true)?,
         #[cfg(not(target_os = "macos"))]
+        Some("--summoned") => ui::run_summoned()?,
+        #[cfg(not(target_os = "macos"))]
+        Some("--shortcut-agent") => ui::shortcut::run_agent()?,
+        #[cfg(not(target_os = "macos"))]
         Some("--overlay") => overlay::run()?,
         #[cfg(not(target_os = "macos"))]
         None => ui::run(false)?,

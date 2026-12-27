@@ -343,3 +343,54 @@ fn ordinary_words_are_not_commands() {
         assert_eq!(normalize(s), None, "{s}");
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Follow<'a> { Little, More, Much, Back, Again, Reverse, Undo, Next, Same(&'a str) }
+
+impl Follow<'_> {
+    pub(crate) fn factor(self) -> Option<f64> {
+        use Follow::*;
+        Some(match self {
+            Little => 1./3., More | Again => 1., Much => 2., Back | Reverse => -0.5, Undo => -1.,
+            Next | Same(_) => return None,
+        })
+    }
+}
+
+pub(crate) fn follow(s: &str) -> Option<Follow<'_>> {
+    use Follow::*;
+    Some(match s {
+        "a bit more" | "bit more" | "a little more" | "little more" | "a little bit more" | "slightly more" |
+        "थोड़ा और" | "थोड़ा और" | "thoda aur" | "un poco más" | "un peu plus" | "etwas mehr" | "ein bisschen mehr" | "um pouco mais" => Little,
+        "more" | "some more" | "और" | "aur" | "más" | "plus" | "mehr" | "mais" => More,
+        "much more" | "a lot more" | "बहुत और" | "और ज़्यादा" | "aur zyada" | "bahut aur" | "mucho más" | "beaucoup plus" | "viel mehr" | "muito mais" => Much,
+        "too much" | "a bit back" | "bit back" | "a little back" | "little back" | "a little bit back" | "back a bit" | "back a little" |
+        "ज़्यादा हो गया" | "ज्यादा हो गया" | "थोड़ा पीछे" | "zyada ho gaya" | "thoda peeche" | "demasiado" | "un poco atrás" |
+        "trop" | "un peu en arrière" | "zu viel" | "ein bisschen zurück" | "demais" | "um pouco para trás" => Back,
+        "again" | "once more" | "do that again" | "फिर से" | "दोबारा" | "phir se" | "dobara" | "otra vez" | "encore" | "nochmal" | "noch einmal" | "de novo" => Again,
+        "the other way" | "other way" | "उल्टी दिशा में" | "ulti disha mein" | "al revés" | "dans l’autre sens" | "dans l'autre sens" | "andersrum" | "ao contrário" => Reverse,
+        "undo that" | "इसे वापस करो" | "ise wapas karo" | "deshaz eso" | "annule ça" | "mach das rückgängig" | "desfaça isso" => Undo,
+        "the next one" | "next one" | "अगला वाला" | "agla wala" | "el siguiente" | "la siguiente" | "le suivant" | "la suivante" | "das nächste" | "o próximo" | "a próxima" => Next,
+        _ => {
+            let name = ["same for ", "the same for ", "lo mismo para ", "pareil pour ", "la même chose pour ", "das gleiche für ", "o mesmo para "]
+                .iter().find_map(|prefix| s.strip_prefix(prefix)).or_else(|| s.strip_suffix(" के लिए भी")).or_else(|| s.strip_suffix(" ke liye bhi"))?;
+            if name.trim().is_empty() { return None; } Same(name.trim())
+        }
+    })
+}
+
+#[test]
+fn followup_languages() {
+    use Follow::*;
+    for row in [
+        ["थोड़ा और","और","और ज़्यादा","थोड़ा पीछे","फिर से","उल्टी दिशा में","इसे वापस करो","अगला वाला","x के लिए भी"],
+        ["thoda aur","aur","aur zyada","thoda peeche","phir se","ulti disha mein","ise wapas karo","agla wala","x ke liye bhi"],
+        ["un poco más","más","mucho más","demasiado","otra vez","al revés","deshaz eso","el siguiente","lo mismo para x"],
+        ["un peu plus","plus","beaucoup plus","trop","encore","dans l'autre sens","annule ça","le suivant","pareil pour x"],
+        ["etwas mehr","mehr","viel mehr","zu viel","nochmal","andersrum","mach das rückgängig","das nächste","das gleiche für x"],
+        ["um pouco mais","mais","muito mais","demais","de novo","ao contrário","desfaça isso","o próximo","o mesmo para x"],
+    ] {
+        assert_eq!(row.map(follow), [Little,More,Much,Back,Again,Reverse,Undo,Next,Same("x")].map(Some));
+    }
+    for words in ["no more","more milk","again and send","same for "] { assert!(follow(words).is_none()); }
+}

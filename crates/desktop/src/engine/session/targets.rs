@@ -80,10 +80,6 @@ impl Session {
         let (_, id) = hits.next()?;
         hits.next().is_none().then_some(*id)
     }
-    /// Direction of the last scroll in this session (true = down, false = up).
-    pub fn last_scroll_down(&self) -> Option<bool> {
-        self.last_scroll_down
-    }
     /// Is the cursor in a text field of the app or page, not in the browser's own bar?
     pub fn writing(&self) -> bool {
         let browser = crate::platform::is_browser(&self.app_name());

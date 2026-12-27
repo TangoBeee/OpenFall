@@ -1,4 +1,5 @@
 use super::*;
+pub(super) use crate::engine::session::repeat::Placement;
 
 type Rect = [f64; 4];
 
@@ -81,9 +82,16 @@ fn screens() -> Option<Vec<Rect>> {
 
 fn near(a: Rect, b: Rect) -> bool { a.into_iter().zip(b).all(|(x,y)| (x-y).abs() <= 2.) }
 
-pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate) -> Option<Result<String>> {
+fn adjusted(p: Placement, factor: f64, win: &Win, screens: &[Rect]) -> Option<Rect> {
+    if win.number != p.number || !near(win.rect, p.after) { return None; }
+    let r = std::array::from_fn(|i| (p.after[i] + factor * (p.after[i] - p.before[i])).round());
+    let [x,y,w,h] = r;
+    (w > 0. && h > 0. && !near(r, win.rect) && screens.iter().any(|&[l,t,a,b]| x >= l && y >= t && x+w <= l+a && y+h <= t+b)).then_some(r)
+}
+
+pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(Placement, f64)>) -> Option<Result<(String, Option<Placement>)>> {
     let words = words.trim().trim_end_matches('.').to_lowercase();
-    let layout = request(&words)?;
+    let layout = if adjust.is_some() { Layout::Full } else { request(&words)? };
     let wins: Vec<_> = window_list().into_iter().filter(|w| w.layer == 0 && w.pid != std::process::id() as i32 && w.rect[2] > 0. && w.rect[3] > 0.).collect();
     if matches!(layout, Layout::Full | Layout::Other(_)) && frontmost()? != wins.first()?.pid { return None; }
     if matches!(layout, Layout::Full | Layout::Other(_)) && desk.app.is_some() {
@@ -91,7 +99,11 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate) -> Option<Result<
         if desk.front_window()?.number != wins.first()?.number || !near(desk.window()?.rect()?, wins[0].rect) { return None; }
     }
     let mut jobs = vec![];
-    for (i,target) in plan(layout,&wins,&screens()?)? {
+    let planned = match adjust {
+        Some((p,f)) => vec![(0,adjusted(p,f,wins.first()?,&screens()?)?)],
+        None => plan(layout,&wins,&screens()?)?,
+    };
+    for (i,target) in planned {
         let win = &wins[i];
         let mut matches = Element::app(win.pid)?.elements("AXWindows").into_iter().filter(|e| e.rect().is_some_and(|r| near(r,win.rect)));
         let e = matches.next()?;
@@ -111,7 +123,9 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate) -> Option<Result<
             }
         }
         if jobs.iter().any(|(e,_,target)| !e.rect().is_some_and(|r| near(r,*target))) { return Err("Could not verify every window's position and size.".into()); }
-        Ok(if jobs.len() == 1 { "Window placed.".into() } else { format!("Arranged {} windows.", jobs.len()) })
+        Ok(if jobs.len() == 1 {
+            ("Window placed.".into(), Some(Placement { number: wins[0].number, before: jobs[0].1, after: jobs[0].2 }))
+        } else { (format!("Arranged {} windows.", jobs.len()), None) })
     })())
 }
 
@@ -130,3 +144,15 @@ fn arrange_named() {
     assert!(plan(request("put elm left and oak right").unwrap(),&wins,&screens).is_none());
 }
 pub(in crate::platform) fn recognizes(words: &str) -> bool { request(words).is_some() }
+
+#[test]
+fn followup_window() {
+    let screens = [[0.,0.,1200.,800.]];
+    let p = Placement { number: 1, before: [100.,100.,600.,400.], after: screens[0] };
+    let mut w = Win { pid: 1, name:"Elm".into(), title:String::new(), layer:0, number:1, rect:p.after };
+    assert_eq!(adjusted(p,-1.,&w,&screens), Some(p.before));
+    assert_eq!(adjusted(p,-0.5,&w,&screens), Some([50.,50.,900.,600.]));
+    assert_eq!(adjusted(p,1.,&w,&screens), None);
+    w.number = 2;
+    assert_eq!(adjusted(p,-1.,&w,&screens), None);
+}

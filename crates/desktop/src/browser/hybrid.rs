@@ -87,8 +87,8 @@ impl Desktop for Hybrid {
     fn opens_with(&self, path: &std::path::Path) -> Option<String> {
         self.native.opens_with(path)
     }
-    fn arrange(&mut self, words: &str, gate: &dyn crate::engine::session::Gate) -> Option<crate::engine::session::Result<String>> {
-        self.native.arrange(words, gate)
+    fn arrange(&mut self, words: &str, gate: &dyn crate::engine::session::Gate, adjust: Option<(crate::engine::session::repeat::Placement, f64)>) -> Option<crate::engine::session::Result<(String, Option<crate::engine::session::repeat::Placement>)>> {
+        self.native.arrange(words, gate, adjust)
     }
     fn settings(&self, words: &str) -> Option<(String, bool)> {
         self.native.settings(words)

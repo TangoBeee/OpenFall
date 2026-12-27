@@ -102,7 +102,6 @@ impl Session {
         };
         if let Some(now) = active.filter(|n| !n.is_empty()) {
             if self.cur_tab.as_deref() != Some(now.as_str()) {
-                self.last_scroll_down = None;
                 if let Some(prev) = self.cur_tab.replace(now) {
                     self.last_tab = Some(prev);
                 }

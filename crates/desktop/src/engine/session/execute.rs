@@ -40,26 +40,26 @@ impl Session {
         let pick = match step {
             Step::Click { id, .. } => self.index(*id).ok().map(|i| self.nodes[i].name.clone()),
             Step::ClickAt { label, .. } => Some(label.clone()),
-            Step::Open { .. } | Step::Goto { .. } => { self.tool = None; self.sketched.forget(); self.last_scroll_down = None; None }
+            Step::Open { .. } | Step::Goto { .. } => { self.tool = None; self.sketched.forget(); None }
             Step::Look => { self.sketched.looked(); None }
             _ => None,
         };
         let page_before = self.title_now();
+        let change = self.before_change(step);
         let set = if let Step::Fill { id, text: to } = step { self.set(*id, to, &text, gate) } else { None };
         let mut result = match set { Some(done) => done, None => self.run_inner(step, &text, gate) };
-        if let Some(name) = pick.filter(|_| result.is_ok()) { self.tool_chosen(&name); }
-        if self.mode == Mode::Run && result.is_ok() {
-            match step {
-                Step::Scroll { down, .. } => self.last_scroll_down = Some(*down),
-                Step::Key { keys } => match keys.to_lowercase().as_str() {
-                    "cmd+down" | "ctrl+end" => self.last_scroll_down = Some(true),
-                    "cmd+up" | "ctrl+home" => self.last_scroll_down = Some(false),
-                    _ => self.last_scroll_down = None,
-                },
-                Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } => {}
-                _ => self.last_scroll_down = None,
-            }
+        if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Find { .. }) {
+            let volume = self.history.volume.take();
+            if self.mode == Mode::Run && result.as_ref().is_ok_and(|v| v["verified"] == true) {
+                self.history.current = change.and_then(|c| self.after_change(c));
+                if let (Some((from,to)), Step::Run { line }) = (volume, step) {
+                    if line == &format!("osascript -e 'set volume output volume {to}'") && from != to {
+                        self.history.current = self.change(repeat::Kind::Volume, None, (to-from).into(), Some((from.into(),to.into())));
+                    }
+                }
+            } else { self.history.current = None; }
         }
+        if let Some(name) = pick.filter(|_| result.is_ok()) { self.tool_chosen(&name); }
         self.follow_our_tab(step, &page_before);
         // Those may bring another conversation up; the others tell it themselves (see `keeps_to`).
         self.led |= matches!(step, Step::Open { .. } | Step::Goto { .. } | Step::ClickAt { .. } | Step::GestureAt { .. } | Step::Gesture { .. } | Step::Menu { .. } | Step::Quit { .. } | Step::Run { .. } | Step::Select(_));

@@ -9,7 +9,7 @@ impl Desktop for Native {
     fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { crate::platform::facts::answer(_fact, _stop) }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { files::find(want, stop) }
     fn opens_with(&self, path: &std::path::Path) -> Option<String> { apps::app_for(path) }
-    fn arrange(&mut self, words: &str, gate: &dyn Gate) -> Option<Result<String>> { arrange::run(self, words, gate) }
+    fn arrange(&mut self, words: &str, gate: &dyn Gate, adjust: Option<(arrange::Placement, f64)>) -> Option<Result<(String, Option<arrange::Placement>)>> { arrange::run(self, words, gate, adjust) }
     fn settings(&self, words: &str) -> Option<(String, bool)> { settings::find(words) }
     fn show(&mut self, what: &str) -> Result<()> { apps::show(what) }
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { Some(Box::new(install::Folders::new())) }

@@ -24,23 +24,74 @@ fn way_cmd(way: Way) -> String {
     }
 }
 
-/// Follow-ups to the last scroll in this session. None when nothing was scrolled yet.
-fn scroll_followup(said: &str, last_down: Option<bool>) -> Option<Way> {
-    let down = last_down?;
-    let same = |n| if down { Way::Down(n) } else { Way::Up(n) };
-    let opp = |n| if down { Way::Up(n) } else { Way::Down(n) };
-    Some(match said.trim() {
-        "a bit more" | "bit more" | "a little more" | "little more" | "a little bit more" | "slightly more"
-            | "scroll a bit more" | "scroll a little more" | "scroll a little bit more" => same(0),
-        "go on scrolling" | "keep scrolling" | "continue scrolling" | "scroll more" | "scroll some more" => same(1),
-        "a bit back" | "bit back" | "a little back" | "little back" | "a little bit back"
-            | "back a bit" | "back a little" | "scroll back a bit" | "scroll a bit back" | "scroll back a little" => opp(0),
-        "scroll back" => opp(1),
-        "to the end" | "all the way to the end" => Way::Bottom,
-        "to the top" | "to the start" | "to the beginning" => Way::Top,
-        "all the way" => if down { Way::Bottom } else { Way::Top },
-        _ => return None,
-    })
+use super::words::{follow, Follow};
+use crate::engine::session::repeat::{Change, Kind};
+
+fn adjustment(said: &str) -> Option<Follow<'_>> {
+    match said {
+        "go on scrolling" | "keep scrolling" | "continue scrolling" => Some(Follow::More),
+        "scroll back" => Some(Follow::Back),
+        _ => follow(said.strip_prefix("scroll ").unwrap_or(said)),
+    }
+}
+
+fn amount(c: Change, how: Follow) -> Option<f64> {
+    use Follow::*;
+    let n = c.delta;
+    let delta = match how {
+        Same(_) => n, Undo => c.states.map(|(a,b)| a-b)?,
+        Next if matches!(c.kind, Kind::Tab | Kind::List) => 1.,
+        Next => return None,
+        _ => n * how.factor()?,
+    };
+    (delta.is_finite() && delta != 0.).then_some(delta)
+}
+
+fn repeat(s: &mut Session, gate: &dyn Gate, said: &str, how: Follow) -> Result<Vec<Line>> {
+    let c = s.last_change().ok_or_else(String::new)?;
+    if s.mode != crate::engine::session::Mode::Run || s.doubted || s.show_only() || s.coaching() { return Err(String::new()); }
+    if (said.starts_with("scroll ") || said.ends_with(" scrolling")) && c.kind != Kind::Scroll { return Err(String::new()); }
+    let d = if said == "go on scrolling" { c.delta.signum() } else { amount(c, how).ok_or_else(String::new)? };
+    let whole = d.signum() * d.abs().round().max(1.);
+    if c.kind == Kind::Volume && cfg!(target_os = "macos") && !matches!(how, Follow::Same(_)) {
+        let now = c.states.ok_or_else(String::new)?.1 as i16;
+        let to = (now + whole.clamp(-100.,100.) as i16).clamp(0,100);
+        if now == to { return Err(String::new()); }
+        let (actual, muted) = volume_now(s, gate)?;
+        if actual != now || muted { return Err(String::new()); }
+        s.history.volume = Some((now,to));
+        return Ok(vec![volume(s, gate, Sound::To(to as u8))?]);
+    }
+    on_screen(s, gate, c, how, d, whole).ok_or_else(String::new)
+}
+
+fn on_screen(s: &mut Session, gate: &dyn Gate, c: Change, how: Follow, d: f64, whole: f64) -> Option<Vec<Line>> {
+    use Kind::*;
+    let name = if let Follow::Same(x) = how { Some(x) } else { None };
+    let line = |verb: &str, id: usize, text| vec![Line::Act { verb: verb.into(), target: Some(Target::Id(id)), text, expect: None, extra: vec![] }];
+    match c.kind {
+        Scroll if how != Follow::Next => {
+            let id = s.scroll_target(c, name)?.map(|id| format!("{id} ")).unwrap_or_default();
+            let pages = if d.abs() < 0.75 { 0 } else { whole.abs().min(10.) as u8 };
+            let way = if d > 0. { "down" } else { "up" };
+            commands(&[format!("scroll {id}{way} {pages}")]).ok()
+        }
+        Tab | List => Some(line("click", s.place_target(c, c.states?.1 + whole, name)?, None)),
+        Slider | Brightness | Seek | Text | Zoom if c.states.is_some() => {
+            let (id, now) = s.number_target(c, name)?;
+            let (before,after) = c.states?;
+            if name.is_none() && now != after || name.is_some() && s.number_target(c,None)?.1 != after { return None; }
+            let by = if before.fract() == 0. && after.fract() == 0. { whole } else { d };
+            let to = if how == Follow::Undo { before } else if name.is_some() { after } else { now + by };
+            if to == now || !to.is_finite() || to.abs() > 1e6 || now.fract() != 0. && now < 1. && to > 1. { return None; }
+            Some(line("fill", id, Some(to.to_string())))
+        }
+        Brightness | Seek | Text | Zoom if name.is_none() => {
+            let path = s.same_menu(c, d, gate)?;
+            commands(&vec![format!("menu {}", serde_json::to_string(&path).ok()?); whole.abs().min(4.) as usize]).ok()
+        }
+        _ => None,
+    }
 }
 
 fn is_media_toggle(light: &str) -> bool {
@@ -218,18 +269,25 @@ fn sound(light: &str) -> Option<Sound> {
     }
 }
 /// The line for that. How loud it is now has to be asked first, where that counts.
+fn volume_now(session: &mut Session, gate: &dyn Gate) -> Result<(i16,bool)> {
+    let v = session.run(&Step::Run { line: "osascript -e 'get volume settings'".into() }, gate)?;
+    let told = v["output"].as_str().unwrap_or_default();
+    // A screen or an amplifier that has a knob of its own says "missing value".
+    let now = told.split("output volume:").nth(1).and_then(|v| v.split(',').next()).and_then(|v| v.trim().parse::<i16>().ok()).ok_or("The volume of this output is not set by the computer.")?;
+    if !(0..=100).contains(&now) { return Err("Unknown volume.".into()); }
+    Ok((now, told.contains("output muted:true")))
+}
+
 fn volume(session: &mut Session, gate: &dyn Gate, sound: Sound) -> Result<Line> {
     let script = match sound {
         Sound::Off => "set volume with output muted".into(),
         Sound::On => "set volume without output muted".into(),
         Sound::To(n) => format!("set volume output volume {n}"),
         Sound::By(by) => {
-            let v = session.run(&Step::Run { line: "osascript -e 'get volume settings'".into() }, gate)?;
-            let told = v["output"].as_str().unwrap_or_default();
-            // A screen or an amplifier that has a knob of its own says "missing value".
-            let now = told.split("output volume:").nth(1).and_then(|v| v.split(',').next()).and_then(|v| v.trim().parse::<i16>().ok()).ok_or("The volume of this output is not set by the computer.")?;
+            let (now, was_muted) = volume_now(session, gate)?;
+            if !was_muted { session.history.volume = Some((now, (now + by).clamp(0,100))); }
             // To set it ends muting. That goes with "louder", and not with "quieter".
-            let muted = if by < 0 && told.contains("output muted:true") { " with output muted" } else { "" };
+            let muted = if by < 0 && was_muted { " with output muted" } else { "" };
             format!("set volume output volume {}{muted}", (now + by).clamp(0, 100))
         }
     };
@@ -533,6 +591,7 @@ pub fn local(request: &str) -> Option<Vec<String>> {
     if super::guard::show_only(request) || super::guard::wants_preview(request) { return None; }
     let r = plain(request);
     let l = r.to_lowercase();
+    if l.starts_with("scroll ") && adjustment(&l).is_some() || l == "undo that" { return None; }
     if let Some((verb,args)) = r.split_once(' ') {
         let op = match verb.to_ascii_lowercase().as_str() {
             "move" | "rename" | "copy" => Some(verb.to_ascii_lowercase()),
@@ -662,12 +721,27 @@ fn is_to_end(session: &mut Session, name: &str, look: &mut dyn FnMut(&mut Sessio
 /// The same for just these words. `read`: the window has been read for them.
 fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut bool) -> Result<Vec<Line>> {
     let said = plain(request).to_lowercase();
+    if let Some(how) = adjustment(said.trim_end_matches('।')) {
+        if session.history.change.is_none() && session.history.current.is_none() { return Err(String::new()); }
+        if !*read { session.look_first(gate)?; *read = true; }
+        return repeat(session, gate, &said, how);
+    }
     let mut look = |s: &mut Session| if std::mem::replace(read, true) { Ok(()) } else { s.look_first(gate) };
     let press = |id: usize| vec![Line::Act { verb: "click".into(), target: Some(Target::Id(id)), text: None, expect: None, extra: vec![] }];
     // The same keys do something else in a browser than in other apps.
     let elsewhere = fixed(&said).and_then(|(_, only)| only).is_some_and(|browser| browser != is_browser(&session.app_name()));
     let Some(lines) = local(request).filter(|_| !elsewhere) else {
-        if let Some(way) = scroll_followup(&said, session.last_scroll_down()) { return commands(&[way_cmd(way)]); }
+        let edge = match said.as_str() {
+            "to the end" | "all the way to the end" => Some(Some(true)),
+            "to the top" | "to the start" | "to the beginning" => Some(Some(false)),
+            "all the way" => Some(None),
+            _ => None,
+        };
+        if let Some(edge) = edge {
+            if let Some(c) = session.last_change().filter(|c| c.kind == Kind::Scroll) {
+                return commands(&[way_cmd(if edge.unwrap_or(c.delta > 0.) { Way::Bottom } else { Way::Top })]);
+            }
+        }
         if let Some(line) = text_range_line(session, request, &mut look)? { return Ok(vec![line]); }
         if let Some(id) = tab_line(session, request, &mut look)? { return Ok(press(id)); }
         if let Some(file) = session.file_called(&said) { return commands(&[format!("open {}", serde_json::to_string(&file).unwrap())]); }

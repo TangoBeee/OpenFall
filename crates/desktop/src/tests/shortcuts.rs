@@ -1161,3 +1161,57 @@ fn failed_single_launch_is_not_replayed_by_a_model() {
     let (out, prompt) = c.ask("Open Notes");
     assert!(out.is_err() && prompt.is_none());
 }
+
+#[test]
+fn followup_crosses_runs() {
+    let mut c = Command::new();
+    for (words, expected) in [("scroll up 6", "scroll -6"), ("scroll little more", "scroll -2"), ("too much", "scroll 1"), ("the other way", "scroll -1000"), ("again", "scroll -1000"), ("much more", "scroll -1")] {
+        let (msg, calls, did) = c.with(words, &[], false);
+        assert_eq!((calls,did.as_str()), (0,expected), "{words}: {msg}");
+        let bytes = serde_json::to_vec(&c.session.history).unwrap();
+        c = Command::new();
+        c.session.history = serde_json::from_slice(&bytes).unwrap();
+    }
+    assert!(c.with("undo that", &[], false).1 > 0);
+    assert!(c.did().is_empty());
+    assert_eq!(c.with("more", &[], false).1, 1);
+    c.with("scroll down", &[], false);
+    c.state.borrow_mut().app = "Pine".into();
+    assert_eq!(c.with("more", &[], false).1, 1);
+}
+
+#[test]
+fn followup_tabs() {
+    let mut c = Command::new();
+    c.state.borrow_mut().tabs = vec!["Hill".into(), "Lake".into(), "Pine".into()];
+    for (words, expected) in [("go to the second tab",1), ("the next one",2), ("undo that",1)] {
+        let (msg, calls, did) = c.with(words, &[], false);
+        assert_eq!((calls,c.state.borrow().active_tab), (0,expected), "{words}: {msg} {did}");
+    }
+    c.state.borrow_mut().tabs.swap(0,1);
+    assert_eq!(c.with("the next one", &[], false).1, 1);
+}
+
+#[cfg(target_os="macos")]
+#[test]
+fn followup_volume() {
+    let mut c = Command::new();
+    for (words, state, to) in [("louder","output volume:50, output muted:false",62), ("a little more","output volume:62, output muted:false",66), ("undo that","output volume:66, output muted:false",62)] {
+        c.state.borrow_mut().sound = state;
+        let (msg,calls,did) = c.with(words, &[], false);
+        assert!(calls == 0 && did.ends_with(&format!("output volume {to}'")), "{words}: {msg} {did}");
+    }
+    c.state.borrow_mut().sound = "output volume:80, output muted:false";
+    assert_eq!(c.with("more", &[], false).1, 1);
+    assert!(!c.did().contains("set volume"));
+}
+
+#[test]
+fn followup_model_context() {
+    let mut c = Command::new();
+    c.with("scroll up 3", &[], false);
+    let (_, prompt) = c.ask("a touch more");
+    assert!(prompt.unwrap().contains("Last act (context only): Scroll -3"));
+    c.state.borrow_mut().app = "Pine".into();
+    assert!(!c.ask("a touch more").1.unwrap().contains("Last act (context only)"));
+}

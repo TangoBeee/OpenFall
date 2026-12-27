@@ -86,6 +86,8 @@ pub(super) fn choose(s: &mut Session, gate: &dyn session::Gate, first: &str, fil
     for said in std::iter::once(first.to_string()).chain(s.hearings.clone()) {
         let clean = early::trim_fillers(&said).to_lowercase();
         let mut next = follow(&clean);
+        if files_allowed && agent::words::follow(&clean) == Some(agent::words::Follow::Next)
+            && s.last_change().is_some_and(|c| s.history.file_search.as_ref().is_some_and(|(_,_,key)| c.file(*key))) { next = "before"; }
         if let Some(subject) = clean.strip_prefix("is the latest ").or_else(|| clean.strip_prefix("is this the latest ")) {
             if s.history.file_search.as_ref().is_some_and(|(_, q, _)| files::want(q).is_some_and(|w| w.words.join(" ") == subject)) { next = "check"; }
         }

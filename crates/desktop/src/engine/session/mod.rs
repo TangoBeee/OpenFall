@@ -30,6 +30,7 @@ pub(crate) use consent::left_out;
 /// Is this word a colour?
 pub(crate) fn is_colour(word: &str) -> bool { palette::known(word).is_some() }
 mod execute;
+pub(crate) mod repeat;
 mod verify;
 mod quiet;
 pub use quiet::Evidence;
@@ -362,7 +363,7 @@ pub trait Desktop {
     fn install(&mut self, _file: &std::path::Path, _stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { Ok(None) }
     /// The app that a file or folder opens in, by its name, where the system tells.
     fn opens_with(&self, _path: &std::path::Path) -> Option<String> { None }
-    fn arrange(&mut self, _words: &str, _gate: &dyn Gate) -> Option<Result<String>> { None }
+    fn arrange(&mut self, _words: &str, _gate: &dyn Gate, _adjust: Option<(repeat::Placement, f64)>) -> Option<Result<(String, Option<repeat::Placement>)>> { None }
     /// The page of the computer's own settings that these words lead to: what `show` opens it by, and
     /// whether they are its very name.
     fn settings(&self, _words: &str) -> Option<(String, bool)> { None }
@@ -723,8 +724,6 @@ pub struct Session {
     cur_tab: Option<String>,
     pub(crate) pending_range: Option<(FocusedText, std::ops::Range<usize>, Option<String>)>,
     last_tab: Option<String>,
-    /// Direction of the last scroll (true = down, false = up), for follow-ups like "a bit back".
-    last_scroll_down: Option<bool>,
     /// Files that were found to be the person's resume, whatever they are called.
     resumes: Vec<std::path::PathBuf>,
     /// The programs that were installed for this request, by name.
@@ -995,7 +994,6 @@ impl Session {
             cur_tab: None,
             pending_range: None,
             last_tab: None,
-            last_scroll_down: None,
             resumes: vec![],
             brought: vec![],
             begun: None,
@@ -1070,7 +1068,6 @@ impl Session {
     fn clear_followups(&mut self) {
         self.cur_tab = None;
         self.last_tab = None;
-        self.last_scroll_down = None;
         self.pending_range = None;
     }
     fn on_attached(&mut self, gate: &dyn Gate) -> Result<()> {
@@ -1163,7 +1160,16 @@ impl Session {
     }
 
     pub fn arrange(&mut self, words: &str, gate: &dyn Gate) -> Option<Result<String>> {
-        self.desk.arrange(words, gate)
+        let adjust = self.history.change.filter(|c| c.kind == repeat::Kind::Window).and_then(|_| {
+            let how = crate::agent::words::follow(&words.trim().trim_end_matches(['.', '!']).to_lowercase())?.factor()?;
+            Some((self.last_change()?.window?, how))
+        });
+        self.desk.arrange(words, gate, adjust).map(|result| result.map(|(message, window)| {
+            if let Some(place) = window.filter(|p| p.before != p.after) {
+                self.history.current = self.change(repeat::Kind::Window, None, 1., None).map(|mut c| { c.window = Some(place); c });
+            }
+            message
+        }))
     }
     pub(crate) fn fact(&mut self, fact: crate::platform::facts::Fact, gate: &dyn Gate) -> Result<String> {
         gate.check()?;

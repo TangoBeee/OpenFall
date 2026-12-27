@@ -61,6 +61,7 @@ impl Session {
         let result = self.run(&Step::Open { app: query.clone() }, gate);
         self.pending_files = None;
         if result?["verified"] != true { return Err("I could not verify that the file opened.".into()); }
+        self.history.current = self.change(repeat::Kind::File, Some(key), 1., None);
         self.history.file_search = Some((std::time::SystemTime::now(), crate::engine::disclosure::Disclosure::history(&query), key));
         Ok(Some(message))
     }
@@ -343,6 +344,17 @@ mod tests {
         s.hearings = vec!["Can you find my resume".into()];
         assert!(local(&mut s, "Can you find my resolution?").contains("2024"));
         assert_eq!(*opened.borrow(), ["Resume.pdf"]);
+    }
+
+    #[test]
+    fn followup_files() {
+        let (mut s, opened) = desk("");
+        for words in ["find my latest resume", "the next one"] {
+            crate::agent::with_history(&mut s, words, |s| crate::cli::run::route(s, &Ask(Default::default(), false), words, None, "local", &[], None, false)).unwrap();
+            s.history = serde_json::from_slice(&serde_json::to_vec(&s.history).unwrap()).unwrap();
+        }
+        assert_eq!(opened.borrow().len(), 2);
+        assert_ne!(opened.borrow()[0], opened.borrow()[1]);
     }
 
     #[test]

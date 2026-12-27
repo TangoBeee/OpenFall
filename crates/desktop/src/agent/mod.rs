@@ -195,6 +195,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         Mode::Guide => "Guide the user one control at a time. Only the user acts.\n",
     };
     prompt = format!("{context}{}{}{prompt}", instructions(session), format_args!("{}{}", session.memory.context(session.history.last_request().filter(|_| guard::once_more(request)).unwrap_or(request), &|place| session.is_at(place)), session.history.context()));
+    if session.history.change.is_some() && request.split_whitespace().take(9).count() <= 8 {
+        let lower = request.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+        if words::follow(&lower).is_some() || lower.split_whitespace().any(|w| matches!(w, "more" | "again" | "less" | "back" | "same")) {
+            if let Some(c) = session.last_change() { prompt.push_str(&format!("\n{}", c.note())); }
+        }
+    }
     // A picture to be drawn in an app, or words to be typed as they are shown?
     let mut crafts = (session.mode == Mode::Run && session.draws(), session.mode == Mode::Run && session.copies(if session.user_request.is_empty() { request } else { &session.user_request }));
     let (mut looked_over, mut copied, mut retouched) = (false, false, 0usize);
@@ -225,7 +231,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if session.mode == Mode::Run && session.wants_program() { prompt.push_str(INSTALLS); }
     if session.mode == Mode::Run && guard::fills_form(request) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(gate)); }
     if session.mode == Mode::Run && session.wants_gone() { prompt.push_str(UNINSTALLS); }
-    if let Some(last) = session.history.last_request().filter(|_| session.mode == Mode::Run && guard::once_more(request)) { prompt.push_str(&format!("\n\n(With that they mean their request before this one, {last:?}: do that now, to its end, another way where the first one failed. Nothing else.)")); }
+    if let Some(last) = session.history.last_request().filter(|_| session.mode == Mode::Run && guard::once_more(request) && session.history.change.is_none()) { prompt.push_str(&format!("\n\n(With that they mean their request before this one, {last:?}: do that now, to its end, another way where the first one failed. Nothing else.)")); }
     let mut show_only = session.show_only();
     if show_only { prompt.push_str("\nOnly point or draw on visible targets. Do not act. If missing, say so in done."); }
     if session.mode == Mode::Run && !show_only && !guard::asks(request) { prompt.push_str("\n\nNothing has been done yet. What you write now is done as you write it: begin with the first command."); }

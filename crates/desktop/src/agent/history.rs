@@ -9,13 +9,16 @@ pub fn with_history(session: &mut Session, request: &str, run: impl FnOnce(&mut 
     if reset { return Ok(Outcome { message:"Conversation cleared.".into(), ok:true }); }
     (session.entered, session.offhand, session.unseen, session.asking) = (false, false, false, false);
     session.began = Some(Instant::now());
+    session.history.current = None;
+    session.history.volume = None;
     let outcome = run(session).map_err(crate::providers::redact::scrub);
-    if session.private_answer { return outcome; }
+    if session.private_answer { session.history.change = None; return outcome; }
     // What ended before anybody knew whether it was meant for Openfall is talk too: nothing is kept of it.
     session.overheard = session.doubted && match &outcome { Ok(o) => o.ok && hearing::not_meant(super::telling::bare(&o.message).0), Err(_) => session.steps == 0 };
     session.tick = !session.overheard && outcome.as_ref().is_ok_and(|o| o.ok && super::telling::a_tick_will_do(session, request, &o.message));
     session.began = None;
     if session.overheard { return outcome; }
+    session.history.change = session.history.current.take().filter(|_| outcome.as_ref().is_ok_and(|o| o.ok));
     let mut history = std::mem::take(&mut session.history);
     history.remember(session, request, &outcome);
     session.history = history;
@@ -67,6 +70,12 @@ pub struct Conversation {
     last: Option<Instant>,
     #[serde(skip)]
     pub last_mark: Option<Marked>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) change: Option<crate::engine::session::repeat::Change>,
+    #[serde(skip)]
+    pub(crate) current: Option<crate::engine::session::repeat::Change>,
+    #[serde(skip)]
+    pub(crate) volume: Option<(i16,i16)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_search: Option<(std::time::SystemTime, String, u64)>,
 }

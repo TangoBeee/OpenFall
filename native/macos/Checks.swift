@@ -203,8 +203,23 @@ func checkMeaning() {
     if gone.count > 4 || gone.contains(where: { Ear.likely($0, near: true) >= 0.75 }) { print("  \(since): \(gone.map { ($0, Ear.likely($0, near: true)) })"); failures += 1 }
   }
   left(talk + film, since: 400)
+  let followups = [
+    "keep going", "actually the second one", "only the ones from today", "in a new tab", "without the header",
+    "same thing for Friday", "a bit faster", "one more like that", "please undo that", "not that one, the first one",
+    "use the last one", "just the first paragraph", "a little smaller", "only the newest three", "with the dates too",
+    "try the next one", "same as before", "now in Spanish", "make it a bit darker", "the other window",
+    "go back one step", "leave out the last line", "sort by size", "a bit further down", "only the unread ones",
+    "instead use the blue one", "the one on the left", "keep the title", "no, the next page", "and do the same for tomorrow"]
+  let contexts = [Ear.Moment(since: 10, sure: 0.98), .init(since: 44, sure: 0.98), .init(since: 60, sure: 0.98),
+                  .init(since: 89, sure: 0.98), .init(running: true, since: 30, sure: 0.98)]
+  for m in contexts {
+    for t in followups {
+      precondition(Ear.meaning(t, m) == .request(t) && !Ear.perhaps(t, m), t)
+    }
+  }
+  precondition(Ear.perhaps("please tell him I am late", .init(sure: 0.98)))
   var offered = 0, rooms = 0, takenRoom = 0
-  for m in [Ear.Moment(since: 900, sure: 0.98), .init(since: 17, sure: 0.98), .init(since: 26, sure: 0.98),
+  for m in contexts + [Ear.Moment(since: 900, sure: 0.98), .init(since: 17, sure: 0.98), .init(since: 26, sure: 0.98),
             .init(since: 89, sure: 0.98), .init(running: true, since: 0, sure: 0.98)] {
     for t in talk + film {
       rooms += 1
@@ -872,6 +887,10 @@ extension Composer {
     precondition(perhaps == nil, "no confidence and a low score")
     perhaps = ("find the green folder", [], now)
     offer("find the green folder", clear: false)
+    for word in ["no", "wait"] {
+      heardSoFar(word)
+      precondition(!held && offered)
+    }
     heardSoFar("stop")
     precondition(cancelled && !offered)
     ended("Stopped.", 0)
@@ -924,7 +943,9 @@ extension Composer {
     // A draft survives doubtful speech.
     (unsure, testVoiceSubmissions, asked) = (false, [], false)
     field.stringValue = "find a hotel in"
+    notice.close()
     heard("tell him I am late", sure: 0.95)
+    precondition(!notice.isUp)
     precondition(testVoiceSubmissions.isEmpty && field.stringValue == "find a hotel in" && !unsure && perhaps == nil, "\(testVoiceSubmissions)")
     field.stringValue = ""
     (perhaps, offered, heardAt) = (nil, false, 0)
@@ -1019,7 +1040,11 @@ extension Composer {
     if Ear.talk(talks) { keep(talks); leaveOffer(); precondition(testCues == 1) }
     use.call = true; later(2); cue("a call"); precondition(testCues == 1)
     use.call = false; use.aloud = [4242]; later(2)
-    precondition(moment.playing)
+    precondition(!moment.playing)
+    var recent = moment
+    recent.since = 10
+    recent.sure = 0.98
+    precondition(Ear.meaning("a bit further down", recent) == .request("a bit further down"))
     cue("a film"); precondition(testCues == 1)
     use = SoundUse(); later(2)
     clickedAt = now
@@ -1163,8 +1188,11 @@ extension Composer {
     ask()
     heard("yes", sure: 0.99)
     check([], true, "a yes for the island cannot allow a purchase")
-    precondition(!offered && perhaps == nil)
-    settled()
+    precondition(!offered && perhaps == nil && asking?.times == 2)
+    speaker.done()
+    time += 0.5
+    heard("yes", sure: 0.99)
+    check(["yes \(n)"], false, "a fresh answer to the repeated question")
     time += 10
     offer("find the red folder", clear: false)
     time += 6
@@ -1905,8 +1933,10 @@ extension Composer {
     neededAccess = "Accessibility"
     afterAccess = (.distantPast, { preconditionFailure("expired") })
     setupAccess()
+    let pageBefore = (accessPanel!.contentView as! Guide).page
     renderAccess([("", "Accessibility", true)])
     precondition(neededAccess == nil && afterAccess == nil)
+    precondition((accessPanel!.contentView as! Guide).page === pageBefore && pageBefore.subtitle!.stringValue.contains("expired"))
     finishAccess()
     working(); recording = true; spokenRun = true
     ended("", 77, untouched: true)

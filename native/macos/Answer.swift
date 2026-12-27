@@ -287,6 +287,7 @@ extension Composer {
   private func decide(_ answer: Answer, typed: Bool = false) {
     guard let q = asking else { return }
     if !typed && answer != .no && now < q.offerUntil {
+      asking?.offerUntil = -Double.infinity
       again()
       return
     }

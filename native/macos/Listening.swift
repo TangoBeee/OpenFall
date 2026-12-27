@@ -149,7 +149,7 @@ extension Composer {
     // While a task is stopping, it is as if it had just ended.
     let stopping = run != nil && cancelled
     return Ear.Moment(running: run != nil && !stopping, stands: stands, since: stopping ? 0 : now - max(lastExchange, clickedAt), asked: asked, first: now - clickedAt < 15, called: now - calledAt < 6, busy: busy,
-                      aside: sounds.call || busy && !song.isEmpty && ear?.cancelling == false, about: task + " " + question, playing: !song.isEmpty || !sounds.aloud.isEmpty)
+                      aside: sounds.call || busy && !song.isEmpty && ear?.cancelling == false, about: task + " " + question, playing: !song.isEmpty)
   }
   /// When listening went on and off, and why; for each sentence only how many words it had and how
   /// much it sounded like a request. Never the words.
@@ -243,14 +243,14 @@ extension Composer {
     dropCheck()
     guard selection == nil, captureID == nil, live == nil else { return }
     if speaker.on { interrupted(text); return }
-    if run != nil && !cancelled && !held && (Ear.stepsIn(text) || now - startedAt < 3) {
-      held = true
-      tell("hold")
-    }
     let moment = self.moment
     if offered {
       guard Ear.meaning(text, moment) == .stop else { return }
       leaveOffer()
+    }
+    if run != nil && !cancelled && !held && (Ear.stepsIn(text) || now - startedAt < 3) {
+      held = true
+      tell("hold")
     }
     // Whoever is at work with it may be about to ask for something: the agent gets ready while they speak.
     if run == nil, warm == nil, moment.together || Ear.named(text) { prewarm() }
@@ -326,7 +326,7 @@ extension Composer {
     // To end auto mode one hearing of it is enough, whoever may be meant.
     if auto, ([said] + others).contains(where: { Self.autoWish($0) == false }) { if held { tell("go") }; if run == nil { rest() }; _ = switches("auto mode off"); return }
     if offered, let p = perhaps {
-      if moment.busy || moment.aside || moment.playing || asking != nil {
+      if moment.busy || moment.aside || moment.playing || !sounds.aloud.isEmpty || asking != nil {
         leaveOffer()
         if !Ear.named(said), ListeningCues.reply(said, to: p.said, age: 0, sure: sure) == .take {
           if held { tell("go") }
@@ -365,7 +365,7 @@ extension Composer {
       if Ear.talk(text) || moment.sure ?? 1 < 0.55 && Ear.words(text).count > 2 { talk = talk.suffix(9) + [now] }
       if held { tell("go") }
       // Give them a moment to say it was for us.
-      if run == nil || watches, currentAgent?.route != "mcp", !typing, field.stringValue.isEmpty,
+      if run == nil || watches, sounds.aloud.isEmpty, currentAgent?.route != "mcp", !typing, field.stringValue.isEmpty,
         Ear.perhaps(text, moment, minimum: cues.minimum(now)) {
         perhaps = (text, rest, now)
         offer(Ear.bare(text), clear: true)
@@ -418,7 +418,10 @@ extension Composer {
       if run == nil {
         // They are writing: talk in the room does not wipe that away.
         if unsure, typing || !field.stringValue.isEmpty || currentAgent?.route == "mcp" {
-          missed("speech blocked", typing || !field.stringValue.isEmpty ? "Finish typing first." : "Say Openfall first.")
+          log("doubtful speech left alone: typing or external agent")
+          unsure = false
+          hearings = []
+          dropWarm()
           return
         }
         startedAt = now
@@ -428,7 +431,7 @@ extension Composer {
         sendRequest(line, spoken: true)
         return
       }
-      let perhaps = fromOffer || unsure && !Ear.stepsIn(words)
+      let perhaps = fromOffer || unsure
       if perhaps, Ear.talk(words) { talk = talk.suffix(9) + [now] }
       add(line, also, perhaps: perhaps)
       // They see that they were heard. Whether it was meant for the task is found out by the agent.
@@ -444,7 +447,7 @@ extension Composer {
     #else
     let delay = SoundUse.late
     #endif
-    guard !away, !speaker.on, cues.take(text, now, muted: SoundUse.muted, aside: moment.aside, playing: moment.playing, delay: delay) else { return }
+    guard !away, !speaker.on, cues.take(text, now, muted: SoundUse.muted, aside: moment.aside, playing: moment.playing || !sounds.aloud.isEmpty, delay: delay) else { return }
     #if CHECK_UI
     testCues += 1
     #else

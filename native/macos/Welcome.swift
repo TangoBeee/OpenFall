@@ -562,9 +562,12 @@ final class Page: NSView {
     addSubview(view)
     y += view.frame.height
   }
+  private(set) var subtitle: NSTextField?
   func head(_ title: String, _ text: String) {
     add(words(title, 27, .bold, wide: wide, center: true))
-    add(words(text, 14, .regular, 0.66, wide: min(wide, 400), center: true), gap: 7)
+    let detail = words(text, 14, .regular, 0.66, wide: min(wide, 400), center: true)
+    subtitle = detail
+    add(detail, gap: 7)
   }
   /// Rows on a card, with a thin line between them.
   func card(_ rows: [Row], gap: CGFloat) {
@@ -865,8 +868,10 @@ extension Composer: NSWindowDelegate {
     if let pending = afterAccess, pending.until <= Date() {
       (neededAccess, afterAccess) = (nil, nil)
       log("request: permission wait expired")
-      present(.access)
-      return news
+      if let field = guide.page.subtitle {
+        let text = field.stringValue.components(separatedBy: "\n").first ?? ""
+        field.attributedStringValue = words(text + "\nPermission wait expired. Try again.", 14, .regular, 0.66, wide: field.frame.width, center: true).attributedStringValue
+      }
     }
     if !touring, let key = neededAccess, let resume = afterAccess?.resume, rows.contains(where: { $0.1 == key && $0.2 }), !away, run == nil {
       afterAccess = nil

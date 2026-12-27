@@ -177,18 +177,32 @@ extension Ear {
     if greetings.contains(plain), moment.together, moment.sure ?? 1 >= 0.55 { return .request(rest) }
     if all.count == 1, all[0].allSatisfy(\.isASCII) { return moment.near && alone.contains(all[0]) ? .request(rest) : .ignore }
     let score = likely(rest, near: moment.near)
-    // Context alone should not turn ordinary conversation into a command.
-    if score < 0.75, moment.since < 90 || moment.running && !moment.stands,
-       likely(rest) < 0.1, likely(rest, near: true) < 0.75, !moment.remark(all) { return .ignore }
+    if score >= 0.75 && score >= moment.limit(rest) { return .request(rest) }
+    let near = moment.near || !moment.together ? score : likely(rest, near: true)
+    if moment.together || moment.running && !moment.stands {
+      // A low score by itself is common for a refinement. Personal conversation also
+      // gets a boost from context, even when it has no connection to the task.
+      if near < 0.75, all.count >= 4, all.contains("you") || all.contains("me"),
+        !all.contains(where: verbs.contains), !["can", "could", "would", "will", "please"].contains(all[0]),
+        !stepsIn(rest), likely(rest) < 0.1, !moment.remark(all) { return .ignore }
+      if (moment.recent || moment.running && !moment.stands && !moment.busy && !moment.playing),
+        moment.sure ?? 0 >= Moment.clear, !Set(all).isSubset(of: polite),
+        near >= Moment.maybe || adjustment(all) { return .request(rest) }
+    }
     if score >= moment.limit(rest) { return .request(rest) }
     // During a task most of what is said is about that. What is more likely for it than not, though it was heard badly, and
     // what was heard well and may be for it, goes to the agent as something in doubt: people who talk beside it change nothing.
     if moment.running, !moment.stands, !Set(all).isSubset(of: polite) {
-      let near = likely(rest, near: true), sure = moment.sure ?? 1
+      let sure = moment.sure ?? 1
       if sure >= Moment.clear && near >= 0.1 || sure >= 0.4 && near >= 0.6 && all.count > 1 { return .request(rest) }
     }
-    return moment.together && moment.sure ?? 1 >= Moment.clear && !Set(all).isSubset(of: polite) && likely(rest, near: true) >= Moment.maybe || moment.remark(all) ? .request(rest) : .ignore
+    return moment.together && moment.sure ?? 1 >= Moment.clear && !Set(all).isSubset(of: polite) && near >= Moment.maybe || moment.remark(all) ? .request(rest) : .ignore
   }
+  private static func adjustment(_ words: [String]) -> Bool {
+    guard let last = words.last, ["up", "down", "left", "right", "higher", "lower", "faster", "slower"].contains(last) else { return false }
+    return words.count <= 6 && words.dropLast().allSatisfy { ["a", "little", "bit", "more", "much", "further", "farther", "slightly", "just", "please"].contains($0) }
+  }
+
   /// 0 to 1: how much a sentence sounds like something said to a computer. Shortly after a
   /// request "the cheaper one" does too.
   static func likely(_ text: String, near: Bool = false) -> Double {
@@ -214,11 +228,11 @@ extension Ear {
   /// Left alone as talk in the room, but it may have been meant for Openfall.
   static func perhaps(_ text: String, _ moment: Moment, minimum: Double = 0.33) -> Bool {
     guard minimum.isFinite, !moment.aside, !moment.playing, !moment.busy, moment.sure ?? 0 >= Moment.clear else { return false }
-    let said = words(text)
-    guard said.count > 1, !named(text), !talk(text), let first = said.first,
+    let said = words(text).drop(while: { ["hey", "hi", "ok", "okay", "so", "well", "um", "uh", "now", "and", "then", "please", "also"].contains($0) })
+    guard said.count > 1, !named(text), !talk(said.joined(separator: " ")), let first = said.first,
       verbs.contains(first) || ["where", "when", "how", "what", "which", "why"].contains(first) else { return false }
     let score = likely(text, near: moment.near)
-    return score >= minimum && score < min(0.60, moment.limit(text)) && meaning(text, moment) == .ignore
+    return score >= minimum && score < moment.limit(text) && meaning(text, moment) == .ignore
   }
   /// Plainly said to someone else. One word, or a request it did not hear well, is no sign of that.
   static func talk(_ text: String) -> Bool {

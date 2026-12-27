@@ -279,7 +279,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     }
     sendRequest(field.stringValue, spoken:false)
   }
-  func missed(_ why: String, _ message: String) {
+  private func missed(_ why: String, _ message: String) {
     log("request: " + why)
     unsure = false
     hearings = []

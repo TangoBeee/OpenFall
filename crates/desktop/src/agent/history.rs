@@ -1,17 +1,24 @@
 use super::*;
 
 pub fn with_history(session: &mut Session, request: &str, run: impl FnOnce(&mut Session) -> Result<Outcome>) -> Result<Outcome> {
+    let _privacy = Privacy::enter(false);
     session.last_mark = None;
     let reset = matches!(request.trim().to_ascii_lowercase().as_str(), "new" | "reset");
     if reset || session.history.last.is_some_and(|t| t.elapsed().as_secs() >= KEPT) {
         session.history = Conversation::default();
     }
-    if session.placed() && (starts_anew(request) || request.to_ascii_lowercase().strip_prefix("open ").is_some_and(|a| session.has_app(a) && !crate::platform::is_browser(a))) {
-        let low = request.to_lowercase();
-        if !["search", "play", "continue", "go to", "visit", "find"].iter().any(|w| low.starts_with(w))
-            && !low.contains('.') && !low.contains("window") && !low.contains("tab") && !super::early::split(request,true,session).done.iter().any(|s| matches!(s, super::early::Certain::Site { .. })) {
-            session.history.browser = None;
-        }
+    if session.placed() {
+        let low = request.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+        let words = early::trim_fillers(&low);
+        let split = early::split(words,true,session);
+        let app = matches!(split.done.first(), Some(early::Certain::App(name)) if !crate::platform::is_browser(name) && !crate::platform::the_browser(name));
+        let fresh = !session.private_place() && ["new tab","open a new tab","open another tab"].iter().any(|s| words.starts_with(s));
+        let standalone = words.starts_with("open ");
+        let switch = words.starts_with("switch to ") || words.starts_with("check my ");
+        let web = early::place_words(words) || crate::platform::names_browser(words) || words.contains('.')
+            || ["search", "play", "continue", "go to", "visit", "find"].iter().any(|w| words.starts_with(w))
+            || !switch && split.done.iter().any(|s| matches!(s, early::Certain::Site { .. }));
+        if fresh || app || !web && (switch || standalone || starts_anew(words)) { session.history.browser = None; }
     }
     if reset { return Ok(Outcome { message:"Conversation cleared.".into(), ok:true }); }
     (session.entered, session.offhand, session.unseen, session.asking) = (false, false, false, false);
@@ -22,18 +29,29 @@ pub fn with_history(session: &mut Session, request: &str, run: impl FnOnce(&mut 
     session.private_task = false;
     session.begin_place(request);
     let low = request.to_lowercase();
-    let mut outcome = if ["other profile", "different profile", "another profile"].iter().any(|s| low.contains(s))
+    let mut outcome = if low.split(|c:char| !c.is_alphanumeric()).any(|w| w == "profile")
         && (low.contains("browser") || low.contains("go to") || low.contains('.') || crate::platform::is_browser(&session.app_name())) {
         Err("I can’t verify which browser profile is active.".into())
     } else { run(session).map_err(crate::providers::redact::scrub) };
-    if let Ok(o) = &mut outcome { session.place_outcome(o); }
+    if let Ok(o) = &mut outcome {
+        if !session.asking && o.message != stands::TIRED && o.ok { session.place_outcome(o); }
+        if session.private_task && session.asking {
+            let question = crate::providers::redact::scrub(session.disclosure.mask(&o.message));
+            o.message = if session.quotes_page(&question) || question.contains("://") || question.split_whitespace().any(|s| s.trim_end_matches('.').contains('.')) {
+                "How should I continue in the private window?".into()
+            } else { question };
+        }
+    }
     if session.private_task {
-        private_mode(false);
         session.memory.off = off;
         session.memory.about.clear();
         session.forget_private_page();
         outcome = outcome.map(|mut o| {
-            o.message = if o.ok { "Done." } else { "I couldn't complete the private task." }.into();
+            if !session.asking && o.message != stands::TIRED {
+                o.message = if !o.ok || guard::gave_up(&o.message) || guard::undone(&o.message) || guard::pending(&o.message) {
+                    "I couldn't complete the private task.".into()
+                } else { "Done.".into() };
+            }
             o
         }).map_err(|_| "I couldn't complete the private task.".to_string());
         session.began = None;

@@ -123,22 +123,25 @@ fn similar_places_stay_in_their_own_scope() {
     assert!(matches!(tab.find(&[row], false), Found::One(_)));
 }
 
+pub(crate) fn possible_place(s: &Session) -> bool {
+    s.spoken && std::iter::once(&s.user_request).chain(&s.hearings).any(|h| spoken_place(h).is_some())
+}
+
 pub(crate) fn heard(s: &mut Session, gate: &dyn Gate, showing: bool) -> Option<Target> {
     let mut choices = vec![];
-    for t in std::iter::once(&s.user_request).chain(&s.hearings).filter_map(|h| {
-        if s.spoken {
-            if let Some(place) = spoken_place(h) { return Some(place); }
+    let readings: Vec<_> = std::iter::once(&s.user_request).chain(&s.hearings).map(|h| {
+        (if s.spoken { spoken_place(h) } else { None }, if showing { target(h) } else { None })
+    }).collect();
+    for (guess, literal) in readings {
+        let confirmed = guess.filter(|t| {
+            if s.doubted || s.needs_access { return false; }
+            let nodes = match t.area { Some(a) => s.landmarks(a), None => s.visible_controls(gate) };
+            nodes.is_ok_and(|rows| matches!(t.find(&rows, false), Found::One(_)))
+        });
+        if let Some(t) = confirmed.or(literal) {
+            if !choices.contains(&t) { choices.push(t); }
         }
-        if showing { target(h) } else { None }
-    }) {
-        if !choices.contains(&t) { choices.push(t); }
     }
-    // A sound-alike place is only a hypothesis until one label matches there.
-    choices.retain(|t| {
-        if t.guessed.is_none() { return true; }
-        let nodes = match t.area { Some(a) => s.landmarks(a), None => s.visible_controls(gate) };
-        nodes.is_ok_and(|rows| matches!(t.find(&rows, false), Found::One(_)))
-    });
     if choices.len() < 2 || s.doubted { return choices.into_iter().next(); }
     let mut hit = None;
     let mut window = None;
@@ -154,6 +157,22 @@ pub(crate) fn heard(s: &mut Session, gate: &dyn Gate, showing: bool) -> Option<T
         }
     }
     hit.map(|(_, t)| t)
+}
+
+pub(crate) fn try_show(s: &mut Session, gate: &dyn Gate, showing: bool, mut ask: impl FnMut(&str, Option<&Shot>) -> Result<String>) -> Result<Option<Outcome>> {
+    // A guessed place needs a screen read. First establish who the words were for.
+    if s.doubted && possible_place(s) {
+        if let Some(done) = confirm(s, gate, &mut ask)? { return Ok(Some(done)); }
+    }
+    heard(s, gate, showing).map(|t| t.show(s, gate, ask)).transpose()
+}
+
+fn confirm(s: &mut Session, gate: &dyn Gate, ask: &mut impl FnMut(&str, Option<&Shot>) -> Result<String>) -> Result<Option<Outcome>> {
+    gate.settle()?;
+    let prompt = format!("Request: {}{}\nOnly classify it. Write just the think line.", s.user_request, hearing::doubt(s.since_last));
+    let said = ask(&prompt, None)?;
+    if said.lines().find_map(hearing::said_to) != Some(true) { return end(s, hearing::NOTHING, true).map(Some); }
+    hearing::taken(s)?.map(|message| end(s, &message, true)).transpose()
 }
 
 type Rect = [f64; 4];
@@ -189,13 +208,9 @@ impl Target {
     }
 
     pub(crate) fn show(&self, s: &mut Session, gate: &dyn Gate, mut ask: impl FnMut(&str, Option<&Shot>) -> Result<String>) -> Result<Outcome> {
-        gate.settle()?;
         if s.doubted {
-            let prompt = format!("Request: {}{}\nOnly classify it. Write just the think line.", s.user_request, hearing::doubt(s.since_last));
-            let said = ask(&prompt, None)?;
-            if said.lines().find_map(hearing::said_to) != Some(true) { return end(s, hearing::NOTHING, true); }
-            if let Some(message) = hearing::taken(s) { return end(s, &message, true); }
-        }
+            if let Some(done) = confirm(s, gate, &mut ask)? { return Ok(done); }
+        } else { gate.settle()?; }
         s.disclosure = crate::engine::disclosure::Disclosure::new(&s.user_request);
         s.show.status("Looking on screen");
         if self.guessed.is_some() {

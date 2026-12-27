@@ -320,10 +320,20 @@ pub(crate) fn place_words(text: &str) -> bool {
 pub(crate) fn site_ready(text: &str, placed: bool) -> bool {
     if placed || place_words(text) { return false; }
     let low = text.to_lowercase();
-    let words: Vec<_> = low.split_whitespace().collect();
-    for word in words.iter().skip(2) {
-        if matches!(*word, "in" | "on" | "with" | "using" | "inside") { return false; }
-        if matches!(*word, "and" | "then") || super::guard::DO.contains(word) { return true; }
+    let clause = opening::front(trim_fillers(&low));
+    let mut words = clause.split_whitespace();
+    if !words.any(|w| matches!(w,"open" | "visit" | "launch" | "navigate" | "go" | "head" | "show")) {
+        return !next_clause(&low).2;
+    }
+    let mut rest = words.peekable();
+    if rest.peek() == Some(&"to") { rest.next(); }
+    if rest.next().is_none() { return false; }
+    while let Some(word) = rest.next() {
+        if matches!(word,"in" | "on" | "with" | "using" | "inside") {
+            let browser = rest.clone().take_while(|w| !matches!(*w, "and" | "then")).collect::<Vec<_>>().join(" ");
+            if !crate::platform::is_browser(&browser) && !crate::platform::the_browser(&browser) { return false; }
+        }
+        if matches!(word, "and" | "then") || super::guard::DO.contains(&word) { return true; }
     }
     false
 }
@@ -438,6 +448,10 @@ mod tests {
             assert!(!site_ready(t,false));
         }
         assert!(!site_ready("open board.example and play",true));
+        assert!(site_ready("open youtube in chrome and play",false));
+        for t in ["can you open board.example", "can you open board.example in", "can you open board.example and play in incognito"] {
+            assert!(!site_ready(t,false));
+        }
         let s = split("Open Amazon and", false, &Mine);
         assert_eq!(s.done.len(), 1);
         let whole = run("Open Amazon and order something for my Raspberry Pi for AI development");

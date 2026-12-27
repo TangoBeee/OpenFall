@@ -64,6 +64,14 @@ fn only_local_changes_claim_a_retry_ticket() {
     assert!(s.ticket.is_some() && !path.exists());
     s.memory.command_with_ticket("forget everything", &mut s.ticket).unwrap();
     assert!(s.ticket.is_none() && path.exists());
+    s.ticket = Some(path.clone());
+    assert!(crate::cli::run::route(&mut s, &Allow, "forget everything", None, "local", &[], None, false).is_err());
+    s.spoken = true;
+    s.needs_access = false;
+    s.doubted = true;
+    s.hearings = vec!["where is the collar on my dog".into()];
+    let result = agent::point::try_show(&mut s, &Allow, false, |_, _| Ok("think to me".into()));
+    assert_eq!(result.err().as_deref(), Some("Request already stopped."));
     std::fs::remove_file(path).unwrap();
 }
 
@@ -200,6 +208,25 @@ fn only_showing_reads_surfaces_and_missing_marks_expire() {
     assert_eq!(s.surface_rows("Point at the Dock icons").len(), 1);
     let step = crate::engine::lines::parse("point #1").unwrap().unwrap().step(&|_,_| unreachable!()).unwrap();
     assert!(s.run(&step, &Allow).unwrap_err().contains("missing"));
+}
+
+#[test]
+fn a_guess_waits_for_confirmation_and_keeps_the_literal_target() {
+    let mut s = Session::new(Box::new(screen(Area::Menu)), true);
+    s.spoken = true;
+    s.doubted = true;
+    s.user_request = "point at a collar in my dog".into();
+    // A Dock read on this desktop would panic.
+    let done = agent::point::try_show(&mut s, &Allow, true, |_, _| Ok("think not for me".into())).unwrap();
+    assert!(done.is_some() && s.last_mark.is_none());
+    let mut s = Session::new(Box::new(screen(Area::Dock)), true);
+    s.spoken = true;
+    s.user_request = "point at a collar in my dog".into();
+    let literal = agent::point::target(&s.user_request).unwrap();
+    assert!(agent::point::heard(&mut s, &Allow, true) == Some(literal));
+    s.needs_access = true;
+    let result = crate::cli::run::route(&mut s, &Allow, "In my dog, where is Silver Finch?", None, "local", &[], None, false);
+    assert!(result.err().unwrap().contains("Accessibility"));
 }
 
 #[test]

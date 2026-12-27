@@ -452,6 +452,8 @@ pub trait Desktop {
     /// Use the person's pointer for gestures until told otherwise.
     fn lend(&mut self, _real: bool) {}
     /// Is the app that was worked in the one in front? True where this system cannot say.
+    /// Only after closing the final tab of the still-running browser.
+    fn private_after_close(&mut self, _old: &crate::platform::Identity) -> Result<()> { Err("No browser window is available.".into()) }
     fn gecko(&self) -> bool { false }
     fn in_front(&self) -> bool { true }
     /// Is the person in another app by now than when this one was looked for without a name, or on another page
@@ -1244,6 +1246,7 @@ impl Session {
         self.check_instance()?;
         self.fresh = None;
         let mut nodes = self.desk.read()?;
+        self.notice_private(&nodes);
         self.read_at = Some(Instant::now());
         self.truncation = self.desk.truncation();
         for n in &mut nodes {

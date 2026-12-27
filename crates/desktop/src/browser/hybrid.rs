@@ -256,6 +256,7 @@ impl Desktop for Hybrid {
     fn lend(&mut self, real: bool) {
         self.native.lend(real)
     }
+    fn private_after_close(&mut self, old: &crate::platform::Identity) -> crate::engine::session::Result<()> { if self.on_web { return Err("No native browser window.".into()); } self.native.private_after_close(old) }
     fn gecko(&self) -> bool { !self.on_web && self.native.gecko() }
     fn in_front(&self) -> bool { self.on_web || self.native.in_front() }
     fn moved_on(&self) -> bool { !self.on_web && self.native.moved_on() }

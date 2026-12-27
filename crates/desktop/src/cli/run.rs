@@ -333,25 +333,23 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     session.doubted = heard && open.is_none();
     session.unconfirmed = session.doubted;
     let showing = session.show_only() || session.coaching();
-    if showing && session.needs_access { return Err(NO_ACCESS.into()); }
+    if session.needs_access && (showing || agent::point::possible_place(session)) { return Err(NO_ACCESS.into()); }
+    let mut ready = None;
     if showing || session.spoken && !session.needs_access {
-        if let Some(target) = agent::point::heard(session, gate, showing) {
-            let mut model = None;
-            return target.show(session, gate, |prompt, shot| {
-                if model.is_none() { model = joined(warm.take()).ok(); }
-                match model.as_deref_mut() {
-                    Some(m) => agent::point::reply(m, gate, prompt, shot),
-                    None => Ok(String::new()),
-                }
-            });
-        }
+        if let Some(done) = agent::point::try_show(session, gate, showing, |prompt, shot| {
+            if ready.is_none() { ready = joined(warm.take()).ok(); }
+            match ready.as_deref_mut() {
+                Some(m) => agent::point::reply(m, gate, prompt, shot),
+                None => Ok(String::new()),
+            }
+        })? { return Ok(done); }
     }
     // "open chrome", then "go to example.com": the second one still means Chrome.
     session.browser_named = platform::names_browser(text) || open.is_some_and(|(task, _)| platform::names_browser(task))
         || session.history.last_request().is_some_and(platform::names_browser);
     // Whether it was meant for Openfall at all is for the agent to say: until then nothing is done about it.
     // `hearing::taken` does what is left out here.
-    let plain = !session.doubted && !showing && open.is_none() && session.mode == session::Mode::Run;
+    let plain = !session.unconfirmed && !showing && open.is_none() && session.mode == session::Mode::Run;
     let native = plain && early.is_empty() && !session.demo && !session.consent_per_app && !gate.talking() && !gate.waiting();
     let mut conflict = false;
     let chosen = if native || plain && !session.hearings.is_empty() {
@@ -363,7 +361,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     } else { None };
     let first = text;
     let text = chosen.as_deref().unwrap_or(text);
-    let plainly = !session.doubted && !showing && !conflict;
+    let plainly = !session.unconfirmed && !showing && !conflict;
     if native && !conflict {
         if let Some(fact) = platform::facts::asked(text) {
             let message = session.fact(fact, gate)?;
@@ -387,7 +385,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             }
         }
         use chrono::Local;
-        if let Some(said) = session.later.command_with_ticket(text, Local::now(), &mut session.ticket) {
+        if let Some(said) = session.later.command_with_ticket(text, Local::now(), &mut session.ticket)? {
             while gate.talking() && !gate.waiting() { gate.sleep(std::time::Duration::from_millis(15))?; }
             session.finish(&said);
             return Ok(agent::Outcome { message: said, ok: true });
@@ -405,19 +403,18 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             }
         }
     }
-    if let Some(said) = if plainly && !session.private_task { session.memory.command_with_ticket(text, &mut session.ticket) } else { None } {
+    if let Some(said) = if plainly && !session.private_task { session.memory.command_with_ticket(text, &mut session.ticket)? } else { None } {
         session.show.end(&said);
         return Ok(agent::Outcome { message: said, ok: true });
     }
     if plainly { session.memory.notice_with_ticket(text, &mut session.ticket)?; }
     // "No, not that one": what that name was taken for is not it.
     if plainly && agent::opening::refuses(text) {
-        if let Some((wish, _)) = session.history.last_request().and_then(agent::opening::wish) { session.memory.not_that(&wish.name()); }
+        if let Some((wish, _)) = session.history.last_request().and_then(agent::opening::wish) { session.memory.not_that(&wish.name(), &mut session.ticket)?; }
     }
-    let mut ready = None;
     if !conflict && !showing && open.is_none() && provider != "local" && agent::ask::fits(session, text) {
         let found = agent::ask::ahead(session, gate, text, heard).map_err(providers::redact::scrub)?;
-        let mut model = joined(warm.take())?;
+        let mut model = match ready.take() { Some(m) => m, None => joined(warm.take())? };
         if let Some(done) = agent::ask::run(session, gate, text, heard, found, model.as_mut()).map_err(providers::redact::scrub)? { return Ok(done); }
         ready = Some(model);
     }

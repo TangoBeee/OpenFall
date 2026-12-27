@@ -116,6 +116,8 @@ impl Session {
             // A sheet or new window of the same app is the step's effect: follow it.
             let now = match self.sync_instance().and_then(|_| self.read(gate)) {
                 Ok(n) => n,
+                Err(_) if self.wants_private_window() && matches!(op, Op::Key(k) if matches!(k.as_str(),"cmd+w" | "ctrl+w"))
+                    && self.desk.instance().ok().flatten().is_none() => return self.after_last_tab(gate).map(|nodes| (nodes,true,Some("Closed the last tab and opened the private window.".into()))),
                 Err(_) if elapsed() < cap && (web || round < delays.len() + 20) => continue,
                 Err(e) => return Err(format!("{UNKNOWN} ({e})")),
             };

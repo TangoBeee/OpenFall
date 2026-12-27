@@ -167,32 +167,32 @@ impl Memory {
     /// Requests about the memory itself, answered without a model.
     #[cfg(test)]
     pub fn command(&mut self, text: &str) -> Option<String> {
-        self.command_with_ticket(text, &mut None)
+        self.command_with_ticket(text, &mut None).unwrap()
     }
-    pub fn command_with_ticket(&mut self, text: &str, ticket: &mut Option<PathBuf>) -> Option<String> {
+    pub fn command_with_ticket(&mut self, text: &str, ticket: &mut Option<PathBuf>) -> Result<Option<String>, String> {
         let l = text.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
         let l = l.trim_start_matches("openfall").trim_start_matches([',', ' ']);
         if ["what do you remember", "what do you remember about me", "what do you know about me", "show me what you remember"].contains(&l) {
-            return Some(self.show());
+            return Ok(Some(self.show()));
         }
         if ["forget everything", "forget everything about me", "forget everything you remember", "clear your memory"].contains(&l) {
-            if let Err(e) = crate::engine::session::Session::claim_ticket(ticket) { return Some(e); }
+            crate::engine::session::Session::claim_ticket(ticket)?;
             self.clear();
-            return Some("Forgotten. Nothing is remembered now.".into());
+            return Ok(Some("Forgotten. Nothing is remembered now.".into()));
         }
         if let Some(what) = l.strip_prefix("forget that ") {
-            if !self.facts.iter().any(|f| alike(f, what).0 >= 0.5) { return Some("I had not remembered that.".into()); }
-            if let Err(e) = crate::engine::session::Session::claim_ticket(ticket) { return Some(e); }
+            if !self.facts.iter().any(|f| alike(f, what).0 >= 0.5) { return Ok(Some("I had not remembered that.".into())); }
+            crate::engine::session::Session::claim_ticket(ticket)?;
             self.facts.retain(|f| alike(f, what).0 < 0.5);
             self.save();
-            return Some("Forgotten.".into());
+            return Ok(Some("Forgotten.".into()));
         }
         if l.starts_with("remember ") && lasting(text).is_some() {
-            if self.off { return Some("Memory is off. Turn it on in the menu.".into()); }
-            let kept = match self.notice_with_ticket(text, ticket) { Ok(kept) => kept, Err(e) => return Some(e) };
-            return Some(if kept { "I'll remember that." } else { "That looks private or too long, so I did not keep it." }.into());
+            if self.off { return Ok(Some("Memory is off. Turn it on in the menu.".into())); }
+            let kept = self.notice_with_ticket(text, ticket)?;
+            return Ok(Some(if kept { "I'll remember that." } else { "That looks private or too long, so I did not keep it." }.into()));
         }
-        None
+        Ok(None)
     }
 
     /// The person answered a question. Choices are kept, permissions never.
@@ -275,11 +275,12 @@ impl Memory {
     /// The site that goes by this name.
     pub fn place(&self, name: &str) -> Option<&str> { self.names.iter().find(|n| !self.off && n.name == name && n.seen > 1).map(|n| n.site.as_str()) }
     /// "No, not that one."
-    pub fn not_that(&mut self, name: &str) {
-        if self.off { return; }
-        let before = self.names.len();
+    pub fn not_that(&mut self, name: &str, ticket: &mut Option<PathBuf>) -> Result<(), String> {
+        if self.off || !self.names.iter().any(|n| n.name == name) { return Ok(()); }
+        crate::engine::session::Session::claim_ticket(ticket)?;
         self.names.retain(|n| n.name != name);
-        if self.names.len() < before { self.save(); }
+        self.save();
+        Ok(())
     }
 
     /// Does this belong to a site or an app that the person neither names now nor is in? Words
@@ -372,10 +373,12 @@ mod tests {
         for (site, known) in [("wiki.acme.example", None), ("acme.example", None), ("wiki.acme.example", None), ("wiki.acme.example", Some("wiki.acme.example"))] { m.found("acme wiki", site); assert_eq!(m.place("acme wiki"), known); }
         assert!(m.show().ends_with("Sites it knows by name: paint website (jspaint.app), acme wiki (wiki.acme.example)"));
         for (name, site) in [("my bank website", "mybank.example"), ("savings website", "savings-bank.example"), ("savings website", "citibank.com"), ("gas website", "pay.gas.example")] { m.found(name, site); assert_eq!(m.place(name), None, "{name} {site}"); }
-        m.not_that("paint website");
+        assert!(m.not_that("paint website", &mut Some(std::env::temp_dir())).is_err());
+        assert!(m.place("paint website").is_some());
+        m.not_that("paint website", &mut None).unwrap();
         assert_eq!(m.place("paint website"), None);
         m.off = true;
-        m.not_that("acme wiki");
+        m.not_that("acme wiki", &mut None).unwrap();
         m.found("paint website", "jspaint.app");
         assert_eq!((m.place("acme wiki"), m.names.len()), (None, 1));
         m.clear();

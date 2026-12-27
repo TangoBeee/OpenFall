@@ -32,7 +32,7 @@ impl Tabs {
     fn added(&self, window: &Identity, nodes: &[Node]) -> Option<(u64,u64)> {
         let tab = selected(nodes)?;
         let now = Self::keys(nodes);
-        (self.0 == stamp(window) && !self.1.is_empty() && !self.1.contains(&tab)
+        (self.0 == stamp(window.place_id()) && !self.1.is_empty() && !self.1.contains(&tab)
             && now.len() == self.1.len()+1 && self.1.is_subset(&now)).then_some((self.0,tab))
     }
 }
@@ -56,8 +56,12 @@ pub(super) fn normal(action: &str) -> bool {
 }
 
 fn private_controls(nodes: &[Node]) -> bool {
-    nodes.iter().any(|n| n.toolbar && !n.edit && matches!(n.role.as_str(), "button" | "status" | "label")
-        && matches!(n.name.to_lowercase().as_str(), "private browsing" | "incognito" | "inprivate" | "private window"))
+    nodes.iter().any(|n| {
+        if !n.toolbar || n.edit || !matches!(n.role.as_str(), "button" | "menubutton" | "text" | "status" | "label") { return false; }
+        let name = n.name.trim().to_lowercase();
+        ["private browsing", "incognito", "inprivate", "private window"].iter().any(|word|
+            name.strip_prefix(word).is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '(', ':'])))
+    })
 }
 
 pub(crate) fn private_words(text: &str) -> bool {
@@ -67,7 +71,7 @@ pub(crate) fn private_words(text: &str) -> bool {
 
 impl Session {
     pub(super) fn tabs_before(&self) -> Option<Tabs> {
-        Some(Tabs(stamp(self.instance.as_ref()?), Tabs::keys(&self.nodes)))
+        Some(Tabs(stamp(self.instance.as_ref()?.place_id()), Tabs::keys(&self.nodes)))
     }
 
     pub(super) fn remember_early(&mut self, before: Tabs) {
@@ -79,7 +83,7 @@ impl Session {
         let Ok(nodes) = self.desk.read() else { return false };
         self.adopt(nodes);
         self.on_site(host) && selected(&self.nodes) == Some(tab) && self.desk.in_front()
-            && self.desk.instance().ok().flatten().map(stamp) == Some(win)
+            && self.desk.instance().ok().flatten().map(|id| stamp(id.place_id())) == Some(win)
             && self.desk.perform(None, &Op::Key(if cfg!(target_os="macos") { "cmd+w" } else { "ctrl+w" }.into())).is_ok()
     }
 
@@ -88,7 +92,7 @@ impl Session {
         gate.check()?;
         let before = self.original_tabs.take().ok_or(LOST)?;
         let wrong = self.desk.instance()?.ok_or(LOST)?;
-        if before.0 != stamp(&wrong) || !self.desk.in_front() { return Err(LOST.into()); }
+        if before.0 != stamp(wrong.place_id()) || !self.desk.in_front() { return Err(LOST.into()); }
         self.desk.rebind()?;
         let nodes = self.desk.read()?;
         self.early_tab = before.added(&wrong, &nodes);
@@ -101,6 +105,11 @@ impl Session {
             }
         }
         Err(LOST.into())
+    }
+
+    pub(crate) fn quotes_page(&self, question: &str) -> bool {
+        self.desk.app().split_once(" — ").is_some_and(|(_,t)| !t.is_empty() && question.contains(t))
+            || self.nodes.iter().any(|n| [&n.name,&n.value].iter().any(|v| v.len() > 5 && question.contains(v.as_str())))
     }
 
     pub(crate) fn forget_private_page(&mut self) {
@@ -144,21 +153,21 @@ impl Session {
         let fixed = low.contains("this tab") || low.contains("current tab");
         let here = fixed || low.contains("this window") || low.contains("current window");
         let regular = low.contains("normal window") || low.contains("regular window");
+        if (fixed || (private || here || regular) && self.nodes.is_empty()) && !new && self.attached && is_browser(&self.app_name()) {
+            if let Ok(nodes) = self.desk.read() { self.adopt(nodes); }
+        }
         let marked = private_controls(&self.nodes);
         let leaving_private = self.private_place() && (regular || other);
         if private || new || other || here || regular || marked {
             if !private && !marked && !self.placed() && !is_browser(&self.app_name()) && !self.nodes.iter().any(|n| n.toolbar && n.edit)
                 && !low.contains("browser") && !crate::platform::names_browser(low)
-                && !low.split_whitespace().any(|w| w.contains('.') && crate::net::navigation::normalize_url(w).is_ok()) { return; }
-            let origin = self.desk.instance().ok().flatten().map(stamp);
+                && !low.split_whitespace().any(|w| w.contains('.') && crate::net::navigation::place(w).is_some()) { return; }
+            let origin = self.desk.instance().ok().flatten().map(|id| stamp(id.place_id()));
             let previous = self.history.browser.as_ref().filter(|p| p.private).and_then(|p| p.window);
             let known = previous.is_some() && previous == origin;
             let away = other || regular && (previous.is_some() || marked);
             if new || away || here || regular || !known {
                 let fixed = fixed && !new && !away;
-                if fixed && self.attached && self.instance.as_ref().map(stamp) == origin {
-                    if let Ok(nodes) = self.desk.read() { self.adopt(nodes); }
-                }
                 self.history.browser = Some(Place {
                     fixed, tab: if fixed { selected(&self.nodes) } else { None },
                     private: private || !new && !away && (known || marked), new,
@@ -170,6 +179,17 @@ impl Session {
         if self.private_place() || marked || leaving_private { self.hide_place(); }
     }
 
+    pub(super) fn notice_private(&mut self, nodes: &[Node]) {
+        if !self.private_task && self.attached && private_controls(nodes) {
+            if !self.placed() {
+                self.history.browser = Some(Place { private:true, window:self.instance.as_ref().map(|id| stamp(id.place_id())), ..Default::default() });
+            }
+            self.hide_place();
+        }
+    }
+
+    pub(super) fn fixed_tab(&self) -> bool { self.history.browser.as_ref().is_some_and(|p| p.fixed) }
+
     fn hide_place(&mut self) {
         crate::agent::private_mode(true);
         self.private_task = true;
@@ -179,7 +199,7 @@ impl Session {
 
     pub(super) fn check_place(&self, live: Option<&Identity>) -> Result<()> {
         if let Some(window) = self.history.browser.as_ref().and_then(|p| p.window) {
-            if !self.desk.in_front() || live.map(stamp) != Some(window) { return Err(LOST.into()); }
+            if !self.desk.in_front() || live.map(|id| stamp(id.place_id())) != Some(window) { return Err(LOST.into()); }
         }
         Ok(())
     }
@@ -195,7 +215,7 @@ impl Session {
         // An app can still report its own focused window after another app took the front.
         self.attach(None, gate)?;
         self.observe(None, gate)?;
-        let id = stamp(self.instance.as_ref().ok_or(LOST)?);
+        let id = stamp(self.instance.as_ref().ok_or(LOST)?.place_id());
         let marked = private_controls(&self.nodes);
         if !is_browser(&self.app_name()) && !self.nodes.iter().any(|n| n.toolbar && n.edit) { return Err(LOST.into()); }
         self.check_tab(&self.nodes)?;
@@ -227,18 +247,18 @@ impl Session {
         self.history.browser = Some(Place { private, new: true, ..Default::default() });
         if private { self.hide_place(); }
         self.original_tabs = self.tabs_before();
-        let old = self.instance.clone().ok_or(LOST)?;
+        let old = self.instance.clone();
         for _ in 0..50 {
             gate.sleep(Duration::from_millis(40))?;
             if let Ok(Some(now)) = self.desk.instance() {
-                if old.window_moved(&now) {
+                if old.as_ref().is_none_or(|w| w.window_moved(&now)) {
                     self.desk.rebind()?;
                     if self.desk.instance()?.as_ref() != Some(&now) { continue; }
                     if !self.desk.in_front() { continue; }
-                    if private && !menu && (low.ends_with("+p") != self.desk.gecko()) && !private_controls(&self.desk.read()?) { return Err(LOST.into()); }
+                    if private && !menu && !private_controls(&self.desk.read()?) { continue; }
                     self.instance = Some(now.clone());
                     self.clear_followups();
-                    self.history.browser = Some(Place { private, window: Some(stamp(now)), ..Default::default() });
+                    self.history.browser = Some(Place { private, window: Some(stamp(now.place_id())), ..Default::default() });
                     return Ok(());
                 }
             }
@@ -248,7 +268,7 @@ impl Session {
 
     pub(crate) fn place_outcome(&self, out: &mut crate::agent::Outcome) {
         if let Some(p) = &self.history.browser {
-            if !self.desk.in_front() || self.place_failed || p.window.is_none() || self.desk.instance().ok().flatten().as_ref().map(stamp) != p.window
+            if !self.desk.in_front() || self.place_failed || p.window.is_none() || self.desk.instance().ok().flatten().as_ref().map(|id| stamp(id.place_id())) != p.window
                 || self.check_tab(&self.nodes).is_err() || private_words(&out.message) && !p.private
                 || crate::platform::names_browser(&out.message) && !self.app_name().split_whitespace().any(|w| is_browser(w) && out.message.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|word| word == w.to_lowercase())) {
                 out.ok = false;
@@ -259,6 +279,21 @@ impl Session {
 }
 
 impl Session {
+    pub(super) fn after_last_tab(&mut self, gate: &dyn Gate) -> Result<Vec<Node>> {
+        let old = self.instance.clone().ok_or(LOST)?;
+        if !self.desk.in_front() || self.unconfirmed || !self.user_request.to_lowercase().contains("new") { return Err(LOST.into()); }
+        let keys = if self.desk.gecko() { "cmd+shift+p" } else { "cmd+shift+n" };
+        let risk = self.with_held(risk::assess(&Op::Key(keys.into()), None, &[], &self.app_name(), self.ordered()));
+        let course = self.course(risk, stakes::Step { label: keys, ..Default::default() });
+        self.cleared(course, "Open a private window", "Open a private window", gate)?;
+        gate.check()?;
+        self.desk.private_after_close(&old)?;
+        self.instance = None;
+        self.opened_window(keys, false, gate)?;
+        if !self.instance.as_ref().is_some_and(|now| old.same_process(now)) { return Err(LOST.into()); }
+        self.peek(gate)
+    }
+
     pub(super) fn closed_place(&mut self, step: &Step) {
         if !self.placed() || !matches!(step, Step::Key { keys } if matches!(shortcut(keys).as_str(), "cmd+w" | "ctrl+w" | "cmd+shift+w" | "ctrl+shift+w")) { return; }
         if self.history.browser.as_ref().is_some_and(|p| p.window.is_some()) && self.desk.instance().ok().flatten() != self.instance {
@@ -275,7 +310,15 @@ impl Session {
     pub(super) fn before_place_step(&mut self, step: &Step, gate: &dyn Gate) -> Result<()> {
         if self.place_failed && !self.placed() && self.private_task { return Err(LOST.into()); }
         if !self.placed() { return Ok(()); }
-        if self.private_place() && matches!(step,Step::Key { .. } | Step::Menu { .. }) && !self.desk.in_front() { return Err(LOST.into()); }
+        if self.private_place() && matches!(step,Step::Key { .. } | Step::Menu { .. }) && !self.desk.in_front() {
+            if !self.wants_private_window() { return Err(LOST.into()); }
+            if matches!(step, Step::Key { keys } if private_key(keys)) {
+                let app = self.app_name();
+                self.desk.open(&app)?;
+                self.on_attached(gate)?;
+                if !self.desk.in_front() { return Err(LOST.into()); }
+            } else if !matches!(step, Step::Menu { id:None, .. }) { return Err(LOST.into()); }
+        }
         match step {
             Step::Key { keys } => self.guard_window(keys)?,
             Step::Menu { name, .. } => self.guard_window(name)?,
@@ -290,7 +333,7 @@ impl Session {
                 _ => ()
             }
             self.at_place(gate)?;
-        } else {
+        } else if self.history.browser.as_ref().is_some_and(|p| p.fixed && p.tab.is_some()) {
             self.sync_instance()?;
             let nodes = self.peek(gate)?;
             self.check_tab(&nodes)?;
@@ -300,7 +343,7 @@ impl Session {
     }
 
     pub(super) fn after_place_step(&mut self, step: &Step) -> Result<()> {
-        if !self.placed() { return Ok(()); }
+        if !self.placed() || self.wants_private_window() && matches!(step,Step::Key { keys } if matches!(shortcut(keys).as_str(),"cmd+w" | "ctrl+w")) { return Ok(()); }
         let keys = match step { Step::Key { keys } => keys.to_lowercase(), _ => String::new() };
         if matches!(keys.as_str(), "cmd+w" | "ctrl+w" | "command+w") && self.history.browser.as_ref().is_some_and(|p| p.window.is_some()) {
             if self.private_place() {
@@ -374,6 +417,7 @@ mod window_place {
     }
     #[derive(Default)]
     struct State {
+        missing: bool, last: bool, marked: bool, shift: bool, writing: bool, disabled: bool,
         reads: usize, behind: bool, moved: bool, diverted: bool, redirects: bool, gecko: bool, local: bool,
         app: String, window: usize, tab: usize, focused: bool, bar: String, page: String,
         sent: Vec<(usize, usize)>, system: usize, lost: bool, wrong: bool,
@@ -386,11 +430,20 @@ mod window_place {
         fn has_app(&self, _: &str) -> bool { false }
         fn gecko(&self) -> bool { self.0.borrow().gecko }
         fn in_front(&self) -> bool { !self.0.borrow().behind }
+        fn private_after_close(&mut self, _: &Identity) -> Result<()> {
+            let mut d = self.0.borrow_mut();
+            assert!(d.missing);
+            d.missing = false;
+            d.window += 1;
+            d.marked = true;
+            Ok(())
+        }
         fn instance(&self) -> Result<Option<Identity>> {
+            if self.0.borrow().missing { return Err("No attached window".into()); }
             Ok(Some(Identity::new(7, 9, "Leaf".into(), self.0.borrow().window.to_string())))
         }
         fn app(&self) -> String { let d=self.0.borrow(); format!("{} — {}", if d.app.is_empty() { "Leaf" } else { &d.app }, d.page) }
-        fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+        fn open(&mut self, _: &str) -> Result<()> { self.0.borrow_mut().behind = false; Ok(()) }
         fn open_url(&mut self, _: &str, _: Option<&str>) -> Result<()> { self.0.borrow_mut().system += 1; Ok(()) }
         fn commands(&mut self, _: bool) -> Option<Vec<Command>> {
             if self.gecko() { return None; }
@@ -401,6 +454,7 @@ mod window_place {
             let mut d = self.0.borrow_mut();
             d.window += 1;
             d.page = "Blank".into();
+            d.behind = false;
             Ok(true)
         }
         fn read(&mut self) -> Result<Vec<Node>> {
@@ -409,14 +463,17 @@ mod window_place {
             let mut nodes = vec![Node { toolbar: true, edit: true, focused: d.focused, ..Node::new("url","textfield",if d.local { "Ort" } else { "Address" },&d.bar) },
                 Node { toolbar: true, ..Node::new(format!("t{}",d.tab),"tab","Board","selected") },
                 Node::new("body","text",&d.page,"")];
+            if d.marked { nodes.push(Node { toolbar:true, ..Node::new("mode","menubutton","Incognito (2)","") }); }
+            if d.shift && d.focused { nodes.insert(0,Node::new("extra","text","Hint","")); }
+            if d.writing { nodes.push(Node { edit:true, ..Node::new("draft","textarea","Draft","unsaved") }); }
             if d.diverted { nodes.push(Node { toolbar:true, ..Node::new("t0","tab","Original","") }); }
             Ok(nodes)
         }
-        fn perform(&mut self, _: Option<usize>, op: &Op) -> Result<()> {
+        fn perform(&mut self, index: Option<usize>, op: &Op) -> Result<()> {
             let mut d = self.0.borrow_mut();
             match op {
                 Op::Focus => d.focused = true,
-                Op::Fill(url) => { d.bar = url.clone(); if d.lost { d.window += 1; } }
+                Op::Fill(url) => { if d.shift { assert_eq!(index,Some(1)); } d.bar = url.clone(); if d.lost { d.window += 1; } }
                 Op::Key(k) if k == "return" => {
                     let at = (d.window,d.tab);
                     d.sent.push(at);
@@ -426,7 +483,8 @@ mod window_place {
                     if d.moved { d.moved = false; d.window = 0; d.tab = 1; d.diverted = true; }
                     if d.wrong { d.bar = "elsewhere.example".into(); }
                 }
-                Op::Key(k) if d.gecko && k.ends_with("shift+p") => { d.window += 1; d.page = "Blank".into(); }
+                Op::Key(k) if d.last && k.ends_with("+w") => { assert!(!d.missing); d.missing = true; }
+                Op::Key(k) if private_key(k) => { d.marked = !d.disabled; d.behind = false; d.window += 1; d.page = "Blank".into(); }
                 Op::Key(k) if d.diverted && k.ends_with("+w") => { d.diverted = false; d.window = 1; d.tab = 0; d.bar.clear(); }
                 Op::Key(k) if k.ends_with("+t") || k.ends_with("+w") => d.tab += 1,
                 _ => return Err("unexpected action".into()),
@@ -520,7 +578,7 @@ mod window_place {
     #[test]
     fn results_beside_the_page() {
         let (mut s,d) = setup();
-        s.begin_place("this tab");
+        s.begin_place("this window");
         s.keep_tabs = true;
         let to = Results { url: "https://board.example/find?q=pawn".into(), text: "pawn".into(), all: true };
         assert!(s.to_results(to, &Allow).unwrap());
@@ -649,6 +707,110 @@ mod window_place {
         let mut out = Outcome { message:"Opened in Chrome".into(), ok:true };
         s.place_outcome(&mut out);
         assert!(out.ok);
+    }
+
+    #[test]
+    fn shortcut_requires_browser_evidence() {
+        for (gecko,keys) in [(true,"cmd+shift+p"),(false,"cmd+shift+n")] {
+            let (mut s,d) = setup();
+            d.borrow_mut().gecko = gecko;
+            d.borrow_mut().disabled = true;
+            s.begin_place("open a new private window");
+            assert!(s.run(&Step::Key { keys:keys.into() },&Allow).is_err());
+            assert!(s.wants_private_window() && go(&mut s).is_err());
+            assert_eq!(d.borrow().system,0);
+        }
+    }
+
+    #[test]
+    fn already_private_and_behind() {
+        let (mut s,d) = setup();
+        d.borrow_mut().app = "Zen".into();
+        d.borrow_mut().marked = true;
+        s.nodes.clear();
+        s.begin_place("go there in a private window");
+        assert!(s.private_place() && !s.wants_private_window());
+        assert!(private_controls(&[Node { toolbar:true, ..Node::new("mode","text","Private Browsing: active","") }]));
+        let (mut s,d) = setup();
+        d.borrow_mut().behind = true;
+        s.begin_place("open a new private window");
+        s.run(&Step::Menu { id:None,name:"File > New Private Window".into() },&Allow).unwrap();
+        go(&mut s).unwrap();
+        assert_eq!(d.borrow().sent,[(1,0)]);
+    }
+
+    #[test]
+    fn last_tab_then_private() {
+        let (mut s,d) = setup();
+        let request = "close this tab and open a new incognito window";
+        s.user_request = request.into();
+        d.borrow_mut().last = true;
+        s.begin_place(request);
+        s.run(&Step::Key { keys:"cmd+w".into() },&Allow).unwrap();
+        go(&mut s).unwrap();
+        assert_eq!(d.borrow().sent,[(1,0)]);
+    }
+
+    #[test]
+    fn fixed_tab_and_shifted_address() {
+        let (mut s,d) = setup();
+        s.begin_place("in this window");
+        let reads = d.borrow().reads;
+        s.before_place_step(&Step::Key { keys:"cmd+l".into() },&Allow).unwrap();
+        assert_eq!(d.borrow().reads,reads);
+        s.begin_place("in this tab");
+        d.borrow_mut().writing = true;
+        d.borrow_mut().shift = true;
+        go(&mut s).unwrap();
+        assert_eq!(d.borrow().sent,[(0,0)]);
+    }
+
+    #[test]
+    fn private_outcomes_and_scope() {
+        let (mut s,_) = setup();
+        s.user_request = "in a private window".into();
+        assert!(go(&mut s).is_err());
+        assert!(!crate::agent::is_private());
+        for message in ["Which side?",crate::agent::stands::TIRED] {
+            let (mut s,_) = setup();
+            let out = with_history(&mut s,"private window",|s| {
+                s.asking = message.ends_with('?');
+                assert_eq!(crate::agent::public_text("Waiting for your approval"),"Waiting for your approval");
+                Ok(Outcome { message:message.into(), ok:true })
+            }).unwrap();
+            assert_eq!(out.message,message);
+            assert!(!crate::agent::is_private());
+        }
+    }
+
+    #[test]
+    fn short_commands_profiles_and_files() {
+        for words in ["open Notes.", "switch to Slack", "check my mail","open a new tab and search X"] {
+            let (mut s,_) = setup();
+            s.begin_place("this window");
+            with_history(&mut s,words,|s| {
+                assert!(!s.placed(),"{words}");
+                Ok(Outcome { message:"ok".into(), ok:true })
+            }).unwrap();
+        }
+        for words in ["open main.rs in a new window","open config.json in a new window"] {
+            let (mut s,_) = setup();
+            s.nodes.clear();
+            s.begin_place(words);
+            assert!(!s.placed());
+        }
+        for profile in ["work profile","personal profile","guest profile","profile 2"] {
+            let (mut s,_) = setup();
+            assert!(with_history(&mut s,&format!("open board.example in {profile}"), |_| unreachable!()).is_err());
+        }
+    }
+
+    #[cfg(target_os="macos")]
+    #[test]
+    fn stable_window_number() {
+        let id = |win:&str| Identity::new(1,2,"Leaf".into(),win.into());
+        assert_eq!(stamp(id("42:11").place_id()),stamp(id("42:22").place_id()));
+        assert_ne!(stamp(id("42:11").place_id()),stamp(id("43:11").place_id()));
     }
 
     #[test]

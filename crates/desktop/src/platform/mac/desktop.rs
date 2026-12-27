@@ -365,6 +365,12 @@ impl Desktop for Native {
     fn lend(&mut self, real: bool) {
         self.lent = real;
     }
+    fn private_after_close(&mut self, old: &crate::platform::Identity) -> crate::engine::session::Result<()> {
+        let (started, executable) = proc_info(self.pid)?;
+        let current = crate::platform::Identity::new(self.pid as u32, started, executable, String::new());
+        if !old.same_process(&current) || !self.in_front() || self.window().is_some() { return Err("The browser changed.".into()); }
+        self.chord(if self.gecko { "cmd+shift+p" } else { "cmd+shift+n" })
+    }
     fn gecko(&self) -> bool { self.gecko }
     fn in_front(&self) -> bool { frontmost() == Some(self.pid) }
     fn elsewhere(&self) -> bool {

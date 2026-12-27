@@ -415,6 +415,11 @@ impl Session {
         }
         let nodes = self.peek(gate)?;
         self.adopt(nodes);
+        if self.private_place() {
+            self.at_results = self.results.take();
+            let url = self.at_results.as_ref().map_or_else(|| site.url.clone(), |r| r.url.clone());
+            return self.goto_place(&url,gate).map(Some);
+        }
         // Not in front: another tab may have it.
         if !self.on_site(&site.host) && !self.to_tab_of(&site.host, gate)? { return Ok(None); }
         let path = site.url.splitn(4, '/').nth(3).unwrap_or_default();
@@ -449,7 +454,7 @@ impl Session {
         let host = target.host;
         self.at_place(gate)?;
         crate::keep_out::rules().app(&self.app_name())?;
-        if self.passing || self.keep_tabs || self.holds_writing() { self.beside_place(gate)?; }
+        if !self.fixed_tab() && (self.passing || self.keep_tabs || self.holds_writing()) { self.beside_place(gate)?; }
         let old = self.nodes.clone();
         if !self.in_tab(url, gate)? {
             self.check_instance()?;
@@ -490,14 +495,15 @@ impl Session {
                 .or_else(|| self.nodes.iter().position(address))
                 .or_else(|| { let mut fields = self.nodes.iter().enumerate().filter(|(_,n)| n.toolbar && n.edit); let (i,_) = fields.next()?; fields.next().is_none().then_some(i) })
         } else { self.nodes.iter().position(address) };
-        let Some(i) = field else { return Ok(false) };
+        let Some(mut i) = field else { return Ok(false) };
         let key = self.nodes[i].key.clone();
         if self.placed() { self.check_instance()?; self.check_tab(&self.nodes)?; }
         if self.desk.perform(Some(i), &Op::Focus).is_err() { return Ok(false); }
         if self.placed() {
             let nodes = self.peek(gate)?;
             self.check_tab(&nodes)?;
-            if !nodes.get(i).is_some_and(|n| n.focused && n.key == key && n.toolbar && n.edit) { return Ok(false); }
+            let Some(now) = nodes.iter().position(|n| n.focused && n.key == key && n.toolbar && n.edit) else { return Ok(false) };
+            i = now;
             self.check_instance()?;
         }
         if self.desk.perform(Some(i), &Op::Fill(url.into())).is_err() { return Ok(false); }
@@ -505,8 +511,8 @@ impl Session {
         let nodes = self.peek(gate)?;
         self.adopt(nodes);
         if self.placed() { self.check_instance()?; self.check_tab(&self.nodes)?; }
-        let plain = |s: &str| s.trim().trim_start_matches("https://").trim_end_matches('/').to_owned();
-        if !self.nodes.iter().any(|n| n.key == key && n.focused && plain(&n.value) == plain(url)) {
+        let plain = |s: &str| navigation::normalize_url(s.trim()).map(|u| u.url.trim_end_matches('/').to_owned()).unwrap_or_default();
+        if !self.nodes.iter().any(|n| n.key == key && n.focused && n.toolbar && n.edit && !plain(url).is_empty() && plain(&n.value) == plain(url)) {
             // Put the page's own address back.
             for _ in 0..2 {
                 if self.placed() { self.check_instance()?; }

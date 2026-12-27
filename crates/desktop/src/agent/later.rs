@@ -404,30 +404,30 @@ impl Later {
     /// "What is scheduled?", "cancel the reminder": answered without a model.
     #[cfg(test)]
     pub fn command(&mut self, text: &str, now: DateTime<Local>) -> Option<String> {
-        self.command_with_ticket(text, now, &mut None)
+        self.command_with_ticket(text, now, &mut None).unwrap()
     }
-    pub fn command_with_ticket(&mut self, text: &str, now: DateTime<Local>, ticket: &mut Option<PathBuf>) -> Option<String> {
+    pub fn command_with_ticket(&mut self, text: &str, now: DateTime<Local>, ticket: &mut Option<PathBuf>) -> Result<Option<String>, String> {
         let l = words(trim_fillers(text)).into_iter().map(|w| w.low).collect::<Vec<_>>();
         let kind = |w: &str| matches!(w, "scheduled" | "reminder" | "reminders" | "timer" | "timers" | "schedule" | "later" | "planned" | "pending" | "waiting" | "upcoming");
-        if l.len() > 14 || !l.iter().any(|w| kind(w)) { return None; }
+        if l.len() > 14 || !l.iter().any(|w| kind(w)) { return Ok(None); }
         const PLAIN: &[&str] = &["the", "a", "my", "all", "me", "is", "are", "what", "whats", "what's", "which", "do", "you", "have", "i", "of", "for", "task", "tasks", "thing", "things", "that", "this", "to", "any", "list", "show", "tell", "cancel", "delete", "remove", "clear", "stop", "forget", "it", "every", "everything", "them", "about", "at", "in", "anything", "openfall", "there", "one"];
         let own: Vec<&String> = l.iter().filter(|w| !PLAIN.contains(&w.as_str()) && !kind(w) && !w.is_empty()).collect();
         self.read();
         if matches!(l[0].as_str(), "cancel" | "delete" | "remove" | "clear" | "stop" | "forget") {
-            if self.all.is_empty() { return own.is_empty().then(|| "Nothing is waiting.".into()); }
+            if self.all.is_empty() { return Ok(own.is_empty().then(|| "Nothing is waiting.".into())); }
             let hits: Vec<u64> = self.all.iter().filter(|t| { let has = words(&format!("{} {}", t.text, told(&When { at: moment(t.at), every: t.every }, now))); own.iter().all(|o| has.iter().any(|h| h.low == **o)) })
                 .filter(|t| !(l.iter().any(|w| w.starts_with("reminder")) && !t.remind)).map(|t| t.id).collect();
             let every = l.iter().any(|w| matches!(w.as_str(), "all" | "everything" | "every"));
-            return match hits.len() {
+            return Ok(match hits.len() {
                 0 if !own.is_empty() => None,
                 0 => Some("Nothing like that is waiting.".into()),
                 n if n == 1 || every => {
-                    if let Err(e) = crate::engine::session::Session::claim_ticket(ticket) { return Some(e); }
+                    crate::engine::session::Session::claim_ticket(ticket)?;
                     self.all.retain(|t| !hits.contains(&t.id)); Some(match self.save() { Ok(()) if n == 1 => "Cancelled 👍".into(), Ok(()) => format!("All {n} cancelled 👍"), Err(e) => e }) }
                 n => Some(format!("Which of the {n}?\n{}", self.show(now))),
-            };
+            });
         }
-        (own.is_empty() && matches!(l[0].as_str(), "what" | "whats" | "what's" | "which" | "show" | "list" | "tell" | "do" | "any" | "anything" | "is" | "my" | "scheduled" | "reminders")).then(|| self.show(now))
+        Ok((own.is_empty() && matches!(l[0].as_str(), "what" | "whats" | "what's" | "which" | "show" | "list" | "tell" | "do" | "any" | "anything" | "is" | "my" | "scheduled" | "reminders")).then(|| self.show(now)))
     }
 }
 pub fn moment(at: i64) -> DateTime<Local> { Local.timestamp_opt(at, 0).single().unwrap_or_else(Local::now) }
@@ -557,8 +557,9 @@ mod tests {
         assert_eq!((l.take(late).unwrap().place, l.take(late).unwrap().text), (Some(place), "open the news".to_string()));
         assert!(l.take(late).is_none() && moment(l.all()[0].at).format("%d %H:%M").to_string() == "28 09:00");
         let mut ticket = Some(path.with_extension("ticket"));
-        assert!(l.command_with_ticket("show my reminders", now(), &mut ticket).is_some() && ticket.is_some());
-        assert_eq!(l.command_with_ticket("cancel the scheduled task", now(), &mut ticket).as_deref(), Some("Cancelled 👍"));
+        assert!(l.command_with_ticket("show my reminders", now(), &mut ticket).unwrap().is_some() && ticket.is_some());
+        assert!(l.command_with_ticket("cancel the scheduled task", now(), &mut Some(path.clone())).is_err());
+        assert_eq!(l.command_with_ticket("cancel the scheduled task", now(), &mut ticket).unwrap().as_deref(), Some("Cancelled 👍"));
         assert!(ticket.is_none());
         std::fs::remove_file(path.with_extension("ticket")).unwrap();
         assert_eq!((l.command("show my reminders", now()).as_deref(), l.command("cancel my scheduled amazon order", now()), l.command("open my calendar", now())), (Some("Nothing is waiting."), None, None));

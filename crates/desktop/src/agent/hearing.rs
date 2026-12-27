@@ -79,21 +79,21 @@ pub fn said_to(line: &str) -> Option<bool> {
 
 /// The agent says that they were for it: from here on this is a request like any other. What code does by itself
 /// with such words, and had left alone until now, is done: the answer to it, if that is all of it.
-pub(super) fn taken(session: &mut crate::engine::session::Session) -> Option<String> {
+pub(super) fn taken(session: &mut crate::engine::session::Session) -> Result<Option<String>, String> {
     session.doubted = false;
     super::diary::meant();
     crate::ui::show::meant();
-    if session.show_only() || session.coaching() { return None; }
+    if session.show_only() || session.coaching() { return Ok(None); }
     let said = session.user_request.clone();
     if session.mode == crate::engine::session::Mode::Run && !session.demo {
-        if let Some(told) = session.later.command_with_ticket(&said, chrono::Local::now(), &mut session.ticket) { return Some(told); }
+        if let Some(told) = session.later.command_with_ticket(&said, chrono::Local::now(), &mut session.ticket)? { return Ok(Some(told)); }
     }
-    if let Some(told) = session.memory.command_with_ticket(&said, &mut session.ticket) { return Some(told); }
-    if let Err(e) = session.memory.notice_with_ticket(&said, &mut session.ticket) { return Some(e); }
+    if let Some(told) = session.memory.command_with_ticket(&said, &mut session.ticket)? { return Ok(Some(told)); }
+    session.memory.notice_with_ticket(&said, &mut session.ticket)?;
     if super::opening::refuses(&said) {
-        if let Some((wish, _)) = session.history.last_request().and_then(super::opening::wish) { session.memory.not_that(&wish.name()); }
+        if let Some((wish, _)) = session.history.last_request().and_then(super::opening::wish) { session.memory.not_that(&wish.name(), &mut session.ticket)?; }
     }
-    None
+    Ok(None)
 }
 
 /// "Nothing to do.": what a model says about words that were not meant for it.

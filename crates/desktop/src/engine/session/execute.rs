@@ -24,6 +24,7 @@ impl Session {
     }
     /// Run one step with risk checks, overlay, dispatch and verification.
     pub fn run(&mut self, step: &Step, gate: &dyn Gate) -> Result<Value> {
+        let _privacy = self.began.is_none().then(|| crate::agent::Privacy::enter(self.private_task));
         if self.unconfirmed && matches!(step, Step::Run { .. } | Step::Web { .. }) { return Err("Blocked: unconfirmed speech.".into()); }
         // Check before special field setters, web requests and any implicit attachment.
         if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Draw { .. } | Step::Point { .. } | Step::Numbers) {

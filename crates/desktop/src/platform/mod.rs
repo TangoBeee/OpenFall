@@ -243,6 +243,14 @@ pub struct Identity {
 }
 
 impl Identity {
+    // AX hashes are local to the engine process. The window server number survives it.
+    pub(crate) fn place_id(&self) -> (u32, u64, &str) {
+        let mut window = self.window.as_str();
+        if cfg!(target_os = "macos") {
+            if let Some((number, _)) = window.split_once(':') { window = number; }
+        }
+        (self.pid, self.started, window)
+    }
     pub(crate) fn pid(&self) -> u32 { self.pid }
     pub(crate) fn new(pid: u32, started: u64, executable: std::path::PathBuf, window: String) -> Self {
         Self { pid, started, executable, window }

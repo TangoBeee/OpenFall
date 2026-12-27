@@ -45,7 +45,25 @@ pub use shortcuts::{local, sure};
 thread_local! { static PRIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 pub(crate) fn private_mode(on: bool) { PRIVATE.set(on); }
 pub(crate) fn is_private() -> bool { PRIVATE.get() }
-pub(crate) fn public_text(text: &str) -> &str { if is_private() { "a private window" } else { text } }
+pub(crate) struct Privacy(bool);
+impl Privacy {
+    pub(crate) fn enter(on: bool) -> Self {
+        let previous = is_private();
+        if on { private_mode(true); }
+        Self(previous)
+    }
+}
+impl Drop for Privacy { fn drop(&mut self) { private_mode(self.0); } }
+
+pub(crate) fn public_text(text: &str) -> &str {
+    if !is_private() || matches!(text, "" | "Waiting for your approval" | "Thinking" | "Listening" | "Listening…" | "Continuing" |
+        "Waiting for the page" | "Waiting for it to finish" | "Waiting for a new message" | "Trying the controls" | "Their move" |
+        "Playing" | "Preview only · would require approval" | "Please do the human check, then I'll carry on" |
+        "Paused — you're using this window" | "Looking on screen" | "Looking it up" | "Stopped" | "Done." | stands::TIRED) { text }
+    else if text.starts_with("Question: ") { "A question needs your answer." }
+    else if text.starts_with("Stopped: ") { "Stopped in a private window." }
+    else { "a private window" }
+}
 
 pub(crate) fn trace(started: Instant, what: &str) {
     if is_private() { return; }
@@ -126,10 +144,10 @@ pub fn plan(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut d
     let supplied = session.user_request.is_empty() && (guard::show_only(request) || guard::wants_preview(request));
     if supplied { session.user_request = request.into(); }
     let mode = session.mode;
-    let result = if let Some(target) = point::heard(session, gate, true) {
-        target.show(session, gate, |prompt, shot| point::reply(model, gate, prompt, shot))
-    } else {
-        plan_inner(session, gate, request, model, recording)
+    let result = match point::try_show(session, gate, true, |prompt, shot| point::reply(model, gate, prompt, shot)) {
+        Ok(Some(done)) => Ok(done),
+        Ok(None) => plan_inner(session, gate, request, model, recording),
+        Err(e) => Err(e),
     };
     if supplied { session.user_request.clear(); }
     session.mode = mode;
@@ -604,7 +622,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             if let Some(to_me) = if session.doubted && !tried && finish.is_none() { hearing::said_to(line) } else { None } {
                 if to_me {
                     mine += 1;
-                    if let Some(told) = hearing::taken(session) { (parsed_any, finish) = (true, Some((true, told))); return Ok(()); }
+                    if let Some(told) = hearing::taken(session)? { (parsed_any, finish) = (true, Some((true, told))); return Ok(()); }
                     if session.mode == Mode::Run { each.begins(&own(session, &whole), session); }
                 } else { (parsed_any, finish) = (true, Some((true, hearing::NOTHING.into()))); }
                 return Ok(());

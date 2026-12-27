@@ -162,6 +162,8 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             // Only words the person adds keep it open; anything else ends the task.
             if !matches!(input.by_ref().take(8192).read_line(&mut line), Ok(1..)) { break; }
             if switched(&watcher, &line) { continue; }
+            if agent::words::is_stop(line.trim()) { break; }
+            if watcher.deny_in_words(line.trim()) { continue; }
             // The sentence it was started on is still being said.
             if watcher.speech.lock().unwrap().on.is_some() {
                 watcher.speech.lock().unwrap().heard = Some(std::time::Instant::now());
@@ -185,6 +187,8 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             if !more.is_empty() {
                 // "What are you doing?" / "are you stuck?" is answered at once without disturbing the task.
                 let plain = agent::hearing::perhaps(&more).unwrap_or(&more);
+                if agent::words::is_stop(plain) { break; }
+                if watcher.deny_in_words(plain) { continue; }
                 if let Some(reply) = show::answer_status(plain) {
                     show::say_now(&reply);
                     *watcher.hold.lock().unwrap() = None;
@@ -395,6 +399,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     let first = text;
     let text = chosen.as_deref().unwrap_or(text);
     let plainly = !session.unconfirmed && !showing && !conflict;
+    let localized = plainly.then(|| agent::words::normalize(text)).flatten();
     let watch = plain && !conflict && !session.demo && early.is_empty();
     if watch && !session.starts.on() && agent::later::disabled_watch(text) {
         session.finish(agent::later::OFF);
@@ -455,7 +460,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             return Ok(agent::Outcome { message: said, ok: true });
         }
         // "After 5 hours send this to Ana."
-        if let Some(plan) = agent::later::plan(text, Local::now()) {
+        if let Some(plan) = agent::later::plan(localized.as_deref().filter(|q| q.starts_with("set a timer for ")).unwrap_or(text), Local::now()) {
             while gate.talking() && !gate.waiting() { gate.sleep(std::time::Duration::from_millis(15))?; }
             gate.settle()?;
             if !gate.waiting() {
@@ -498,15 +503,17 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             if let Some(done) = session.direct_window(text, gate) { return done; }
         }
         // Clauses code can do with certainty run now; only the rest waits on a model.
-        let split = |s: &Session, text: &str| {
-            let split = agent::early::split(text, true, s);
+        let split = |s: &Session, said: &str| {
+            let split = agent::early::split(said, true, s);
             if !split.done.is_empty() { return split; }
-            if let Some(en) = agent::words::normalize(text) {
-                let norm = agent::early::split(&en, true, s);
+            let other;
+            let en = if said == text { localized.as_deref() } else { other = agent::words::normalize(said); other.as_deref() };
+            if let Some(en) = en {
+                let norm = agent::early::split(en, true, s);
                 if !norm.done.is_empty() && norm.rest.is_empty() { return norm; }
             }
             // "YouTube", and nothing else: they want it open.
-            let alone = open.is_none().then(|| agent::early::alone(text, s)).flatten();
+            let alone = open.is_none().then(|| agent::early::alone(said, s)).flatten();
             match alone { Some(step) => agent::early::Split { done: vec![step], rest: String::new() }, None => split }
         };
         let agent::early::Split { mut done, mut rest } = split(session, text);
@@ -589,12 +596,15 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     }
     if session.needs_access { return Err(if session.steps == 0 { NO_ACCESS.into() } else { "Enable Accessibility before continuing.".into() }); }
     // One more thing that code can do alone, but only when all it needs is plainly there.
+    let prior_action = !prefix.is_empty();
     if open.is_none() && doubt.is_empty() && plainly {
         let lines = match agent::sure(session, gate, &left) {
             Err(e) if !agent::over(&e) => {
                 gate.check()?;
-                match agent::words::normalize(&left) {
-                    Some(en) if en != left => agent::sure(session, gate, &en).or(Err(e)),
+                let other;
+                let en = if left == text { localized.as_deref() } else { other = agent::words::normalize(&left); other.as_deref() };
+                match en {
+                    Some(en) if en != left => agent::sure(session, gate, en).or(Err(e)),
                     _ => Err(e),
                 }
             }
@@ -626,7 +636,8 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
                 Ok(_) => session.arrived = true,
             }
         }
-        if let Some(done) = agent::lookup::run(session, gate).map_err(providers::redact::scrub)? { return Ok(done); }
+        let search = localized.as_deref().filter(|q| !prior_action && q.starts_with("search for "));
+        if let Some(done) = agent::lookup::run(session, gate, search).map_err(providers::redact::scrub)? { return Ok(done); }
         if session.ahead.is_none() {
             if let Some(done) = agent::cart::run(session, gate).map_err(providers::redact::scrub)? { return Ok(done); }
         }

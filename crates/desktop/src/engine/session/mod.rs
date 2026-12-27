@@ -269,6 +269,15 @@ pub struct FocusedText {
     pub text: String,
     pub range: std::ops::Range<usize>,
     pub secure: bool,
+    pub plain_edit: bool,
+}
+
+pub(crate) struct LastTextEdit {
+    pub(crate) app: String,
+    pub(crate) field: usize,
+    pub(crate) after: String,
+    pub(crate) range: std::ops::Range<usize>,
+    pub(crate) original: String,
 }
 
 pub trait Desktop {
@@ -745,7 +754,9 @@ pub struct Session {
     our_tabs: HashSet<String>,
     /// The active tab when last read, and the one before it, for "back to the tab before".
     cur_tab: Option<String>,
-    pub(crate) pending_range: Option<(FocusedText, std::ops::Range<usize>, Option<String>)>,
+    pub(crate) pending_range: Option<(FocusedText, std::ops::Range<usize>, Option<String>, bool)>,
+    // Never serialized with conversation history.
+    pub(crate) last_text_edit: Option<LastTextEdit>,
     last_tab: Option<String>,
     /// Files that were found to be the person's resume, whatever they are called.
     pub(crate) editor: Option<editor::Editor>,
@@ -1031,6 +1042,7 @@ impl Session {
             our_tabs: HashSet::new(),
             cur_tab: None,
             pending_range: None,
+            last_text_edit: None,
             last_tab: None,
             editor: None, resumes: vec![],
             brought: vec![],

@@ -241,8 +241,8 @@ impl Session {
         if let Step::CopyType = step { return self.copytype(gate); }
         if let Step::Cell { at, text: what } = step { return self.cell(at, what, text, gate); }
         if let Step::TextRange { edit } = step {
-            let (before, range, with) = self.pending_range.take().filter(|(_,_,r)| r.is_some() == *edit).ok_or("No pending selection.")?;
-            return self.text_range(before, range, with.as_deref(), text, gate);
+            let (before, range, with, undo) = self.pending_range.take().filter(|(_,_,r,_)| r.is_some() == *edit).ok_or("No pending selection.")?;
+            return self.text_range(before, range, with.as_deref(), undo, text, gate);
         }
         match step {
             Step::Menu { id: None, name } => return self.command(name, text, gate),
@@ -920,7 +920,7 @@ impl Session {
     }
 
     /// Select or replace a byte range in the focused non-password field, leaving the rest and its formatting intact.
-    fn text_range(&mut self, before_ft: FocusedText, range: std::ops::Range<usize>, replace: Option<&str>, label: &str, gate: &dyn Gate) -> Result<Value> {
+    fn text_range(&mut self, before_ft: FocusedText, range: std::ops::Range<usize>, replace: Option<&str>, undo: bool, label: &str, gate: &dyn Gate) -> Result<Value> {
         if self.nodes.iter().any(|n| n.focused && n.role == "securefield") {
             return Err("Never edit password fields.".into());
         }
@@ -935,6 +935,7 @@ impl Session {
         }
         let before_nodes = self.nodes.clone();
         if let Some(with) = replace {
+            if !before_ft.plain_edit { return Err("Formatting cannot be verified.".into()); }
             let bar = self.nodes.iter().find(|n| n.focused && n.edit).cloned();
             let verdict = self.with_held(risk::assess(&Op::Type(with.into()), bar.as_ref(), &self.nodes, &self.desk.app(), self.ordered() && !(self.own() && self.said_that(with))));
             if self.mode != Mode::Run { return self.preview(&before_nodes, &verdict, gate); }
@@ -943,9 +944,16 @@ impl Session {
             gate.check()?;
             if self.focused_text().as_ref() != Some(&before_ft) { return Err("The focused text changed.".into()); }
             self.input_target(None)?;
+            self.last_text_edit = None;
             self.desk.replace_text_range(&before_ft, start..end, with)?;
             let expected = format!("{}{}{}", &before_ft.text[..start], with, &before_ft.text[end..]);
-            let verified = self.desk.focused_text().is_some_and(|after| !after.secure && after.field == before_ft.field && after.text == expected);
+            let inserted = start..start + with.len();
+            let verified = self.desk.focused_text().is_some_and(|after| !after.secure && after.field == before_ft.field
+                && after.text == expected && (after.range == inserted || after.range == (inserted.end..inserted.end)));
+            if verified && !undo && !self.private_task && expected != before_ft.text {
+                self.last_text_edit = Some(LastTextEdit { app: self.app(), field: before_ft.field, after: expected,
+                    range: inserted, original: before_ft.text[start..end].into() });
+            }
             return Ok(json!({"verified": verified, "note": if verified { "Text updated." } else { "Read-back did not match expected text." }}));
         }
         if self.mode != Mode::Run { return self.preview(&before_nodes, &Risk::Safe, gate); }

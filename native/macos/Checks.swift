@@ -284,6 +284,16 @@ func checkMeaning() {
   }
   precondition(Ear.meaning("para mañana compra leche", .init(running: true, since: 0)) != .stop)
 
+  for said in ["mat roko", "मत रोको", "ne t’arrête pas", "não pare", "nicht stoppen"] {
+    precondition(!Ear.isStop(said) && Ear.meaning(said, .init(running: true, since: 0)) != .stop, said)
+  }
+  for said in ["mat roko, ruko", "मत रोको। रुको।", "¡Para!", "arrête-toi"] {
+    check(said, .stop, running: true, since: 0)
+  }
+  for said in Answer.directNo {
+    precondition(Answer.of(said, "Send this?") == .no && Answer.interrupts(said, "Send this?"), said)
+  }
+
   // A remark on what it does just now is for it to weigh up; talk about anything else is still talk.
   var play = Ear.Moment(running: true, since: 40, sure: 0.97, about: "Keep playing the game")
   for said in ["it's not our turn to draw", "why are you clicking there", "you are guessing the wrong word", "that's not the right colour", "we should guess first"] {

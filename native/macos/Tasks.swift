@@ -148,6 +148,7 @@ extension Composer {
   }
 
   func route(_ text: String, spoken: Bool) {
+    if !running.isEmpty && Ear.isStop(Ear.bare(text)) { stopRun(); return }
     if running.isEmpty && unanswered.isEmpty && choice == nil && !text.lowercased().contains("keep ") {
       launch(text, nil, spoken: spoken)
       return

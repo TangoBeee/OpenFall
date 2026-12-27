@@ -40,29 +40,8 @@ type Shared = Arc<Mutex<Socket>>;
 
 /// A lone spoken word that means "stop what you're doing".
 pub fn is_stop(heard: &str) -> bool {
-    let clean = heard.to_lowercase().replace('’', "'");
-    let all: Vec<&str> = clean.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
-    let phrase = all.join(" ");
-    if matches!(phrase.as_str(), "never mind" | "nevermind") {
-        return true;
-    }
-    // Check negation only on the clause containing the final stop word (so "don't stop, stop now" still stops).
-    let last_clause = clean
-        .split(['.', ',', ';', '!', '?'])
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .next_back()
-        .unwrap_or(&clean);
-    let clause_words: Vec<&str> = last_clause
-        .split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .filter(|w| !w.is_empty())
-        .collect();
-    let negated = |ws: &[&str]| ws.iter().any(|w| matches!(*w, "don't" | "dont" | "not" | "never" | "until" | "till"));
-    if negated(&clause_words) {
-        return false;
-    }
-    matches!(clause_words.join(" ").as_str(),
-        "stop" | "stop stop" | "stop it" | "stop now" | "cancel" | "cancel that" | "wait" | "never mind" | "nevermind" | "hold on" | "abort")
+    crate::agent::words::is_stop(heard)
+        || matches!(heard.trim().trim_end_matches(['.', '!', '?']).trim().to_ascii_lowercase().as_str(), "wait" | "hold on")
 }
 
 /// Keep one replaceable screen item, independent of requests and tool outputs.

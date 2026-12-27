@@ -882,7 +882,7 @@ fn focused_text_range_commands_run_without_model() {
             s.app = "Notes".into();
             s.focus = "Note";
             s.formatting_kept = true;
-            s.text = Some(FocusedText { field: 1, text: text.into(), range, secure });
+            s.text = Some(FocusedText { field: 1, text: text.into(), range, secure, plain_edit: !secure });
         }
         c
     };
@@ -965,6 +965,38 @@ fn focused_text_range_commands_run_without_model() {
     let mut c = Command::new();
     assert!(c.say("replace draft by final").1.is_some());
     assert!(c.did().is_empty());
+}
+
+#[test]
+fn text_edits_use_explicit_scope_and_undo_only_the_verified_edit() {
+    use crate::engine::session::FocusedText;
+    let mut c = Command::new();
+    c.state.borrow_mut().text = Some(FocusedText {
+        field: 1, text: "Tuesday and Tuesday. Next line.".into(), range: 0..0, secure: false, plain_edit: true,
+    });
+    for (command, expected) in [
+        ("change first Tuesday to Friday", "Friday and Tuesday. Next line."),
+        ("undo that", "Tuesday and Tuesday. Next line."),
+        ("change all Tuesday to Friday", "Friday and Friday. Next line."),
+        ("delete the phrase \"Next line.\"", "Friday and Friday. "),
+    ] {
+        let (out, asked) = c.say(command);
+        assert!(asked.is_none() && out.unwrap().ok, "{command}");
+        assert_eq!(c.state.borrow().text.as_ref().unwrap().text, expected);
+    }
+    c.state.borrow_mut().text.as_mut().unwrap().text.push('!');
+    assert!(c.say("undo that").1.is_some());
+    assert!(c.say("select the phrase Friday").1.is_some());
+    c.state.borrow_mut().text.as_mut().unwrap().range = 11..17;
+    assert!(c.say("change Friday to Tuesday").1.is_none());
+    c.state.borrow_mut().text.as_mut().unwrap().range = 0..18;
+    assert!(c.say("make the selection title case").1.is_none());
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Friday And Tuesday. !");
+    c.state.borrow_mut().text.as_mut().unwrap().plain_edit = false;
+    assert!(c.say("change Friday to Monday").1.is_some());
+    assert!(c.say("select the sentence \"Friday And Tuesday.\"").1.is_none());
+    let ft = c.state.borrow().text.clone().unwrap();
+    assert_eq!(&ft.text[ft.range], "Friday And Tuesday.");
 }
 
 #[test]
@@ -1078,6 +1110,36 @@ fn scroll_followups_and_media_play_pause_require_known_state() {
     assert!(c.say("play/pause").1.is_some());
     assert!(c.say("toggle playback").1.is_some());
     assert!(c.did().is_empty());
+}
+
+#[test]
+fn multilingual_switch_and_back_reuse_desktop_shortcuts() {
+    for req in ["Notes पर जाओ", "Notes par jao", "cambia a Notes", "passe à Notes", "wechsle zu Notes", "mude para Notes"] {
+        let mut c = Command::new();
+        assert!(c.say(req).1.is_none(), "{req}");
+        assert_eq!(c.did(), "app Notes", "{req}");
+    }
+    for req in ["वापस जाओ", "wapas jao", "ve atrás", "reviens en arrière", "geh zurück", "volte atrás"] {
+        let mut c = Command::new();
+        assert!(c.say(req).1.is_none(), "{req}");
+        assert_eq!(c.did(), if cfg!(target_os = "macos") { "key cmd+[" } else { "key alt+left" }, "{req}");
+    }
+}
+
+#[test]
+fn multilingual_search_and_play_pause_use_visible_controls() {
+    let mut c = Command::new();
+    let before = "open youtube";
+    crate::agent::with_history(&mut c.session, before, |s| route(s, &Allow, before, None, "stand-in", &[], None, false)).unwrap();
+    assert!(c.say("cherche Quartz").1.is_none());
+    assert!(c.did().ends_with("fill Search=Quartz, key enter"), "{}", c.did());
+    let mut c = Command::new();
+    assert!(c.say("play pause karo").1.is_none());
+    assert_eq!(c.did(), "click Play");
+    let mut c = Command::new();
+    { let mut s = c.state.borrow_mut(); s.no_play = true; s.has.push("Pause (k)"); }
+    assert!(c.say("mets en pause").1.is_none());
+    assert_eq!(c.did(), "click Pause (k)");
 }
 
 #[test]

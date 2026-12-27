@@ -238,7 +238,7 @@ impl Native {
     pub(super) fn focused_text_state(&self) -> Option<crate::engine::session::FocusedText> {
         let el = self.app.as_ref().and_then(|a| a.get("AXFocusedUIElement")).and_then(Element::from)?;
         if Self::is_secure(&el) {
-            return Some(crate::engine::session::FocusedText { field: 0, text: String::new(), range: 0..0, secure: true });
+            return Some(crate::engine::session::FocusedText { field: 0, text: String::new(), range: 0..0, secure: true, plain_edit: false });
         }
         if !el.writes() { return None; }
         let text = el.string("AXValue")?;
@@ -246,7 +246,8 @@ impl Native {
         if loc < 0 || len < 0 { return None; }
         let start = Self::utf16_to_byte(&text, loc as usize)?;
         let end = Self::utf16_to_byte(&text, loc.checked_add(len)? as usize)?;
-        Some(crate::engine::session::FocusedText { field: unsafe { CFHash(el.0.as_CFTypeRef()) }, text, range: start..end, secure: false })
+        let plain_edit = el.plain_text_field();
+        Some(crate::engine::session::FocusedText { field: unsafe { CFHash(el.0.as_CFTypeRef()) }, text, range: start..end, secure: false, plain_edit })
     }
     pub(super) fn select_range(&self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: Option<&str>) -> Result<()> {
         let el = self.app.as_ref().and_then(|a| a.get("AXFocusedUIElement")).and_then(Element::from)
@@ -255,7 +256,12 @@ impl Native {
         if !el.writes() { return Err("Focused control is not editable".into()); }
         let text = el.string("AXValue").ok_or("No readable text")?;
         if unsafe { CFHash(el.0.as_CFTypeRef()) } != before.field || text != before.text { return Err("Focused text changed".into()); }
-        if with.is_some() && !el.settable("AXSelectedText") { return Err("Cannot replace just the selection".into()); }
+        if with.is_some() && (!before.plain_edit || !el.plain_text_field()) { return Err("Cannot replace just the selection".into()); }
+        let before_loc = text.get(..before.range.start).ok_or("Text range out of bounds")?.encode_utf16().count() as isize;
+        let before_len = text.get(before.range.clone()).ok_or("Text range out of bounds")?.encode_utf16().count() as isize;
+        if axvalue::<[isize; 2]>(&el.get("AXSelectedTextRange"), 4) != Some([before_loc, before_len]) {
+            return Err("Selection changed".into());
+        }
         if range.start > range.end || range.end > text.len()
             || !text.is_char_boundary(range.start) || !text.is_char_boundary(range.end) {
             return Err("Text range out of bounds".into());

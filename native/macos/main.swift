@@ -302,7 +302,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       let line = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
       guard line.utf8.count <= 4096 && !line.contains(where: { $0.isNewline }) && !line.contains("\u{1}") else { return }
       if Answer.leaveRunning(line, running.count) { field.stringValue = ""; return }
-      if ["stop","meanwhile","separately"].contains(Destination.words(line).first ?? "") { field.stringValue = ""; route(line, spoken: false) }
+      if Ear.isStop(Ear.bare(line)) || ["stop","meanwhile","separately"].contains(Destination.words(line).first ?? "") { field.stringValue = ""; route(line, spoken: false) }
       else { typedAnswer(line) }
       return
     }

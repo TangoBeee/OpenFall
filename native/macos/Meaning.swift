@@ -126,28 +126,38 @@ extension Ear {
     case unclear
     case request(String)
   }
-  static let stops: Set<String> = ["stop", "stop it", "stop stop", "wait stop", "no stop", "please stop", "stop that", "cancel", "cancel that", "cancel it", "never mind", "nevermind", "abort",
-    "stopp", "halt", "anhalten", "aufhören", "hör auf", "abbrechen", "para", "para ya", "pare", "parar", "detente", "alto", "basta", "basta así", "cancela", "cancelar", "pará",
-    "arrête", "arrêtez", "arrête toi", "arrête ça", "stoppe", "annule", "annuler", "ferma", "fermati", "fermo", "annulla", "stoppen", "hou op", "annuleer", "stoppa", "sluta", "avbryt",
+  static let stops: Set<String> = ["stop", "stop it", "stop stop", "wait stop", "no stop", "please stop", "stop that", "stop now", "cancel", "cancel that", "cancel it", "never mind", "nevermind", "abort",
+    "stopp", "halt", "anhalten", "aufhören", "hör auf", "abbrechen", "para", "para ya", "pare", "parar", "detente", "detén", "alto", "basta", "basta así", "cancela", "cancelar", "pará",
+    "arrête", "arrêtez", "arrête toi", "arrête ça", "arrêtez ça", "stoppe", "annule", "annuler", "ferma", "fermati", "fermo", "annulla", "stoppen", "hou op", "annuleer", "stoppa", "sluta", "avbryt",
     "przestań", "zatrzymaj", "zatrzymaj się", "anuluj", "dur", "durdur", "iptal", "iptal et", "стоп", "остановись", "стой", "хватит", "отмена", "зупинись", "досить", "скасувати",
-    "रुको", "रुक जाओ", "रुकिए", "बंद करो", "बस करो", "स्टॉप", "ruko", "ruk jao", "band karo", "bas karo", "থামো", "நிறுத்து", "ఆపు",
+    "रुको", "रोको", "रुक जाओ", "रुकिए", "रोक दो", "बंद करो", "बस करो", "स्टॉप", "ruko", "roko", "rok do", "ruk jao", "band karo", "bas karo", "থামো", "நிறுத்து", "ఆపు",
     "توقف", "قف", "إلغاء", "עצור", "止めて", "とめて", "やめて", "停止", "ストップ", "キャンセル", "中止", "停", "停下", "停下来", "取消", "멈춰", "그만", "중지", "취소", "berhenti", "dừng lại"]
   /// These also begin a sentence ("para mañana …"): they stop only when nothing follows.
   static let halfway: Set<String> = ["para", "pare", "alto", "dur", "halt", "停", "取消", "cancelar", "annuler", "abbrechen", "إلغاء", "취소"]
 
-  /// Words that turn "stop" into its opposite or another noun ("don't stop", "never stop", "bus stop").
-  static let noStop: Set<String> = ["don't", "dont", "not", "never", "until", "till", "bus", "non", "next", "last", "first"]
+  static let stopNegations: Set<String> = ["don't", "dont", "not", "never", "until", "till", "mat", "मत", "नहीं", "nahi", "nahin", "no", "ne", "pas", "nicht", "não", "nao"]
+  static let stopClauses = ".,;!?।"
+  static let stopSeparators = ".,;!?।-¡¿"
+
+  static func stopWords(_ text: String) -> [String] {
+    text.replacingOccurrences(of: "’", with: "'").lowercased()
+      .split { $0.isWhitespace || stopSeparators.contains($0) }.map(String.init)
+  }
+
   static func negatedStop(_ text: String) -> Bool {
-    let all = words(text)
-    let plain = all.joined(separator: " ")
-    if plain == "never mind" || plain == "nevermind" { return false }
-    // Check negation only on the clause containing the final "stop" (so "don't stop, stop now" still stops).
-    let clauses = text.replacingOccurrences(of: "’", with: "'").lowercased()
-      .split { ".,;!?".contains($0) }
-      .map { words(String($0)) }
-      .filter { !$0.isEmpty }
-    let relevant = clauses.last(where: { $0.contains("stop") }) ?? clauses.last ?? all
-    return !Set(relevant).isDisjoint(with: ["don't", "dont", "not", "never", "until", "till"])
+    let plain = stopWords(text).joined(separator: " ")
+    if stops.contains(plain) { return false }
+    let clauses = text.split { stopClauses.contains($0) }.map { stopWords(String($0)) }.filter { !$0.isEmpty }
+    return clauses.last.map { !Set($0).isDisjoint(with: stopNegations) } ?? false
+  }
+
+  static func isStop(_ text: String) -> Bool {
+    let plain = stopWords(text).joined(separator: " ")
+    if stops.contains(plain) { return true }
+    let clauses = text.split { stopClauses.contains($0) }.map { stopWords(String($0)) }.filter { !$0.isEmpty }
+    guard clauses.count == 2, !Set(clauses[0]).isDisjoint(with: stopNegations),
+      stops.contains(clauses[0].filter { !stopNegations.contains($0) }.joined(separator: " ")) else { return false }
+    return stops.contains(clauses[1].joined(separator: " "))
   }
 
   static func meaning(_ text: String, _ moment: Moment) -> Meaning {
@@ -162,7 +172,7 @@ extension Ear {
     // "Open Amazon and …" is sometimes heard as "Openfall Amazon and …": a bare name first, then a joining word or the end.
     if called, let first = all.first, !verbs.contains(first), !text.contains("?"),
        let r = rest.range(of: #"^[a-z0-9.\-]+( [a-z0-9.\-]+)?(?=$|[.,]| and | then )"#, options: [.regularExpression, .caseInsensitive]),
-       !["stop", "cancel", "wait", "yes", "no", "never", "please", "what", "how", "why", "can", "go", "mic"].contains(first), !rest[r].isEmpty {
+       !isStop(rest), !["stop", "cancel", "wait", "yes", "no", "never", "please", "what", "how", "why", "can", "go", "mic"].contains(first), !rest[r].isEmpty {
       rest = "open " + rest
     }
     let plain = all.joined(separator: " ")
@@ -176,7 +186,7 @@ extension Ear {
       let few = all.count <= (["hey", "he", "ok", "okay"].contains(all[0]) ? 4 : 3)
       if few, all.last == "stop", all[0] == "open" || !verbs.contains(all[0]), !negatedStop(rest), Set(all).isDisjoint(with: ["bus", "non", "next", "last", "first"]) { return .stop }
     }
-    if plain == "never mind" || plain == "nevermind" || (stops.contains(plain) && !negatedStop(rest) && Set(all).isDisjoint(with: ["bus", "non", "next", "last", "first"])) {
+    if isStop(rest) {
       if moment.running { return .stop }
       // The task it was meant for has just ended. Later it is about something else, like a song.
       return called || moment.since > 3 && moment.near && !moment.aside ? .request(rest) : .ignore

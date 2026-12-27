@@ -70,6 +70,15 @@ pub struct Control {
     asked: AtomicUsize,
     pub answer: Mutex<Option<(usize, Answer)>>,
 }
+impl Control {
+    pub fn deny_in_words(&self, words: &str) -> bool {
+        if !self.in_words.load(SeqCst) || !self.pending.load(SeqCst)
+            || crate::agent::words::approval(words.trim_end_matches(['.', '!', '।']).trim()) != Some(false) { return false; }
+        let n = self.asked.load(SeqCst);
+        (*self.answer.lock().unwrap(), *self.hold.lock().unwrap()) = (Some((n, Answer::No)), None);
+        true
+    }
+}
 /// What the person said to a question about a step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Answer { Yes, All, No }
@@ -78,7 +87,12 @@ impl Answer {
     pub fn read(line: &str) -> Option<(usize, Self)> {
         let mut words = line.strip_prefix('\u{1}')?.split_whitespace();
         let (word, n) = (words.next()?, words.next()?.parse().ok()?);
-        Some((n, match (word, words.next()) { ("yes", None) => Self::Yes, ("yes", Some("all")) => Self::All, ("no", None) => Self::No, _ => return None }))
+        Some((n, match (crate::agent::words::approval(word)?, words.next()) {
+            (true, None) => Self::Yes,
+            (false, None) => Self::No,
+            (true, Some("all")) if word == "yes" && words.next().is_none() => Self::All,
+            _ => return None,
+        }))
     }
 }
 /// Why a step was not done, and with it the request: they said no, or nothing.

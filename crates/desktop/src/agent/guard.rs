@@ -2035,6 +2035,7 @@ pub fn enough_of_it(request: &str) -> bool {
 }
 /// One sentence said during a game: does it end that? "Close it", "leave the game", "I'm done playing".
 pub fn gives_up(last: &str) -> bool {
+    if super::words::is_stop(last) { return true; }
     let plain = format!(" {} ", last.to_lowercase().replace(['’', '\''], "").replace(|c: char| !c.is_alphanumeric(), " ").split_whitespace().collect::<Vec<_>>().join(" "));
     let any = |k: &[&str]| k.iter().any(|k| plain.contains(k));
     if any(&[" dont play anymore ", " dont play any more ", " dont want to play ", " dont wanna play ", " not play anymore ", " no more playing ", " no more games ", " dont keep playing "]) { return true; }

@@ -199,6 +199,14 @@ fn spoken_clock_without_automatic() { spoken_timer("at 5 open Quill", None); }
 #[test]
 fn spoken_delay_without_automatic() { spoken_timer("in ten minutes open Quill", None); }
 #[test]
+fn spoken_localized_timers_use_the_existing_timer_path() {
+    for request in ["५ मिनट का टाइमर लगाओ", "5 minutes ka timer lagao", "pon un temporizador de 5 minutos",
+        "mets un minuteur de 5 minutes", "stelle einen timer für 5 minuten", "defina um temporizador de 5 minutos"] {
+        spoken_timer(request, None);
+    }
+}
+
+#[test]
 fn spoken_model_timer_without_automatic() {
     spoken_timer("send hi to Pine after 5 hours", Some("later \"after 5 hours\" \"send hi to Pine\"\n"));
 }

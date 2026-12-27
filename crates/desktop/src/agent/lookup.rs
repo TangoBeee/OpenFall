@@ -159,9 +159,6 @@ fn agreed(session: &Session, request: &str) -> Option<Lookup> {
     session.hearings.iter().all(same).then_some(found)
 }
 
-/// What can be looked up without asking a model.
-fn plain(session: &Session) -> Option<Lookup> { agreed(session, &session.user_request).filter(|_| there(session)) }
-
 /// Where the results of this request are on that site, when an earlier search there has shown how
 /// it writes their address. Then its front page needs no loading.
 pub fn straight(session: &Session, host: &str, request: &str) -> Option<Results> {
@@ -188,14 +185,21 @@ fn came(session: &mut Session, text: &str, gate: &dyn Gate) -> Result<(bool, boo
 /// Look up what the request asks for, when that is certain, before any model is there. The
 /// outcome when it was all there was to do. Otherwise the model goes on: from the results, with
 /// `ahead` set, or from the start when it did not work.
-pub fn run(session: &mut Session, gate: &dyn Gate) -> Result<Option<Outcome>> {
+pub fn run(session: &mut Session, gate: &dyn Gate, localized: Option<&str>) -> Result<Option<Outcome>> {
     let started = Instant::now();
     if session.mode != Mode::Run { return Ok(None); }
+    let request = localized.unwrap_or(&session.user_request);
     if !session.arrived {
         // Not opened by this request, so nobody has looked at the window yet.
-        if lookup(&session.user_request).is_none() || session.observe(None, gate).is_err() { gate.check()?; return Ok(None); }
+        if lookup(request).is_none() || session.observe(None, gate).is_err() { gate.check()?; return Ok(None); }
     }
-    let Some(Lookup { text, all }) = plain(session) else { return Ok(None) };
+    let found = if let Some(request) = localized {
+        lookup(request).filter(|found| session.hearings.iter().all(|h| {
+            let other = super::words::normalize(h);
+            lookup(other.as_deref().unwrap_or(h)).is_some_and(|q| q.text.eq_ignore_ascii_case(&found.text))
+        }))
+    } else { agreed(session, &session.user_request) };
+    let Some(Lookup { text, all }) = found.filter(|_| there(session)) else { return Ok(None) };
     if session.retry_page(gate)? { return Ok(None); }
     // The search field may lie under a question about cookies.
     if session.clear_way(gate)?.is_some() { super::trace(started, "a notice sent away without a model"); }

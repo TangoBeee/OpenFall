@@ -343,25 +343,35 @@ fn unquote_arg(s: &str) -> Option<&str> {
 #[derive(Debug, PartialEq)]
 enum TextCmd<'a> {
     Paragraph(Option<usize>),
-    Word(&'a str),
-    Replace { find: &'a str, with: &'a str, word: bool },
+    Select(&'a str, bool),
+    Replace { find: &'a str, with: &'a str, word: bool, count: Occurrences },
     Insert { text: &'a str, anchor: &'a str, before: bool, word: bool },
-    Case { upper: bool },
+    Case(LetterCase),
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Occurrences { One, First, All }
+
+#[derive(Debug, PartialEq)]
+enum LetterCase { Upper, Lower, Title }
 
 fn parse_text_cmd(raw: &str) -> Option<TextCmd<'_>> {
     let first = raw.split_whitespace().next()?;
-    if !["make","uppercase","upper","lowercase","lower","to","select","highlight","replace","insert"].iter().any(|w| first.eq_ignore_ascii_case(w)) { return None; }
+    if !["make","uppercase","upper","lowercase","lower","title","to","select","highlight","replace","change","delete","insert"].iter().any(|w| first.eq_ignore_ascii_case(w)) { return None; }
     let low = raw.to_lowercase();
     if matches!(low.as_str(), "make this upper case" | "make this uppercase" | "make it upper case" | "make it uppercase"
         | "make the selection upper case" | "make the selection uppercase" | "make selection upper case" | "make selection uppercase"
         | "uppercase this" | "upper case this" | "to upper case" | "to uppercase") {
-        return Some(TextCmd::Case { upper: true });
+        return Some(TextCmd::Case(LetterCase::Upper));
     }
     if matches!(low.as_str(), "make this lower case" | "make this lowercase" | "make it lower case" | "make it lowercase"
         | "make the selection lower case" | "make the selection lowercase" | "make selection lower case" | "make selection lowercase"
         | "lowercase this" | "lower case this" | "to lower case" | "to lowercase") {
-        return Some(TextCmd::Case { upper: false });
+        return Some(TextCmd::Case(LetterCase::Lower));
+    }
+    if matches!(low.as_str(), "make this title case" | "make it title case" | "make the selection title case"
+        | "make selection title case" | "title case this" | "to title case") {
+        return Some(TextCmd::Case(LetterCase::Title));
     }
     if let Some(rest) = strip_ci(raw, "select ").or_else(|| strip_ci(raw, "highlight ")) {
         let rest = rest.trim();
@@ -374,27 +384,43 @@ fn parse_text_cmd(raw: &str) -> Option<TextCmd<'_>> {
         if let Some(ord) = bare_low.strip_prefix("paragraph ").and_then(|o| ordinal(o.trim())) {
             return Some(TextCmd::Paragraph(Some(ord)));
         }
-        if let Some(w) = strip_ci(bare, "word ") {
-            return unquote_arg(w).map(TextCmd::Word);
+        if let Some(w) = strip_ci(bare, "word ") { return unquote_arg(w).map(|w| TextCmd::Select(w, true)); }
+        for prefix in ["phrase ", "sentence ", "paragraph "] {
+            if let Some(phrase) = strip_ci(bare, prefix) {
+                return unquote_arg(phrase).map(|p| TextCmd::Select(p, false));
+            }
         }
+        if quoted(rest).is_some() { return unquote_arg(rest).map(|p| TextCmd::Select(p, false)); }
     }
-    if let Some(rest) = strip_ci(raw, "replace ") {
-        let rest = rest.trim();
-        let (rest, word) = match strip_ci(rest, "the word ").or_else(|| strip_ci(rest, "word ")) {
-            Some(r) => (r.trim(), true),
-            None => (rest, false),
-        };
+    let edit = ["replace ", "change ", "delete "].into_iter().find_map(|verb| strip_ci(raw, verb).map(|r| (verb, r)));
+    if let Some((verb, rest)) = edit {
+        if ["first name", "last name"].iter().any(|name| strip_ci(rest, name).is_some_and(|r| r.starts_with(' '))) {
+            return None;
+        }
+        let (rest, count) = if let Some(r) = strip_ci(rest, "all occurrences of ").or_else(|| strip_ci(rest, "all ")) {
+            (r, Occurrences::All)
+        } else if let Some(r) = strip_ci(rest, "only the first ").or_else(|| strip_ci(rest, "the first ")).or_else(|| strip_ci(rest, "first ")) {
+            (strip_ci(r, "occurrence of ").unwrap_or(r), Occurrences::First)
+        } else { (rest, Occurrences::One) };
+        let word = strip_ci(rest, "the word ").or_else(|| strip_ci(rest, "word "));
+        let phrase = strip_ci(rest, "the phrase ").or_else(|| strip_ci(rest, "phrase "));
+        let rest = word.or(phrase).unwrap_or(rest).trim();
+        let word = word.is_some();
+        if verb == "delete " {
+            if !word && phrase.is_none() { return None; }
+            return unquote_arg(rest).map(|find| TextCmd::Replace { find, with: "", word, count });
+        }
+        let seps: &[&str] = if verb == "change " { &[" to "] } else { &[" by ", " with "] };
         let (find, with_raw) = if let Some((f, after)) = quoted(rest) {
-            let after = strip_ci(after, "by ").or_else(|| strip_ci(after, "with "))?;
-            (f, after)
+            (f, seps.iter().find_map(|sep| strip_ci(after, sep.trim_start()))?)
         } else {
-            let (f, w, _) = split_ci_once(rest, &[" by ", " with "])?;
+            let (f, w, _) = split_ci_once(rest, seps)?;
             if f.split_whitespace().count() != 1 { return None; }
             (unquote_arg(f)?, w)
         };
         let with = unquote_arg(with_raw)?;
         if quoted(with_raw.trim()).is_none() && with.split_whitespace().count() != 1 { return None; }
-        return (!find.is_empty()).then_some(TextCmd::Replace { find, with, word });
+        return (!find.is_empty()).then_some(TextCmd::Replace { find, with, word, count });
     }
     if let Some(rest) = strip_ci(raw, "insert ") {
         let rest = rest.trim();
@@ -417,21 +443,30 @@ fn parse_text_cmd(raw: &str) -> Option<TextCmd<'_>> {
     None
 }
 
-/// Exact single match in `haystack`, respecting word boundaries when `word_only` or alphanumeric ends.
-fn single_match(haystack: &str, needle: &str, word_only: bool) -> Option<std::ops::Range<usize>> {
-    if needle.is_empty() { return None; }
-    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\u{300}'..='\u{36f}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}');
-    let left_b = word_only || needle.chars().next().is_some_and(is_word);
-    let right_b = word_only || needle.chars().next_back().is_some_and(is_word);
-    let mut hit = None;
-    for (start, _) in haystack.match_indices(needle) {
+/// Include overlapping matches so an ambiguous phrase cannot look unique.
+fn text_matches<'a>(haystack: &'a str, needle: &'a str, word_only: bool) -> impl Iterator<Item=std::ops::Range<usize>> + 'a {
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\u{300}'..='\u{36f}' | '\u{200c}'..='\u{200d}' | '\u{900}'..='\u{903}' | '\u{93a}'..='\u{94f}' | '\u{fe00}'..='\u{fe0f}');
+    let left = word_only || needle.chars().next().is_some_and(is_word);
+    let right = word_only || needle.chars().next_back().is_some_and(is_word);
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        let start = offset + haystack.get(offset..)?.find(needle)?;
         let end = start + needle.len();
-        if left_b && haystack[..start].chars().next_back().is_some_and(is_word) { continue; }
-        if right_b && haystack[end..].chars().next().is_some_and(is_word) { continue; }
-        if hit.is_some() { return None; }
-        hit = Some(start..end);
+        offset = start + haystack[start..].chars().next()?.len_utf8();
+        Some(start..end)
+    }).filter(move |r| !needle.is_empty()
+        && (!left || !haystack[..r.start].chars().next_back().is_some_and(is_word))
+        && (!right || !haystack[r.end..].chars().next().is_some_and(is_word)))
+}
+
+fn selected_match(text: &str, needle: &str, word: bool, selection: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+    let mut hits = text_matches(text, needle, word);
+    let first = hits.next()?;
+    if &first == selection { return Some(first); }
+    match hits.next() {
+        None => Some(first),
+        Some(second) => std::iter::once(second).chain(hits).find(|r| r == selection),
     }
-    hit
 }
 
 /// Byte ranges of non-empty paragraphs: blank-line separated when blank lines exist, else one per non-empty line.
@@ -471,28 +506,80 @@ fn paragraph_range(text: &str, ord: Option<usize>) -> Option<std::ops::Range<usi
 }
 
 fn text_range_line(session: &mut Session, request: &str, look: &mut dyn FnMut(&mut Session) -> Result<()>) -> Result<Option<Line>> {
+    if text_undo(request) {
+        if session.last_text_edit.is_none() { return Ok(None); }
+        look(session)?;
+        let Some(ft) = session.focused_text() else { return Ok(None); };
+        let Some(edit) = session.last_text_edit.as_ref().filter(|edit| {
+            ft.plain_edit && edit.field == ft.field && edit.after == ft.text && edit.app == session.app()
+        }) else { return Ok(None); };
+        session.pending_range = Some((ft, edit.range.clone(), Some(edit.original.clone()), true));
+        return Ok(Some(text_range_act(true)));
+    }
     let Some(cmd) = parse_text_cmd(plain(request)) else { return Ok(None); };
     look(session)?;
     let Some(ft) = session.focused_text() else { return Ok(None); };
-    let (range, replace) = match cmd {
-        TextCmd::Paragraph(ord) => (match paragraph_range(&ft.text, ord) { Some(r) => r, None => return Ok(None) }, None),
-        TextCmd::Word(w) => (match single_match(&ft.text, w, true) { Some(r) => r, None => return Ok(None) }, None),
-        TextCmd::Replace { find, with, word } => (match single_match(&ft.text, find, word) { Some(r) => r, None => return Ok(None) }, Some(with.to_string())),
-        TextCmd::Insert { text, anchor, before, word } => {
-            let Some(r) = single_match(&ft.text, anchor, word) else { return Ok(None); };
-            let pos = if before { r.start } else { r.end };
-            (pos..pos, Some(text.to_string()))
-        }
-        TextCmd::Case { upper } => {
-            if ft.range.is_empty() { return Ok(None); }
-            let sel = &ft.text[ft.range.clone()];
-            let out = if upper { sel.to_uppercase() } else { sel.to_lowercase() };
-            (ft.range.clone(), Some(out))
-        }
+    let plan = || -> Option<_> {
+        let near = |needle, word| selected_match(&ft.text, needle, word, &ft.range);
+        Some(match cmd {
+            TextCmd::Paragraph(ord) => (paragraph_range(&ft.text, ord)?, None),
+            TextCmd::Select(phrase, word) => (near(phrase, word)?, None),
+            TextCmd::Replace { find, with, word, count: Occurrences::All } => {
+                let mut hits = text_matches(&ft.text, find, word);
+                let first = hits.next()?;
+                let mut end = first.end;
+                let mut replacement = with.to_owned();
+                for hit in hits {
+                    replacement.push_str(ft.text.get(end..hit.start)?);
+                    replacement.push_str(with);
+                    end = hit.end;
+                }
+                (first.start..end, Some(replacement))
+            }
+            TextCmd::Replace { find, with, word, count } => {
+                let r = if count == Occurrences::First { text_matches(&ft.text, find, word).next()? } else { near(find, word)? };
+                (r, Some(with.to_owned()))
+            }
+            TextCmd::Insert { text, anchor, before, word } => {
+                let r = near(anchor, word)?;
+                let pos = if before { r.start } else { r.end };
+                (pos..pos, Some(text.to_owned()))
+            }
+            TextCmd::Case(case) => {
+                let sel = &ft.text[ft.range.clone()];
+                if sel.is_empty() { return None; }
+                let out = match case {
+                    LetterCase::Upper => sel.to_uppercase(),
+                    LetterCase::Lower => sel.to_lowercase(),
+                    LetterCase::Title => {
+                        // For scripts or punctuation whose title casing is unclear, defer.
+                        if !sel.chars().all(|c| c.is_ascii_alphanumeric() || c.is_whitespace()) { return None; }
+                        let mut start = true;
+                        sel.chars().map(|c| {
+                            let out = if start { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() };
+                            start = c.is_whitespace();
+                            out
+                        }).collect()
+                    }
+                };
+                (ft.range.clone(), Some(out))
+            }
+        })
     };
-    let verb = if replace.is_some() { "edit_range" } else { "select_range" };
-    session.pending_range = Some((ft, range, replace));
-    Ok(Some(Line::Act { verb: verb.into(), target: None, text: None, expect: None, extra: vec![] }))
+    let Some((range, replace)) = plan() else { return Ok(None); };
+    if replace.is_some() && !ft.plain_edit { return Ok(None); }
+    let edit = replace.is_some();
+    session.pending_range = Some((ft, range, replace, false));
+    Ok(Some(text_range_act(edit)))
+}
+
+fn text_range_act(edit: bool) -> Line {
+    let verb = if edit { "edit_range" } else { "select_range" };
+    Line::Act { verb: verb.into(), target: None, text: None, expect: None, extra: vec![] }
+}
+
+pub(super) fn text_undo(request: &str) -> bool {
+    ["undo that", "undo the edit", "undo my last edit"].iter().any(|q| plain(request).eq_ignore_ascii_case(q))
 }
 
 #[derive(Debug, PartialEq)]
@@ -780,6 +867,10 @@ fn is_to_end(session: &mut Session, name: &str, look: &mut dyn FnMut(&mut Sessio
 /// The same for just these words. `read`: the window has been read for them.
 fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut bool) -> Result<Vec<Line>> {
     let said = plain(request).to_lowercase();
+    if text_undo(request) && session.last_text_edit.is_some() {
+        let mut look = |s: &mut Session| if std::mem::replace(read, true) { Ok(()) } else { s.look_first(gate) };
+        return text_range_line(session, request, &mut look)?.map(|line| vec![line]).ok_or_else(String::new);
+    }
     if let Some(how) = adjustment(said.trim_end_matches('।')) {
         if session.history.change.is_none() && session.history.current.is_none() { return Err(String::new()); }
         if !*read { session.look_first(gate)?; *read = true; }
@@ -929,6 +1020,6 @@ fn ambiguous_local_commands() {
     assert!(ordinal("2st").is_none());
     assert!(parse_tab_cmd("show me the weather tab").is_none());
     assert!(parse_text_cmd("replace draft with final unless locked").is_none());
-    assert!(single_match("e\u{301}", "e", true).is_none());
+    assert!(text_matches("e\u{301}", "e", true).next().is_none());
 }
 pub(crate) fn volume_request(said: &str) -> bool { cfg!(target_os = "macos") && sound(&light(said)).is_some() }

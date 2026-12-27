@@ -27,7 +27,7 @@ enum Answer: Equatable {
       for n in stride(from: min(5, rest.count - at), through: 1, by: -1) {
         let part = rest[at..<at + n].joined(separator: " ")
         if echo, question.contains(" " + part + " ") { continue }
-        if every.contains(part) { all = true } else if nos.contains(part) { no += 1 } else if yeses.contains(part) { yes += 1 } else if softer.contains(part) { soft += 1 } else { continue }
+        if every.contains(part) { all = true } else if directNo.contains(part) || nos.contains(part) { no += 1 } else if directYes.contains(part) || yeses.contains(part) { yes += 1 } else if softer.contains(part) { soft += 1 } else { continue }
         length = n
         break
       }
@@ -72,23 +72,25 @@ enum Answer: Equatable {
   }
   static func leaveRunning(_ said: String, _ count: Int) -> Bool {
     let words = Ear.words(Ear.bare(said))
-    return (words.contains("stop") && Ear.negatedStop(said)) || (count > 1 && Ear.stops.contains(words.joined(separator: " ")))
+    return (words.contains("stop") && Ear.negatedStop(said)) || (count > 1 && Ear.isStop(Ear.bare(said)))
   }
   static func stopsTask(_ heard: String, _ asked: String, _ count: Int) -> Bool {
     guard count == 1, !Ear.negatedStop(heard) else { return false }
     let extra = besides(heard, asked)
-    return !Ear.negatedStop(extra) && Ear.stops.contains(extra)
+    return Ear.isStop(extra)
   }
   /// While the question is still being spoken: does an answer end what was heard? Its own words are none.
   static func interrupts(_ heard: String, _ asked: String) -> Bool {
     let own = Set(words(asked))
-    return words(heard).suffix(3).contains { !own.contains($0) && early.contains($0) }
+    return words(heard).suffix(3).contains { !own.contains($0) && (early.contains($0) || directNo.contains($0) || directYes.contains($0)) }
   }
 
   private static let buys: Set<String> = ["order", "buy", "pay", "book", "place", "purchase"]
   // In the languages that people speak to it, as speech recognition writes them.
   private static let early: Set<String> = ["yes", "yeah", "yep", "no", "nope", "stop", "cancel", "wait", "don't", "haan", "nahi", "nahin", "हाँ", "हां", "नहीं", "sí", "oui", "non", "ja", "nein", "nee", "sim", "não",
     "да", "нет", "はい", "いいえ", "是", "不", "네", "아니요", "نعم", "لا", "evet", "hayır", "tak", "nie", "nej"]
+  static let directYes: Set<String> = ["yes", "sí", "oui", "ja", "sim", "हाँ", "हां", "haan"]
+  static let directNo: Set<String> = ["no", "non", "nein", "não", "nao", "नहीं", "नही", "nahi", "nahin"]
   static let yeses: Set<String> = ["yes", "yeah", "yep", "yup", "yea", "yes please", "yes sir", "sure thing", "go ahead", "go for it", "do it", "do that", "do so", "of course", "please do", "confirm", "confirmed",
     "i confirm", "approve", "approved", "i approve", "proceed", "absolutely", "definitely", "affirmative", "allow", "allowed", "i do", "let's do it", "let's go", "you can", "you may", "be my guest",
     // As Indian English recognition writes "haan ji", "ji haan", "theek hai", "kar do", "bilkul".

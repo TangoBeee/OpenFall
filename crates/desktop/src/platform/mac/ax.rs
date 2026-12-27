@@ -83,6 +83,13 @@ impl Element {
     }
     /// Is this something to write into?
     pub(super) fn writes(&self) -> bool { matches!(self.string("AXRole").as_deref(), Some("AXTextField" | "AXTextArea" | "AXComboBox")) }
+    pub(super) fn plain_text_field(&self) -> bool {
+        if self.string("AXRole").as_deref() != Some("AXTextField") || !self.settable("AXSelectedText") { return false; }
+        let mut out: core_foundation::array::CFArrayRef = ptr::null();
+        if unsafe { AXUIElementCopyParameterizedAttributeNames(self.raw(), &mut out) } != 0 || out.is_null() { return false; }
+        let names: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(out) };
+        !names.iter().any(|n| n.to_string().contains("AttributedString") || *n == "AXRTFForRange")
+    }
     /// Does it say that it can be pressed?
     pub(super) fn presses(&self) -> bool {
         let mut out: core_foundation::array::CFArrayRef = ptr::null();

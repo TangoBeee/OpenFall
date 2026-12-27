@@ -39,7 +39,10 @@ fn screen(area: Area) -> Screen {
 }
 
 fn run(desk: Screen, request: &str, model: Option<&mut dyn Model>) -> (agent::Outcome, Vec<Value>) {
+    #[cfg(feature = "realtime")]
     let mut s = Session::new(Box::new(crate::browser::hybrid::Hybrid::new(Box::new(desk))), true);
+    #[cfg(not(feature = "realtime"))]
+    let mut s = Session::new(Box::new(desk), true);
     let log = Arc::new(Mutex::new(vec![]));
     s.show = Show::recorded(log.clone());
     let out = if let Some(m) = model { agent::run(&mut s, &Allow, request, m) }

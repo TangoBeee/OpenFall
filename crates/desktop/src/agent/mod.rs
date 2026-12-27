@@ -16,6 +16,7 @@ pub(crate) mod answer;
 pub(crate) mod app_notes;
 pub(crate) mod ask;
 pub(crate) mod workflows;
+pub(crate) mod watch;
 pub(crate) mod guard;
 pub mod cart;
 pub mod craft;

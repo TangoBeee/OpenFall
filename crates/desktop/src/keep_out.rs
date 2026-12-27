@@ -28,7 +28,7 @@ fn host(url: &str) -> String {
 }
 
 impl Rules {
-    fn parse(text: &str) -> Self {
+    pub(crate) fn parse(text: &str) -> Self {
         let mut list = Self::default();
         for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
             let lower = line.to_lowercase();

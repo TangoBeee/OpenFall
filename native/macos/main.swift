@@ -204,6 +204,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var conflictShown = false
   /// What waits for its time: when to look again, where the one that starts now was asked, and who tells.
   var signals: Signals?, suppressUntil = -1000.0
+  var watchRecorder: WatchRecorder?
   var timers = false
   var laterFile = ""
   var laterTimer: Timer?
@@ -444,6 +445,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     }
     // The first thing it hears. It believes this only from the bar that started it.
     if signals != nil, automatic, !laterStarts, snapshot == nil { Self.write("\u{1}starts", to: input) }
+    if learnByWatching, !laterStarts, snapshot == nil { Self.write("\u{1}watch", to: input) }
     if autoWorks, !laterStarts, snapshot == nil { Self.write("\u{1}auto on", to: input) }
     // Progress lines ("\u{1}status …") become the island's one line of text; everything else is kept for errors.
     errors.fileHandleForReading.readabilityHandler = { [weak self, process = p] h in
@@ -469,6 +471,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
           if status == "\u{1}meant" { if self.doubted { self.doubted = false; self.task = self.lastText; self.asked = false; self.show("") }; return }
           if status == "\u{1}awaits" { self.watch(true); return }
           if status == "\u{1}awaits over" { self.watch(false); return }
+          if status == "\u{1}watch-start" { self.startWatching(); return }
+          if status == "\u{1}watch-stop" { self.stopWatching(); return }
           if status.hasPrefix("\u{1}from ") { self.source = String(status.dropFirst(6)); return }
           if status.hasPrefix("\u{1}confirm ") { self.work.confirmation = String(status.dropFirst(9)); self.nextQuestion(); return }
           if status.hasPrefix("\u{1}settled ") { self.work.confirmation = nil; if self.owner === self.work { self.settled(Int(status.dropFirst(9)) ?? 0) }; return }

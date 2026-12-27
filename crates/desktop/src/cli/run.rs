@@ -74,6 +74,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
         match line.trim_end() {
             "\u{1}starts" if !demo && !session.starts.fired() && platform::from_the_bar() => { session.starts = agent::later::Starts::On; continue; }
+            "\u{1}watch" if !demo && platform::from_the_bar() => { session.watch_enabled = true; continue; }
             "\u{1}fired" => { session.starts = agent::later::Starts::Fired; early_live = false; continue; }
             _ => {}
         }
@@ -422,6 +423,55 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     if watch && !session.starts.on() && agent::later::disabled_watch(text) {
         session.finish(agent::later::OFF);
         return Ok(agent::Outcome { message: agent::later::OFF.into(), ok: true });
+    }
+    if plainly && !session.starts.fired() && session.mode == session::Mode::Run && !session.demo && agent::watch::voice::might_be_watch(text) {
+        if let Some(cmd) = agent::watch::voice::parse_control(text) {
+            if !session.watch_enabled {
+                session.finish(agent::watch::OFF);
+                return Ok(agent::Outcome { message: agent::watch::OFF.into(), ok: true });
+            }
+            let store = agent::watch::store::Store::default_store()?;
+            let msg = match cmd {
+                agent::watch::voice::Command::StartWatching => {
+                    eprintln!("\u{1}watch-start");
+                    "Watching. Do the task, then say “done”.".into()
+                }
+                agent::watch::voice::Command::StopWatching => {
+                    eprintln!("\u{1}watch-stop");
+                    "Stopped watching.".into()
+                }
+                agent::watch::voice::Command::List => {
+                    let names = store.list()?;
+                    if names.is_empty() { "No saved routines yet.".into() } else { format!("Your routines: {}.", names.join(", ")) }
+                }
+                agent::watch::voice::Command::Rename { old, new } => {
+                    let r = store.rename(&old, &new)?;
+                    format!("Renamed routine to “{}”.", r.name)
+                }
+                agent::watch::voice::Command::Delete { name } => {
+                    store.delete(&name)?;
+                    format!("Deleted routine “{name}”.")
+                }
+                agent::watch::voice::Command::Run { .. } => unreachable!(),
+            };
+            session.finish(&msg);
+            return Ok(agent::Outcome { message: msg, ok: true });
+        }
+        if session.watch_enabled {
+            if let Ok(store) = agent::watch::store::Store::default_store() {
+                if let Some((routine, values)) = agent::watch::voice::match_run(text, &store)? {
+                    let mut model_opt = if provider != "local" {
+                        if ready.is_none() { ready = joined(warm.take()).ok(); }
+                        ready.take()
+                    } else {
+                        None
+                    };
+                    let m = model_opt.as_mut().map(|m| m.as_mut() as &mut dyn providers::Model);
+                    let report = agent::watch::replay::run(session, gate, &routine, &values, m)?;
+                    return Ok(report.outcome);
+                }
+            }
+        }
     }
     if watch && session.starts.on() && agent::later::event_words(text) {
         gate.settle()?;

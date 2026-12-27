@@ -410,6 +410,12 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     let automaticRow = row("Automatic tasks", "clock.arrow.circlepath", #selector(toggleAutomatic))
     automaticRow.state = automatic ? .on : .off
     automaticRow.isEnabled = automatic || warmable.contains(agent)
+    let watchRow = row("Learn by watching", "eye", #selector(toggleLearnByWatching))
+    watchRow.state = learnByWatching ? .on : .off
+    watchRow.toolTip = "Off by default. When on, say “watch me” to teach Openfall a routine on this Mac."
+    if learnByWatching {
+      row(watchRecorder != nil ? "● Watching…" : "Routines", "list.bullet.rectangle").submenu = routinesMenu()
+    }
     let mode = row("Auto mode","bolt",#selector(toggleAuto))
     (mode.state, mode.isEnabled) = (self.auto ? .on : .off, warmable.contains(agent))
     mode.toolTip = mode.isEnabled ? "Skips questions for direct requests. Automatic tasks still ask before risky steps." : "Not with this agent: it asks as ever"

@@ -74,6 +74,7 @@ fn run() -> Result<(), String> {
         Some("log") => cli::memory::log(&args[1..])?,
         Some("doctor") => cli::doctor::doctor(),
         Some("workflow") => cli::workflow::command(&args[1..], demo)?,
+        Some("watch") => cli::watch::command(&args[1..], demo)?,
         #[cfg(feature = "realtime")]
         Some("live") => cli::live::live(flag(&args, "--model").unwrap_or_default(), demo, args.iter().any(|a| a == "--events"), args.iter().any(|a| a == "--mic"))?,
         Some("key") => cli::key::command(&args)?,

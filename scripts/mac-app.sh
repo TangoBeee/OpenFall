@@ -16,7 +16,7 @@ version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' crates/desktop/Cargo.toml |
 mkdir -p "$app/Contents/Library/LaunchAgents"
 cp native/macos/org.openfall.shortcut.plist "$app/Contents/Library/LaunchAgents/"
 plutil -insert ShortcutBuild -string "$(uuidgen)" "$app/Contents/Info.plist"
-bar="native/macos/Shortcut.swift native/macos/main.swift native/macos/Menu.swift native/macos/PermissionDrag.swift native/macos/Welcome.swift native/macos/CursorOverlay.swift native/macos/Listening.swift native/macos/Answer.swift native/macos/Ear.swift native/macos/Meaning.swift native/macos/Meant.swift native/macos/Mic.swift native/macos/Hearing.swift native/macos/Turn.swift native/macos/Tasks.swift native/macos/Island.swift native/macos/Motion.swift native/macos/Bubble.swift native/macos/Later.swift native/macos/Automatic.swift native/macos/Auto.swift"
+bar="native/macos/Shortcut.swift native/macos/main.swift native/macos/Menu.swift native/macos/PermissionDrag.swift native/macos/Welcome.swift native/macos/CursorOverlay.swift native/macos/Listening.swift native/macos/Answer.swift native/macos/Ear.swift native/macos/Meaning.swift native/macos/Meant.swift native/macos/Mic.swift native/macos/Hearing.swift native/macos/Turn.swift native/macos/Tasks.swift native/macos/Island.swift native/macos/Motion.swift native/macos/Bubble.swift native/macos/Later.swift native/macos/Automatic.swift native/macos/Auto.swift native/macos/Watch.swift"
 for arch in $archs; do
   part="$stage/$arch"
   mkdir "$part"

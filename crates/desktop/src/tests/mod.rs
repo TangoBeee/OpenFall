@@ -180,6 +180,7 @@ mod menus;
 mod own_menu;
 mod talk;
 mod watch;
+mod learn_watch;
 pub(crate) mod questions;
 #[cfg(target_os = "macos")]
 mod commands;

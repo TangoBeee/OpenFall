@@ -9,6 +9,7 @@ pub(crate) mod mcp;
 pub(crate) mod models;
 pub(crate) mod notes;
 pub(crate) mod workflow;
+pub(crate) mod watch;
 #[cfg(feature = "realtime")]
 pub(crate) mod live;
 #[cfg(feature = "realtime")]

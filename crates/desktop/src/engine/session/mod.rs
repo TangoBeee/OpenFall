@@ -292,6 +292,7 @@ pub(crate) struct LastTextEdit {
 pub enum Replacement { Selected, Typing, Page }
 
 #[derive(PartialEq)]
+#[cfg_attr(not(feature = "realtime"), allow(dead_code))]
 pub enum TextFormat {
     #[cfg(target_os = "macos")]
     Attributes(core_foundation::base::CFType),
@@ -664,6 +665,8 @@ pub struct Session {
     /// What waits for its time. In no file unless the bar loads it.
     pub starts: crate::agent::later::Starts,
     pub later: crate::agent::later::Later,
+    /// Learning by watching: off by default; enabled only when the menu switch is on.
+    pub watch_enabled: bool,
     /// The window that this task was asked in, when that was some time ago.
     pub asked_in: Option<String>,
     pub disclosure: crate::engine::disclosure::Disclosure,
@@ -1011,6 +1014,7 @@ impl Session {
             memory: Default::default(),
             starts: Default::default(),
             later: Default::default(),
+            watch_enabled: false,
             asked_in: None,
             disclosure: Default::default(),
             entered: false, offhand: false, unseen: false, asking: false, tick: false,
@@ -1712,4 +1716,43 @@ impl Session {
         v
     }
 
+    /// Match a recorded control by role + label + place (ignoring pixel coordinates so moved buttons match).
+    pub(crate) fn match_control(
+        &self,
+        role: &str,
+        label: &str,
+        toolbar: bool,
+        layer: Option<&str>,
+        edit: bool,
+    ) -> Option<usize> {
+        let want_role = role.trim().to_ascii_lowercase();
+        let want_label = label.trim().to_ascii_lowercase();
+        let mut best: Option<(u8, usize)> = None;
+        for (i, n) in self.nodes.iter().enumerate() {
+            if !n.enabled { continue; }
+            if edit && !n.edit { continue; }
+            if !edit && !n.click && !n.edit { continue; }
+            let n_label = n.name.trim().to_ascii_lowercase();
+            if !want_label.is_empty() && n_label != want_label { continue; }
+            let role_ok = want_role.is_empty() || n.role.eq_ignore_ascii_case(&want_role);
+            if !role_ok && want_label.is_empty() { continue; }
+            let mut score = 0u8;
+            if role_ok { score += 4; }
+            if n.toolbar == toolbar { score += 2; }
+            if n.layer == layer { score += 2; }
+            if best.is_none_or(|(s, _)| score > s) {
+                best = Some((score, self.node_ids[i]));
+            }
+        }
+        best.map(|(_, id)| id).or_else(|| self.called_so(if edit { "fill" } else { "click" }, label, edit).ok())
+    }
+
+    /// True if the node with this id is a password/secret control.
+    pub(crate) fn is_secret_id(&self, id: usize) -> bool {
+        self.node_ids
+            .iter()
+            .position(|&nid| nid == id)
+            .and_then(|i| self.nodes.get(i))
+            .is_some_and(risk::secret)
+    }
 }

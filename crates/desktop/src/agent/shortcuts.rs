@@ -236,6 +236,7 @@ fn literal(s: &str) -> Option<&str> {
 /// The lines for a request that needs no model, as far as its words tell; see `sure`. Opening
 /// apps and websites is in `early`.
 pub fn local(request: &str) -> Option<Vec<String>> {
+    if super::guard::show_only(request) || super::guard::wants_preview(request) { return None; }
     let r = plain(request);
     let l = r.to_lowercase();
     if matches!(l.as_str(), "number" | "numbers" | "show numbers") { return Some(vec!["numbers".into()]); }
@@ -274,6 +275,18 @@ pub fn local(request: &str) -> Option<Vec<String>> {
         .or_else(|| { let rest = after(&["find "])?; [" on this page", " in this page", " on the page", " in the page"].iter().find(|w| l.ends_with(*w)).and_then(|w| rest.get(..rest.len().checked_sub(w.len())?)).map(|r| r.strip_prefix("the word ").unwrap_or(r)) });
     if let Some(rest) = page {
         return Some(vec![if cfg!(target_os = "macos") { "key cmd+f" } else { "key ctrl+f" }.into(), format!("type {}", json(literal(rest)?))]);
+    }
+    for (verb, starts) in [
+        ("right_click", ["right click ", "right-click "]),
+        ("double_click", ["double click ", "double-click "]),
+    ] {
+        if let Some(rest) = after(&starts) {
+            let rest = if rest.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("on ")) { rest[3..].trim() } else { rest };
+            let label = name(rest);
+            if label.is_empty() || label.split_whitespace().count() > 6 || label.contains(['"', '“', '”', '\n'])
+                || label.chars().all(|c| c.is_ascii_digit()) { return None; }
+            return Some(vec![format!("{verb} {}", json(label))]);
+        }
     }
     let presses = after(&["press ", "hit ", "key ", "push "]);
     if let Some((key, times)) = presses.and_then(|k| pressed(&k.to_lowercase())) { return Some(vec![format!("key {key}"); times.into()]); }
@@ -353,6 +366,17 @@ fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut boo
         if let Some(name) = ends(&said).filter(|_| !session.demo) { if let Some(app) = is_to_end(session, name, &mut look)? { return commands(&[format!("quit {}", serde_json::to_string(&app).unwrap())]); } }
         let few = said.split_whitespace().count() < 5 && !said.contains(['"', '“', ',', '?']);
         if cfg!(target_os = "macos") { if let Some(sound) = sound(&light) { return volume(session, gate, sound).map(|line| vec![line]); } }
+        if let Some((name, state)) = said.strip_prefix("turn on ").map(|n| (n, "on"))
+            .or_else(|| said.strip_prefix("turn off ").map(|n| (n, "off"))) {
+            let name = name.trim();
+            if session.mode == crate::engine::session::Mode::Run && name.split_whitespace().count() <= 6
+                && !name.split_whitespace().any(|w| matches!(w, "and" | "or" | "then" | "if" | "unless" | "except" | "all" | "not" | "it")) {
+                look(session)?;
+                if let Some(id) = session.named_switch(name) {
+                    return Ok(vec![Line::Act { verb: "fill".into(), target: Some(Target::Id(id)), text: Some(state.into()), expect: None, extra: vec![] }]);
+                }
+            }
+        }
         // "Compose", "skip ad", "sign in": a button or a link of just that name. "Yes" and "OK" answer a question
         // that is open.
         if few && !session.demo {
@@ -388,7 +412,10 @@ fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut boo
         (_, Some(at @ Target::Label(_))) => {
             let Target::Label(label) = &*at else { unreachable!() };
             let field = verb == "fill";
-            let id = session.only(label, field).ok_or_else(|| format!("There is not exactly one {} called “{label}” here.", if field { "field" } else { "control" }))?;
+            let id = session.only(label, field).or_else(|| {
+                if verb != "click" || request.contains(['"', '“', '\'']) { return None; }
+                session.numbered_name(label)
+            }).ok_or_else(|| format!("There is not exactly one {} called “{label}” here.", if field { "field" } else { "control" }))?;
             // Typing into a field adds to it; filling it in replaces what the person has there.
             if said.starts_with("type ") && session.holds_text(id) { return Err(format!("“{label}” already has text in it.")); }
             *at = Target::Id(id);

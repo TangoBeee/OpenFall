@@ -178,9 +178,11 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     for step in &early { agent::diary::add(&format!("begun while they spoke: {}", step.describe())); }
     let outcome = loop {
         let said = text.clone();
-        if open_question.is_none() && early.is_empty() && !agent::guard::show_only(&text) { put_right(&mut session, &mut text); }
+        session.user_request = text.clone();
+        let showing = session.show_only() || session.coaching();
+        if open_question.is_none() && early.is_empty() && !showing { put_right(&mut session, &mut text); }
         if said != text { agent::diary::add(&format!("put right: {text}")); }
-        let there = place.take().filter(|_| !agent::guard::show_only(&text));
+        let there = place.take().filter(|_| !showing && !agent::guard::show_only(&text));
         let mut outcome = agent::with_history(&mut session, &text, |s| {
             if let Some(place) = there { s.user_request = text.clone(); agent::later::go_back(s, gate.as_ref(), place)?; }
             route(s, gate.as_ref(), &text, warm.take(), &provider, &early, open_question.as_ref(), heard)
@@ -279,9 +281,8 @@ pub(crate) type Warm = Option<thread::JoinHandle<session::Result<Box<dyn provide
 pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str, mut warm: Warm, provider: &str, early: &[agent::early::Certain], open: Option<&(String, String)>, heard: bool) -> session::Result<agent::Outcome> {
     session.user_request = text.to_string();
     session.doubted = heard && open.is_none();
-    let show_conflict = !agent::guard::show_only(text) && !agent::guard::wants_preview(text)
-        && session.hearings.iter().any(|h| agent::guard::show_only(h) || agent::guard::wants_preview(h));
-    if !show_conflict && agent::early::split(text, true, session).done.is_empty() {
+    let showing = session.show_only() || session.coaching();
+    if showing {
         if let Some(target) = agent::point::target(text) {
             let mut model = None;
             return target.show(session, gate, |prompt, shot| {
@@ -298,7 +299,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
         || session.history.last_request().is_some_and(platform::names_browser);
     // Whether it was meant for Openfall at all is for the agent to say: until then nothing is done about it.
     // `hearing::taken` does what is left out here.
-    let plainly = !session.doubted;
+    let plainly = !session.doubted && !showing;
     if plainly && session.mode == session::Mode::Run && !session.demo {
         use chrono::Local;
         if let Some(said) = session.later.command(text, Local::now()) {
@@ -332,7 +333,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     // A question that has nothing to do with the screen: nobody has to look at it, and nothing opens.
     if plainly { if let Some(done) = agent::ask::known(session, gate, text, open).map_err(providers::redact::scrub)? { return Ok(done); } }
     let mut ready = None;
-    if open.is_none() && provider != "local" && agent::ask::fits(session, text) {
+    if !showing && open.is_none() && provider != "local" && agent::ask::fits(session, text) {
         let found = agent::ask::ahead(session, gate, text, heard).map_err(providers::redact::scrub)?;
         let mut model = joined(warm.take())?;
         if let Some(done) = agent::ask::run(session, gate, text, heard, found, model.as_mut()).map_err(providers::redact::scrub)? { return Ok(done); }
@@ -343,7 +344,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     let mut request = text.to_string();
     let mut left = text.to_string();
     // An answer to a plain question may have settled it by now.
-    let plainly = !session.doubted && !show_conflict;
+    let plainly = !session.doubted && !showing;
     if !plainly {
     } else if session.mode == session::Mode::Run {
         // Clauses code can do with certainty run now; only the rest waits on a model.
@@ -426,7 +427,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             done => return done,
         }
     }
-    if open.is_none() && plainly {
+    if open.is_none() && plainly && !session.show_only() && !session.coaching() {
         // "My Amazon cart" is on Amazon.
         if let Some(host) = agent::cart::elsewhere(session).filter(|_| session.mode == session::Mode::Run) {
             session.next = session::Next::Look;

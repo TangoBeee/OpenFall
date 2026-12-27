@@ -224,6 +224,15 @@ fn history_remembers_last_marked_target_in_memory() {
 }
 
 #[test]
+fn resetting_history_does_not_bring_a_mark_back() {
+    let mut c = desktop();
+    reply(&mut c, "Point at Save", &[]);
+    agent::with_history(&mut c.session, "reset", |_| unreachable!()).unwrap();
+    reply(&mut c, "Click Save", &[]);
+    assert!(!c.session.history.context().contains("last_marked"));
+}
+
+#[test]
 fn a_second_done_cannot_claim_a_point_that_never_happened() {
     let mut c = desktop();
     let (out, p) = run_reply(&mut c, "Point out the Share button and tell me what it does", &["done \"Pointed at it\"", "done \"Pointed at it\""]);
@@ -389,4 +398,43 @@ fn a_window_picture_has_pixels_but_draw_takes_percentages() {
     assert!(parse("draw circle 200,100").is_err());
     assert!(matches!(parse("draw circle 50,50"), Ok(Step::Draw { a: Some(Anchor::Pct(50., 50.)), .. })));
     assert!(state.borrow().clicks.is_empty());
+}
+
+#[test]
+fn pointing_does_not_take_over_content_or_drawing_requests() {
+    for said in ["Show me a bar chart", "Which one is cheapest?", "Where is Delhi?", "Draw a cat",
+        "Draw a line with the brush", "Draw a circle on the canvas", "Open Notes and show me Save"] {
+        assert!(!agent::guard::show_only(said), "{said}");
+    }
+    let mut c = desktop();
+    let p = reply(&mut c, "Open Notes and show me the Save button", &[]);
+    assert!(p.is_empty());
+    assert_eq!(c.did(), "app Notes");
+    assert_eq!(c.session.receipts[0]["op"], "point");
+}
+
+#[test]
+fn pointing_blocks_gestures_and_conflicting_hearings() {
+    for said in ["Right click Save; don’t actually click it", "Double-click Save — just point",
+        "Turn on Grid without toggling it", "In this window, point at Save", "Show me Save without launching it"] {
+        assert!(agent::guard::show_only(said), "{said}");
+        let mut c = desktop();
+        assert!(agent::sure(&mut c.session, &Allow, said).is_err());
+    }
+    let mut c = desktop();
+    c.session.hearings = vec!["Point at Save".into()];
+    run_reply(&mut c, "Right click Save", &["right_click #2", "point #2\ndone \"Here\""]);
+    assert_eq!(c.did(), "");
+}
+
+#[test]
+fn model_only_pointing_blocks_actions_even_on_a_canvas() {
+    let mut c = desktop();
+    c.state.borrow_mut().app = "Canvas".into();
+    let mut model = Script { replies: vec!["click #2", "draw circle #2\ndone \"Here\"", "done \"Here\""], prompts: Default::default() };
+    let out = agent::plan(&mut c.session, &Allow, "Draw a circle around Save and explain it", &mut model, &mut Default::default()).unwrap();
+    assert!(out.ok);
+    marks(&c, &["draw"]);
+    c.session.user_request = "Open Notes\nPoint at Save and explain it".into();
+    assert!(c.session.run(&Step::Web { what: "help".into() }, &Allow).unwrap_err().starts_with("Blocked"));
 }

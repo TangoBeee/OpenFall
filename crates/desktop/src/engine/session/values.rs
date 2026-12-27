@@ -261,6 +261,16 @@ impl Session {
         Ok(())
     }
 
+    /// A named switch must report its state. A plain button with the same name makes it ambiguous.
+    pub fn named_switch(&self, name: &str) -> Option<usize> {
+        if self.truncation.truncated || name.is_empty() { return None; }
+        let mut hits = self.nodes.iter().enumerate().filter(|(_, n)| (n.click || n.edit) && n.name.trim().to_lowercase() == name);
+        let (i, n) = hits.next()?;
+        if hits.next().is_some() || !n.enabled || n.edit || !matches!(n.role.as_str(), "switch" | "checkbox") { return None; }
+        truth(&n.value)?;
+        Some(self.node_ids[i])
+    }
+
     fn switch(&mut self, id: usize, n: &Node, to: &str, gate: &dyn Gate) -> Result<Value> {
         let before = self.nodes.clone();
         let (id, n) = match truth(to) {

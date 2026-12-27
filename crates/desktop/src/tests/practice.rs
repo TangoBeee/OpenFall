@@ -598,3 +598,40 @@ fn an_answer_is_the_end() {
     let (w, out, p) = scripted("write Pune into the city field", world(3), vec!["Open the form and write it there.\nfill 3 \"Pune\"\ndone \"City is Pune\""; 2]);
     assert!(out.ok && p.len() == 1 && w.fields.values().any(|v| v == "Pune"), "{} {p:?}", out.message);
 }
+
+#[test]
+fn named_switches_are_set_once() {
+    let w = Rc::new(RefCell::new(World { at: 1, ..world(7) }));
+    let mut s = Session::new(Box::new(Practice(w.clone())), true);
+    let gate = Yes::new(w.clone());
+    for (request, on, clicks) in [("turn off dark mode", false, 0), ("turn on Dark mode", true, 1),
+        ("turn on dark mode", true, 1), ("turn off dark mode", false, 2), ("turn off dark mode", false, 2)] {
+        s.user_request = request.into();
+        let lines = crate::agent::sure(&mut s, &gate, request).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(crate::agent::act(&mut s, &gate, &lines, &mut Default::default()).unwrap().ok);
+        assert_eq!(w.borrow().on.iter().any(|n| n == "Dark mode"), on);
+        assert_eq!(w.borrow().log.len(), clicks);
+    }
+    let lines = crate::agent::sure(&mut s, &gate, "turn on dark mode").unwrap();
+    s.user_request = "Show me the Dark mode switch".into();
+    assert!(crate::agent::act(&mut s, &gate, &lines, &mut Default::default()).is_err());
+    assert_eq!(w.borrow().log.len(), 2);
+    s.user_request = "turn on dark mode".into();
+    w.borrow_mut().on.push("Dark mode".into());
+    s.fresh = None;
+    let _ = crate::agent::act(&mut s, &gate, &lines, &mut Default::default());
+    assert_eq!(w.borrow().log.len(), 2);
+    assert!(w.borrow().on.iter().any(|n| n == "Dark mode"));
+    for request in ["turn on dark", "turn on dark mode and large text", "turn off it"] {
+        assert!(crate::agent::sure(&mut s, &gate, request).is_err());
+    }
+    let mut n = Node { click: true, ..Node::new("a", "checkbox", "Grid", "mixed") };
+    s.adopt(vec![n.clone()]);
+    assert_eq!(s.named_switch("grid"), None);
+    n.value = "1".into();
+    s.adopt(vec![n.clone()]);
+    assert!(s.named_switch("grid").is_some());
+    s.adopt(vec![n.clone(), Node { key: "b".into(), ..n }]);
+    assert_eq!(s.named_switch("grid"), None);
+}

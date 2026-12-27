@@ -111,6 +111,7 @@ impl Desktop for Computer {
         let mut put = |role: &str, name: &str| {
             let value = if name == "Address" { s.bar.as_deref().unwrap_or(&s.site) } else { s.filled.iter().rev().find(|f| f.0 == name).map_or("", |f| &f.1) };
             let mut n = Node::new(format!("{role} {name}"), role, name, value);
+            if out.iter().any(|x| x.key == n.key) { n.key.push_str(&format!(" #{}", out.len())); }
             (n.click, n.edit) = (matches!(role, "button" | "link"), role == "textfield");
             n.focused = n.edit && s.focus == name;
             n.toolbar = web && matches!(name, "Address" | "Find in page");
@@ -134,6 +135,12 @@ impl Desktop for Computer {
         Ok(out)
     }
     fn truncation(&self) -> Truncation { let s = self.0.borrow(); Truncation { below: if s.results.is_some() && s.late.get() == 0 { 9 } else { 0 }, above: usize::from(s.down), ..Default::default() } }
+    fn gesture(&mut self, kind: Gesture, (x, y): Point, _: Option<Point>, _: &dyn Gate) -> Result<()> {
+        let rows = self.read()?;
+        let n = rows.iter().find(|n| n.rect.is_some_and(|[a, b, w, h]| x == a + w/2. && y == b + h/2.)).ok_or("Missed control")?;
+        self.0.borrow_mut().log.push(format!("{kind:?} {}", n.name));
+        Ok(())
+    }
     fn perform(&mut self, at: Option<usize>, op: &Op) -> Result<()> {
         let name = at.map(|i| self.read().unwrap()[i].name.clone()).unwrap_or_default();
         let mut s = self.0.borrow_mut();
@@ -342,6 +349,7 @@ fn a_key_is_pressed_when_nothing_else_can_be_meant() {
     let (tab, close, copy, save, undo, reload) = (cmd("t"), cmd("w"), cmd("c"), cmd("s"), cmd("z"), cmd("r"));
     let (back, end) = if cfg!(target_os = "macos") { (cmd("["), cmd("down")) } else { ("key alt+left".into(), cmd("end")) };
     check(&[
+        ("right click on save", "RightClick Save", ""), ("double-click Play", "DoubleClick Play", ""),
         ("open a new tab", &tab, ""), ("new tab", &tab, ""), ("close this tab", &close, ""), ("copy", &copy, ""), ("undo", &undo, ""),
         ("reload", &reload, ""), ("refresh the page", &reload, ""), ("go back", &back, ""), ("scroll to the bottom", &end, ""), ("scroll down", "scroll 1", ""), ("scroll down 3", "scroll 3", ""),
         ("press enter", "key enter", ""), ("hit enter", "key enter", ""), ("press escape", "key escape", ""), ("scroll down 2 and type \"x\"", "scroll 2, type x", ""),
@@ -349,10 +357,25 @@ fn a_key_is_pressed_when_nothing_else_can_be_meant() {
         ("Hey, can you close this tab please?", &close, ""), ("open another tab", &tab, ""), ("refresh this page now", &reload, ""), ("go back please", &back, ""), ("scroll down a bit", "scroll 1000", ""), ("could you scroll up a little", "scroll -1000", ""),
         ("press the enter key", "key enter", ""), ("hit tab twice", "key tab, key tab", ""), ("undo the last change", &undo, ""), ("go to the bottom of the page", &end, ""),
     ]);
-    left_to_the_model(&["scroll down to the comments", "scroll until you see the price", "go back to the home page", "right click on save", "redo it",
+    left_to_the_model(&["scroll down to the comments", "scroll until you see the price", "go back to the home page", "right click on sign in", "redo it",
         "close all tabs", "close the window", "copy the first paragraph", "save this as a pdf", "new note"]);
     // Those keys mean something else in an app that is no browser, and the other way around.
     check_in("Notes", &[("save", &save, ""), ("reload", "", "reload"), ("new tab", "", "new tab"), ("open notes and save it", &format!("app Notes, {save}"), "")]);
+}
+
+#[test]
+fn ordinal_counts_only_buttons_with_the_given_name() {
+    let mut c = Command::new();
+    c.state.borrow_mut().has.extend(["Other", "Save"]);
+    let (out, asked) = c.ask("click the second Save button");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().log, ["click Save"]);
+    let second = c.session.numbered_name("second Save button").unwrap();
+    assert_ne!(Some(second), c.session.numbered_name("first Save button"));
+    assert_eq!(Some(second), c.session.numbered_name("last Save button"));
+    for label in ["third Save button", "second Save link", "second Sa button", "second button"] {
+        assert_eq!(c.session.numbered_name(label), None);
+    }
 }
 
 #[test]
@@ -777,4 +800,14 @@ fn pointing_precedes_shortcuts_and_dismissals() {
     assert_eq!((turns, did.as_str()), (1, ""));
     let (said, turns, did) = c.with("point to Save", &["think \"to somebody else\"\nclick 1"], true);
     assert_eq!((said.as_str(), turns, did.as_str()), (crate::agent::hearing::NOTHING, 1, ""));
+}
+
+#[test]
+fn a_spoken_role_separates_equal_names() {
+    check(&[("click the sign in button", "click Sign in", "")]);
+    left_to_the_model(&["click Sign in", "click the pricing button"]);
+    let mut c = Command::new();
+    c.state.borrow_mut().has.push("Save button");
+    assert!(c.ask("click Save button").1.is_some());
+    assert!(c.state.borrow().log.is_empty());
 }

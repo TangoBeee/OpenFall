@@ -172,7 +172,7 @@ fn scale(img: &Rgb, place: [f64; 4]) -> Point { (img.w as f64 / place[2], img.h 
 
 impl Session {
     /// The request is for a picture in an app. One is in front when it says so, or shows such tools.
-    pub fn draws(&self) -> bool { crate::agent::craft::draws(&self.user_request, self.easel()) }
+    pub fn draws(&self) -> bool { !self.show_only() && crate::agent::craft::draws(&self.user_request, self.easel()) }
     /// Something to draw in is in front.
     pub fn easel(&self) -> bool {
         let tools = |n: &Node| n.click && matches!(called(&n.name).as_str(), "pencil" | "brush" | "pen" | "eraser" | "paintbrush" | "marker" | "crayon" | "highlighter");

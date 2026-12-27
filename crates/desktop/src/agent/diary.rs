@@ -100,6 +100,7 @@ pub(crate) fn begin(session: &Session, off: bool, how: &str, asked: &str, doubte
     if let Some(dir) = dir() { begin_in(&dir, how, asked, &session.hearings, doubted); }
 }
 pub(crate) fn begin_in(dir: &Path, how: &str, asked: &str, others: &[String], doubted: bool) {
+    if super::guard::show_only(asked) || others.iter().any(|s| super::guard::show_only(s)) { return; }
     tidy(dir);
     let now = chrono::Local::now();
     let path = dir.join(format!("{}-{}.txt", now.format("%Y%m%d-%H%M%S"), std::process::id()));
@@ -224,6 +225,15 @@ mod tests {
     use serde_json::json;
     fn place(name: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("openfall-diary-{name}-{}", std::process::id())); let _ = fs::remove_dir_all(&d); d }
     fn fine(t: &str) -> Result<Outcome> { Ok(Outcome { message: t.into(), ok: true }) }
+
+    #[test]
+    fn pointing_keeps_screen_labels_out_of_the_diary() {
+        let d = place("mark");
+        begin_in(&d, "typed", "Point at Save and Help", &[], false);
+        wrote("point #1 \"Private label\"");
+        end(&fine("Here"), false);
+        assert!(files(&d).is_empty());
+    }
 
     #[test]
     fn a_task_tells_what_was_done_and_nothing_private() {

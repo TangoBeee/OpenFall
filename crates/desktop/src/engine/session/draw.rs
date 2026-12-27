@@ -70,19 +70,19 @@ impl Session {
 
     /// Read-only desktop surface rows (Dock, menu bar, desktop, windows behind) for showing requests.
     pub fn surface_rows(&mut self, request: &str) -> Vec<String> {
-        let low = request.to_lowercase();
+        self.landmarks.clear();
+        if !self.show_only() { return vec![]; }
+        let low = crate::agent::guard::pointing_words(request);
         let mut areas = vec![];
-        if low.contains("dock") { areas.push(Area::Dock); }
+        if low.split_whitespace().any(|w| w == "dock") { areas.push(Area::Dock); }
         if ["menu bar", "menubar", "status bar", "up top", "at the top", "in the menu", "on the menu"].iter().any(|k| low.contains(k)) {
             areas.push(Area::Menu);
         }
         if low.contains("desktop") { areas.push(Area::Desktop); }
         if low.contains("window behind") || low.contains("other window") { areas.push(Area::Screen); }
-        if areas.is_empty() && !self.attached && self.show_only() {
+        if areas.is_empty() && !self.attached {
             areas.extend([Area::Desktop, Area::Dock, Area::Menu, Area::Screen]);
         }
-        if areas.is_empty() { return vec![]; }
-        self.landmarks.clear();
         let mut out = vec![];
         for area in areas {
             let place = match area {
@@ -113,12 +113,9 @@ impl Session {
     /// Resolve a fresh screen rect for any markable id: desktop landmark, OCR seen label, or native control.
     pub(super) fn target_rect(&mut self, id: usize, gate: &dyn Gate) -> Result<([f64; 4], String, String, Option<Area>)> {
         if let Some((_, area, n)) = self.landmarks.iter().find(|(i, _, _)| *i == id).cloned() {
-            if let Ok(fresh) = self.desk.landmarks(area) {
-                if let Some(hit) = fresh.into_iter().find(|f| f.name == n.name && f.role == n.role && f.rect.is_some()) {
-                    return Ok((hit.rect.unwrap(), hit.name, hit.role, Some(area)));
-                }
-            }
-            let rect = n.rect.ok_or_else(|| format!("#{id} has no screen bounds"))?;
+            let mut hits = self.desk.landmarks(area)?.into_iter().filter(|f| f.name == n.name && f.role == n.role);
+            let rect = hits.next().and_then(|f| f.rect).filter(|_| hits.next().is_none())
+                .ok_or_else(|| format!("#{id} is missing or ambiguous now"))?;
             return Ok((rect, n.name, n.role, Some(area)));
         }
         if let Some(s) = self.seen(id).cloned() {

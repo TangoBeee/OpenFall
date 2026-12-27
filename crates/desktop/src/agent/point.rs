@@ -18,8 +18,7 @@ pub(crate) fn target(request: &str) -> Option<Target> {
     if !guard::show_only(request) { return None; }
     const VERBS: &[&str] = &["point", "highlight", "circle", "show me", "show where", "where is", "wheres", "where are", "where can i find",
         "draw a circle around", "draw an arrow pointing at", "draw an arrow at", "draw an arrow to", "put an arrow over", "draw a box around"];
-    let simple = request.to_lowercase().replace(['’', '\''], "").replace(['-', ','], " ");
-    let simple = simple.split_whitespace().collect::<Vec<_>>().join(" ");
+    let simple = guard::pointing_words(request);
     let padded_all = format!(" {simple} ");
     // Multi-target, labeled, directional, menu, coaching, or follow-up requests go through the full engine.
     if [" and ", " labeled ", " labelled ", " with label ", " saying ", " from ", " middle of ", " center of ", " centre of ",
@@ -45,9 +44,12 @@ pub(crate) fn target(request: &str) -> Option<Target> {
     let scope = words(place);
     if ["dock", "desktop", "menu bar", "menubar", "status bar", "screen"].iter().any(|v| scope.ends_with(v)) { name = format!("{name} {scope}"); }
     let behind = name.contains("window behind") || name.contains("other window");
-    for stop in [" dont ", " do not ", " without ", " not the ", " but dont ", " on the window behind", " in the window behind", " in the other window",
-        " on the cookie notice", " on the notice", " on the popup", " on the dialog", " on the banner"] {
+    for stop in [" dont ", " do not ", " never ", " without ", " not the ", " on the window behind", " in the window behind", " in the other window",
+        " on the notice", " on the popup", " on the dialog", " on the banner"] {
         if let Some((before,_)) = name.split_once(stop) { name = before.trim_end_matches(" but").to_string(); }
+    }
+    if let Some((target, context)) = name.rsplit_once(" on the ") {
+        if context.ends_with(" notice") || context.ends_with(" dialog") { name = target.to_string(); }
     }
     let mut area = None;
     for (place, part) in [("menu bar", Area::Menu), ("menubar", Area::Menu), ("status bar", Area::Menu),

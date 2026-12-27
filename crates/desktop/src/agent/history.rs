@@ -1,6 +1,7 @@
 use super::*;
 
 pub fn with_history(session: &mut Session, request: &str, run: impl FnOnce(&mut Session) -> Result<Outcome>) -> Result<Outcome> {
+    session.last_mark = None;
     let reset = matches!(request.trim().to_ascii_lowercase().as_str(), "new" | "reset");
     if reset || session.history.last.is_some_and(|t| t.elapsed().as_secs() >= KEPT) {
         session.history = Conversation::default();

@@ -12,6 +12,15 @@ impl Session {
     }
     /// Run one step with risk checks, overlay, dispatch and verification.
     pub fn run(&mut self, step: &Step, gate: &dyn Gate) -> Result<Value> {
+        // Check before special field setters, web requests and any implicit attachment.
+        if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Draw { .. } | Step::Point { .. } | Step::Numbers) {
+            if self.show_only() {
+                return Err("Blocked: the request only asks to show or point, not to act. Use point or draw instead.".into());
+            }
+            if self.mode == Mode::Run && self.coaching() {
+                return Err("Blocked: the request asks to show how or guide, not to act directly. Use mode guide, point, or draw instead.".into());
+            }
+        }
         let started = Instant::now();
         self.first_seen = None;
         if !self.attached && !step.apart() && !self.marks_landmark(step) && !matches!(step, Step::Draw { shape, .. } if shape == "clear") {
@@ -157,12 +166,6 @@ impl Session {
             self.last_mark = Some(crate::agent::Marked { id: Some(*id), name, role, rect, app: self.app_name(), area, at: Instant::now() });
             return Ok(json!({"verified":true}));
         }
-        if self.show_only() {
-            return Err("Blocked: the request only asks to show or point, not to act. Use point or draw instead.".into());
-        }
-        if self.mode == Mode::Run && self.coaching() {
-            return Err("Blocked: the request asks to show how or guide, not to act directly. Use mode guide, point, or draw instead.".into());
-        }
 
         if !self.demo && self.mode == Mode::Run {
             self.begin_acting()?;
@@ -206,15 +209,25 @@ impl Session {
         let app_before = self.desk.app();
         // The hand sets out for what is still listed; the window is read while it is on its way.
         let writes = matches!(step, Step::Fill { .. } | Step::Type { .. } | Step::Focus { .. });
-        if let Some(n) = step.target().and_then(|id| self.index(id).ok()).filter(|_| self.mode == Mode::Run).map(|i| self.nodes[i].clone()) {
-            if let Some((rect, true)) = self.goal(&n, writes) { self.show.aim(rect, text); }
+        let item = step.target().and_then(|id| self.index(id).ok()).filter(|_| self.mode == Mode::Run).map(|i| self.nodes[i].clone());
+        if let Some(n) = &item {
+            if let Some((rect, true)) = self.goal(n, writes) { self.show.aim(rect, text); }
         }
         // Resolve the target on a fresh read so ids and handles are current. The step before has just
         // ended with one.
+        let item = item.filter(|n| n.list_item() && matches!(step, Step::Click { .. } | Step::Gesture { .. }));
         let before = if self.just_read() { self.nodes.clone() } else { self.read(gate)? };
         // Whatever changed since the last settled read happened without us: ignore it when settling.
         if !self.nodes.is_empty() {
             super::verify::note_baseline(&self.nodes, &before);
+            // A switch may already have flipped since we decided to press it.
+            if let Step::Click { id, .. } = step {
+                if let Some(was) = self.index(*id).ok().map(|i| &self.nodes[i]).filter(|n| matches!(n.role.as_str(), "switch" | "checkbox")) {
+                    if !before.iter().any(|n| n.key == was.key && n.name == was.name && n.role == was.role && n.enabled && n.value == was.value) {
+                        return Err("The switch changed. Check its state again.".into());
+                    }
+                }
+            }
         }
         self.adopt(before.clone());
         // Pages are often drawn anew right after they came: the same things, under other ids.
@@ -270,6 +283,11 @@ impl Session {
             i => (before, i),
         };
         let node = index.map(|i| self.nodes[i].clone());
+        if let (Some(was), Some(now)) = (&item, &node) {
+            if was.role != now.role || was.name != now.name || was.value != now.value {
+                return Err("That list item changed. Look again before pressing it.".into());
+            }
+        }
         let focused = self.nodes.iter().find(|n| n.focused).cloned();
         let dest = match step {
             Step::Gesture { to: Some(id), .. } => Some(&before[self.index(*id)?]),
@@ -433,7 +451,7 @@ impl Session {
             let fresh = self.read(gate)?;
             if let (Some(i), Some(n)) = (index, &node) {
                 if !fresh.get(i).is_some_and(|f| f.key == n.key && f.name == n.name && f.role == n.role
-                    && (n.role != "link" || f.value == n.value)) {
+                    && (!matches!(n.role.as_str(), "link" | "switch" | "checkbox") || f.value == n.value)) {
                     return Err("The window changed during approval. Nothing was sent.".into());
                 }
             }

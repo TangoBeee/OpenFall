@@ -46,6 +46,12 @@ pub(super) fn owners(nodes: &[Node]) -> Vec<Option<String>> {
     out
 }
 
+impl Node {
+    pub(super) fn list_item(&self) -> bool {
+        !self.edit && matches!(self.role.as_str(), "row" | "cell" | "treeitem" | "listitem")
+    }
+}
+
 impl Session {
     /// Remember what every id on the list stands for. Called when the list goes to the model.
     pub fn note_told(&mut self) {
@@ -62,7 +68,10 @@ impl Session {
     pub fn follow(&self, id: usize) -> Option<usize> {
         let at = self.index(id).ok();
         let Some(told) = self.told.get(&id) else { return (at.is_some() || self.seen(id).is_some()).then_some(id) };
-        let like = |n: &Node| n.role == told.role && n.name == told.name;
+        // Virtual lists reuse handles as they scroll. A row's value can be its only title.
+        let row = matches!(told.role.as_str(), "row" | "cell" | "treeitem" | "listitem");
+        let was = row.then(|| self.shown.iter().find(|n| self.ids.get(&n.key) == Some(&id))).flatten().filter(|n| n.list_item());
+        let like = |n: &Node| n.role == told.role && n.name == told.name && was.is_none_or(|w| w.value == n.value);
         let same: Vec<usize> = (0..self.nodes.len()).filter(|&i| like(&self.nodes[i])).collect();
         let still = at.is_some_and(|i| like(&self.nodes[i]));
         if told.near.is_none() {
@@ -72,6 +81,7 @@ impl Session {
                 [i] if !told.name.trim().is_empty() => Some(self.node_ids[*i]),
                 // Its name changed with its state: "Play" became "Pause".
                 // A text that reads otherwise is another one: the rows of a long list are used again and again.
+                _ if row => None,
                 _ => at.filter(|&i| self.nodes[i].role == told.role && (self.nodes[i].click || self.nodes[i].edit)).map(|_| id),
             };
         }
@@ -205,6 +215,19 @@ mod tests {
         // Same handles, but the list moved up: the first button now belongs to another letter.
         s.adopt(mail(0, &["Mum: dinner", "Digest", "Recipes"]));
         assert_eq!(s.follow(deals), None);
+    }
+
+    #[test]
+    fn recycled_rows_follow_the_item_instead_of_the_slot() {
+        let item = |key, title, value| Node { click: true, ..Node::new(key, "row", title, value) };
+        let mut s = session(vec![item("slot", "Draft", "Pear")]);
+        let id = s.node_ids[0];
+        s.adopt(vec![item("slot", "Draft", "Plum")]);
+        assert_eq!(s.follow(id), None);
+        s.adopt(vec![item("slot", "Other", "Pear")]);
+        assert_eq!(s.follow(id), None);
+        s.adopt(vec![item("slot", "Draft", "Plum"), item("new", "Draft", "Pear")]);
+        assert_eq!(s.follow(id), Some(s.node_ids[1]));
     }
 
     #[test]

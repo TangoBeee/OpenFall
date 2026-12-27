@@ -56,12 +56,13 @@ impl Session {
             // A followed link takes the focus at once; the page it opens is its effect.
             // Clicking plain text takes the focus from a field: no effect of its own either.
             let link = matches!(op, Op::Click) && (nav || by_eye || target.is_some_and(|n| !n.click && !n.edit));
-            let view = |v: &[Node]| -> Vec<Node> {
-                v.iter().filter(keep).cloned().map(|mut n| { n.focused &= !link; n }).collect()
-            };
-            let (a2, b2) = (view(a), view(b));
-            same(&a2, &b2) && (!drag || a2.iter().zip(&b2).all(|(n, m)|
-                !target.is_some_and(|t| t.key == n.key) || n.rect == m.rect))
+            let mut right = b.iter().filter(keep);
+            for n in a.iter().filter(keep) {
+                let Some(m) = right.next() else { return false };
+                if n.key != m.key || !n.same_contents(m) || !link && n.focused != m.focused
+                    || drag && target.is_some_and(|t| t.key == n.key) && n.rect != m.rect { return false; }
+            }
+            right.next().is_none()
         };
         let none = HashMap::new();
         // Scrolling moves things without changing them, and a stretch of page can be bare. What only
@@ -72,9 +73,13 @@ impl Session {
         let places: HashMap<&str, &Node> = before.iter().filter(|n| turned && !base.contains(&n.key) && !(page && n.toolbar)).map(|n| (n.key.as_str(), n)).collect();
         let effect = |s: &Self, now: &[Node]| {
             if !turned { return !unchanged(before, now, &base, &none); }
-            let both: Vec<(&Node, &Node)> = now.iter().filter_map(|n| Some((n, *places.get(n.key.as_str())?))).collect();
-            both.iter().any(|(n, was)| n.rect != was.rect || !n.same_view(was)) || both.len() < places.len()
-                || s.truncation.above != hidden.0 || both.is_empty() && s.truncation.below != hidden.1
+            let mut found = 0;
+            for n in now {
+                let Some(was) = places.get(n.key.as_str()) else { continue };
+                if n.rect != was.rect || !n.same_view(was) { return true; }
+                found += 1;
+            }
+            found < places.len() || s.truncation.above != hidden.0 || found == 0 && s.truncation.below != hidden.1
         };
         let delays = [10u64, 20, 30, 50, 80, 120, 160, 220, 300, 300];
         let mut last: Option<Vec<Node>> = None;
@@ -82,6 +87,11 @@ impl Session {
         // The page that comes, watched from the first look at it on.
         let mut watch: Option<Watch> = None;
         let mut took = Duration::ZERO;
+        let typing = match op {
+            Op::Type(t) if !nav && expect.is_none() && !t.is_empty() && !t.contains(['\n', '\r']) =>
+                target.or_else(|| before.iter().find(|n| n.focused)).filter(|n| n.edit && !n.toolbar).map(|n| (n, t)),
+            _ => None,
+        };
         let mut round = 0;
         while round < delays.len() || (nav && elapsed() < cap) {
             // Once something has changed, only one more look is needed.
@@ -123,7 +133,9 @@ impl Session {
                     None => false,
                 },
             };
-            if met {
+            // A complete insertion in this very field needs no second look.
+            if met || typing.is_some_and(|(n, t)| now.iter().any(|x| x.focused && x.edit && x.key == n.key && x.role == n.role
+                && x.name == n.name && inserted(&n.value, t, &x.value))) {
                 return Ok((now, true, None));
             }
             if let Some(l) = &last {
@@ -496,6 +508,12 @@ pub(super) fn only_leads(before: &[Node], after: &[Node], pressed: Option<&Node>
     gone <= 2 && new.iter().any(|n| n.edit || matches!(n.role.as_str(), "radio" | "checkbox" | "switch"))
 }
 
+fn inserted(old: &str, text: &str, now: &str) -> bool {
+    if old.len() + text.len() != now.len() { return false; }
+    if let Some(end) = now.strip_prefix(old) { return end == text; }
+    now.match_indices(text).any(|(i, _)| old.strip_prefix(&now[..i]) == Some(&now[i + text.len()..]))
+}
+
 pub(super) fn same(a: &[Node], b: &[Node]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.key == y.key && x.same_view(y))
 }
@@ -533,6 +551,17 @@ fn take_baseline() -> HashSet<String> {
 mod tests {
     use super::*;
     fn n(key: &str, role: &str, name: &str) -> Node { Node::new(key, role, name, "") }
+
+    #[test]
+    fn focus_is_separate_from_content() {
+        let a = n("a", "button", "Sort");
+        let mut b = a.clone();
+        b.focused = true;
+        assert!(a.same_contents(&b) && !a.same_view(&b));
+        b.enabled = false;
+        assert!(!a.same_contents(&b));
+        assert!(!same(&[a], &[]));
+    }
 
     #[test]
     fn a_form_that_opens_is_no_deed() {
@@ -592,6 +621,28 @@ mod tests {
         // A whole new view is not motion.
         note_baseline(&[n("a", "text", "1")], &[n("b", "text", "2")]);
         assert!(take_baseline().is_empty());
+    }
+
+    #[test]
+    fn a_complete_insertion_takes_one_look() {
+        assert!(inserted("aβ", "🍎", "a🍎β"));
+        assert!(!inserted("abc", "X", "aXdc"));
+        assert!(!inserted("abc", "a", "abc"));
+        struct Count(std::sync::atomic::AtomicUsize);
+        impl Gate for Count {
+            fn check(&self) -> Result<()> { Ok(()) }
+            fn ask(&self, _: &str, _: &str) -> Result<()> { Err("unexpected".into()) }
+            fn sleep(&self, _: Duration) -> Result<()> { self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed); Ok(()) }
+        }
+        let mut g = Count(Default::default());
+        let mut s = Session::new(Box::<crate::platform::Notes>::default(), true);
+        s.observe(None, &g).unwrap();
+        for t in ["Pear", " tree"] {
+            *g.0.get_mut() = 0;
+            let v = s.run(&Step::Type { id: None, text: t.into() }, &g).unwrap();
+            assert_eq!(v["verified"], true);
+            assert_eq!(*g.0.get_mut(), 1);
+        }
     }
 
     #[test]

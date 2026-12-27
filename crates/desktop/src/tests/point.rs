@@ -53,6 +53,8 @@ fn run(desk: Screen, request: &str, model: Option<&mut dyn Model>) -> (agent::Ou
 #[test]
 fn pointing_outside_windows_is_local_even_with_nothing_attached() {
     for (request, area) in [
+        ("Point where Silver Finch is in my Dock", Area::Dock),
+        ("Show me Silver Finch in my Dock—don’t double-click it", Area::Dock),
         ("Can you point where is finch in my dock?", Area::Dock),
         ("In my Dock, show me the Finch icon", Area::Dock),
         ("Show me Silver Finch in the window behind this one", Area::Screen),
@@ -124,4 +126,27 @@ fn pointing_does_not_start_an_app_from_partial_speech() {
     for said in ["Show me the Flint app, don't open it", "In Flint, point at Save", "Show me the Flint app and"] {
         assert!(agent::early::split(said, false, &All).done.is_empty());
     }
+}
+
+#[test]
+fn only_showing_reads_surfaces_and_missing_marks_expire() {
+    struct Fading(std::cell::Cell<bool>);
+    impl Desktop for Fading {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { panic!() }
+        fn app(&self) -> String { String::new() }
+        fn read(&mut self) -> Result<Vec<Node>> { panic!() }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { panic!() }
+        fn open(&mut self, _: &str) -> Result<()> { panic!() }
+        fn landmarks(&self, area: Area) -> Result<Vec<Node>> {
+            assert_eq!(area, Area::Dock);
+            Ok(if self.0.replace(true) { vec![] } else { vec![icon("Finch", 25.)] })
+        }
+    }
+    let mut s = Session::new(Box::new(Fading(false.into())), true);
+    s.user_request = "Move this to my desktop".into();
+    assert!(s.surface_rows("Move this to my desktop").is_empty());
+    s.user_request = "Point at the Dock icons".into();
+    assert_eq!(s.surface_rows("Point at the Dock icons").len(), 1);
+    let step = crate::engine::lines::parse("point #1").unwrap().unwrap().step(&|_,_| unreachable!()).unwrap();
+    assert!(s.run(&step, &Allow).unwrap_err().contains("missing"));
 }

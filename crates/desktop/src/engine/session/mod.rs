@@ -128,9 +128,11 @@ impl Node {
         !t.is_empty() && (told(&self.name.to_lowercase(), &t) || told(&self.value.to_lowercase(), &t))
     }
     fn same_view(&self, o: &Node) -> bool {
+        self.same_contents(o) && self.focused == o.focused
+    }
+    fn same_contents(&self, o: &Node) -> bool {
         self.name == o.name
             && self.value == o.value
-            && self.focused == o.focused
             && self.role == o.role
             && self.enabled == o.enabled
     }
@@ -814,6 +816,22 @@ fn words_drawn_letter_by_letter_are_read_as_one() {
 }
 
 #[test]
+fn repeated_text_keeps_all_ids_and_separates_actions() {
+    let mut s = Session::new(Box::<crate::platform::Notes>::default(), true);
+    let mut nodes: Vec<_> = (0..24).map(|i| Node::new(i.to_string(), "text", "No entry yet", "")).collect();
+    nodes[12].click = true;
+    nodes[13].focused = true;
+    s.adopt(nodes);
+    let rows = s.listed(50);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1], s.rows()[12]);
+    assert_eq!(rows[2], s.rows()[13]);
+    let text = rows.join("\n");
+    assert!(text.len() * 2 < s.rows().join("\n").len());
+    for id in &s.node_ids { assert_eq!(text.matches(&format!("#{id} ")).count(), 1); }
+}
+
+#[test]
 fn a_long_list_keeps_its_fields() {
     let row = |role: &str, name: String| Node::new(&name, role, &name, "");
     let mut all: Vec<Node> = (0..186).map(|i| row(if i % 3 == 0 { "text" } else { "link" }, format!("Message {i}"))).collect();
@@ -1338,8 +1356,9 @@ impl Session {
         crate::engine::disclosure::Disclosure::history(&format!("{}: {}", app.split(" — ").next().unwrap_or_default(), controls.join(", ")))
     }
     pub fn show_only(&self) -> bool {
-        crate::agent::guard::show_only(&self.user_request)
-            && (!self.draws() || crate::agent::guard::forbids_acting(&self.user_request))
+        use crate::agent::guard;
+        guard::show_only(&self.user_request) || self.user_request.lines().skip(1).any(guard::show_only)
+            || self.hearings.iter().any(|h| guard::show_only(h) || guard::wants_preview(h))
     }
     pub fn coaching(&self) -> bool { crate::agent::guard::wants_preview(&self.user_request) }
     /// In a browser showing a page, the browser's own controls (address bar, tabs, toolbar)
@@ -1387,7 +1406,29 @@ impl Session {
         let shown: Vec<usize> = (0..self.nodes.len()).filter(|i| !Self::hidden(page, &self.nodes[*i]) && !spelled.get(i).is_some_and(Option::is_none) && !squares.as_ref().is_some_and(|s| s.contains(i))).collect();
         let keep = worth(&shown.iter().map(|&i| &self.nodes[i]).collect::<Vec<_>>(), most);
         let near = follow::owners(&self.nodes);
-        let mut rows: Vec<String> = board.into_iter().chain(keep.iter().map(|&k| shown[k]).filter_map(|i| self.told_as(self.node_ids[i], &self.nodes[i], &near[i], spelled.get(&i)))).collect();
+        let tell = |&k: &usize| { let i = shown[k]; self.told_as(self.node_ids[i], &self.nodes[i], &near[i], spelled.get(&i)) };
+        let mut rows = Vec::with_capacity(keep.len() + 1);
+        rows.extend(board);
+        if keep.len() < 16 {
+            rows.extend(keep.iter().filter_map(tell));
+        } else {
+            // Repeated plain text costs one label. Keep every id, in order.
+            let plain = |i: usize| {
+                let n = &self.nodes[i];
+                n.role == "text" && !n.click && !n.edit && !n.focused && n.enabled && n.layer.is_none()
+                    && !n.toolbar && n.value.is_empty() && !spelled.contains_key(&i)
+            };
+            for run in keep.chunk_by(|&a, &b| {
+                let (i, j) = (shown[a], shown[b]);
+                j == i + 1 && self.nodes[i].name == self.nodes[j].name && plain(i) && plain(j)
+            }) {
+                if run.len() < 3 { rows.extend(run.iter().filter_map(tell)); continue; }
+                let mut ids = String::new();
+                for &k in &run[..run.len()-1] { ids.push_str(&format!("#{} ", self.node_ids[shown[k]])); }
+                ids.push_str(&tell(run.last().unwrap()).unwrap());
+                rows.push(ids);
+            }
+        }
         if keep.len() < shown.len() { rows.push(format!("…{} more; scroll or find", shown.len() - keep.len())); }
         rows
     }

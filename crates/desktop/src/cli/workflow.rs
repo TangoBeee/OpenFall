@@ -9,7 +9,7 @@ fn learn(session: &mut Session, gate: &Control, args: &[String]) -> Result<Vec<L
     if input.is_empty() {
         return Err(USAGE.into());
     }
-    if agent::point::target(input).is_some() { return Err("A screen mark has no actions to record.".into()); }
+    if agent::guard::show_only(input) || agent::guard::wants_preview(input) { return Err("A screen mark has no actions to record.".into()); }
     let mut record = Recording {
         enabled: true,
         ..Default::default()

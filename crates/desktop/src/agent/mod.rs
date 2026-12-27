@@ -106,14 +106,18 @@ pub fn run(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut dy
 fn guard_words(s: &Session, whole: &str) -> String { if s.user_request.trim().is_empty() { whole.to_string() } else { s.user_request.clone() } }
 
 pub fn plan(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut dyn Model, recording: &mut crate::agent::workflows::Recording) -> Result<Outcome> {
-    if let Some(target) = point::target(&guard_words(session, request)) {
-        return target.show(session, gate, |prompt, shot| point::reply(model, gate, prompt, shot));
-    }
+    let supplied = session.user_request.is_empty() && (guard::show_only(request) || guard::wants_preview(request));
+    if supplied { session.user_request = request.into(); }
     let mode = session.mode;
-    let result = plan_inner(session, gate, request, model, recording);
+    let result = if let Some(target) = point::target(&session.user_request) {
+        target.show(session, gate, |prompt, shot| point::reply(model, gate, prompt, shot))
+    } else {
+        plan_inner(session, gate, request, model, recording)
+    };
+    if supplied { session.user_request.clear(); }
     session.mode = mode;
     // Never leave a menu of ours open over the person's app after a failure.
-    if !result.as_ref().is_ok_and(|o| o.ok) { let _ = session.close_menu(gate); }
+    if !supplied && !result.as_ref().is_ok_and(|o| o.ok) && !session.show_only() { let _ = session.close_menu(gate); }
     session.release_all()?;
     result
 }
@@ -215,8 +219,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if session.mode == Mode::Run && guard::fills_form(request) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(gate)); }
     if session.mode == Mode::Run && session.wants_gone() { prompt.push_str(UNINSTALLS); }
     if let Some(last) = session.history.last_request().filter(|_| session.mode == Mode::Run && guard::once_more(request)) { prompt.push_str(&format!("\n\n(With that they mean their request before this one, {last:?}: do that now, to its end, another way where the first one failed. Nothing else.)")); }
-    let mut show_only = guard::show_only(&guard_words(session, request));
-    if session.mode == Mode::Run && !guard::asks(request) { prompt.push_str("\n\nNothing has been done yet. What you write now is done as you write it: begin with the first command."); }
+    let mut show_only = session.show_only();
+    if show_only { prompt.push_str("\nOnly point or draw on visible targets. Do not act. If missing, say so in done."); }
+    if session.mode == Mode::Run && !show_only && !guard::asks(request) { prompt.push_str("\n\nNothing has been done yet. What you write now is done as you write it: begin with the first command."); }
     else if session.mode == Mode::Run && !show_only && guard::of_the_computer(&guard_words(session, request)) { prompt.push_str("\n\n(This is about the computer or the files on it, not about the app in front. Find it out with run, now; then answer with done.)"); }
     // A request that goes on, such as "keep replying": what it waits for, whether something came for it yet, and
     // the conversation that is watched (see `stands`).
@@ -405,7 +410,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             session.user_request.push_str(&format!("\n{more}"));
             nudged &= !guard::wants_text(&more);
             nudged_draw &= !guard::wants_draw(&more);
-            show_only = guard::show_only(&more);
+            show_only = session.show_only();
+            if guard::show_only(&more) { marked = false; unmarked = 0; }
             let now = (session.mode == Mode::Run && session.draws(), session.mode == Mode::Run && session.copies(&session.user_request));
             let new = (now.0 && !crafts.0, now.1 && !crafts.1);
             crafts = now;
@@ -531,7 +537,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // The last step took what was written out of its field, on a page the model had seen.
         let mut off = false;
         let mut handle = |line: &str, session: &mut Session, feedback: &mut Vec<String>, live: Option<&mut dyn Model>| -> Result<()> {
-            if let Some(plan) = if session.mode == Mode::Run { later::written(line, request, chrono::Local::now()) } else { None } {
+            if let Some(plan) = if session.mode == Mode::Run && !show_only && !session.coaching() { later::written(line, request, chrono::Local::now()) } else { None } {
                 parsed_any = true;
                 if halted || finish.is_some() { return Ok(()); }
                 gate.settle()?;

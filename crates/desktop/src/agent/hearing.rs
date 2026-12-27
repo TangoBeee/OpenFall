@@ -83,6 +83,7 @@ pub(super) fn taken(session: &mut crate::engine::session::Session) -> Option<Str
     session.doubted = false;
     super::diary::meant();
     crate::ui::show::meant();
+    if session.show_only() || session.coaching() { return None; }
     let said = session.user_request.clone();
     if session.mode == crate::engine::session::Mode::Run && !session.demo {
         if let Some(told) = session.later.command(&said, chrono::Local::now()) { return Some(told); }

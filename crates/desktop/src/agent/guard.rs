@@ -156,7 +156,7 @@ fn goes_further(label: &str) -> bool {
 
 /// Does the request ask for the same thing for many items?
 pub fn many(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
+    let r = format!(" {} ", pointing_words(request));
     goes_on(request) || [" all ", " every ", " each ", " times ", " everything ", " rest "].iter().any(|k| r.contains(k))
 }
 
@@ -164,7 +164,7 @@ pub fn many(request: &str) -> bool {
 /// "open all of these"? What it wants of each, and whether links of any kind are meant. Not where one
 /// of them is looked for.
 pub fn each(request: &str) -> (Wants, bool) {
-    let r = format!(" {} ", request.to_lowercase().replace('\'', "").replace(|c: char| !c.is_alphanumeric(), " ").split_whitespace().collect::<Vec<_>>().join(" "));
+    let r = format!(" {} ", pointing_words(request));
     let any = |k: &[&str]| k.iter().any(|k| r.contains(&format!(" {k} ")));
     let clearly = any(&["each", "every", "all of", "all the", "both", "sab", "saare", "sabhi", "सब", "सभी", "सारे"]);
     let several = clearly || any(&["all", "these", "those", "them", "everything", "the rest", "the others", "one by one", "links", "urls", "pages", "websites", "sites"]) || any(THINGS) || super::which::ids(request).len() > 1;
@@ -1249,27 +1249,38 @@ pub fn wants_preview(request: &str) -> bool {
         || (r.contains("how do i ") || r.contains("how can i ")) && (r.contains("show me") || r.contains("guide"))
 }
 
+pub(crate) fn pointing_words(request: &str) -> String {
+    words(&request.to_lowercase().replace(['’', '\''], "")).collect::<Vec<_>>().join(" ")
+}
+
 /// Whether the request explicitly forbids acting ("don't open it", "without clicking", "just point").
-pub fn forbids_acting(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(['’', '\''], "").replace(['-', ',', '.', '?', '!'], " ").split_whitespace().collect::<Vec<_>>().join(" "));
+fn forbids_acting(simple: &str) -> bool {
+    let r = format!(" {simple} ");
+    if [" dont ", " do not ", " never ", " without "].iter().any(|prefix| r.match_indices(prefix).any(|(i,_)| {
+        let rest = &r[i + prefix.len()..];
+        let mut it = rest.split_whitespace();
+        let verb = it.find(|w| !matches!(*w, "actually" | "please" | "even" | "right" | "double" | "left"));
+        // A draft can be requested while pressing its send button is forbidden.
+        if verb == Some("press") && !matches!(it.next(), Some("it" | "anything")) && !r.contains(" show ") && !r.contains(" point ") {
+            return false;
+        }
+        matches!(verb, Some("click" | "clicking" | "open" | "opening" | "press" | "pressing" | "tap" | "tapping"
+            | "launch" | "launching" | "activate" | "activating" | "touch" | "touching" | "interact" | "interacting"
+            | "toggle" | "toggling" | "change" | "changing" | "run" | "running" | "act" | "acting"))
+    })) { return true; }
     [
-        " dont open ", " do not open ", " dont click ", " do not click ",
-        " dont press it ", " do not press it ", " dont press anything ", " do not press anything ",
-        " dont tap ", " do not tap ", " dont toggle ", " do not toggle ", " dont change ", " do not change ",
-        " dont touch ", " do not touch ", " dont run ", " do not run ", " dont activate ", " do not activate ",
-        " dont launch ", " do not launch ", " dont do it ", " do not do it ",
-        " without clicking ", " without opening ", " without pressing ", " without changing ", " without toggling ", " without touching ",
+        " dont do it ", " do not do it ", " just show me where ",
         " just point ", " only point ", " just highlight ", " just circle ",
     ].iter().any(|k| r.contains(k))
 }
 
 /// Whether the request names a surface or location on the screen (Dock, menu bar, desktop, window behind, etc.).
 pub fn names_screen_place(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(['’', '\''], "").replace(['-', ',', '.', '?', '!'], " ").split_whitespace().collect::<Vec<_>>().join(" "));
+    let r = format!(" {} ", pointing_words(request));
     [
         " dock ", " menu bar ", " menubar ", " status bar ", " desktop ", " window behind ", " other window ",
         " on screen ", " on the screen ", " on my screen ", " up top ", " at the top ", " at the bottom ",
-        " in the menu ", " on the menu ", " toolbar ", " game window ", " cookie notice ",
+        " in the menu ", " on the menu ", " toolbar ", " this window ", " this app ", " dialog ", " notice ",
     ].iter().any(|k| r.contains(k))
 }
 
@@ -1277,34 +1288,40 @@ pub fn names_screen_place(request: &str) -> bool {
 /// Plain "show me <file/folder/search>" ("show me the latest screenshot", "show me my downloads",
 /// "show me flights to Delhi") stays false unless it forbids acting, names a screen place, or names a UI control.
 pub fn show_only(request: &str) -> bool {
-    if forbids_acting(request) { return true; }
-    let simple = request.to_lowercase().replace(['’', '\''], "").replace(['-', ',', '.', '?', '!'], " ");
-    let simple = simple.split_whitespace().collect::<Vec<_>>().join(" ");
+    let simple = pointing_words(request);
+    if forbids_acting(&simple) { return true; }
     let Some(&s) = super::opening::less_and_less(&simple).last() else { return false };
-    if s == "show numbers" || s == "hide numbers" { return false; }
+    if matches!(s, "show me that" | "show me it") && simple.ends_with(" again") { return true; }
     const UI: &[&str] = &[
         " button ", " link ", " icon ", " icons ", " switch ", " toggle ", " checkbox ", " slider ",
         " field ", " box ", " bar ", " tab ", " menu ", " symbol ", " badge ", " arrow ", " cursor ", " caret ",
     ];
     let has_ui = |t: &str| {
         let padded = format!(" {t} ");
-        UI.iter().any(|w| padded.contains(w))
+        UI.iter().any(|w| padded.ends_with(w) || padded.split_once(w).is_some_and(|(_, tail)| {
+            matches!(tail.split_whitespace().next(), Some("for" | "called" | "labeled" | "labelled" | "named" | "next" | "beside" | "on" | "in" | "that"))
+        }))
     };
     const EXPLICIT: &[&str] = &[
         "point ", "highlight ", "circle ", "underline ", "show where ",
-        "draw a circle ", "draw a box ", "draw a rectangle ", "draw a square ", "draw a line ",
-        "draw an arrow ", "draw an oval ", "draw an ellipse ", "put an arrow ", "box ", "which one ",
+        "put an arrow ", "box ", "mark where ",
     ];
-    let has_explicit = |t: &str| EXPLICIT.iter().any(|p| t.starts_with(p));
-    if has_explicit(s) { return true; }
+    let has_explicit = |t: &str| {
+        if EXPLICIT.iter().any(|p| t.starts_with(p)) { return true; }
+        let Some(draw) = t.strip_prefix("draw ") else { return false };
+        let shape = draw.split(" and ").next().unwrap_or(draw);
+        shape.split_whitespace().any(|w| matches!(w, "arrow" | "line" | "circle" | "box" | "rectangle" | "square" | "ellipse" | "oval"))
+            && (super::craft::at_a_thing(shape) || [" at ", " to ", " from ", " pointing "].iter().any(|w| shape.contains(w)))
+    };
+    if has_explicit(s) || s.starts_with("which one ") && (names_screen_place(request) || has_ui(s)) { return true; }
     let leading_place = s.starts_with("in ") || s.starts_with("on ");
-    if leading_place && names_screen_place(request) && s.match_indices(' ').any(|(i, _)| has_explicit(&s[i + 1..])) {
+    if leading_place && s.match_indices(' ').any(|(i, _)| has_explicit(&s[i + 1..])) {
         return true;
     }
     for wh in ["where is ", "wheres ", "where are ", "where can i find "] {
         if let Some(rest) = s.strip_prefix(wh) {
             if names_screen_place(request) || has_ui(rest) { return true; }
-            let head = rest.split(" and ").next().unwrap_or(rest).trim();
+            let Some((head, _)) = rest.split_once(" and ") else { return false };
             if !head.is_empty() && !head.contains(' ') && !matches!(head, "it" | "this" | "that" | "he" | "she" | "they") {
                 return true;
             }
@@ -1318,7 +1335,7 @@ pub fn show_only(request: &str) -> bool {
     });
     let Some(rest) = after_show else { return false };
     if rest.starts_with("how ") { return false; } // Coaching, handled by wants_preview.
-    if rest.starts_with("where ") || rest == "that again" || rest == "it again" || names_screen_place(request) {
+    if rest.starts_with("where ") || names_screen_place(request) {
         return true;
     }
     has_ui(rest)
@@ -1858,12 +1875,12 @@ fn a_cart_is_heard_in_many_ways() {
 
 /// A game or a "keep going until" request needs many small steps: no fixed count fits it.
 pub fn goes_on(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
+    let r = format!(" {} ", pointing_words(request));
     plays(request) || [" keep going ", " until "].iter().any(|k| r.contains(k))
 }
 /// They ask for playing something, and it is no song: then what is called Start begins a game.
 pub fn to_play(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
+    let r = format!(" {} ", pointing_words(request));
     let any = |k: &[&str]| k.iter().any(|k| r.contains(k));
     live(request) || any(&[" play ", " playing "]) && !any(&[" song", " music ", " video", " playlist", " movie", " film ", " episode", " podcast", " album ", " trailer", " radio ", " spotify ", " audio ", " netflix ", " youtube "])
 }
@@ -1908,7 +1925,7 @@ pub fn play_button(n: &crate::engine::session::Node) -> bool {
 /// Words that ask for playing a game, for drawing or for a typing test: the things that quick hands
 /// are for. Playing music or a film is something else.
 pub fn live(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
+    let r = format!(" {} ", pointing_words(request));
     let any = |k: &[&str]| k.iter().any(|k| r.contains(k));
     // A game that is to be fetched is not there to be played yet.
     if any(&[" download ", " install ", " set up ", " setup ", " uninstall "]) && !any(&[" play ", " playing "]) { return false; }
@@ -1948,7 +1965,7 @@ fn what_quick_hands_are_for() {
 
 /// A game: it ends when somebody has won, and not because something was not found.
 pub fn plays(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
+    let r = format!(" {} ", pointing_words(request));
     let any = |k: &[&str]| k.iter().any(|k| r.contains(k));
     any(&[" keep playing "]) || any(&[" play ", " playing ", " win ", " beat "]) && any(&[" game ", " games ", " chess ", " checkers ", " puzzle ", " sudoku ", " solitaire ", " bot ", " level ", " match ", " win ", " opponent "])
 }
@@ -2051,7 +2068,7 @@ pub fn several_games(request: &str) -> bool {
 }
 /// All there are, not some.
 pub fn wants_all_games(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
+    let r = format!(" {} ", pointing_words(request));
     several_games(request) && [" all ", " every ", " each ", " rest ", " remaining "].iter().any(|k| r.contains(k))
 }
 #[test]

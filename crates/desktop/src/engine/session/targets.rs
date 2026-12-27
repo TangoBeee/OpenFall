@@ -31,12 +31,23 @@ impl Session {
         // "Save…" is called "save", and "Name:" is called "name".
         let called = |s: &str| norm(unkeyed(s).trim_matches(|c: char| !c.is_alphanumeric()));
         let full = called(label);
-        for said in [full.as_str(), short(&full)].into_iter().filter(|s| !s.is_empty()) {
-            let mut hits = self.nodes.iter().zip(&self.node_ids)
-                .filter(|(n, _)| n.enabled && (n.edit || n.click && !field) && called(&n.name) == said);
-            if let Some((_, id)) = hits.next() { return hits.next().is_none().then_some(*id); }
-        }
-        None
+        if full.is_empty() { return None; }
+        let bare = short(&full);
+        let fits = |n: &Node| match full.rsplit_once(' ').map(|p| p.1) {
+            Some("button") => matches!(n.role.as_str(), "button" | "menubutton" | "popup"),
+            Some("link") => n.role == "link",
+            Some("tab") => n.role == "tab",
+            Some("field") => n.edit,
+            _ => true,
+        };
+        // Count literal names and descriptions together. "Save button" can itself be a label.
+        let mut hits = self.nodes.iter().zip(&self.node_ids).filter(|(n, _)| {
+            if !n.enabled || !(n.edit || n.click && !field) { return false; }
+            let name = called(&n.name);
+            name == full || !bare.is_empty() && name == bare && fits(n)
+        });
+        let (_, id) = hits.next()?;
+        hits.next().is_none().then_some(*id)
     }
     /// The one button, link or tab whose whole name was said and nothing else. "Yes" and "OK" are for a
     /// question that is open.
@@ -161,6 +172,31 @@ impl Session {
     }
 }
 impl Session {
+    /// Count only controls with the stated name and kind, in the order the app gives them.
+    pub fn numbered_name(&self, label: &str) -> Option<usize> {
+        if self.truncation.truncated || self.truncation.above > 0 || self.truncation.below > 0 { return None; }
+        let full = norm(label);
+        let words = full.strip_prefix("the ").unwrap_or(&full);
+        let (first, rest) = words.split_once(' ')?;
+        let (name, role) = rest.rsplit_once(' ')?;
+        if !matches!(role, "button" | "link" | "checkbox" | "tab") || name.is_empty() { return None; }
+        let number = match first {
+            "first" | "1st" => 1, "second" | "2nd" => 2, "third" | "3rd" => 3,
+            "fourth" | "4th" => 4, "fifth" | "5th" => 5, "last" => 0, _ => return None,
+        };
+        let mut found = vec![];
+        for (i, n) in self.nodes.iter().enumerate().filter(|(_, n)| n.click || n.edit) {
+            let text = norm(&n.name);
+            if text == full || text == words { return None; }
+            if n.role == role && text == name { found.push(i); }
+        }
+        if found.len() < 2 { return None; }
+        let i = *if number == 0 { found.last()? } else { found.get(number - 1)? };
+        let n = &self.nodes[i];
+        if self.node_ids.iter().filter(|&&id| id == self.node_ids[i]).count() != 1 { return None; }
+        (n.enabled && n.click && found.iter().all(|&j| self.nodes[j].layer == n.layer && self.nodes[j].toolbar == n.toolbar)).then_some(self.node_ids[i])
+    }
+
     /// The one search box of a web page, when there is no doubt which it is. True with it
     /// when it is only drawn like one, so a click is what opens the real field.
     pub fn search_box(&self) -> Option<(usize, bool)> {

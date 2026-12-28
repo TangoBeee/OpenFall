@@ -50,6 +50,7 @@ impl Desktop for Native {
         if let Some(what) = job.line.strip_prefix("setting ") { return crate::platform::setting::run(what,stop); }
         crate::platform::file_step::run(&job.line, &self.home().ok_or("There is no home folder")?, stop)
     }
+    fn can_play(&self) -> bool { true }
     fn hands(&mut self) -> Result<Box<dyn crate::engine::session::Hands>> { Ok(Box::new(self.quick()?)) }
     fn view(&self) -> Option<[f64; 4]> { self.page }
     fn soft_breaks(&mut self, on: bool) { self.soft = on; }

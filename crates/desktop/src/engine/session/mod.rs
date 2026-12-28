@@ -309,6 +309,7 @@ pub trait Desktop {
     /// Visible places outside the attached window, in global points. Never attach or reveal.
     fn landmarks(&self, _area: Area) -> Result<Vec<Node>> { Ok(vec![]) }
     fn exposed(&self, _at: Point) -> bool { !self.elsewhere() }
+    fn can_play(&self) -> bool { false }
     /// Eyes and hands of their own for the window that is attached, brought to the front for it.
     fn hands(&mut self) -> Result<Box<dyn Hands>> { Err("Playing live is not available on this system yet.".into()) }
     fn instance(&self) -> Result<Option<crate::platform::Identity>> { Ok(None) }
@@ -1302,6 +1303,8 @@ impl Session {
         if self.badges.take().is_some() { self.show.badges(&[]); }
     }
 
+    pub fn can_play(&self) -> bool { self.desk.can_play() && !risk::works_by_keys(&self.app()) }
+    pub fn can_see(&mut self) -> bool { self.desk.pictured() }
     /// Can the person see what was done?
     pub fn plain_to_see(&self) -> bool { !self.unseen && self.desk.in_front() }
     /// What the person says next is the answer.

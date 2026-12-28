@@ -672,3 +672,82 @@ fn broken_call_stops_the_batch() {
         "fill 3 \"Pune\"\ndone \"City is Pune\""]);
     assert!(p[1].contains("click 5") && !w.log.iter().any(|l| l.contains("wrong")), "{:?} {p:?}", w.log);
 }
+
+struct Seeing(Script);
+impl crate::providers::Model for Seeing {
+    fn label(&self) -> String { "script".into() }
+    fn sees(&self) -> bool { true }
+    fn see(&mut self, _: &crate::capture::shot::Shot) -> bool { true }
+    fn turn(&mut self, u: &str, g: &dyn Gate, f: &mut dyn FnMut(&str) -> bool) -> Result<String> { self.0.turn(u, g, f) }
+}
+
+fn replay(request: &'static str, world: World, replies: Vec<&'static str>) -> (World, crate::agent::Outcome, Vec<String>) {
+    let world = Rc::new(RefCell::new(world));
+    let mut s = Session::new(Box::new(Practice(world.clone())), false);
+    s.user_request = request.into();
+    let prompts = Rc::new(RefCell::new(vec![]));
+    let out = crate::agent::run(&mut s, &Yes::new(world.clone()), request, &mut Seeing(Script { replies, prompts: prompts.clone() })).unwrap();
+    let (w, p) = (world.borrow().clone(), prompts.borrow().clone());
+    (w, out, p)
+}
+
+#[test]
+fn batch_replay_verified_rows() {
+    for (i, reply) in [(5, "click 14\nclick 20\ndone \"Removed both and kept the cable\""), (12, "click #12\ndone \"Archivé el correo del banco\"")] {
+        let (request, start, check) = tasks().remove(i);
+        let (w, out, p) = replay(request, start, vec![reply]);
+        assert!(out.ok && check(&w, &out.message) && p.len() == 1);
+    }
+}
+
+#[test]
+fn batch_replay_quiet() {
+    let (request, start, check) = tasks().remove(11);
+    let began = Instant::now();
+    let (w, out, p) = replay(request, start, vec!["click 14\nwait 1\nlook", "click 4\nwait 1\nlook", "fill 22 \"The photos are lovely! Thanks for sharing them.\"\nclick 23\nwait 1\nlook", "done \"Replied about the photos\""]);
+    assert!(out.ok && check(&w, &out.message) && p.len() == 4);
+    assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+    assert!(p.iter().all(|s| !s.contains("Look at the window") && !s.contains("not run, the screen changed")));
+}
+
+#[test]
+fn batch_replay_empty() {
+    let (request, start, _) = tasks().remove(8);
+    let (_, _, p) = replay(request, start, vec!["", "click 5", "open \"Calendar\"", "fill 19 \"Dinner\"\nfill 20 \"2027-01-03\"\nfill 21 \"20:00\"\nclick 22", "done \"Added dinner to calendar\""]);
+    assert_eq!(p[0], p[1]);
+}
+
+#[test]
+fn batch_replay_game() {
+    let (request, start, check) = tasks().remove(4);
+    let (w, out, p) = replay(request, start, vec!["click 6", "click 4", "click 8", "done \"Won with a diagonal\""]);
+    assert!(out.ok && check(&w, &out.message) && p.len() == 4 && w.asked == 0);
+    assert!(!p[0].contains("write play") && !p[0].contains("command play"));
+}
+
+#[test]
+fn batch_replay_drawn() {
+    let (request, start, check) = tasks().remove(15);
+    let (w, out, p) = replay(request, start, vec!["click_at 450 320 \"center square\"", "click_at 600 470 \"bottom right\"", "click_at 300 470 \"bottom left\"", "click_at 600 190 \"top right\"", "done \"Won with a diagonal\""]);
+    assert!(out.ok && check(&w, &out.message) && p.len() == 5, "{:?} {} {p:?}", w.log, out.message);
+}
+
+#[test]
+fn batch_replay_no_live() {
+    assert!(!crate::agent::SYSTEM.contains("\nplay "));
+}
+
+#[test]
+fn batch_replay_changed_label_stays_stale() {
+    let (request, start, check) = tasks().remove(1);
+    let (w, out, p) = replay(request, start, vec!["click 3\nfill 6 \"veg sandwich\"\nclick 7", "click 21\nclick 13", "click 34", "done \"Added the sandwich\""]);
+    assert!(check(&w, &out.message) && p[2].contains("Nothing was sent"));
+    assert!(crate::agent::SYSTEM.contains("click 7\nclick \"Add to favorites\"\ndone "));
+}
+
+#[test]
+fn batch_replay_timed() {
+    let began = Instant::now();
+    let (_, out, _) = replay("open the fifth letter and wait one second", world(11), vec!["click 14\nwait 1\nlook", "done \"Opened and waited\""]);
+    assert!(out.ok && began.elapsed() >= Duration::from_secs(1));
+}

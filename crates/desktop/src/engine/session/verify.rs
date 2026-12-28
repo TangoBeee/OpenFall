@@ -376,11 +376,11 @@ impl Session {
     }
 
     /// Instead of a pause that was only a guess: until the window holds still, and no longer than that.
-    pub fn until_quiet(&mut self, most: Duration, gate: &dyn Gate) -> Result<()> {
+    pub fn until_quiet(&mut self, most: Duration, gate: &dyn Gate) -> Result<bool> {
         let begun = Instant::now();
         let (mut last, mut seen) = (self.nodes.clone(), None::<crate::capture::shot::Thumb>);
         while begun.elapsed() < most && !gate.waiting() {
-            gate.sleep(Duration::from_millis(90))?;
+            gate.sleep(Duration::from_millis(90).min(most.saturating_sub(begun.elapsed())))?;
             let Ok(now) = self.sync_instance().and_then(|_| self.read(gate)) else { gate.check()?; continue };
             // Where next to nothing is listed only the picture can tell. Without one it takes all of the time.
             let rests = !bare(&now) || {
@@ -389,10 +389,14 @@ impl Session {
                 seen = p;
                 same
             };
-            if rests && calm(&last, &now) && self.truncation.loading != Some(true) && !now.iter().any(working) { break; }
+            let quiet = rests && calm(&last, &now) && self.truncation.loading != Some(true) && !now.iter().any(working);
             last = now;
+            if quiet { break; }
         }
-        Ok(())
+        let before = self.in_sight();
+        let focus = self.cursor_in();
+        self.adopt(last);
+        Ok(!self.mostly(&before) || focus != self.cursor_in() || self.dialogs() > 0)
     }
 
     /// The person wins: if they got in the way after our last step (see `user_idle`), stop

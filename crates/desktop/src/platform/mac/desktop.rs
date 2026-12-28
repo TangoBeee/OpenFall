@@ -5,6 +5,7 @@ impl Desktop for Native {
     fn document_url(&self) -> Option<String> { self.window()?.string("AXDocument") }
     fn landmarks(&self, area: crate::engine::session::Area) -> Result<Vec<Node>> { landmarks::read(self, area) }
     fn exposed(&self, at: Point) -> bool { landmarks::exposed(self, at) }
+    fn can_play(&self) -> bool { true }
     fn hands(&mut self) -> Result<Box<dyn crate::engine::session::Hands>> { Ok(Box::new(self.quick()?)) }
     fn default_browser(&self) -> Option<String> { default_browser_os() }
     fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { crate::platform::facts::answer(_fact, _stop) }

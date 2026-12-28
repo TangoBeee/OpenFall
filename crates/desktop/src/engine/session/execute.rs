@@ -475,7 +475,12 @@ impl Session {
         }
         let (own, flagged) = (self.own(), self.ordered());
         // A person's own steps are held against what they said, each by itself (see `consent`).
-        let mut verdict = risk::assess(&op, subject, &self.nodes, &self.desk.app(), flagged && !own);
+        let square = subject.filter(|n| matches!(op, Op::Click) && self.vacant_square(n)).map(|n| {
+            let mut cell = n.clone();
+            cell.name.truncate(cell.name.find(':').unwrap());
+            cell
+        });
+        let mut verdict = risk::assess(&op, square.as_ref().or(subject), &self.nodes, &self.desk.app(), flagged && !own);
         // Where something gives orders to an AI, only words of theirs go in without a question.
         if own && flagged && verdict == Risk::Safe && matches!(&op, Op::Fill(t) | Op::Type(t) if !self.said_that(t)) { verdict = risk::assess(&op, subject, &self.nodes, &self.desk.app(), true); }
         if let Step::Gesture { kind, .. } = step {

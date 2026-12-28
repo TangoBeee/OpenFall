@@ -115,6 +115,7 @@ impl Hands for Table {
     }
 }
 impl Desktop for Table {
+    fn can_play(&self) -> bool { true }
     fn hands(&mut self) -> Result<Box<dyn Hands>> { Ok(Box::new(self.clone())) }
     fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
     fn app(&self) -> String { "Board".into() }
@@ -331,6 +332,7 @@ fn it_goes_on_when_they_let_go_of_the_mouse() {
 struct Hall { table: Table, at: Option<usize>, down: bool, opened: Arc<Mutex<Vec<usize>>> }
 const GAMES: [&str; 3] = ["Chimp Test", "Number Memory", "Typing Race"];
 impl Desktop for Hall {
+    fn can_play(&self) -> bool { true }
     fn hands(&mut self) -> Result<Box<dyn Hands>> { Ok(Box::new(self.table.clone())) }
     fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
     fn app(&self) -> String { "Google Chrome".into() }
@@ -391,6 +393,7 @@ fn a_drawing_of_a_game_lands_where_it_was_meant() {
 /// A game on a page: the tab is gone once its key was pressed.
 struct Site { table: Table, closed: Arc<Mutex<usize>> }
 impl Desktop for Site {
+    fn can_play(&self) -> bool { true }
     fn hands(&mut self) -> Result<Box<dyn Hands>> { Ok(Box::new(self.table.clone())) }
     fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
     fn app(&self) -> String { format!("Google Chrome — {}", if *self.closed.lock().unwrap() > 0 { "News" } else { "Board" }) }

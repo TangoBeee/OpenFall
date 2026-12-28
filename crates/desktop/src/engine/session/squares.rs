@@ -164,6 +164,21 @@ pub fn told(moves: &[Moved]) -> String {
 }
 
 impl Session {
+    // "Empty" after two coordinates describes the square. Alone it can mean empty the bin.
+    pub(super) fn vacant_square(&self, n: &Node) -> bool {
+        fn square(n: &Node) -> Option<(usize, usize)> {
+            if n.role != "button" || !n.click || n.toolbar || n.layer.is_some() { return None; }
+            let label = n.name.to_ascii_lowercase();
+            let (r, c) = label.strip_prefix("row ")?.split_once(" column ")?;
+            Some((r.parse().ok()?, c.split_once(':')?.0.parse().ok()?))
+        }
+        let Some((row, col)) = square(n) else { return false };
+        n.name.to_ascii_lowercase().ends_with(": empty") && n.name.matches(':').count() == 1
+            && n.value.is_empty() && crate::agent::guard::plays(&self.user_request)
+            && self.nodes.iter().filter_map(square).any(|(r,c)| r == row && c != col)
+            && self.nodes.iter().filter_map(square).any(|(r,c)| r != row && c == col)
+    }
+
     /// The board in front, when every square of it is a control with a name.
     pub fn board(&self) -> Option<Board> { Board::of(&self.nodes) }
 

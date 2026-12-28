@@ -163,6 +163,7 @@ impl Stage {
     }
 }
 impl Desktop for Stage {
+    fn can_play(&self) -> bool { true }
     fn hands(&mut self) -> Result<Box<dyn Hands>> { Ok(Box::new(Reach { page: Page::open(&self.url), film: Film::of(&self.url), view: self.view, down: None })) }
     fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
     fn app(&self) -> String { format!("Google Chrome — {}", self.title) }

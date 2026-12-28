@@ -172,6 +172,7 @@ impl Hands for Easel {
 }
 impl Desktop for Easel {
     fn own_drag(&self) -> bool { !self.0.lock().unwrap().known }
+    fn can_play(&self) -> bool { true }
     fn hands(&mut self) -> Result<Box<dyn Hands>> { Ok(Box::new(self.clone())) }
     fn capture_rgb(&mut self) -> Result<(Rgb, [f64; 4])> { Ok((self.0.lock().unwrap().picture(), PLACE)) }
     fn capture(&mut self, _: bool) -> Result<Shot> { Ok(Shot { jpeg: vec![1], size: (400, 300), rect: PLACE, thumb: Thumb { w: 4, h: 3, px: vec![1; 12] }, ..Default::default() }) }

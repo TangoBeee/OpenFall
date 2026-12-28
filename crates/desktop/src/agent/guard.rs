@@ -106,7 +106,7 @@ pub fn safe_after_change(line: &crate::engine::lines::Line) -> bool {
     use crate::engine::lines::{Line, Target};
     let Line::Act { verb, target, extra, text, .. } = line else { return true };
     match verb.as_str() {
-        "wait" | "find" | "run" | "web" => true,
+        "wait" | "sleep" | "find" | "run" | "web" => true,
         // The download that was just begun: whatever the page shows now, that is the file.
         "open" => text.as_deref().is_some_and(|t| crate::platform::files::installer(std::path::Path::new(t))),
         "scroll" | "menu" => !matches!(target, Some(Target::Id(_))),
@@ -1231,7 +1231,7 @@ fn progress_is_not_a_result() {
 /// Whether the person asked for time to pass.
 pub fn wants_wait(request: &str) -> bool {
     let r = request.to_lowercase();
-    ["wait", "second", "minute", "pause", "delay"].iter().any(|k| r.contains(k))
+    ["wait", "second", "minute", "pause", "delay", "timed", "timer", "countdown"].iter().any(|k| r.contains(k))
 }
 
 /// Whether the first thing to do on a site is to look something up there.

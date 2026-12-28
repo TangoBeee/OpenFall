@@ -65,6 +65,7 @@ impl Desktop for Hybrid {
     }
     fn landmarks(&self, area: Area) -> Result<Vec<Node>> { self.native.landmarks(area) }
     fn exposed(&self, at: Point) -> bool { !self.in_browser() && self.native.exposed(at) }
+    fn can_play(&self) -> bool { !self.in_browser() && self.native.can_play() }
     fn hands(&mut self) -> Result<Box<dyn Hands>> {
         if self.in_browser() { return Err("Playing live works in the person's own browser, not in the separate web window".into()) }
         self.native.hands()
@@ -426,6 +427,7 @@ mod tests {
             fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
             fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
             fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+            fn can_play(&self) -> bool { true }
             fn hands(&mut self) -> Result<Box<dyn Hands>> { Err("its own hands".into()) }
             fn view(&self) -> Option<[f64; 4]> { Some([1., 2., 3., 4.]) }
             fn bounds(&mut self) -> Option<[f64; 4]> { Some([0., 0., 5., 6.]) }
@@ -436,6 +438,7 @@ mod tests {
             fn has_app(&self, name: &str) -> bool { name == "Its own" }
         }
         let mut desk = Hybrid::new(Box::new(Able));
+        assert!(desk.can_play());
         assert_eq!(desk.hands().err().as_deref(), Some("its own hands"));
         assert_eq!(desk.view(), Some([1., 2., 3., 4.]));
         assert_eq!((desk.bounds(), desk.reveal(7), desk.reveal(1)), (Some([0., 0., 5., 6.]), Ok(true), Ok(false)));
@@ -454,6 +457,7 @@ mod tests {
         assert!(missing.is_empty(), "answered by the trait and not by the system: {missing:?}");
         // In the separate web window neither belongs to what is in front.
         desk.on_web = true;
+        assert!(!desk.can_play());
         assert!(desk.hands().err().unwrap().contains("separate web window") && desk.view().is_none());
         assert_eq!((desk.bounds(), desk.reveal(7), desk.place(7)), (None, Ok(false), None));
     }

@@ -447,6 +447,10 @@ impl Session {
     /// Read again before the model's next turn. After something that loads a page, first wait
     /// for the page to be there and hold still.
     pub fn catch_up(&mut self, loading: bool, gate: &dyn Gate) -> Result<Since> {
+        self.catch_up_for(loading, gate, Duration::MAX)
+    }
+
+    pub fn catch_up_for(&mut self, loading: bool, gate: &dyn Gate, most: Duration) -> Result<Since> {
         let mut left = self.left.take().filter(|_| loading);
         if !self.attached { return Ok(Since::default()); }
         let told = self.nodes.clone();
@@ -474,7 +478,8 @@ impl Session {
         let mut watch = before.filter(|w| look(self, &w.was) == page).unwrap_or_else(|| Watch::new(&last));
         watch.look(&last, page.rule());
         if !page.sure() { watch.came = begun; }
-        while loading && !gate.waiting() && begun.elapsed() < self.load_for * 2 + ms(3000) {
+        let limit = most.min(self.load_for * 2 + ms(3000));
+        while loading && !gate.waiting() && begun.elapsed() < limit {
             let ready = match page {
                 Page::Here(need) => watch.over(need),
                 Page::Unclear => left.as_ref().is_none_or(|l| l.at.elapsed() >= l.idle(self.truncation.loading, self.load_for)),
@@ -488,7 +493,8 @@ impl Session {
                 said = true;
                 self.show.status("Waiting for the page");
             }
-            gate.sleep(match page { Page::Here(need) => watch.rest(need, took), _ => ms(100) })?;
+            let rest = match page { Page::Here(need) => watch.rest(need, took), _ => ms(100) };
+            gate.sleep(rest.min(limit.saturating_sub(begun.elapsed())))?;
             looked = Instant::now();
             let Ok(now) = self.sync_instance().and_then(|_| self.read(gate)) else { gate.check()?; break };
             took = looked.elapsed();

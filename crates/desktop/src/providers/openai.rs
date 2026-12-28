@@ -2,6 +2,26 @@ use super::*;
 
 // ---------------------------------------------------------------- OpenAI-compatible
 
+#[derive(Default)]
+struct Calls { parts: Vec<(String, String)>, invalid: bool }
+impl Calls {
+    fn push(&mut self, delta: &Value) {
+        for (i, call) in delta["tool_calls"].as_array().into_iter().flatten().enumerate() {
+            let index = call["index"].as_u64().unwrap_or(i as u64);
+            if index == self.parts.len() as u64 { self.parts.push(Default::default()); }
+            let Some((name, args)) = self.parts.get_mut(index as usize) else { self.invalid = true; return };
+            let f = &call["function"];
+            name.push_str(f["name"].as_str().unwrap_or_default());
+            args.push_str(f["arguments"].as_str().unwrap_or_default());
+        }
+    }
+
+    fn written(self) -> String {
+        let calls: Vec<_> = self.parts.into_iter().map(|(name, arguments)| json!({"name":name, "arguments":arguments})).collect();
+        json!({"tool_calls":calls}).to_string()
+    }
+}
+
 pub struct OpenAi {
     url: String,
     model: String,
@@ -246,6 +266,8 @@ impl Model for OpenAi {
         let mut usage = crate::providers::usage::Request::default();
         let mut cut = false;
         let mut unnamed = false;
+        let mut calls = Calls::default();
+        let mut complete = false;
         let result = loop {
             let body = self.body(self.effort());
             let result = post_stream(&self.url, &self.headers, &body, gate, &mut |line| {
@@ -272,7 +294,11 @@ impl Model for OpenAi {
                     if changed || (start && !deltas.text.is_empty()) {
                         if !on_text("") { return Err(EARLY.into()); }
                         deltas = Default::default();
+                        calls = Calls::default();
+                        complete = false;
                     }
+                    calls.push(delta);
+                    if let Some(reason) = ev["choices"][0]["finish_reason"].as_str() { complete = matches!(reason, "tool_calls" | "stop"); }
                     if let Some(t) = delta["content"].as_str() {
                         let t = deltas.append(delta["offset"].as_u64().or_else(|| ev["offset"].as_u64()), t)?;
                         if !t.is_empty() && !on_text(t) {
@@ -293,7 +319,12 @@ impl Model for OpenAi {
         .inspect_err(|_| {
             self.history.pop();
         })?;
-        let text = deltas.finish().inspect_err(|_| { self.history.pop(); })?;
+        let mut text = deltas.finish().inspect_err(|_| { self.history.pop(); })?;
+        // Feed a complete batch to the same reader as written calls. Never run two versions.
+        if complete && !cut && text.trim().is_empty() && !calls.invalid && !calls.parts.is_empty() {
+            text = calls.written();
+            on_text(&text);
+        }
         self.history.push(json!({"role":"assistant","content":text}));
         Ok(text)
     }
@@ -348,4 +379,14 @@ fn router_keeps_privacy_and_caches_claude() {
     for (i,j) in [(0,0),(3,1)] { assert_eq!(body["messages"][i]["content"][j]["cache_control"]["type"], "ephemeral"); }
     assert_eq!(body["messages"][1]["content"], "task");
     assert_eq!(claude.history[0]["content"], "rules");
+}
+
+#[test]
+fn batch_replay_tool_calls() {
+    let mut c = Calls::default();
+    c.push(&json!({"tool_calls":[{"index":0,"function":{"name":"click","arguments":"{\"id\":"}}]}));
+    c.push(&json!({"tool_calls":[{"index":0,"function":{"arguments":"5}"}},{"index":1,"function":{"name":"done","arguments":"{\"text\":\"Ready\"}"}}]}));
+    let mut stream = crate::engine::stream_guard::Guard::default();
+    assert!(stream.push(&c.written()).is_empty());
+    assert_eq!(stream.tail().unwrap(), "click 5\ndone \"Ready\"");
 }

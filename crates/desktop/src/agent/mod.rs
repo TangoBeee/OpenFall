@@ -287,7 +287,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     let (mut looked_over, mut copied, mut retouched) = (false, false, 0usize);
     // A game that is asked for is played, and what is in front now draws all of itself: that is it.
     let game = session.mode == Mode::Run && !crafts.0 && !crafts.1 && model.sees() && guard::live(&guard_words(session, request)) && !guard::wants_draw(&guard_words(session, request));
-    let at_once = game && session.bare() && !crate::engine::risk::works_by_keys(&session.app());
+    let at_once = game && session.can_play() && session.bare();
     // Few readable controls: the app draws its own. Start with a screenshot. So does a drawing.
     // How to draw is of no use, and misleads, before there is something to draw in.
     let mut placeless = crafts.0 && !session.easel() && craft::opens(&session.user_request);
@@ -349,7 +349,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     let original_unconfirmed = session.unconfirmed;
     let newest = stand.and_then(|_| session.newest());
     if let Some(s) = stand { prompt.push_str(&stands::note(s, newest.as_ref())); }
-    if game && !at_once { prompt.push_str("\n\n(A game is played with the command play: write it as soon as the game itself is in front. A start page, a menu or a list of songs, levels, characters or modes is not the game yet: choose one there yourself, any one when the request names none, press its start, and write play below that. Is the game not open yet, open it first.)"); }
+    if game && session.can_play() && !at_once { prompt.push_str("\n\n(For live control write play once the game is in front. Open it first, choose a level or mode yourself unless specified, and press Start.)"); }
     // What code did before counts as steps that worked.
     let useful_before = found.as_ref().map_or(0, |a| a.useful);
     let mut uncertain_keys = 0;
@@ -498,6 +498,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     session.playing = false;
     (session.games, session.onward, session.closing, session.anew, session.taught) = (vec![], vec![], false, false, None);
     // The turn in which it was last asked to wait some seconds.
+    let mut moved_in_game = false;
     let mut paused = None::<usize>;
     let (mut each, by_code) = (each::Each::default(), std::cell::Cell::new(false));
     // It said that words of which nobody knew that were for it, and once more after it did nothing for them.
@@ -653,6 +654,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         let mut covered = false;
         let mut finish: Option<(bool, String)> = None;
         let mut ran = 0;
+        let mut rows_acted_on = vec![];
         let mut method = None;
         // Steps this turn: drawings alone need no second look at the screen.
         let (mut drawn_now, mut other_now) = (0usize, 0usize);
@@ -674,6 +676,10 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // A guess at what a loading page will say. The loop waits for the page anyway, so it only
         // matters when more steps follow.
         let mut owed: Option<crate::engine::session::Step> = None;
+        let cap = |step: &crate::engine::session::Step| match step {
+            crate::engine::session::Step::Pause { secs } => Duration::from_secs_f64(*secs),
+            _ => Duration::MAX,
+        };
         // Something was drawn in this turn, or it was tried.
         let (mut sketched, mut touched) = (false, false);
         let known = session.next_id();
@@ -789,13 +795,14 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         }
                         return Ok(());
                     }
+                    if ran > 0 && act.verb() == "look" && (aimed || !model_sees || !session.can_see()) { return Ok(()); }
                     // The wait that was left out. The page first: a control with the name that comes
                     // next may be on the old one too.
                     if let Some(wait) = owed.take() {
                         let loads = session.on_the_way();
-                        if loads { changed |= session.catch_up(true, gate)?.moved; }
+                        if loads { changed |= session.catch_up_for(true, gate, cap(&wait))?.moved; }
                         match wait {
-                            crate::engine::session::Step::Pause { secs } => if !loads { session.until_quiet(Duration::from_secs_f64(secs), gate)?; },
+                            crate::engine::session::Step::Pause { secs } => if !loads { changed |= session.until_quiet(Duration::from_secs_f64(secs), gate)?; },
                             wait => if !session.run(&wait, gate).is_ok_and(|v| v["verified"] == true) {
                                 gate.check()?;
                                 feedback.push("✗ The expected text did not appear. Check the new screen.".into());
@@ -817,7 +824,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     }
                     // A control that is still there, exactly as it was listed, is as good as before.
                     // A tool that shows its settings moves no canvas; `sketch` itself keeps off all controls.
-                    let kept = !covered && (guard::by_id(&act).is_some_and(|id| session.unchanged(id)) || crafts.0 && !opened && matches!(&act, Line::Act { verb, .. } if verb == "sketch"))
+                    let by_label = guard::by_id(&act).filter(|&id| ran > 0 && !covered && act.verb() == "click"
+                        && line != last_line && !session.unchanged(id)).and_then(|id| session.click_by_old_label(id));
+                    let kept = by_label.is_some() || !covered && (guard::by_id(&act).is_some_and(|id| session.unchanged(id)) || crafts.0 && !opened && matches!(&act, Line::Act { verb, .. } if verb == "sketch"))
                         // It looks for the words itself, and waits for them.
                         || matches!(&act, Line::Act { verb, .. } if verb == "copytype");
                     if changed && !kept && line == last_line { return Ok(()); }
@@ -869,7 +878,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     // Start is pressed by what plays then: pressed here, the first moments of the game would be over
                     // before anybody is there who reacts.
                     if begun_there < 3 && model_sees && session.mode == Mode::Run && !crafts.0 && !crafts.1 && matches!(step, crate::engine::session::Step::Click { .. })
-                        && step.target().is_some_and(|id| session.begins(id)) && session.in_browser() && guard::to_play(&own(session, &whole)) {
+                        && step.target().is_some_and(|id| session.begins(id)) && session.in_browser() && session.can_play() && guard::to_play(&own(session, &whole)) {
                         begun_there += 1;
                         (to_play, halted) = (true, true);
                         return Ok(());
@@ -879,7 +888,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     // The page may have been redrawn since the list was given: aim at the same thing again.
                     if !named && !guess && !session.marks_landmark(&step) {
                         let mut now = step.clone();
-                        if now.retarget(&|id| session.follow(id)) {
+                        if now.retarget(&|id| by_label.or_else(|| session.follow(id))) {
                             step = now;
                         } else if let Some(told) = session.clear_way(gate)?.filter(|_| now.retarget(&|id| session.follow(id))) {
                             // Only a notice lay on top of it.
@@ -929,12 +938,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     // Asked for in one reply after the other though nothing moves: something is only shown for a
                     // while. Then it is waited for, until it goes.
                     if let crate::engine::session::Step::Pause { secs } = step {
-                        if paused.replace(turn).is_some_and(|t| t + 1 == turn) { session.until_moved(Duration::from_secs_f64(secs.clamp(1., 30.)), gate)?; }
+                        if ran == 0 && !guard::wants_wait(request) && paused.replace(turn).is_some_and(|t| t + 1 == turn) { session.until_moved(Duration::from_secs_f64(secs.clamp(1., 30.)), gate)?; }
                     }
                     if !guard::wants_wait(request) && (pause || loading && matches!(step, crate::engine::session::Step::Wait { absent: false, .. })) {
-                        owed = Some(if pause { crate::engine::session::Step::Pause { secs: 0.5 } } else { step });
-                        loading = true;
-                        followed = true;
+                        loading |= !pause || ran == 0 || session.on_the_way();
+                        owed = Some(step);
+                        followed |= !pause || ran == 0;
                         return Ok(());
                     }
                     let label = step.describe(&|id| session.label(id));
@@ -1125,6 +1134,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     if !added && items > 0 { before_it.look(&session.rows()); }
                     let its_own = !added && items > 0 && (ranked.as_ref().is_some_and(|r| r.took(guard::by_id(&act), &label))
                         || step.target().is_some() && ranked.as_ref().and_then(|r| r.one()).and_then(|name| session.own_add(name)) == step.target());
+                    let row = if let Step::Click { id, .. } = &step {
+                        session.owner_of_click(guard::by_id(&act).unwrap_or(*id), *id)
+                    } else { None };
                     let (there, was) = (session.in_sight(), (big, changed));
                     each.goes(session, &step);
                     let item = if session.book.is_some() { each.checkpoint(session, &step)? } else { None };
@@ -1202,6 +1214,10 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                 // Keep changed set: coordinates and ids still belong to the old page.
                                 if big && !loading && !followed && !covered && !guard::big_change(&step, &v)
                                     && matches!(step, Step::Fill { .. } | Step::Click { .. }) { big = false; }
+                                if matches!(step, Step::Click { .. } | Step::ClickAt { .. }) && guard::plays(request)
+                                    && ["added", "changed"].iter().any(|k| v["changes"][*k].as_array().is_some_and(|a| a.iter().filter_map(Value::as_str).any(guard::ended))) {
+                                    moved_in_game = true;
+                                }
                                 verified += 1;
                                 last_line = line.to_string();
                                 if let Step::Click { id, .. } = &step { let name = session.button_told(*id); missed.retain(|m| Some(m) != name.as_ref()); }
@@ -1258,6 +1274,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                 useful += usize::from(!guard::chore(&label));
                                 picked |= ranked.as_ref().is_some_and(|r| r.took(guard::by_id(&act), &label)) && matches!(step, Step::Click { .. } | Step::ClickAt { .. });
                                 if did && !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Find { .. } | Step::Scroll { .. }) { off = !changed && session.sends_off(); }
+                                if let Some(row) = row { rows_acted_on.push(row); }
                                 if guard::big_change(&step, &v) && !changed {
                                     big = true;
                                     changed = true;
@@ -1318,7 +1335,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // A game that is asked for, in front, and not left before: something to play, not to talk about.
         let back = by_place >= 2 && brought_back < 8 && guard::to_the_end(request);
         if back { (played_at, by_place, brought_back) = (None, 0, brought_back + 1); }
-        let playable = session.mode == Mode::Run && !guard::enough_of_it(&own(session, &whole)) && !crafts.0 && !crafts.1 && model_sees && guard::live(request) && !guard::wants_draw(request) && played_at.as_deref() != Some(session.app().as_str()) && !crate::engine::risk::works_by_keys(&session.app());
+        let playable = session.mode == Mode::Run && !guard::enough_of_it(&own(session, &whole)) && !crafts.0 && !crafts.1 && model_sees && guard::live(request) && !guard::wants_draw(request) && played_at.as_deref() != Some(session.app().as_str()) && session.can_play();
         // "Play this", and there is its start: a model would only say "play" to that, which takes seconds.
         // So it is with "keep playing" right after a game, and once the game they named has been opened.
         let here = session.in_browser() && if turn == 0 {
@@ -1406,6 +1423,11 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     if stuck.is(chunk) { trace(started, "the reply goes round in circles: cut off"); stop_early = true; return false; }
                     true
                 });
+                if attempt == 1 && !got_line && failure.is_none() && !stop_early && r.as_ref().is_ok_and(|s| s.trim().is_empty()) {
+                    gate.check()?;
+                    stream = Default::default();
+                    continue;
+                }
                 // Nothing ran yet and the provider hiccuped (connect error, 5xx): wait a moment, try once
                 // more. Its limit per minute passes by itself, and a shorter conversation helps.
                 let reconnect = session.book.is_some() && (session.list_progress || started.elapsed() >= Duration::from_secs(30));
@@ -1549,6 +1571,11 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     }
                 }
             }
+        }
+        // Redrawing a list can replace every id. Check the rows themselves before asking again.
+        if big && !halted && !covered && !followed && ran > 0 && ran == rows_acted_on.len()
+            && matches!(finish, Some((true, _))) && !gate.waiting() && session.mode == Mode::Run {
+            big = !session.rows_gone(&rows_acted_on, gate)?;
         }
         // The one thing it was about is in the cart, says the shop itself: there is nothing left to
         // ask the model. On another page only what it did not say before counts for that.
@@ -1824,7 +1851,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 feedback.push("(done ignored: by your own words it is not over. Go on with the next step.)".into());
             } else if done && !halted && unwon < 40 && guard::keeps_on(request) && !guard::won(&text) && !guard::enough_of_it(&session.user_request) && session.mode == Mode::Run && !gate.waiting() {
                 unwon += 1;
-                feedback.push("(done ignored: they want you to keep playing until you win, and nothing here says that you have. Is the game in front, write play and go on; is it over, start the next one.)".into());
+                feedback.push("(done ignored: they want you to keep playing until you win, and nothing here says that you have. Go on playing, or start the next round.)".into());
             } else if done && !halted && !sure && long && !(guard::several_games(request) && !session.games.is_empty()) && (guard::plays(request) || !nothing) && !(guard::ended(&text) && (session.rows().iter().any(|r| guard::ended(r)) || !session.endings().is_empty())) {
                 sure = true;
                 feedback.push("(before this counts: is it over? Only a won, lost or drawn game, or what the request waits for, is the end. If the screen says so, call done again with no steps and quote it; otherwise go on.)".into());
@@ -1889,7 +1916,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             // What it says of its own work tells as well: "Rotated it" is no word about the flip.
             // "Stop" after "if she writes, answer her": then nothing of that is left to do.
             } else if let Some(part) = (done && !halted && !short && tried && !question && !nothing && session.mode == Mode::Run && !session.user_request.lines().skip(1).last().is_some_and(stands::over))
-                .then(|| guard::left_out(request, &did_so(&log, &feedback), &text, &session.rows(), each.through_all())).flatten().filter(|part| !(session.playing && guard::to_play(part))) {
+                .then(|| guard::left_out(request, &did_so(&log, &feedback), &text, &session.rows(), each.through_all())).flatten().filter(|part| !((session.playing || moved_in_game) && guard::to_play(part))) {
                 short = true;
                 feedback.push(format!("(done ignored: none of your steps was for this part of the request: {part:?}. Do it now. If the elements show that it is so already, call done again.)"));
             } else if done && !halted && !typed && !nudged && session.mode == Mode::Run {
@@ -2035,7 +2062,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // failed or the page is another one, a full current list beats a pile of changes.
         // The next step of what code repeats tells by itself when its page is ready.
         if session.mode == Mode::Run && next.is_none() && certain.is_none() && each.repeats() { next = each.further(session, gate)?; }
-        let since = if next.is_some() && same { Default::default() } else { session.catch_up(loading, gate)? };
+        let since = if next.is_some() && same { Default::default() } else { session.catch_up_for(loading, gate, owed.as_ref().map_or(Duration::MAX, cap))? };
         if since.missing && !gate.waiting() {
             feedback.push("(waited for the page, and nothing new came. If it should have, send it another way.)".into());
         }

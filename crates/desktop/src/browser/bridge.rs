@@ -629,7 +629,7 @@ struct Shared {
 pub struct BridgeCore {
     shared: Arc<Shared>,
     writer: Mutex<Box<dyn Write + Send>>,
-    reader_handle: Mutex<Option<thread::JoinHandle<()>>>,
+    session_file: PathBuf,
 }
 
 impl BridgeCore {
@@ -651,7 +651,7 @@ impl BridgeCore {
         });
 
         let s_read = shared.clone();
-        let reader_handle = thread::spawn(move || {
+        thread::spawn(move || {
             loop {
                 match read_native(&mut reader, MAX_MSG_BYTES) {
                     Ok(Some(msg)) => match validate_from_ext(&msg) {
@@ -682,12 +682,12 @@ impl BridgeCore {
         Ok(Arc::new(Self {
             shared,
             writer: Mutex::new(Box::new(writer)),
-            reader_handle: Mutex::new(Some(reader_handle)),
+            session_file: state_dir.join(SECRET_FILE),
         }))
     }
 
     pub fn alive(&self) -> bool {
-        self.shared.alive.load(Ordering::SeqCst)
+        self.shared.alive.load(Ordering::SeqCst) && self.session_file.is_file()
     }
 
     pub fn info(&self) -> Value {
@@ -781,13 +781,14 @@ pub fn serve_io<R: Read + Send + 'static, W: Write + Send + 'static>(
 
     let res = run_ipc_listener(state_dir, core.clone());
     core.stop();
-    let _ = fs::remove_file(state_dir.join(IPC_TOKEN_FILE));
-    #[cfg(unix)]
-    let _ = fs::remove_file(state_dir.join(SOCK_FILE));
-    #[cfg(windows)]
-    let _ = fs::remove_file(state_dir.join(PORT_FILE));
-    if let Some(h) = core.reader_handle.lock().unwrap().take() {
-        let _ = h.join();
+    // A replacement host may already own these files. Never wait for blocked browser stdin on disable.
+    let token = state_dir.join(IPC_TOKEN_FILE);
+    if fs::read_to_string(&token).ok().as_ref() == Some(&core.shared.ipc_token) {
+        let _ = fs::remove_file(token);
+        #[cfg(unix)]
+        let _ = fs::remove_file(state_dir.join(SOCK_FILE));
+        #[cfg(windows)]
+        let _ = fs::remove_file(state_dir.join(PORT_FILE));
     }
     res
 }

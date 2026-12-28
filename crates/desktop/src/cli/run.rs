@@ -434,7 +434,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             let msg = match cmd {
                 agent::watch::voice::Command::StartWatching => {
                     eprintln!("\u{1}watch-start");
-                    "Watching. Do the task, then say “done”.".into()
+                    "Watching. Do the task, then say “finish recording”.".into()
                 }
                 agent::watch::voice::Command::StopWatching => {
                     eprintln!("\u{1}watch-stop");

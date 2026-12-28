@@ -317,9 +317,9 @@ impl eframe::App for Bar {
                             if ui.button("Skip").clicked() {
                                 self.late_question = None;
                             }
-                            if ui.button("Run now").clicked() {
+                            let idle = self.automatic && self.inside() && self.procs.is_empty() && self.live.is_none();
+                            if ui.add_enabled(idle, egui::Button::new("Run now")).clicked() && self.start_due(text, None, None) {
                                 self.late_question = None;
-                                self.submit_text(text, false);
                             }
                         });
                     }

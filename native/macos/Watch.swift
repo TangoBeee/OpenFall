@@ -266,7 +266,7 @@ extension Composer {
     watchRecorder = WatchRecorder { [weak self] in
       self?.finishWatching(autoStopped: true)
     }
-    show("● Watching… Do the task, then say “done”.")
+    show("● Watching… Do the task, then say “finish recording”.")
   }
 
   @objc func stopWatching() {

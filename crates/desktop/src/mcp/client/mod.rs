@@ -54,6 +54,7 @@ fn word_overlap(req_words: &BTreeSet<String>, text: &str) -> usize {
 
 /// Active connection to one MCP server.
 struct LiveServer {
+    config: ServerConfig,
     transport: Box<dyn Transport>,
     tools: Vec<ToolSpec>,
 }
@@ -132,11 +133,13 @@ impl ClientPool {
         self.config_override.clone().or_else(config_path)
     }
 
-    fn load_config(&self) -> Result<(PathBuf, ToolsConfig)> {
+    fn load_config(&mut self) -> Result<(PathBuf, ToolsConfig)> {
         let Some(path) = self.path() else {
+            self.live.clear();
             return Ok((PathBuf::new(), ToolsConfig::default()));
         };
-        let cfg = ToolsConfig::load(&path)?;
+        let cfg = ToolsConfig::load(&path).inspect_err(|_| self.live.clear())?;
+        self.live.retain(|_, server| cfg.enabled && cfg.servers.contains(&server.config));
         Ok((path, cfg))
     }
 
@@ -207,6 +210,7 @@ impl ClientPool {
             self.live.insert(
                 cfg.name.clone(),
                 LiveServer {
+                    config: cfg.clone(),
                     transport,
                     tools,
                 },

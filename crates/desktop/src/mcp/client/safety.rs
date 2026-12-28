@@ -205,9 +205,12 @@ pub fn high_stakes_reason(tool: &ToolSpec, args: &Value) -> Option<&'static str>
     let first = tokens.first().map(String::as_str).unwrap_or("");
     let read_prefix = matches!(first, "list" | "get" | "read" | "fetch" | "find" | "search" | "show" | "view" | "count" | "check");
     if read_prefix && !tool.destructive_hint {
-        // Still check if the name contains an explicit destructive/mutating verb after the prefix, e.g. "get_and_delete".
-        for w in &tokens[1..] {
-            if matches!(w.as_str(), "delete" | "remove" | "erase" | "destroy" | "pay" | "send" | "publish" | "share" | "charge" | "wipe" | "purge") {
+        // Still check the rest of the name: any plain action verb counts ("find_and_buy"), and a word
+        // that may be a noun ("get_post") counts only after "and"/"then" ("search_and_post").
+        for (i, w) in tokens.iter().enumerate().skip(1) {
+            let joined = matches!(tokens[i - 1].as_str(), "and" | "then");
+            let noun = matches!(w.as_str(), "order" | "invoice" | "billing" | "email" | "mail" | "message" | "reply" | "sms" | "dm" | "permission" | "public" | "post" | "release");
+            if joined || !noun {
                 if let Some((_, why)) = HIGH_STAKES.iter().find(|(k, _)| *k == w.as_str()) {
                     return Some(why);
                 }
@@ -220,13 +223,13 @@ pub fn high_stakes_reason(tool: &ToolSpec, args: &Value) -> Option<&'static str>
             }
         }
     }
-    // Check description for explicit mutating/high-stakes verbs (ignoring read-only descriptions).
-    if !read_prefix || tool.destructive_hint {
+    // A read prefix cannot override the described action.
+    {
         tokens = split_ident_words(&risk::folded(&tool.description));
         for w in &tokens {
             if matches!(
                 w.as_str(),
-                "pay" | "purchase" | "buy" | "charge" | "send" | "delete" | "remove" | "erase" | "destroy" | "wipe" | "purge" | "share" | "publish" | "post" | "deploy" | "transfer"
+                "pay" | "purchase" | "buy" | "charge" | "send" | "delete" | "remove" | "erase" | "destroy" | "wipe" | "purge" | "share" | "publish" | "post" | "deploy" | "transfer" | "submit" | "forward"
             ) {
                 if let Some((_, why)) = HIGH_STAKES.iter().find(|(k, _)| *k == w.as_str()) {
                     return Some(why);
@@ -234,9 +237,14 @@ pub fn high_stakes_reason(tool: &ToolSpec, args: &Value) -> Option<&'static str>
             }
         }
     }
-    // Also inspect argument keys/values for explicit mutating flags like {"action":"delete"}.
+    argument_stakes(args)
+}
+
+fn argument_stakes(args: &Value) -> Option<&'static str> {
+    if let Some(batch) = args.as_array() { return batch.iter().find_map(argument_stakes); }
     if let Some(obj) = args.as_object() {
         for (k, v) in obj {
+            if let Some(why) = argument_stakes(v) { return Some(why); }
             let kl = k.to_ascii_lowercase();
             if matches!(kl.as_str(), "action" | "op" | "operation" | "method") {
                 if let Some(s) = v.as_str() {

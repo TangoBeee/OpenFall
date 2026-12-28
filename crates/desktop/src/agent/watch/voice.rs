@@ -28,6 +28,9 @@ pub fn might_be_watch(text: &str) -> bool {
     let low = text.trim().to_ascii_lowercase();
     let s = low.strip_prefix("please ").unwrap_or(&low);
     s.starts_with("watch me")
+        || s.starts_with("start watching")
+        || s.starts_with("learn by watching")
+        || s.starts_with("stop recording")
         || s.starts_with("learn this")
         || s.starts_with("watch how i")
         || s.starts_with("record a routine")

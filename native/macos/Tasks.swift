@@ -141,6 +141,10 @@ extension Composer {
   }
 
   func stopRun() {
+    if watchRecorder != nil {
+      watchRecorder = nil
+      island.watching = automatic && signals != nil
+    }
     dropWarm()
     backlog.removeAll()
     unanswered.removeAll()
@@ -159,7 +163,7 @@ extension Composer {
   }
 
   func route(_ text: String, spoken: Bool) {
-    if !running.isEmpty && Ear.isStop(Ear.bare(text)) { stopRun(); return }
+    if (!running.isEmpty || watchRecorder != nil) && Ear.isStop(Ear.bare(text)) { stopRun(); return }
     if running.isEmpty && unanswered.isEmpty && choice == nil && !text.lowercased().contains("keep ") {
       launch(text, nil, spoken: spoken)
       return

@@ -84,3 +84,69 @@ test('extension page script reads controls, masks and blocks password fields, an
   assert.equal(run({ op: 'choose', el: sizeRow.id, text: 'Large' }).ok, true);
   assert.equal(size.selectedIndex, 1);
 });
+
+test('navigation during injection cannot send keys to a different page', () => {
+  let keys = 0;
+  const ctx = {
+    location: { href: 'https://shop.example/other' }, performance,
+    document: { activeElement: { tagName: 'BUTTON', getAttribute() {}, dispatchEvent() { keys++; } } },
+    KeyboardEvent: class {},
+  };
+  runInNewContext(source, ctx);
+  const result = ctx.__openfallExt({ op: 'key', keys: 'Enter', at: 'https://shop.example/item' });
+  assert.equal(keys, 0);
+  assert.ok(result.error);
+});
+
+test('take back revokes close permission', async () => {
+  const removed = [];
+  const listener = { addListener() {} };
+  const ctx = { URL, chrome: {
+    tabs: { onRemoved: listener, create: async () => ({ id: 42 }), remove: id => removed.push(id) },
+    permissions: { contains: async () => true }, runtime: { onMessage: listener },
+    storage: { local: { get: async () => ({}) } },
+  }};
+  runInNewContext(readFileSync(__dirname + '/background.js', 'utf8'), ctx);
+  await ctx.handleCommand({ v: 1, id: 1, op: 'open_tab', url: 'https://shop.example/' });
+  await ctx.takeBack();
+  await ctx.handleCommand({ v: 1, id: 2, op: 'close_tab', tab: 42 });
+  assert.deepEqual(removed, []);
+});
+
+test('masked editable text stays out of labels and search results', () => {
+  const el = {
+    tagName: 'DIV', isContentEditable: true, innerText: 'hidden sample',
+    getAttribute: () => null, getBoundingClientRect: () => ({ width: 90, height: 24 }),
+  };
+  const ctx = { performance, getComputedStyle: () => ({ webkitTextSecurity: 'disc' }),
+    location: { href: 'https://shop.example/' }, document: {
+      querySelectorAll: () => [el],
+      createTreeWalker: () => ({ currentNode: { parentElement: el, nodeValue: el.innerText },
+        nextNode() { return !this.done && (this.done = true); } }),
+    } };
+  runInNewContext(source, ctx);
+  const run = ctx.__openfallExt;
+  assert.ok(!JSON.stringify(run({ op: 'snap' })).includes(el.innerText));
+  assert.equal(run({ op: 'find', text: 'sample' }).length, 0);
+});
+
+test('discard a screenshot if the visible tab changed during capture', async () => {
+  const replies = [];
+  let active = true;
+  const listener = { addListener() {} };
+  const ctx = { URL, chrome: {
+    tabs: {
+      onRemoved: listener, create: async () => ({ id: 42 }),
+      get: async () => ({ id: 42, windowId: 7, active, url: 'https://shop.example/' }),
+      captureVisibleTab: async () => { active = false; return 'data:image/jpeg;base64,other'; },
+    },
+    permissions: { contains: async () => true }, runtime: { onMessage: listener },
+    storage: { local: { get: async () => ({}) } },
+  }};
+  runInNewContext(readFileSync(__dirname + '/background.js', 'utf8'), ctx);
+  ctx.sendHost = msg => replies.push(msg);
+  await ctx.handleCommand({ v: 1, id: 1, op: 'open_tab', url: 'https://shop.example/' });
+  await ctx.handleCommand({ v: 1, id: 2, op: 'screenshot', tab: 42 });
+  assert.ok(replies.at(-1).error);
+  assert.equal(replies.at(-1).data, undefined);
+});

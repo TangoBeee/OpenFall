@@ -340,6 +340,7 @@ impl Bar {
                 return;
             }
         }
+        if !on { self.late_question = None; }
         self.automatic = on;
         self.signals = crate::ui::later::Signals::default();
         self.drop_warm();
@@ -431,21 +432,19 @@ impl Bar {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 let short: String = text.chars().take(120).collect();
                 self.result = format!("⏰ {short}");
-                let cmds = self.tasks.start_task(&text, false);
-                for cmd in cmds {
-                    if let TaskCmd::Start { id, line, shared, .. } = cmd {
-                        if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id == id) {
-                            w.automatic = true;
-                        }
-                        self.spawn_task_with(id, line, shared, true, place.clone(), file_event.clone());
-                    } else {
-                        self.apply_cmds(vec![cmd]);
-                    }
+                if !self.start_due(text, place, file_event) {
+                    self.result = "Could not start the scheduled task.".into();
                 }
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
             }
         }
         self.refresh_waiting();
+    }
+    fn start_due(&mut self, text: String, place: Option<String>, file_event: Option<String>) -> bool {
+        if !self.automatic || !self.inside() || self.live.is_some() || !self.procs.is_empty() { return false; }
+        let Some(id) = self.tasks.start_due(&text) else { return false };
+        self.spawn_task_with(id, text, false, true, place, file_event);
+        true
     }
     /// One question before it is on, and none before it is off.
     fn auto_mode(&mut self, ui: &mut egui::Ui) {

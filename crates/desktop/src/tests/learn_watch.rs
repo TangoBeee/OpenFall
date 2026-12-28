@@ -570,3 +570,134 @@ fn voice_commands_review_and_model_naming() {
     assert!(store.list().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn replay_never_falls_back_to_model_on_real_control_denial_or_stop() {
+    struct ControlErrGate {
+        ask_err: &'static str,
+        stop_after: Cell<usize>,
+        stop_err: &'static str,
+    }
+    impl Gate for ControlErrGate {
+        fn check(&self) -> Result<()> {
+            let left = self.stop_after.get();
+            if left == 0 {
+                return Err(self.stop_err.into());
+            }
+            self.stop_after.set(left - 1);
+            Ok(())
+        }
+        fn ask(&self, _: &str, _: &str) -> Result<()> { Err(self.ask_err.into()) }
+    }
+    struct PanicModel;
+    impl crate::providers::Model for PanicModel {
+        fn label(&self) -> String { "panic".into() }
+        fn turn(&mut self, _: &str, _: &dyn Gate, _: &mut dyn FnMut(&str) -> bool) -> Result<String> {
+            panic!("model must never be called after user denial or stop");
+        }
+    }
+
+    let rules = Rules::default();
+    let mut rec = Recorder::start(&rules);
+    rec.push(RawEvent::Navigate {
+        app: "Leaf".into(),
+        url: "https://shop.example/checkout".into(),
+        private_window: false,
+    });
+    let routine = rec.finish("Open checkout");
+
+    // A refusal while opening a URL must end replay even with a model ready.
+    for err_msg in [crate::mcp::NO, crate::mcp::SILENT, crate::mcp::CHANGED, "The person said something new"] {
+        let state = Rc::new(RefCell::new(MultiAppState { current: "Ledger".into(), ..Default::default() }));
+        let mut session = Session::new(Box::new(MultiAppDesk::new(state.clone())), false);
+        session.observe(Some("Ledger"), &Allow).unwrap();
+        session.consent_per_app = true;
+        let gate = ControlErrGate { ask_err: err_msg, stop_after: Cell::new(99), stop_err: "" };
+        let mut model = PanicModel;
+        let res = replay::run(&mut session, &gate, &routine, &BTreeMap::new(), Some(&mut model));
+        assert!(res.is_err(), "expected replay to stop on {err_msg:?}");
+    }
+
+    // Stop arrives inside the step.
+    let state = Rc::new(RefCell::new(MultiAppState { current: "Ledger".into(), ..Default::default() }));
+    let mut session = Session::new(Box::new(MultiAppDesk::new(state.clone())), false);
+    session.observe(Some("Ledger"), &Allow).unwrap();
+    let gate = ControlErrGate {
+        ask_err: crate::mcp::NO,
+        stop_after: Cell::new(1), // passes top-of-loop gate.check(), fires inside session.run()
+        stop_err: "Stopped by the person at the desk",
+    };
+    let mut model = PanicModel;
+    let res = replay::run(&mut session, &gate, &routine, &BTreeMap::new(), Some(&mut model));
+    assert!(res.is_err(), "expected replay to stop on desk stop");
+}
+
+#[test]
+fn ambiguous_controls_need_a_fresh_decision() {
+    let state = Rc::new(RefCell::new(MultiAppState { current: "Ledger".into(), ..Default::default() }));
+    let mut session = Session::new(Box::new(MultiAppDesk::new(state)), false);
+    session.observe(Some("Ledger"), &Allow).unwrap();
+    session.nodes[1].name = "Apply".into();
+    session.nodes[2].name = "Apply".into();
+    assert_eq!(session.match_control("button", "Apply", false, None, false), None);
+}
+
+#[test]
+fn kept_site_covers_following_fields_until_navigation() {
+    let rules = Rules::parse("vault.example");
+    let mut rec = Recorder::start(&rules);
+    for (site, text) in [("vault", "hidden sample"), ("public", "visible sample")] {
+        rec.push(RawEvent::Navigate { app: "Leaf".into(), url: format!("https://{site}.example/"), private_window: false });
+        rec.push(RawEvent::FieldText {
+            app: "Leaf".into(), window_kind: WindowKind::Normal, private_window: false, secure_input: false,
+            control: ControlRef { role: "textfield".into(), label: "Note".into(), ..Default::default() },
+            text: text.into(),
+        });
+    }
+    let data = serde_json::to_string(&rec.finish("Notes")).unwrap();
+    assert!(!data.contains("hidden sample"));
+    assert!(data.contains("visible sample"));
+}
+
+#[test]
+fn fallback_cannot_skip_a_later_pause() {
+    let mut routine = record_three_app_routine(&Rules::default());
+    routine.steps.push(crate::agent::watch::RoutineStep {
+        app: String::new(), summary: "Private step".into(),
+        action: StepAction::AskMeHere { reason: "private window".into() },
+    });
+    let state = Rc::new(RefCell::new(MultiAppState { current: "Ledger".into(), missing_post: true, ..Default::default() }));
+    let mut session = Session::new(Box::new(MultiAppDesk::new(state)), false);
+    let mut model = Script {
+        replies: vec!["open \"Post\"", "fill \"Subject\" \"Weekly report\"\nclick \"Save Draft\"", "done \"Saved draft\"", "done \"Saved draft\""],
+        prompts: Default::default(),
+    };
+    let gate = Ask::new(false);
+    let result = replay::run(&mut session, &gate, &routine, &BTreeMap::new(), Some(&mut model));
+    assert!(result.is_err());
+    assert!(gate.1.borrow().iter().any(|q| q.contains("Take over here")));
+    assert!(!model.prompts.borrow().iter().any(|p| p.contains("Private step")));
+}
+
+#[test]
+fn watch_control_aliases_reach_parser() {
+    for text in ["start watching", "learn by watching", "please stop recording"] {
+        assert!(voice::might_be_watch(text) && voice::parse_control(text).is_some());
+    }
+}
+
+#[test]
+fn advertised_stop_words_reach_the_recorder() {
+    for src in [include_str!("../cli/run.rs"), include_str!("../../../../native/macos/Watch.swift")] {
+        let words = src.split_once("Do the task, then say “").unwrap().1.split_once('”').unwrap().0;
+        assert!(voice::might_be_watch(words));
+        assert_eq!(voice::parse_control(words), Some(voice::Command::StopWatching));
+    }
+}
+
+#[test]
+fn mac_stop_run_releases_the_recorder() {
+    let tasks = include_str!("../../../../native/macos/Tasks.swift");
+    let stop = tasks.split_once("func stopRun() {").unwrap().1.split_once("func stop(").unwrap().0;
+    assert!(stop.contains("watchRecorder = nil"));
+}

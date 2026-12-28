@@ -1736,6 +1736,7 @@ impl Session {
         let want_role = role.trim().to_ascii_lowercase();
         let want_label = label.trim().to_ascii_lowercase();
         let mut best: Option<(u8, usize)> = None;
+        let mut tied = false;
         for (i, n) in self.nodes.iter().enumerate() {
             if !n.enabled { continue; }
             if edit && !n.edit { continue; }
@@ -1750,8 +1751,12 @@ impl Session {
             if n.layer == layer { score += 2; }
             if best.is_none_or(|(s, _)| score > s) {
                 best = Some((score, self.node_ids[i]));
+                tied = false;
+            } else if best.is_some_and(|(s, _)| score == s) {
+                tied = true;
             }
         }
+        if tied { return None; }
         best.map(|(_, id)| id).or_else(|| self.called_so(if edit { "fill" } else { "click" }, label, edit).ok())
     }
 

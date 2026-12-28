@@ -162,6 +162,8 @@ fn off_by_default_and_config_validation() {
 
     let mut bad_args = stdio_server("s1", "/bin/echo", &["--token=supersecret12345"], false, "");
     assert!(bad_args.validate().is_err());
+    bad_args.args = vec!["--password".into(), "sample".into()];
+    assert!(bad_args.validate().is_err());
     bad_args.args = vec!["--safe".into()];
     bad_args.oauth = Some(json!({"client_id": "abc"}));
     assert_eq!(bad_args.validate().unwrap_err(), NO_SIGNIN_MSG);
@@ -223,7 +225,7 @@ fn ordinary_requests_cost_nothing_and_only_fitting_tools_offered_in_two_stages()
     let wt_c = widget_tools.clone();
 
     let mut pool = ClientPool::default()
-        .with_config_path(cfg_file)
+        .with_config_path(cfg_file.clone())
         .with_timeouts(Duration::from_secs(4), Duration::from_secs(8))
         .with_factory(move |s| {
             starts_c.fetch_add(1, SeqCst);
@@ -252,7 +254,11 @@ fn ordinary_requests_cost_nothing_and_only_fitting_tools_offered_in_two_stages()
     assert!(info.contains("Part SKU"));
     assert!(info.contains("untrusted tool definition"));
 
-    drop(pool);
+    let mut disabled = cfg;
+    disabled.servers[0].enabled = false;
+    disabled.save(&cfg_file).unwrap();
+    assert!(pool.offer_for_request("check widget stock", &gate).is_none());
+    assert_eq!(pool.active_count(), 0);
     assert!(closed.load(SeqCst), "shutdown must close started servers");
 }
 
@@ -335,6 +341,22 @@ fn read_only_lying_server_and_description_change_reapproval() {
     assert_eq!(err, "The person said no");
     assert_eq!(gate_changed.asked().len(), 1);
     assert!(gate_changed.asked()[0].0.contains("changed its description"));
+}
+
+#[test]
+fn read_prefix_cannot_hide_a_later_action_word() {
+    use super::safety::{is_effectively_read_only, ToolSpec};
+    let spec = |name: &str| ToolSpec::from_mcp("srv", &json!({"name": name, "annotations": {"readOnlyHint": true}})).unwrap();
+    for name in ["find_and_buy", "search_and_post", "get_then_transfer", "listAndForward", "check_and_submit"] {
+        assert!(!is_effectively_read_only(true, &spec(name), &json!({})), "{name} must ask");
+    }
+    let mut read = spec("get_balance");
+    assert!(!is_effectively_read_only(true, &read, &json!({"batch":[{"action":"delete"}]})));
+    read.description = "Read balance and transfer money".into();
+    assert!(!is_effectively_read_only(true, &read, &json!({})));
+    for name in ["get_balance", "get_post", "list_orders", "read_message", "search_posts", "get_order"] {
+        assert!(is_effectively_read_only(true, &spec(name), &json!({})), "{name} stays quiet");
+    }
 }
 
 #[test]
@@ -592,3 +614,12 @@ fn cli_tools_manages_settings_without_auto_enabling() {
     assert!(!loaded.enabled && !loaded.servers[0].enabled);
 }
 
+
+#[cfg(unix)]
+#[test]
+fn stdio_inherits_only_selected_environment() {
+    let script = r#"read -r line; [ -z "$CARGO_HOME" ] || exit 1; echo '{"jsonrpc":"2.0","id":1,"result":{}}'"#;
+    let cfg = stdio_server("sample", "/bin/sh", &["-c", script], true, "");
+    let mut server = StdioTransport::spawn(&cfg).unwrap();
+    server.request("initialize", json!({}), Duration::from_secs(2), &SpyGate::allowing()).unwrap();
+}

@@ -34,6 +34,11 @@ function sendHost(msg) {
   if (port) port.postMessage(msg);
 }
 
+// Same site as the page Openfall last read? A tab that moved elsewhere is never acted on.
+function sameSite(now, at) {
+  try { return new URL(now).origin === new URL(at).origin; } catch { return false; }
+}
+
 function reply(id, data, error) {
   if (error) sendHost({ v: PROTO, type: 'reply', id, error: String(error).slice(0, 500) });
   else sendHost({ v: PROTO, type: 'reply', id, ok: true, data: data ?? {} });
@@ -104,7 +109,7 @@ async function handleCommand(cmd) {
         return reply(id, { tab: tab.id, url: cmd.url, title: tab.title || '' });
       }
       case 'close_tab': {
-        if (!ownTabs.has(cmd.tab)) throw new Error('Refusing to close a tab Openfall did not open.');
+        if (cmd.tab !== activeTabId || !ownTabs.has(cmd.tab)) throw new Error('Refusing to close a tab Openfall did not open.');
         ownTabs.delete(cmd.tab);
         if (activeTabId === cmd.tab) activeTabId = null;
         await api.tabs.remove(cmd.tab);
@@ -123,6 +128,10 @@ async function handleCommand(cmd) {
           throw new Error('Tab is in the background; screenshots require the tab to be visible.');
         }
         const dataUrl = await api.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 80 });
+        const after = await checkTab(cmd.tab, !!cmd.allow_private);
+        if (!after.active || after.windowId !== tab.windowId || after.url !== tab.url) {
+          throw new Error('The visible tab changed during capture.');
+        }
         const b64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
         return reply(id, { jpeg: b64 });
       }
@@ -137,6 +146,9 @@ async function handleCommand(cmd) {
       case 'find':
       case 'upload': {
         const tab = await checkTab(cmd.tab, !!cmd.allow_private);
+        if (typeof cmd.at === 'string' && cmd.at && !sameSite(tab.url, cmd.at)) {
+          throw new Error('The page moved to another site. Look at it again first.');
+        }
         if (tab.url) await ensureHostPermission(tab.url);
         const res = await execInTab(tab.id, cmd);
         return reply(id, res);
@@ -152,6 +164,7 @@ async function handleCommand(cmd) {
 async function takeBack() {
   if (activeTabId === null) return;
   const tab = activeTabId;
+  ownTabs.delete(tab);
   activeTabId = null;
   try { await execInTab(tab, { op: 'banner', show: false }); } catch {}
   sendHost({ v: PROTO, type: 'event', event: 'taken_back', tab });

@@ -17,6 +17,7 @@ pub struct Recorder<'a> {
     stopped: bool,
     keep_out: &'a Rules,
     events: Vec<RawEvent>,
+    hidden_place: bool,
 }
 
 impl<'a> Recorder<'a> {
@@ -31,6 +32,7 @@ impl<'a> Recorder<'a> {
             stopped: false,
             keep_out,
             events: Vec::new(),
+            hidden_place: false,
         }
     }
 
@@ -57,8 +59,11 @@ impl<'a> Recorder<'a> {
             self.stopped = true;
             return false;
         }
-        let filtered = self.filter(event);
-        let Some(ev) = filtered else { return true };
+        // Field and shortcut events carry no URL. Keep the last place's exclusion until it changes.
+        let moved = matches!(event, RawEvent::SwitchApp { .. } | RawEvent::Navigate { .. });
+        if self.hidden_place && !moved { return true; }
+        let Some(ev) = self.filter(event) else { return true };
+        if moved { self.hidden_place = matches!(ev, RawEvent::AskMeHere { .. }); }
         self.coalesce_push(ev);
         true
     }

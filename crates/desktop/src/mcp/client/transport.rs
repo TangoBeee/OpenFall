@@ -114,11 +114,10 @@ impl StdioTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // Strip Openfall's own model API keys unless the person explicitly listed them in env_vars.
-        for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY"] {
-            if !cfg.env_vars.iter().any(|v| v == key) {
-                cmd.env_remove(key);
-            }
+        // Keep the runtime environment small. Other variables require explicit forwarding.
+        cmd.env_clear();
+        for key in ["PATH", "HOME", "USERPROFILE", "SystemRoot", "COMSPEC", "PATHEXT", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL"] {
+            if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
         }
         for (k, v) in extra_env {
             cmd.env(k, v);

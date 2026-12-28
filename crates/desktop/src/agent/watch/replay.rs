@@ -16,6 +16,7 @@ pub struct ReplayReport {
     pub used_model: bool,
     pub asked_user: bool,
     pub stopped_early: bool,
+    resume: Option<usize>,
 }
 
 impl ReplayReport {
@@ -26,6 +27,7 @@ impl ReplayReport {
             used_model: false,
             asked_user: false,
             stopped_early: false,
+            resume: None,
         }
     }
 }
@@ -64,7 +66,25 @@ pub fn run(
     }
     let mut report = ReplayReport::new();
 
-    for (idx, step) in routine.steps.iter().enumerate() {
+    let mut start = 0;
+    loop {
+        let next = model.as_mut().map(|m| &mut **m as &mut dyn Model);
+        report = run_from(session, gate, routine, values, next, report, start)?;
+        let Some(pause) = report.resume.take() else { return Ok(report) };
+        start = pause;
+    }
+}
+
+fn run_from(
+    session: &mut Session,
+    gate: &dyn Gate,
+    routine: &Routine,
+    values: &BTreeMap<String, String>,
+    mut model: Option<&mut dyn Model>,
+    mut report: ReplayReport,
+    start: usize,
+) -> Result<ReplayReport> {
+    for (idx, step) in routine.steps.iter().enumerate().skip(start) {
         // Check for mid-run cancellation before every step.
         if let Err(e) = gate.check() {
             session.release_all()?;
@@ -278,12 +298,18 @@ fn run_checked(session: &mut Session, gate: &dyn Gate, step: &Step) -> Result<bo
 
 fn is_consent_or_cancel(err: &str) -> bool {
     let low = err.to_ascii_lowercase();
-    err.starts_with("Denied")
+    err == crate::mcp::NO
+        || err == crate::mcp::SILENT
+        || err == crate::mcp::CHANGED
+        || err.starts_with("Denied")
         || err.starts_with("Blocked")
+        || err.starts_with("Not sent:")
         || low.contains("cancelled")
         || low.contains("canceled")
         || low.contains("declined")
-        || low.contains("stopped by user")
+        || low.contains("stopped by")
+        || low.contains("said something new")
+        || low.contains("approval required")
         || low.contains("keep-out")
 }
 
@@ -292,6 +318,7 @@ fn is_consent_or_cancel(err: &str) -> bool {
 pub fn fallback_goal(routine: &Routine, values: &BTreeMap<String, String>, from_idx: usize, reason: &str) -> String {
     let remaining: Vec<serde_json::Value> = routine.steps[from_idx..]
         .iter()
+        .take_while(|s| !matches!(s.action, StepAction::AskMeHere { .. }))
         .enumerate()
         .map(|(offset, s)| {
             let mut obj = serde_json::json!({
@@ -312,9 +339,6 @@ pub fn fallback_goal(routine: &Routine, values: &BTreeMap<String, String>, from_
                 }
                 StepAction::OpenUrl { url, .. } => {
                     obj["url"] = serde_json::json!(url);
-                }
-                StepAction::AskMeHere { reason } => {
-                    obj["ask_user"] = serde_json::json!(reason);
                 }
                 _ => {}
             }
@@ -358,6 +382,11 @@ fn fallback_to_model(
     report.used_model = true;
     let goal = fallback_goal(routine, values, from_idx, reason);
     let outcome = agent::plan(session, gate, &goal, model, &mut Recording::default())?;
+    // The engine owns every pause, even when the preceding steps needed help.
+    if outcome.ok {
+        report.resume = routine.steps.iter().enumerate().skip(from_idx)
+            .find(|(_, s)| matches!(s.action, StepAction::AskMeHere { .. })).map(|(i, _)| i);
+    }
     report.outcome = outcome;
     Ok(report)
 }

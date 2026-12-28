@@ -153,7 +153,7 @@
       const id = idOf(el);
       const dlg = el.closest && el.closest('[role=dialog],[role=alertdialog],dialog[open],[aria-modal=true]');
       out.push({
-        id, role, name: labelOf(el), value: valueOf(el, role), edit,
+        id, role, name: role === 'securefield' ? 'Password' : labelOf(el), value: valueOf(el, role), edit,
         selected: el.getAttribute('aria-selected') === 'true' || el.selected === true,
         focused: el === focus,
         disabled: role === 'securefield' || el.disabled === true || el.getAttribute('aria-disabled') === 'true',
@@ -216,7 +216,7 @@
       const t = tw.currentNode;
       if (!t.nodeValue || !t.nodeValue.toLowerCase().includes(n)) continue;
       const el = t.parentElement;
-      if (!el) continue;
+      if (!el || isSecret(el)) continue;
       const r = el.getBoundingClientRect();
       if (!visible(el, r)) continue;
       hits.push({ id: idOf(el), name: clip(clean(el.innerText || el.textContent), 100), rect: [r.left, r.top, r.width, r.height] });
@@ -225,6 +225,8 @@
   }
 
   function run(cmd) {
+    // Navigation can also happen after the background worker checks the tab.
+    if (cmd.at && location.href !== cmd.at) return { error: 'The page changed. Look again.' };
     switch (cmd.op) {
       case 'banner':
         if (cmd.show) showBanner(); else hideBanner();

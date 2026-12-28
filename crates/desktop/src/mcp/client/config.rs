@@ -129,17 +129,12 @@ fn arg_looks_secret(arg: &str) -> bool {
     if low.contains("bearer ") || low.contains("sk-") || low.contains("ghp_") || low.contains("xoxb-") {
         return true;
     }
-    if let Some((k, v)) = arg.split_once('=') {
-        let kl = k.to_ascii_lowercase();
-        if ["token", "secret", "password", "apikey", "api_key", "api-key", "auth"]
-            .iter()
-            .any(|w| kl.contains(w))
-            && v.trim().len() >= 8
-        {
-            return true;
-        }
-    }
-    false
+    let (key, _) = low.split_once('=').unwrap_or((&low, ""));
+    let key = key.trim_start_matches('-');
+    ["token", "secret", "password", "apikey", "api_key", "api-key", "auth"].iter().any(|w| {
+        if low.contains('=') { key.contains(w) }
+        else { low.starts_with('-') && key.strip_suffix(w).is_some_and(|s| s.is_empty() || s.ends_with(['-', '_'])) }
+    })
 }
 
 impl ServerConfig {

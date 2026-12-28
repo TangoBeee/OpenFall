@@ -61,7 +61,7 @@ impl Destination {
         let mut parts = Vec::new();
         let mut rest = line;
         loop {
-            let rlow = rest.to_lowercase();
+            let rlow = rest.to_ascii_lowercase();
             let mut found = None;
             let mut offset = 0;
             while let Some(pos) = rlow[offset..].find(" and ") {
@@ -600,8 +600,12 @@ impl Tasks {
         if trimmed.is_empty() {
             return vec![];
         }
+        if !self.running.is_empty() && crate::agent::words::is_stop(bare(trimmed)) {
+            return self.stop_all();
+        }
         // An open confirmation question takes plain yes/no/all answers for its owner task.
         if let Some(asking) = self.asking.clone() {
+            if Destination::route(bare(trimmed), &[]) == Destination::All { return self.stop_all(); }
             let first = Destination::words(bare(trimmed)).into_iter().next().unwrap_or_default();
             if !matches!(first.as_str(), "meanwhile" | "separately") {
                 if let Some(ans) = Answer::of(trimmed, &asking.confirm.question, false) {
@@ -610,9 +614,6 @@ impl Tasks {
                         other => self.answer_active(other),
                     };
                 }
-                if self.running.len() == 1 && crate::agent::words::is_stop(bare(trimmed)) {
-                    return self.stop_all();
-                }
                 // Other words go on with the asking task ("yes, but make it two").
                 if self.running.iter().any(|w| w.id == asking.owner && !w.cancelled) {
                     return vec![TaskCmd::More { id: asking.owner, line: trimmed.to_owned() }];
@@ -620,9 +621,6 @@ impl Tasks {
             }
         }
 
-        if !self.running.is_empty() && crate::agent::words::is_stop(bare(trimmed)) {
-            return self.stop_all();
-        }
         let parts = Destination::split(trimmed);
         if parts.len() > 1 && self.choice.is_none() {
             let mut out = self.route(&parts[0], spoken);
@@ -738,6 +736,16 @@ impl Tasks {
         }
     }
 
+    // A saved task is never a reply to a question or a continuation of someone else's work.
+    pub fn start_due(&mut self, line: &str) -> Option<String> {
+        if !self.running.is_empty() || self.asking.is_some() || !self.backlog.is_empty() { return None; }
+        let id = self.make_id();
+        let mut job = Work::new(id.clone(), line.to_owned(), false);
+        job.automatic = true;
+        self.running.push(job);
+        Some(id)
+    }
+
     pub fn start_task(&mut self, line: &str, spoken: bool) -> Vec<TaskCmd> {
         let id = self.make_id();
         let mut job = Work::new(id.clone(), line.to_owned(), spoken);
@@ -786,6 +794,44 @@ mod tests {
         assert_eq!(Answer::of("yes no", "Send this message?", false), Some(Answer::Unclear));
         assert_eq!(Answer::of("send it", "Send this message?", false), Some(Answer::Yes { softly: false }));
         assert_eq!(Answer::of("open calculator", "Send this message?", false), None);
+    }
+
+    #[test]
+    fn split_preserves_non_ascii_text() {
+        assert_eq!(Destination::split("keep İ open and keep counting"), ["keep İ open", "keep counting"]);
+    }
+
+    #[test]
+    fn run_now_keeps_scheduled_text_out_of_answers() {
+        let view = include_str!("bar/view.rs");
+        let run_now = view.split_once("\"Run now\"").unwrap().1.split_once('}').unwrap().0;
+        assert!(run_now.contains("start_due"));
+        let mut tasks = Tasks::default();
+        tasks.route("open notes", false);
+        tasks.on_confirm("t001", Confirm { n: 1, question: "Send?".into(), about: String::new() });
+        assert!(tasks.start_due("yes").is_none());
+        assert!(tasks.asking.is_some());
+        tasks.on_finished("t001");
+        assert!(tasks.start_due("yes").is_some());
+        assert!(tasks.running[0].automatic);
+    }
+
+    #[test]
+    fn stop_all_preempts_confirmation() {
+        let mut tasks = Tasks::default();
+        tasks.route("open notes", false);
+        tasks.on_confirm("t001", Confirm { n: 1, question: "Send?".into(), about: String::new() });
+        assert_eq!(tasks.route("stop all", true), vec![TaskCmd::Stop("t001".into())]);
+    }
+
+    #[test]
+    fn stop_preempts_confirmation_for_all_tasks() {
+        let mut tasks = Tasks::default();
+        tasks.route("open notes", false);
+        tasks.route("meanwhile open clock", false);
+        tasks.on_confirm("t001", Confirm { n: 1, question: "Send?".into(), about: String::new() });
+        assert_eq!(tasks.route("stop", true), vec![TaskCmd::Stop("t001".into()), TaskCmd::Stop("t002".into())]);
+        assert!(tasks.asking.is_none());
     }
 
     #[test]

@@ -326,29 +326,31 @@ impl Ext {
         }
         let tab = self.require_tab()?;
         let id = self.id_at(index)?.filter(|i| *i != 0);
+        // The site last read goes along: if the tab has moved to another site since, the extension refuses.
+        let at = self.url.clone();
         match op {
             Op::Click => {
                 let el = id.ok_or("Click needs a target")?;
-                self.call("click", json!({"tab": tab, "el": el}))?;
+                self.call("click", json!({"tab": tab, "el": el, "at": at}))?;
             }
             Op::Focus => {
                 let el = id.ok_or("Focus needs a target")?;
-                self.call("click", json!({"tab": tab, "el": el, "focus_only": true}))?;
+                self.call("click", json!({"tab": tab, "el": el, "focus_only": true, "at": at}))?;
             }
             Op::Fill(text) => {
                 let el = id.ok_or("Fill needs a target")?;
-                self.call("fill", json!({"tab": tab, "el": el, "text": text}))?;
+                self.call("fill", json!({"tab": tab, "el": el, "text": text, "at": at}))?;
             }
             Op::Type(text) => {
-                self.call("type", json!({"tab": tab, "el": id, "text": text}))?;
+                self.call("type", json!({"tab": tab, "el": id, "text": text, "at": at}))?;
             }
             Op::Key(combo) => {
-                self.call("key", json!({"tab": tab, "keys": combo}))?;
+                self.call("key", json!({"tab": tab, "keys": combo, "at": at}))?;
             }
             Op::Scroll(pages) => {
                 self.call(
                     "scroll",
-                    json!({"tab": tab, "el": id, "pages": crate::engine::session::pages(*pages)}),
+                    json!({"tab": tab, "el": id, "pages": crate::engine::session::pages(*pages), "at": at}),
                 )?;
             }
         }
@@ -358,7 +360,7 @@ impl Ext {
 
     pub fn find(&mut self, text: &str) -> Result<Vec<Node>> {
         let tab = self.require_tab()?;
-        let hits = self.call("find", json!({"tab": tab, "text": text}))?;
+        let hits = self.call("find", json!({"tab": tab, "text": text, "at": self.url}))?;
         Ok(hits
             .as_array()
             .into_iter()
@@ -398,7 +400,7 @@ impl Ext {
             .ok_or("Invalid file name")?;
         self.call(
             "upload",
-            json!({"tab": tab, "el": id, "name": name, "data": base64(&bytes)}),
+            json!({"tab": tab, "el": id, "at": self.url, "name": name, "data": base64(&bytes)}),
         )?;
         Ok(())
     }
@@ -577,11 +579,13 @@ pub(crate) mod tests {
                 "click" => {
                     assert_eq!(cmd["tab"], 42);
                     assert_eq!(cmd["el"], 1);
+                    assert_eq!(cmd["at"], "https://shop.example/item");
                     json!({"ok": true})
                 }
                 "fill" => {
                     assert_eq!(cmd["el"], 2);
                     assert_eq!(cmd["text"], "Pune");
+                    assert_eq!(cmd["at"], "https://shop.example/item");
                     json!({"ok": true})
                 }
                 "scroll" => {
@@ -590,6 +594,7 @@ pub(crate) mod tests {
                 }
                 "find" => json!([{"id": 9, "name": "Total ₹99", "rect": [0, 0, 100, 20]}]),
                 "upload" => {
+                    assert_eq!(cmd["at"], "https://shop.example/item");
                     assert_eq!(cmd["el"], 4);
                     assert_eq!(cmd["name"], "note.txt");
                     assert_eq!(cmd["data"], base64(b"hello extension"));
@@ -635,6 +640,18 @@ pub(crate) mod tests {
         let _ = bridge::disable(&state, &[]);
         drop(handle);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_bridge_rejects_live_session() {
+        let dir = temp_dir("disable");
+        let (core, handle) = start_fake_extension(&dir, |_, _| Some(json!({"ok":true})));
+        assert!(core.alive());
+        bridge::disable(&dir, &[]).unwrap();
+        assert!(!core.alive());
+        drop(core);
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -702,6 +719,7 @@ pub(crate) mod tests {
         assert!(!page.contains("postMessage"));
         assert!(!page.contains("addEventListener('message'"));
         assert!(bg.contains("sender.id !== api.runtime.id"));
+        assert!(bg.contains("sameSite(tab.url, cmd.at)"), "acts only on the site last read");
         assert!(page.contains("Openfall is using this tab"));
         assert!(page.contains("Take back"));
         assert!(page.contains("Password fields are never accessed"));

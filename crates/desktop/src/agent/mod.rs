@@ -465,6 +465,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     let mut talks = 0;
     // Ends that were refused one after the other, without a step between them.
     let mut argued = 0;
+    // What the model says is not here, how often it was told to look, and whether it did since.
+    let (mut lacks, mut told_to_look, mut looked_for, mut other_deed): (Option<String>, u8, bool, bool) = (None, 0, false, false);
     // The model said that it will not do this: told once that another way is fine too.
     let mut declined = false;
     // The next step where code takes it because the model did not, and what is said about it: a search
@@ -656,6 +658,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // The last step led somewhere the model has not been shown: whatever it calls done, it wrote before.
         let mut new_place = false;
         let mut finish: Option<(bool, String)> = None;
+        let mut plain_words: Option<String> = None;
         let mut ran = 0;
         let mut rows_acted_on = vec![];
         let mut method = None;
@@ -935,6 +938,22 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     };
                     if session.for_a_person_only(&step) {
                         feedback.push(format!("✗ {on}: not sent. Only the person may do a human check. It is being waited for."));
+                        halted = true;
+                        return Ok(());
+                    }
+                    // Asked to delete it, and only "Decline" is there: that is another deed, and the other side hears of it.
+                    if matches!(step, S::Click { .. }) && guard::another_verdict(request, &on) {
+                        trace(started, "another deed than the one asked for is not pressed");
+                        other_deed = true;
+                        feedback.push(format!("✗ {on}: not pressed. That is another deed than the request names ({request:?}). Look for the one that is meant, in its menu or on its own page. Is there none, end with done and say so."));
+                        halted = true;
+                        return Ok(());
+                    }
+                    // It said itself that this one is not here. Then nothing with consequences is pressed in its place.
+                    if lacks.as_ref().is_some_and(|name| guard::stands_in(name, &session.rows())) { lacks = None; }
+                    if let Some(name) = lacks.as_ref().filter(|_| match &step { S::Click { id, .. } => !session.harmless_click(*id), _ => false }) {
+                        trace(started, "nothing else is pressed in place of what is not here");
+                        feedback.push(format!("✗ {on}: not pressed. By your own words {name:?} is not here, and this is something else. If it is nowhere, end with done and say so."));
                         halted = true;
                         return Ok(());
                     }
@@ -1495,8 +1514,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 worked.1 += wait_for_provider(session, gate, f, &mut notified)?;
             }
             broke = interrupted.is_some();
-            if !broke { reply.map_err(crate::providers::redact::scrub)?; }
+            let words = if broke { None } else { Some(reply.map_err(crate::providers::redact::scrub)?) };
             let cut = !broke && model.truncated();
+            plain_words = words.filter(|_| !cut);
             if broke {
                 broken += 1;
                 trace(started, "the reply broke off: going on from there");
@@ -1754,6 +1774,11 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 _ => feedback.push("(wait new ignored: nothing was sent to anybody, so nothing new will come. Do what the request asks for, or call done with your answer.)".into()),
             }
         }
+        // "There is no such button here", only without the command for it: that is an end all the same.
+        if let Some(said) = plain_words.take().filter(|said| ending.is_none() && !parsed_any && ran == 0 && turn > 0 && session.mode == Mode::Run && !gate.waiting() && (guard::gave_up(said) || guard::none(said)) && !guard::next_step(said)) {
+            let said = clip(said.trim(), 400);
+            (ending, parsed_any) = (Some((!said.ends_with('?'), said)), true);
+        }
         // Written, and never sent: then nobody can answer it, and it is no "told Ana" either.
         if !halted && stands_there < 2 && session.mode == Mode::Run && (awaits || ending.as_ref().is_some_and(|(done, text)| *done && !guard::gave_up(text) && !text.contains('?') && guard::wants_sent(request) && !guard::only_drafts(request))) && session.unsent() {
             stands_there += 1;
@@ -1816,6 +1841,27 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             ending = None;
             aimed = true;
             feedback.push(ANOTHER_WAY.into());
+        }
+        looked_for |= ran > 0;
+        // "There is no request from Meera." One real look around, then it is believed: who is pushed on takes another one.
+        if let Some((done, text)) = ending.clone().filter(|(_, text)| (!halted || told_to_look > 0) && !guard::lacks_date(text) && !gate.waiting() && session.mode == Mode::Run && session.deeds == deeds && !show_only && !each.a_list() && !(guard::asks(request) && guard::parts(request) == 0) && !guard::of_the_computer(request)) {
+            // "Only Approve and Decline are here", where it is to be deleted.
+            other_deed |= guard::only_another(request, &text);
+            if let Some(name) = guard::not_here(request, &text, &session.rows()).or_else(|| (other_deed && (guard::gave_up(&text) || guard::none(&text))).then(|| "that".into())).filter(|_| session.leads_on().is_none()) {
+                if !other_deed { lacks = Some(name.clone()); }
+                if !done && !other_deed && told_to_look == 0 {
+                    // A question has its own rules for when it may be asked.
+                } else if told_to_look == 0 && searched == 0 || told_to_look < 2 && !looked_for {
+                    (told_to_look, looked_for, ending, aimed) = (told_to_look + 1, false, None, true);
+                    feedback.push(format!("(before this counts: look around once for {}: search this site or app, scroll, or open the page where it would be. Another app opens with open \"App Name\". Is it not there either, end with done and say so in a few words. Press nothing else in its place.)", if other_deed { "a button that does just what was asked".into() } else { format!("{name:?}") }));
+                } else {
+                    trace(started, "it is not here");
+                    let text = crate::providers::redact::scrub(text);
+                    if !done { return Ok(asked(session, text)); }
+                    session.finish(&text);
+                    return Ok(Outcome { message: text, ok: true });
+                }
+            }
         }
         // Told several times to go on, with a fresh look at it, and it still has no step: more of the same words
         // only cost time. What it says is missing is for the person to hear.
@@ -1924,7 +1970,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 feedback.push(format!("(done ignored: pointing does not do the request ({request:?}). Perform the action now, or say why it cannot be done.)"));
             } else if let Some(lead) = Some(session.leads_on()).filter(|lead| done && !halted && !show_only && session.mode == Mode::Run && !each.settled() && (lead.is_some() || !each.one_by_one())
                 && (searched == 0 && guard::gave_up(&text) || searched < 3 && lead.is_some() && looked != Some(useful) && (guard::gave_up(&text) || guard::none(&text)))) {
-                (searched, looked) = (searched + 1, Some(useful));
+                (searched, looked, looked_for) = (searched + 1, Some(useful), false);
                 feedback.push(match lead {
                     Some(lead) => format!("(not accepted: this page is not all there is. {lead} shows more: click it and look there. End only when it is found or nothing more comes.)"),
                     None if guard::of_the_computer(request) => "(not accepted: that says it was not found. Look on the computer first, with run: find or mdfind by name, ls, du. Only if that fails too, call done again.)".into(),
@@ -1999,7 +2045,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             } else if !done && !between && settled < 3 && session.mode == Mode::Run && guard::own_call(&text, request) {
                 settled += 1;
                 // "0 results. Should I try another shop?": that is told to look further here.
-                searched += usize::from(guard::gave_up(&text));
+                if guard::gave_up(&text) { (searched, looked_for) = (searched + 1, false); }
                 let written = guard::own_words(&text, request);
                 feedback.push(if written { "(not asked: the words are left to you. Write a short, fitting one yourself, the way the person would, unlike the old one if they want another. Do all of it now.)".into() } else { format!("(not asked: {:?} is yours to settle and nobody will answer. Take the sensible option that gets the request done, with what is on this screen: search, scroll, open or move things yourself, another way where one failed. Act now.)", clip(&text, 200)) });
             } else if !done && !between && !acted && !pushed && session.mode == Mode::Run && !guard::for_the_computer(&text) && !guard::starts_anew(&text) && (!guard::needed(&text) || !guard::shown(&text, &session.rows())) {
@@ -2034,6 +2080,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 let picture = drew && crafts.0 && craft::nothing_else(&session.user_request);
                 let msg = if picture && !session.recolours() { summary(PICTURE, verified, unverified, started) }
                     else if picture { summary("I coloured what I could 🎨 A part of it did not take its colour. Which one shall I try again?", verified, unverified, started) }
+                    else if other_deed { "I couldn’t find a way to do exactly that here, so I pressed nothing else in its place.".to_string() }
                     else { "Stopped: nothing worked three times in a row. Try saying it another way.".to_string() + if dead_words > 0 { blind(session) } else { "" } };
                 if !picture && verified == 0 { if let Some(out) = session.script(gate, model, true)? { return Ok(out); } }
                 session.finish(&msg);

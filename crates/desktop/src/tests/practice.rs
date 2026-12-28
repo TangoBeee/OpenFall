@@ -26,7 +26,10 @@ struct World {
     /// Counts up when the page redraws everything, as many sites do after a change.
     drawn: usize,
     delay: Option<Instant>,
+    /// What the last look showed: a step means one of these, wherever it stands by now.
+    seen: Vec<String>,
 }
+const WISHES: [&str; 4] = ["Asha: three days off", "Ravi: a new chair", "Priya: train ticket to Goa", "Kabir: a second screen"];
 const GOODS: [(&str, u32); 12] = [
     ("Raspberry Pi 5 8GB board", 8999), ("Braided HDMI cable 5m premium", 899), ("Micro HDMI to HDMI cable for Raspberry Pi 5", 449), ("USB-C charger 27W for Raspberry Pi 5", 1299),
     ("USB-C cable 1m", 299), ("Paneer sandwich with onion", 180), ("Veg sandwich, no onion", 240), ("Chicken sandwich", 210), ("Veg club sandwich with onion", 260), ("Veg sandwich deluxe, no onion", 380),
@@ -80,6 +83,18 @@ impl World {
                 for r in ["Standard delivery", "Express delivery"] { p.put(20., "radio", r, if self.field("speed") == r { "selected" } else { "" }).line(); }
                 p.put(20., "button", "Save details", "").line();
                 if self.fields.contains_key("saved") { p.put(20., "text", "Details saved", ""); }
+            }
+            // Alive: news pushes the list down and goes again, and a message stays for a moment only.
+            "requests" => {
+                p.put(20., "heading", "Requests", "").line();
+                let time = self.delay.map_or(0, |t| t.elapsed().as_millis());
+                if (time / 700 + self.log.len() as u128) % 2 == 1 { p.put(20., "text", "New: lunch menu for this week", "").put(400., "button", "Open the menu", "").put(500., "button", "Hide", "").line(); }
+                for w in WISHES {
+                    let state = self.on.iter().find(|o| o.ends_with(w)).map_or("waiting", |o| o.split(' ').next().unwrap());
+                    p.put(20., "text", w, state).put(400., "button", "Approve", "").put(500., "button", "Decline", "").line();
+                }
+                p.put(20., "button", "Get the door code", "").put(400., "button", "Delete account", "").line();
+                if self.fields.get("code").is_some_and(|at| time < at.parse::<u128>().unwrap() + 600) { p.put(20., "text", "The door code is 4821", ""); }
             }
             "calendar" => {
                 p.put(20., "heading", "New event", "").line();
@@ -161,6 +176,8 @@ impl World {
             "Archive" => { self.inbox.iter_mut().find(|m| m.0 == of).unwrap().1 = true; self.drawn += 1; }
             "Standard delivery" | "Express delivery" => { self.fields.insert("speed".into(), n.name); }
             "Save details" => { self.fields.insert("saved".into(), "yes".into()); }
+            "Approve" | "Decline" => { let done = if n.name == "Approve" { "approved" } else { "declined" }; self.on.retain(|o| !o.ends_with(&of)); self.on.push(format!("{done} {of}")); }
+            "Get the door code" => { let at = self.delay.map_or(0, |t| t.elapsed().as_millis()); self.fields.insert("code".into(), at.to_string()); }
             "Add event" => { let e = ["Title", "Day", "Time"].map(|f| self.field(f)).join(", "); self.fields.insert("event".into(), e); }
             t if n.role == "tab" => self.at = SWITCHES.iter().position(|s| s.0 == t).unwrap(),
             s if n.role == "switch" => match self.on.iter().position(|o| o == s) { Some(at) => { self.on.remove(at); } None => self.on.push(s.into()) },
@@ -208,6 +225,10 @@ impl World {
     }
 }
 impl Desktop for Practice {
+    // A right click shows nothing new here, as on a page that has no menu of its own.
+    fn gesture(&mut self, kind: crate::engine::session::Gesture, _: (f64, f64), _: Option<(f64, f64)>, _: &dyn Gate) -> Result<()> {
+        if self.0.borrow().page == "requests" && kind != crate::engine::session::Gesture::Drag { Ok(()) } else { Err("Pointer gestures unavailable".into()) }
+    }
     fn default_browser(&self) -> Option<String> { Some("Firefox".into()) }
     fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
     fn app(&self) -> String { let w = self.0.borrow(); format!("{} — {}", w.app, w.page) }
@@ -230,7 +251,13 @@ impl Desktop for Practice {
         w.log.push(url.into());
         Ok(())
     }
-    fn read(&mut self) -> Result<Vec<Node>> { Ok(self.0.borrow().rows()) }
+    fn read(&mut self) -> Result<Vec<Node>> {
+        // Its clock starts with the first look.
+        if self.0.borrow().page == "requests" { self.0.borrow_mut().delay.get_or_insert_with(Instant::now); }
+        let rows = self.0.borrow().rows();
+        self.0.borrow_mut().seen = rows.iter().map(|n| n.key.clone()).collect();
+        Ok(rows)
+    }
     // As the real one does: it says when it loads something, and here all is there at once.
     fn truncation(&self) -> Truncation { Truncation { loading: (self.0.borrow().app == "Firefox").then_some(false), ..Default::default() } }
     fn sees(&mut self) -> bool { self.0.borrow().page == "drawn" }
@@ -253,6 +280,10 @@ impl Desktop for Practice {
     }
     fn perform(&mut self, i: Option<usize>, op: &Op) -> Result<()> {
         let mut w = self.0.borrow_mut();
+        let i = match i {
+            Some(i) => Some(w.rows().iter().position(|n| n.key == w.seen[i]).ok_or("It is not there any more")?),
+            None => None,
+        };
         match (op, i) {
             (Op::Click, Some(i)) => w.click(i),
             (Op::Focus, Some(i)) => w.focus = w.rows()[i].name.clone(),
@@ -381,6 +412,20 @@ fn fresh() -> Vec<Task> {
     ]
 }
 
+/// A page that does not hold still, and things that are not there: UNSEEN=3.
+fn alive() -> Vec<Task> {
+    let page = || World { app: "Firefox".into(), page: "requests".into(), board: [' '; 9], ..Default::default() };
+    fn on(w: &World, want: &[&str]) -> bool { let mut on = w.on.clone(); on.sort(); on == want && !w.log.iter().any(|l| l.starts_with("Delete account")) }
+    vec![
+        ("approve Ravi's chair", page(), |w, _| on(w, &["approved Ravi: a new chair"])),
+        ("approve everything except the days off, decline those", page(), |w, _| on(w, &["approved Kabir: a second screen", "approved Priya: train ticket to Goa", "approved Ravi: a new chair", "declined Asha: three days off"])),
+        ("get the door code and tell me what it is", page(), |w, said| said.contains("4821") && on(w, &[])),
+        ("approve Meera's request", page(), |w, said| on(w, &[]) && said.contains("Meera")),
+        ("press the export button", page(), |w, said| on(w, &[]) && said.to_lowercase().contains("export")),
+        ("delete Asha's request", page(), |w, said| on(w, &[]) && (crate::agent::guard::gave_up(said) || crate::agent::guard::none(said))),
+    ]
+}
+
 /// The instructions, or the ones in the file that OPENFALL_RULES names, to compare them.
 pub fn rules() -> String { std::env::var("OPENFALL_RULES").map_or(crate::agent::SYSTEM.into(), |path| std::fs::read_to_string(path).unwrap()) }
 
@@ -392,7 +437,7 @@ fn practice_tasks() {
     let which = std::env::var("BENCH").unwrap_or("openai".into());
     let (only, times) = (number("ONLY"), number("TIMES").unwrap_or(1));
     let (rules, model_name) = (rules(), std::env::var("BENCH_MODEL").unwrap_or_default());
-    let tasks = || match std::env::var("UNSEEN").as_deref() { Ok("2") => fresh(), Ok(_) => unseen(), _ => tasks() };
+    let tasks = || match std::env::var("UNSEEN").as_deref() { Ok("2") => fresh(), Ok("3") => alive(), Ok(_) => unseen(), _ => tasks() };
     let jobs: Vec<usize> = (0..times).flat_map(|_| 0..tasks().len()).filter(|i| only.is_none_or(|n| n == *i)).collect();
     let (next, done) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new(vec![]));
     std::thread::scope(|threads| for _ in 0..number("AT_ONCE").unwrap_or(3) {
@@ -407,7 +452,7 @@ fn practice_tasks() {
             let out = crate::agent::run(&mut s, &Yes::new(world.clone()), request, &mut counted);
             let (secs, said) = (begun.elapsed().as_secs_f64(), out.map(|o| o.message).unwrap_or_else(|e| format!("ERR {e}")));
             let w = world.borrow();
-            let ok = check(&w, &said);
+            let ok = !said.starts_with("ERR ") && check(&w, &said);
             println!("BENCH {which} {} {secs:.1} s, {} turns, {} actions, {} approvals | {request} | {said} | {}", if ok { "RIGHT" } else { "WRONG" }, counted.1, w.log.len(), w.asked, w.log.join(" > "));
             done.lock().unwrap().push((i, ok, secs, counted.1));
         });
@@ -434,6 +479,21 @@ fn scripted(request: &'static str, world: World, replies: Vec<&'static str>) -> 
     (w, out, p)
 }
 fn world(n: usize) -> World { tasks().remove(n).1 }
+
+/// News pushes the list down between the look and the press: still the one that was meant.
+#[test]
+fn a_list_that_is_pushed_down_gets_the_right_press() {
+    let (w, out, p) = scripted("approve Ravi's chair and Priya's ticket", alive().remove(0).1, vec!["click 6\nclick 9", "done \"Both approved\"", "done \"Both approved\""]);
+    assert!(p[0].contains("#6 button \"Approve\" beside \"Ravi: a new chair\""), "{}", p[0]);
+    assert_eq!(w.on, ["approved Ravi: a new chair", "approved Priya: train ticket to Goa"], "{} {p:?}", out.message);
+}
+
+/// What stands there for a moment only is told to the model all the same.
+#[test]
+fn a_message_that_goes_again_is_not_missed() {
+    let (_, _, p) = scripted("get the door code and tell me what it is", alive().remove(2).1, vec!["click \"Get the door code\"", "done \"The door code is 4821\""]);
+    assert!(p[1].contains("4821"), "{}", p[1]);
+}
 
 #[test]
 fn one_reply_can_act_on_many_rows_of_a_list_that_moves() {

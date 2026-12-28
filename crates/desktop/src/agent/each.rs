@@ -920,6 +920,8 @@ impl Each {
         let all: Vec<String> = [left, out, noted].into_iter().flatten().collect();
         (!all.is_empty()).then(|| all.join(". "))
     }
+    /// Are there several, each with a page of its own? Those have their own way to an end.
+    pub fn a_list(&self) -> bool { !self.all.is_empty() }
     /// Was the same button pressed for one after the other? Then "no more of them" is how it ends.
     pub fn one_by_one(&self) -> bool { self.pressed.iter().any(|p| p.2.len() > 1) }
     /// Was it done on any of them?

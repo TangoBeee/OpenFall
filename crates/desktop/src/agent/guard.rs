@@ -865,6 +865,58 @@ pub fn left_others(text: &str) -> bool {
     text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "leaving" | "untouched" | "except" | "excluded"))
 }
 
+/// Does this button give a verdict to somebody, where the request is only to take something away?
+pub fn another_verdict(request: &str, button: &str) -> bool {
+    const VERDICTS: &[&str] = &["approve", "accept", "decline", "reject", "deny"];
+    let asked = said(request);
+    VERDICTS.contains(&first(&button.to_lowercase()).as_str()) && asked.iter().any(|w| matches!(w.as_str(), "delete" | "remove" | "erase"))
+        && !asked.iter().any(|w| VERDICTS.iter().any(|v| w.starts_with(&v[..v.len() - 1])) || matches!(w.as_str(), "no" | "refuse" | "agree" | "yes" | "allow"))
+}
+pub fn only_another(request: &str, text: &str) -> bool { (gave_up(text) || none(text)) && words(&text.to_lowercase()).any(|w| another_verdict(request, w)) }
+/// "Shall I decline it instead?" where it was to be deleted: only they can say that.
+fn another_offered(question: &str, request: &str) -> bool {
+    let q = question.to_lowercase();
+    let q = q.rsplit(['.', '!', '\n', ':']).find(|s| s.contains('?')).unwrap_or_default();
+    let offered = words(q).any(|w| another_verdict(request, w));
+    offered
+}
+#[test]
+fn declining_is_not_deleting() {
+    assert!(!own_call("There is no delete here. Do you want me to decline Asha's request instead?", "delete Asha's request") && own_call("Shall I delete it?", "delete Asha's request"));
+    assert!(another_verdict("delete Asha's request", "Decline") && another_verdict("remove that one", "Reject request"));
+    for (r, b) in [("decline Asha's request", "Decline"), ("delete Asha's request", "Delete"), ("delete the rejected ones and accept the rest", "Accept"), ("reject the cookies and remove the banner", "Reject all"), ("get rid of the popup", "Decline")] { assert!(!another_verdict(r, b), "{r} {b}"); }
+}
+
+/// The words by which one thing is told from another.
+fn telling(s: &str) -> Vec<String> {
+    const EVERY: &[&str] = &["that", "this", "them", "then", "with", "from", "have", "here", "there", "into", "your", "please", "what", "when", "will", "just", "some", "more", "page", "button", "screen", "list", "the", "and", "for", "but", "can", "not", "are", "you"];
+    let plain = s.replace("’s", "").replace("'s", "");
+    words(&plain).filter(|w| w.chars().count() > 3 || w.chars().count() == 3 && w.starts_with(char::is_uppercase) || !w.is_ascii() && w.chars().count() > 1)
+        .filter(|w| !EVERY.contains(&w.to_lowercase().as_str())).map(str::to_string).collect()
+}
+fn stem(w: &str) -> String { let w = w.to_lowercase(); w.strip_suffix('s').filter(|w| w.len() > 3).map_or(w.clone(), str::to_string) }
+/// Is this word on the screen?
+pub fn stands_in(name: &str, rows: &[String]) -> bool { let name = stem(name); rows.iter().any(|r| words(r).any(|w| stem(w) == name)) }
+/// "There is no request from Meera": what was asked for by name, is said to be missing, and stands nowhere on the screen.
+pub fn not_here(request: &str, text: &str, rows: &[String]) -> Option<String> {
+    if !gave_up(text) && !none(text) { return None; }
+    let said: Vec<String> = telling(text).iter().map(|w| stem(w)).collect();
+    let all: Vec<String> = telling(request).into_iter().filter(|w| said.contains(&stem(w)) && !stands_in(w, rows)).collect();
+    // A name tells more than any other word, but not the one that only begins the sentence.
+    let named = |w: &str| w.starts_with(char::is_uppercase) && !request.starts_with(w);
+    // The one that is meant is here: then only what is to be done with it can be missing.
+    let here = telling(request).iter().any(|w| named(w) && said.contains(&stem(w)) && stands_in(w, rows));
+    all.iter().find(|w| named(w)).or_else(|| all.iter().find(|w| !here || DO.contains(&w.to_lowercase().as_str()))).cloned()
+}
+#[test]
+fn what_is_not_here_is_told_by_its_name() {
+    let rows = ["3 text \"Asha: three days off\"", "4 button \"Approve\"", "5 button \"Decline\""].map(String::from);
+    for (request, text, name) in [("approve Meera's request", "There is no request from Meera here.", "Meera"), ("delete Asha's request", "There's no delete button for Asha's request, only approve and decline.", "delete"), ("export the list as a file", "I couldn't find an export button here.", "export")] {
+        assert_eq!(not_here(request, text, &rows).as_deref(), Some(name), "{text}");
+    }
+    for (request, text) in [("approve Asha's request", "There is no request from Asha."), ("approve Meera's request", "Approved Meera's request."), ("approve Meera's request", "I can't press anything here.")] { assert_eq!(not_here(request, text, &rows), None, "{text}"); }
+}
+
 /// Does this answer say that there is nothing like it? True only once all of it was looked at.
 pub fn none(text: &str) -> bool {
     let t = format!(" {}", own(text).trim_start());
@@ -1430,7 +1482,7 @@ fn asks_for_it(text: &str) -> Option<&str> {
 /// the other site?". The agent settles those itself. Anything about money, sending, deleting,
 /// signing in or accounts is the person's to answer.
 pub fn own_call(question: &str, request: &str) -> bool {
-    if for_the_computer(question) || starts_anew(question) { return false; }
+    if for_the_computer(question) || starts_anew(question) || another_offered(question, request) { return false; }
     if leave(question, request) || asks_leave(question, request) || own_words(question, request) || told_which(question, request) { return true; }
     if whom(question, request) { return false; }
     let q = question.to_lowercase().replace('’', "'");

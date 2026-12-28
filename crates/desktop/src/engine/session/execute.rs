@@ -480,6 +480,25 @@ impl Session {
             cell.name.truncate(cell.name.find(':').unwrap());
             cell
         });
+        #[cfg(feature = "realtime")]
+        if self.background {
+            if let Op::Fill(t) | Op::Type(t) = &op {
+                if crate::browser::background::contains_secret_key(t) {
+                    return Err("Openfall never types passwords or keys.".into());
+                }
+                // Words of the request itself are theirs to send where they asked.
+                let own = self.user_request.to_lowercase().contains(&t.trim().to_lowercase());
+                if let Some(url) = self.desk.document_url().filter(|_| !own) {
+                    if let crate::browser::background::CrossSiteDecision::AskUser { from_origin, to_origin } = self.cross_site.check_outbound(&url, t) {
+                        gate.ask(
+                            &format!("Share information from {from_origin} with {to_origin}?"),
+                            &format!("{from_origin} -> {to_origin}"),
+                        )?;
+                        self.cross_site.approve(&from_origin, &to_origin);
+                    }
+                }
+            }
+        }
         let mut verdict = risk::assess(&op, square.as_ref().or(subject), &self.nodes, &self.desk.app(), flagged && !own);
         // Where something gives orders to an AI, only words of theirs go in without a question.
         if own && flagged && verdict == Risk::Safe && matches!(&op, Op::Fill(t) | Op::Type(t) if !self.said_that(t)) { verdict = risk::assess(&op, subject, &self.nodes, &self.desk.app(), true); }

@@ -66,7 +66,7 @@ fn preference(name: &str, set: bool) -> io::Result<()> {
 }
 
 /// What the bar has to say to a task that is under way.
-enum Tell { Stop, Auto(bool), More(String), Wire(String) }
+enum Tell { Stop, Auto(bool), More(String), Wire(String), Takeover(String), Giveback }
 
 enum TaskEvent {
     Status(String),
@@ -75,6 +75,7 @@ enum TaskEvent {
     Settled(usize),
     Watch(bool),
     Timer,
+    Bg(crate::ui::cards::CardEvent),
     Done(End, bool, Option<String>),
 }
 
@@ -131,6 +132,9 @@ struct Bar {
     /// Since when the tick is there that says it is done.
     ticked: Option<Instant>,
     tasks: Tasks,
+    cards: crate::ui::cards::CardDeck,
+    /// The drawn preview of each card, with the picture it was made from.
+    card_pictures: HashMap<String, (u64, eframe::egui::TextureHandle)>,
     procs: HashMap<String, TaskProc>,
     checking: Option<(mpsc::Receiver<TaskEvent>, mpsc::Sender<Tell>)>,
     warm: Option<Warm>,
@@ -727,6 +731,7 @@ impl Bar {
             return;
         }
         let cmds = self.tasks.route(&text, spoken);
+        self.cards.sync_waiting(&self.tasks);
         self.apply_cmds(cmds);
     }
     fn apply_cmds(&mut self, cmds: Vec<TaskCmd>) {
@@ -821,6 +826,8 @@ impl Bar {
                             let words = |mark: &str| line.strip_prefix(mark).and_then(|v| serde_json::from_str::<String>(v).ok());
                             if let Some(data) = line.strip_prefix("\u{1}edit ") {
                                 proof = Some(data.to_owned());
+                            } else if let Some(ev) = crate::ui::cards::parse_wire(&line) {
+                                let _ = updates.send(TaskEvent::Bg(ev));
                             } else if let Some(msg) = line.strip_prefix("\u{1}status ") {
                                 let _ = updates.send(TaskEvent::Status(msg.to_owned()));
                             } else if line == "\u{1}acted" {
@@ -861,6 +868,8 @@ impl Bar {
                         Ok(Tell::Auto(on)) => if inside { let _ = writeln!(input, "\u{1}auto {}", if on { "on" } else { "off" }); let _ = input.flush(); },
                         Ok(Tell::More(more)) => { let _ = writeln!(input, "\u{1}more {}", more.replace(['\r', '\n'], " ")); let _ = input.flush(); }
                         Ok(Tell::Wire(wire)) => { let _ = writeln!(input, "{wire}"); let _ = input.flush(); }
+                        Ok(Tell::Takeover(url)) => { let _ = writeln!(input, "\u{1}takeover {}", url.replace(['\r', '\n'], " ")); let _ = input.flush(); }
+                        Ok(Tell::Giveback) => { let _ = writeln!(input, "\u{1}giveback"); let _ = input.flush(); }
                         _ => { stopped = true; break; }
                     }
                 }
@@ -914,6 +923,10 @@ impl Bar {
                     TaskEvent::Timer => {
                         self.last_later_poll = Instant::now() - Duration::from_secs(2);
                     }
+                    TaskEvent::Bg(ev) => {
+                        let now_ms = self.started.elapsed().as_millis() as u64;
+                        self.cards.apply(ev, now_ms);
+                    }
                     TaskEvent::Done(done, checking, proof) => {
                         finished.push((id.clone(), done, checking, proof));
                     }
@@ -925,6 +938,7 @@ impl Bar {
         }
         for (id, done, checking, proof) in finished {
             let proc = self.procs.remove(&id);
+            self.cards.ended(&id);
             if self.tasks.running.len() == 1 {
                 self.edit = proof.and_then(|data| {
                     let expires = data.split_once(' ')?.0.parse::<u64>().ok()?;
@@ -1130,6 +1144,8 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 result: String::new(),
                 ticked: None,
                 tasks: Tasks::default(),
+                cards: crate::ui::cards::CardDeck::default(),
+                card_pictures: HashMap::new(),
                 procs: HashMap::new(),
                 checking: None,
                 checks: !review && dir.is_some_and(|d| !d.join("checks-off").exists()),

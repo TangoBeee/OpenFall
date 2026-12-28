@@ -25,6 +25,12 @@ pub fn scrub(message: impl AsRef<str>) -> String {
     text.split('\n').map(line).collect::<Vec<_>>().join("\n")
 }
 
+/// Whether one of Openfall's own keys is in this text.
+#[allow(dead_code)]
+pub(crate) fn known(text: &str) -> bool {
+    KEYS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|k| text.contains(k.as_str()))
+}
+
 fn line(s: &str) -> String {
     let lower = s.to_ascii_lowercase();
     for (i, _) in lower.char_indices() {

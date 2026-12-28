@@ -61,6 +61,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     let mut place: Option<agent::later::Place> = None;
     // The request was spoken: other ways it was written down.
     let mut also: Option<Vec<String>> = None;
+    let mut bg_requested = matches!(std::env::var("OPENFALL_BACKGROUND").as_deref(), Ok("1" | "on" | "true"));
     let mut loaded = false;
     let mut previous = String::new();
     let mut early_live = mode == session::Mode::Run && !session.needs_access;
@@ -85,6 +86,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             "\u{1}starts" if !demo && !session.starts.fired() && platform::from_the_bar() => { session.starts = agent::later::Starts::On; continue; }
             "\u{1}watch" if !demo && platform::from_the_bar() => { session.watch_enabled = true; continue; }
             "\u{1}fired" => { session.starts = agent::later::Starts::Fired; early_live = false; early_hear.stop(); continue; }
+            "\u{1}background" => { bg_requested = true; early_live = false; early_hear.stop(); continue; }
             _ => {}
         }
         got.store(true, SeqCst);
@@ -262,7 +264,31 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             match line.trim_end() {
                 "\u{1}desk away" => { watcher.desk_away(true); continue }
                 "\u{1}desk back" => { watcher.desk_away(false); continue }
+                "\u{1}giveback" => {
+                    watcher.set_paused(false);
+                    if std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+                        let id = std::env::var("OPENFALL_TASK").unwrap_or_else(|_| "bg".into());
+                        eprintln!("\u{1}bg resumed {}", serde_json::json!({"id": id}));
+                    }
+                    continue;
+                }
                 _ => {}
+            }
+            if let Some(rest) = line.trim_end().strip_prefix("\u{1}takeover") {
+                watcher.set_paused(true);
+                let url = rest.trim();
+                #[cfg(feature = "realtime")]
+                if !url.is_empty()
+                    && crate::browser::background::check_background_url(url, "", crate::keep_out::rules())
+                        == crate::browser::background::UrlCheck::Allowed
+                {
+                    let _ = platform::open_url_os(url, None);
+                }
+                if std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+                    let id = std::env::var("OPENFALL_TASK").unwrap_or_else(|_| "bg".into());
+                    eprintln!("\u{1}bg paused {}", serde_json::json!({"id": id, "url": url}));
+                }
+                continue;
             }
             if switched(&watcher, &line) { continue; }
             if agent::words::is_stop(line.trim()) { break; }
@@ -346,7 +372,19 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         return Ok(());
     }
     session.show.status("Thinking");
-    if !loaded && !session.starts.fired() { session.history = agent::Conversation::load(demo); }
+    #[cfg(feature = "realtime")]
+    if !bg_requested && crate::browser::background::is_background_request(&text) {
+        bg_requested = true;
+    }
+    if bg_requested && !demo && mode == session::Mode::Run {
+        session.enable_background(&text);
+        if std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+            let id = if session.card_id.is_empty() { "bg" } else { session.card_id.as_str() };
+            let title = crate::ui::tasks::label(id, &text);
+            eprintln!("\u{1}bg start {}", serde_json::json!({"id": id, "title": title, "step": "Starting…"}));
+        }
+    }
+    if !loaded && !session.starts.fired() && !session.background { session.history = agent::Conversation::load(demo); }
     if !demo { session.memory = agent::memory::Memory::load(); }
     #[cfg(target_os = "android")]
     { session.memory.off = true; }
@@ -403,14 +441,28 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     let disabled = outcome.as_ref().is_ok_and(|o| o.message == agent::later::OFF);
     agent::diary::end(&outcome, disabled || session.overheard || session.private_answer);
     #[cfg(not(target_os = "android"))]
-    if !disabled && !session.starts.fired() && session.history.save(demo).is_err() { eprintln!("Could not update conversation history."); }
+    if !disabled && !session.starts.fired() && !session.background && session.history.save(demo).is_err() { eprintln!("Could not update conversation history."); }
     match outcome {
         Ok(o) => {
+            if session.background && std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+                let id = if session.card_id.is_empty() { "bg" } else { session.card_id.as_str() };
+                #[cfg(feature = "realtime")]
+                let sources: Vec<String> = session.sources.list().to_vec();
+                #[cfg(not(feature = "realtime"))]
+                let sources: Vec<String> = vec![];
+                eprintln!("\u{1}bg done {}", serde_json::json!({
+                    "id": id,
+                    "ok": o.ok,
+                    "answer": o.message,
+                    "sources": sources,
+                }));
+            }
             if o.ok && !demo && !session.private_task && !session.starts.fired() {
                 if let Some(data) = session.last_text_edit.as_ref().and_then(session::LastTextEdit::pack).filter(|_| platform::from_the_bar()) {
                     eprintln!("\u{1}edit {data}");
                 }
             }
+            session.close_background();
             if session.tick { show::tick(); }
             if session.overheard { show::nothing(); }
             if let Some(note) = providers::limit::notice() { println!("{note}"); }
@@ -423,6 +475,20 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
         Err(e) => {
             let e = agent::telling::plain_error(&e);
+            if session.background && std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+                let id = if session.card_id.is_empty() { "bg" } else { session.card_id.as_str() };
+                #[cfg(feature = "realtime")]
+                let sources: Vec<String> = session.sources.list().to_vec();
+                #[cfg(not(feature = "realtime"))]
+                let sources: Vec<String> = vec![];
+                eprintln!("\u{1}bg done {}", serde_json::json!({
+                    "id": id,
+                    "ok": false,
+                    "answer": e,
+                    "sources": sources,
+                }));
+            }
+            session.close_background();
             session.show.end(&format!("Stopped: {e}"));
             if e == NO_ACCESS { eprintln!("{e}"); std::process::exit(77); }
             Err(e)

@@ -1,6 +1,7 @@
 //! One foreground session. stdin accepts one JSON command per line, e.g.
 //! {"op":"list"}, {"op":"fill","id":"…","value":"…"} or {"op":"click","id":"…"}.
 //! Select uses the option value, check uses a boolean. EOF closes the profile.
+pub(crate) mod background;
 pub(crate) mod bridge;
 pub(crate) mod ext;
 pub(crate) mod session;

@@ -375,5 +375,117 @@ impl eframe::App for Bar {
                 }
             }
         });
+        self.show_background_cards(ctx);
+    }
+}
+
+/// The small picture of a hidden page. A broken one is simply not drawn.
+fn picture(jpeg: &[u8]) -> Option<egui::ColorImage> {
+    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg));
+    let pixels = decoder.decode().ok()?;
+    let (w, h) = decoder.dimensions()?;
+    (w > 0 && h > 0 && pixels.len() == w * h * 3).then(|| egui::ColorImage::from_rgb([w, h], &pixels))
+}
+
+impl Bar {
+    /// Draw stacked non-focusing live preview cards in the lower-right corner of the screen.
+    fn show_background_cards(&mut self, ctx: &egui::Context) {
+        if self.cards.cards.is_empty() {
+            return;
+        }
+        let screen = ctx.input(|i| i.viewport().monitor_size)
+            .map(|s| [0.0_f32, 0.0, s.x, s.y])
+            .unwrap_or([0.0, 0.0, 1280.0, 800.0]);
+        let rects = self.cards.layout_rects(screen, 280.0, 168.0, 16.0, 10.0);
+        let mut stop_ids = Vec::new();
+        let mut dismiss_ids = Vec::new();
+        let mut take_over: Vec<(String, String)> = Vec::new();
+        let mut give_back = Vec::new();
+        for (id, [x, y, w, h]) in rects {
+            let Some(card) = self.cards.get(&id).cloned() else { continue };
+            if let Some(jpeg) = card.frame_jpeg.as_ref().filter(|_| self.card_pictures.get(&id).is_none_or(|(h, _)| *h != card.frame_hash)) {
+                if let Some(picture) = picture(jpeg) {
+                    self.card_pictures.insert(id.clone(), (card.frame_hash, ctx.load_texture(format!("card {id}"), picture, Default::default())));
+                }
+            }
+            let picture = self.card_pictures.get(&id).map(|(_, t)| t.clone());
+            let vp_id = egui::ViewportId::from_hash_of(("bg-card", &card.id));
+            let builder = egui::ViewportBuilder::default()
+                .with_title(&card.title)
+                .with_decorations(false)
+                .with_active(false)
+                .with_always_on_top()
+                .with_position([x, y])
+                .with_inner_size([w, h]);
+            ctx.show_viewport_immediate(vp_id, builder, |vctx, _| {
+                egui::CentralPanel::default().show(vctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(drawable(vctx, &card.title));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            match card.state {
+                                crate::ui::cards::CardState::Running
+                                | crate::ui::cards::CardState::Waiting
+                                | crate::ui::cards::CardState::PausedForUser => {
+                                    if ui.small_button("Stop").clicked() {
+                                        stop_ids.push(card.id.clone());
+                                    }
+                                }
+                                _ => {
+                                    if ui.small_button("×").clicked() {
+                                        dismiss_ids.push(card.id.clone());
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    ui.small(drawable(vctx, &card.step));
+                    if !card.url.is_empty() {
+                        ui.small(drawable(vctx, &card.url));
+                    }
+                    ui.separator();
+                    if let Some(answer) = &card.answer {
+                        egui::ScrollArea::vertical().max_height(84.0).show(ui, |ui| {
+                            ui.label(drawable(vctx, answer));
+                            for src in &card.sources {
+                                ui.small(drawable(vctx, src));
+                            }
+                        });
+                    } else if card.state == crate::ui::cards::CardState::PausedForUser {
+                        if ui.button("Give back").clicked() {
+                            give_back.push(card.id.clone());
+                        }
+                    } else {
+                        if let Some(t) = &picture {
+                            ui.add(egui::Image::new(t).max_size(egui::vec2(ui.available_width(), 74.0)));
+                        }
+                        if !card.url.is_empty() && ui.button("Open page").clicked() {
+                            take_over.push((card.id.clone(), card.url.clone()));
+                        }
+                    }
+                });
+            });
+        }
+        for id in stop_ids {
+            self.cards.mark_stopped(&id);
+            let cmds = self.tasks.stop_one(&id);
+            self.apply_cmds(cmds);
+        }
+        for (id, url) in take_over {
+            if let Some(proc) = self.procs.get(&id) {
+                let _ = proc.tx.send(Tell::Takeover(url));
+            } else if url.starts_with("https://") || url.starts_with("http://") {
+                // The task is over: the page simply opens in their own browser.
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
+        for id in give_back {
+            if let Some(proc) = self.procs.get(&id) {
+                let _ = proc.tx.send(Tell::Giveback);
+            }
+        }
+        for id in dismiss_ids {
+            self.card_pictures.remove(&id);
+            self.cards.dismiss(&id);
+        }
     }
 }

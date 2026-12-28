@@ -11,7 +11,7 @@ mod summon;
 pub(crate) mod shortcut;
 #[cfg(any(test,not(any(target_os="macos", target_os = "android"))))]
 pub(crate) mod later;
-#[cfg(any(test,not(any(target_os="macos", target_os = "android"))))]
+pub(crate) mod cards;
 pub(crate) mod tasks;
 mod review;
 pub(crate) use review::review;

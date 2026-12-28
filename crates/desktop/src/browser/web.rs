@@ -79,9 +79,10 @@ pub fn default_browser() -> Option<String> {
     }
 }
 
-/// Any installed Chromium browser (tests).
-#[cfg(test)]
-fn any_chromium() -> Option<String> {
+/// Any installed Chromium browser: for pages nobody looks at, and tests.
+pub(crate) fn any_chromium() -> Option<String> {
+    // OPENFALL_WEB_BROWSER names the one to take, like OPENFALL_WEB_DIR its place.
+    if let Ok(named) = std::env::var("OPENFALL_WEB_BROWSER") { return executable(&named).map(|_| named); }
     ["Google Chrome", "Google Chrome for Testing", "Microsoft Edge", "Brave Browser", "Chromium"]
         .iter().find(|n| executable(n).is_some()).map(|n| n.to_string())
 }
@@ -120,8 +121,40 @@ fn socket(port: u16, path: &str) -> Option<WebSocket<TcpStream>> {
     Some(ws)
 }
 
+enum Wire {
+    Tcp(WebSocket<TcpStream>),
+    #[cfg(test)]
+    Fake(std::sync::mpsc::Sender<String>, std::sync::mpsc::Receiver<String>),
+}
+
+impl Wire {
+    fn send_text(&mut self, text: String) -> std::result::Result<(), ()> {
+        match self {
+            Self::Tcp(ws) => ws.send(Message::Text(text.into())).map_err(|_| ()),
+            #[cfg(test)]
+            Self::Fake(tx, _) => tx.send(text).map_err(|_| ()),
+        }
+    }
+    fn read_text(&mut self) -> std::result::Result<Option<String>, ()> {
+        match self {
+            Self::Tcp(ws) => match ws.read() {
+                Ok(Message::Text(t)) => Ok(Some(t.to_string())),
+                Ok(_) => Ok(None),
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => Ok(None),
+                Err(_) => Err(()),
+            },
+            #[cfg(test)]
+            Self::Fake(_, rx) => match rx.recv_timeout(Duration::from_millis(30)) {
+                Ok(t) => Ok(Some(t)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+            },
+        }
+    }
+}
+
 pub struct Web {
-    ws: WebSocket<TcpStream>,
+    ws: Wire,
     seq: u64,
     session: String,
     target: String,
@@ -140,6 +173,31 @@ pub struct Web {
     pub pid: Option<i32>,
     /// See `Desktop::soft_breaks`.
     pub soft: bool,
+    /// Background mode: own tab / headless window, never steals focus or activates window.
+    pub background: bool,
+    /// Started for background tasks only, without a window: closes with the last of them.
+    unseen: bool,
+    /// The part of the page that the preview shows, or none when it cannot be drawn.
+    frame_clip: Option<Value>,
+    /// Current top-frame URL as last navigated or reported by DevTools.
+    url: String,
+    /// Original user request (used to enforce no hidden Google requests).
+    request: String,
+}
+
+impl Drop for Web {
+    fn drop(&mut self) {
+        if self.background && !self.closed && !self.target.is_empty() {
+            let _ = self.call_browser("Target.closeTarget", json!({"targetId": self.target}));
+            if self.unseen {
+                let others = self.call_browser("Target.getTargets", json!({})).ok().is_none_or(|t| {
+                    t["targetInfos"].as_array().into_iter().flatten()
+                        .any(|t| t["type"] == "page" && t["targetId"] != self.target.as_str() && t["url"] != "about:blank")
+                });
+                if !others { let _ = self.send("Browser.close", json!({}), false); }
+            }
+        }
+    }
 }
 
 fn checks_site(method: &str) -> bool {
@@ -190,11 +248,99 @@ impl Web {
         Err(format!("{name} started but did not answer"))
     }
 
-    fn start(ws: WebSocket<TcpStream>, name: &str) -> Result<Self> {
+    /// Reconnect to Openfall's window of this browser, or start it (on `url`), in background mode.
+    /// Creates a dedicated background tab if the browser is already running, or starts it headless.
+    pub fn open_background(name: &str, url: &str, request: &str) -> Result<Self> {
+        crate::keep_out::rules().app(name)?;
+        super::background::check_background_url(url, request, crate::keep_out::rules()).into_result()?;
+        let exe = executable(name).ok_or_else(|| format!("{name} is not installed"))?;
+        // Openfall's own window, when it is open: a tab behind the others, with its sign-ins.
+        // Otherwise a windowless browser with a profile of its own. Sharing one would make the
+        // next ordinary task open its pages in a browser that nobody can see.
+        let dir = profile(&format!("{name} background"))?;
+        for (dir, unseen) in [(profile(name)?, false), (dir.clone(), true)] {
+            if let Some(mut w) = endpoint(&dir)
+                .and_then(|(p, path)| socket(p, &path))
+                .and_then(|ws| Self::start_background(ws, name, url, request).ok())
+            {
+                w.unseen = unseen;
+                return Ok(w);
+            }
+        }
+        let _ = fs::remove_file(dir.join("DevToolsActivePort"));
+        let mut arg = std::ffi::OsString::from("--user-data-dir=");
+        arg.push(&dir);
+        let mut cmd = Command::new(&exe);
+        cmd.arg(arg)
+            .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
+                "--window-size=1280,900", "--mute-audio", "--use-mock-keychain", "--password-store=basic", "about:blank"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let child = cmd.spawn().map_err(|_| format!("{name} did not start"))?;
+        let pid = child.id() as i32;
+        drop(child);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) {
+            thread::sleep(Duration::from_millis(50));
+            if let Some(ws) = endpoint(&dir).and_then(|(p, path)| socket(p, &path)) {
+                let mut w = Self::start_background(ws, name, url, request)?;
+                w.pid = w.pid.or(Some(pid));
+                w.unseen = true;
+                return Ok(w);
+            }
+        }
+        Err(format!("{name} started but did not answer"))
+    }
+
+    pub(crate) fn start_background(ws: WebSocket<TcpStream>, name: &str, url: &str, request: &str) -> Result<Self> {
+        Self::start_background_wire(Wire::Tcp(ws), name, url, request)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_background_fake(
+        tx: std::sync::mpsc::Sender<String>,
+        rx: std::sync::mpsc::Receiver<String>,
+        name: &str,
+        url: &str,
+        request: &str,
+    ) -> Result<Self> {
+        Self::start_background_wire(Wire::Fake(tx, rx), name, url, request)
+    }
+
+    fn start_background_wire(ws: Wire, name: &str, url: &str, request: &str) -> Result<Self> {
+        super::background::check_background_url(url, request, crate::keep_out::rules()).into_result()?;
         let mut w = Self {
             ws, seq: 0, session: String::new(), target: String::new(), frame: String::new(), world: None,
             loading: false, navigated: false, new_tab: None, closed: false, dialog: None, ids: vec![],
             title: String::new(), name: name.to_string(), pid: None, soft: false,
+            background: true, unseen: false, frame_clip: None, url: String::new(), request: request.to_string(),
+        };
+        w.call_browser("Target.setDiscoverTargets", json!({"discover":true}))?;
+        let info = w.call_browser("SystemInfo.getProcessInfo", json!({})).ok();
+        w.pid = info.and_then(|i| i["processInfo"].as_array()?.iter()
+            .find(|p| p["type"] == "browser")?["id"].as_i64()).map(|p| p as i32);
+        let target = w.call_browser("Target.createTarget", json!({"url": url, "background": true}))?["targetId"]
+            .as_str().ok_or(LOST)?.to_string();
+        w.url = url.to_string();
+        w.target = target.clone();
+        w.attach(&target)?;
+        // A tab behind others is otherwise slowed down and never drawn.
+        let _ = w.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
+        w.wait_load(Duration::from_secs(10));
+        let v = w.call("Page.getLayoutMetrics", json!({})).unwrap_or_default()["cssVisualViewport"].clone();
+        if let (Some(width), Some(height)) = (v["clientWidth"].as_f64().filter(|w| *w > 0.), v["clientHeight"].as_f64().filter(|h| *h > 0.)) {
+            w.frame_clip = Some(json!({"width": width, "height": height, "scale": (520. / width).min(1.)}));
+        }
+        Ok(w)
+    }
+
+    fn start(ws: WebSocket<TcpStream>, name: &str) -> Result<Self> {
+        let mut w = Self {
+            ws: Wire::Tcp(ws), seq: 0, session: String::new(), target: String::new(), frame: String::new(), world: None,
+            loading: false, navigated: false, new_tab: None, closed: false, dialog: None, ids: vec![],
+            title: String::new(), name: name.to_string(), pid: None, soft: false,
+            background: false, unseen: false, frame_clip: None, url: String::new(), request: String::new(),
         };
         w.call_browser("Target.setDiscoverTargets", json!({"discover":true}))?;
         let info = w.call_browser("SystemInfo.getProcessInfo", json!({})).ok();
@@ -232,16 +378,35 @@ impl Web {
         self.call("Page.enable", json!({}))?;
         self.frame = self.call("Page.getFrameTree", json!({}))?["frameTree"]["frame"]["id"]
             .as_str().unwrap_or_default().to_string();
-        let _ = self.call_browser("Target.activateTarget", json!({"targetId":target}));
+        if !self.background {
+            let _ = self.call_browser("Target.activateTarget", json!({"targetId":target}));
+        }
         Ok(())
+    }
+
+    pub fn url(&self) -> Option<String> {
+        (!self.url.is_empty()).then(|| self.url.clone())
+    }
+
+    pub fn capture_preview(&mut self) -> Result<Vec<u8>> {
+        let mut clip = self.frame_clip.clone().ok_or("No preview")?;
+        let at = self.call("Page.getLayoutMetrics", json!({}))?["cssVisualViewport"].clone();
+        clip["x"] = json!(at["pageX"].as_f64().unwrap_or(0.));
+        clip["y"] = json!(at["pageY"].as_f64().unwrap_or(0.));
+        let shot = self.call("Page.captureScreenshot", json!({"format":"jpeg","quality":60,"clip":clip,"optimizeForSpeed":true}));
+        // Never wait for a picture twice: the work matters, not the preview.
+        let r = shot.inspect_err(|_| self.frame_clip = None)?;
+        let data = r["data"].as_str().ok_or("No screenshot data")?;
+        super::decode(data)
     }
 
     pub fn alive(&mut self) -> bool {
         !self.closed && self.call_browser("Browser.getVersion", json!({})).is_ok()
     }
 
-    /// Bring this window to the front.
+    /// Bring this window to the front. Never called in background mode.
     pub fn front(&mut self) {
+        if self.background { return; }
         if crate::keep_out::rules().sites() && self.allowed(&self.target.clone()).is_err() { return; }
         let _ = self.call_browser("Target.activateTarget", json!({"targetId":self.target}));
         if let Some(pid) = self.pid {
@@ -251,6 +416,9 @@ impl Web {
 
     pub fn navigate(&mut self, url: &str) -> Result<()> {
         crate::keep_out::rules().url(url)?;
+        if self.background {
+            super::background::check_background_url(url, &self.request, crate::keep_out::rules()).into_result()?;
+        }
         self.follow()?;
         self.loading = true;
         let r = self.call("Page.navigate", json!({"url":url}))?;
@@ -258,8 +426,11 @@ impl Web {
         if let Some(e) = r["errorText"].as_str().filter(|e| !e.is_empty() && *e != "net::ERR_HTTP_RESPONSE_CODE_FAILURE") {
             return Err(format!("The page did not open ({e})"));
         }
+        self.url = url.to_string();
         self.world = None;
-        self.front();
+        if !self.background {
+            self.front();
+        }
         self.wait_load(Duration::from_secs(10));
         Ok(())
     }
@@ -330,17 +501,16 @@ impl Web {
         if scoped {
             msg["sessionId"] = json!(self.session);
         }
-        self.ws.send(Message::Text(msg.to_string().into())).map_err(|_| { self.closed = true; LOST })?;
+        self.ws.send_text(msg.to_string()).map_err(|_| { self.closed = true; LOST })?;
         Ok(self.seq)
     }
 
     /// Read one message (30 ms at most) and note the events that matter.
     fn read_one(&mut self) -> Result<Option<Value>> {
-        let msg = match self.ws.read() {
-            Ok(Message::Text(t)) => serde_json::from_str::<Value>(&t).map_err(|_| LOST)?,
-            Ok(_) => return Ok(None),
-            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => return Ok(None),
-            Err(_) => {
+        let msg = match self.ws.read_text() {
+            Ok(Some(t)) => serde_json::from_str::<Value>(&t).map_err(|_| LOST)?,
+            Ok(None) => return Ok(None),
+            Err(()) => {
                 self.closed = true;
                 return Err(LOST.into());
             }
@@ -359,6 +529,9 @@ impl Web {
             }
             Some("Page.frameNavigated") if ours && p["frame"].get("parentId").is_none() => {
                 self.frame = p["frame"]["id"].as_str().unwrap_or_default().to_string();
+                if let Some(u) = p["frame"]["url"].as_str().filter(|u| !u.is_empty()) {
+                    self.url = u.to_string();
+                }
                 self.world = None;
             }
             Some("Page.javascriptDialogOpening") if ours => {
@@ -577,12 +750,38 @@ impl Web {
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(1500) {
             let _ = self.pump();
-            if self.eval(json!({"op":"edit"})).is_ok_and(|r| r["edit"] == true) {
-                return Ok(());
+            if let Ok(r) = self.eval(json!({"op":"edit"})) {
+                if r["secure"] == true {
+                    return Err("Openfall never types into password, card or code fields. Type it yourself.".into());
+                }
+                if r["edit"] == true {
+                    return Ok(());
+                }
             }
             thread::sleep(Duration::from_millis(30));
         }
         Err("Clicking it did not open a text field to type in".into())
+    }
+
+    /// Where a link or a redirect really led. The rules hold there too, not only for typed addresses.
+    fn strayed(&mut self) -> Result<Option<String>> {
+        if !self.background { return Ok(None); }
+        let info = self.call_browser("Target.getTargetInfo", json!({"targetId": self.target}))?;
+        if let Some(u) = info["targetInfo"]["url"].as_str().filter(|u| !u.is_empty()) { self.url = u.to_string(); }
+        Ok(super::background::check_background_url(&self.url, &self.request, crate::keep_out::rules()).into_result().err())
+    }
+
+    fn check_typing_safe(&mut self, text: &str) -> Result<()> {
+        if !self.background { return Ok(()); }
+        if super::background::contains_secret_key(text) {
+            return Err("Openfall never types passwords or keys.".into());
+        }
+        if let Ok(r) = self.eval(json!({"op":"edit"})) {
+            if r["secure"] == true {
+                return Err("Openfall never types into password, card or code fields. Type it yourself.".into());
+            }
+        }
+        Ok(())
     }
 
     fn id_at(&self, index: Option<usize>) -> Result<Option<u64>> {
@@ -597,10 +796,22 @@ impl Web {
 
     pub fn read(&mut self) -> Result<Vec<Node>> {
         self.follow()?;
+        if let Some(why) = self.strayed()? {
+            self.ids = vec![0];
+            return Ok(vec![Node::new("wrule", "text", &format!("This page is not shown: {why} Go to another address."), "")]);
+        }
         let snap = self.eval(json!({"op":"snap","limit":150}))?;
         self.title = snap["title"].as_str().unwrap_or_default().to_string();
         let mut nodes = vec![];
         self.ids.clear();
+        if self.background {
+            // Nothing else reads the words of a page that is out of sight.
+            let said = self.eval(json!({"op":"prose","max":crate::engine::session::PAGE_TEXT}))?;
+            if let Some(text) = said["text"].as_str().filter(|t| !t.is_empty()) {
+                nodes.push(Node::new("wprose", "page text", text, ""));
+                self.ids.push(0);
+            }
+        }
         for r in snap["rows"].as_array().into_iter().flatten() {
             let id = r["id"].as_u64().unwrap_or(0);
             let role = r["role"].as_str().unwrap_or("button");
@@ -631,6 +842,7 @@ impl Web {
 
     pub fn perform(&mut self, index: Option<usize>, op: &Op) -> Result<()> {
         self.follow()?;
+        if let Some(why) = self.strayed()? { return Err(why); }
         let id = self.id_at(index)?.filter(|i| *i != 0);
         match op {
             Op::Click => self.click_id(id.ok_or("Click needs a target")?)?,
@@ -639,6 +851,9 @@ impl Web {
                 if r["gone"] == true { return Err("That element is gone. Look again.".into()); }
             }
             Op::Fill(text) => {
+                if self.background && super::background::contains_secret_key(text) {
+                    return Err("Openfall never types passwords or keys.".into());
+                }
                 let id = id.ok_or("Fill needs a target")?;
                 let picked = self.eval(json!({"op":"option","id":id,"text":text}))?;
                 if picked["ok"] == true {
@@ -650,6 +865,7 @@ impl Web {
                     // Click like a person (opens search overlays), select what is there, type.
                     self.click_id(id)?;
                     self.wait_field()?;
+                    self.check_typing_safe(text)?;
                     self.eval(json!({"op":"selectall"}))?;
                     if text.is_empty() {
                         self.keys("delete")?;
@@ -659,10 +875,14 @@ impl Web {
                 }
             }
             Op::Type(text) => {
+                if self.background && super::background::contains_secret_key(text) {
+                    return Err("Openfall never types passwords or keys.".into());
+                }
                 if let Some(id) = id {
                     self.click_id(id)?;
                     self.wait_field()?;
                 }
+                self.check_typing_safe(text)?;
                 self.insert(text)?;
             }
             Op::Key(combo) => self.keys(combo)?,
@@ -712,6 +932,45 @@ impl Web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real hidden browser on a public page: run by hand with OPENFALL_WEB_DIR on an empty folder.
+    #[test]
+    #[ignore]
+    fn a_hidden_browser_reads_a_page_draws_it_and_goes_away() {
+        let name = "Google Chrome for Testing";
+        let t = Instant::now();
+        let mut w = Web::open_background(name, "https://example.com/", "read a page in the background").unwrap();
+        eprintln!("open {:?}", t.elapsed());
+        let nodes = w.read().unwrap();
+        assert!(nodes.iter().any(|n| n.name.contains("This domain is for use")), "{:?}", nodes.iter().map(|n| &n.name).collect::<Vec<_>>());
+        for _ in 0..3 {
+            let t = Instant::now();
+            let jpeg = w.capture_preview().unwrap();
+            eprintln!("preview {} bytes {:?}", jpeg.len(), t.elapsed());
+            assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        }
+        let second = Web::open_background(name, "https://example.org/", "read a page in the background").unwrap();
+        assert!(second.unseen && second.pid == w.pid, "one hidden browser for all background tasks");
+        // A page that moves itself to an address of this computer is not shown.
+        let _ = w.eval(json!({"op":"quiet"}));
+        w.call("Runtime.evaluate", json!({"expression": "location.href = 'http://127.0.0.1:9/'"})).unwrap();
+        thread::sleep(Duration::from_millis(700));
+        let shown = w.read().unwrap();
+        assert!(shown.len() == 1 && shown[0].name.contains("not shown"), "{:?}", shown.iter().map(|n| &n.name).collect::<Vec<_>>());
+        let table = "<h1>Laptops</h1><table><tr><th>Model</th><th>Battery</th></tr><tr><td>Alpha</td><td>18 h</td></tr></table><ul><li>Light <p>and thin</p></li></ul><p style='display:none'>hidden words</p><nav>Menu</nav><p>%long% the end</p>".replace("%long%", &"word ".repeat(200));
+        w.navigate("https://example.com/").unwrap();
+        w.call("Runtime.evaluate", json!({"expression": format!("document.body.innerHTML = {table:?}")})).unwrap();
+        let page = w.read().unwrap();
+        assert!(page[0].role == "page text" && page[0].name.contains("Alpha | 18 h") && page[0].name.contains("Light and thin") && page[0].name.contains("the end"));
+        assert!(!page[0].name.contains("hidden words") && !page[0].name.contains("Menu"));
+        drop(second);
+        let dir = profile(&format!("{name} background")).unwrap();
+        let port = endpoint(&dir).unwrap();
+        assert!(socket(port.0, &port.1).is_some(), "still there for the other task");
+        drop(w);
+        thread::sleep(Duration::from_millis(1500));
+        assert!(socket(port.0, &port.1).is_none(), "closed with the last one");
+    }
     #[test]
     fn chromium_names() {
         for n in ["Google Chrome", "Google Chrome for Testing", "Microsoft Edge", "Brave Browser", "Chromium"] {

@@ -358,7 +358,8 @@ pub(crate) fn boxy(n: &Node) -> bool {
 pub fn row(id: usize, n: &Node) -> String {
     let mut s = format!("#{id} {}", n.role);
     if !n.name.is_empty() {
-        s.push_str(&format!(" {:?}", if n.click { shorten(&n.name, 120) } else { clip(&n.name, 120) }));
+        let most = if n.role == "page text" { super::PAGE_TEXT } else { 120 };
+        s.push_str(&format!(" {:?}", if n.click { shorten(&n.name, 120) } else { clip(&n.name, most) }));
     }
     if !n.value.is_empty() && n.value != n.name {
         s.push_str(&format!(" ={:?}", clip(&n.value, 64)));

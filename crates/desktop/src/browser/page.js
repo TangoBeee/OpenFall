@@ -258,6 +258,34 @@ globalThis.__openfall = (function () {
     return { title: document.title, url: location.href, rows: out, more, total: rows.length };
   }
 
+  // What the page says from the top of the view on: paragraphs, list items and table rows.
+  function prose(max) {
+    const BLOCK = 'h1,h2,h3,h4,h5,h6,p,li,dt,dd,pre,blockquote,figcaption,caption';
+    const OUT = 'nav,footer,script,style,noscript,template,select,textarea,button,[aria-hidden=true]';
+    const seen = new Set(), lines = [];
+    const whole = (s) => (s || '').replace(/\s+/g, ' ').trim();
+    let size = 0;
+    const tw = document.createTreeWalker(document.body || document, NodeFilter.SHOW_TEXT);
+    while (tw.nextNode() && size < max) {
+      const t = tw.currentNode, el = t.parentElement;
+      if (!el || !t.nodeValue.trim() || el.closest(OUT)) continue;
+      const row = el.closest('tr');
+      const block = row && row.innerText.length <= 600 ? row : el.closest(BLOCK) || el;
+      if (seen.has(block)) continue;
+      seen.add(block);
+      let up = block.parentElement, inside = false;
+      while (up && !inside) { inside = seen.has(up); up = up.parentElement; }
+      if (inside) continue;
+      const r = block.getBoundingClientRect();
+      if (r.bottom <= 0 || r.width < 2 || r.height < 2 || getComputedStyle(block).visibility === 'hidden') continue;
+      const s = block.tagName === 'TR' ? [...block.cells].map((c) => whole(c.innerText)).join(' | ') : whole(block.innerText);
+      if (!s || s === lines[lines.length - 1]) continue;
+      lines.push(clip(s, 1200));
+      size += Math.min(s.length, 1200) + 1;
+    }
+    return clip(lines.join('\n'), max);
+  }
+
   function find(needle) {
     const n = needle.toLowerCase();
     const hits = [];
@@ -285,6 +313,7 @@ globalThis.__openfall = (function () {
   return function (a) {
     switch (a.op) {
       case 'snap': return snap(a.limit || 150);
+      case 'prose': return { text: prose(a.max || 6000) };
       case 'quiet': return { idle: performance.now() - S.mut, ready: document.readyState };
       case 'title': return { title: document.title, url: location.href };
       case 'origin': { const [x, y] = origin(); return { x, y, w: innerWidth, h: innerHeight }; }
@@ -362,7 +391,9 @@ globalThis.__openfall = (function () {
       }
       case 'edit': {
         const el = deepActive();
-        return { edit: !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable) };
+        const isEdit = !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+        const secure = !!el && (kind(el)[0] === 'securefield' || getComputedStyle(el).webkitTextSecurity !== 'none');
+        return { edit: isEdit, secure };
       }
       case 'at': {
         const t = deepAt(a.x, a.y);

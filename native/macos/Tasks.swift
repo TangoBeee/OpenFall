@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 struct TaskPower {
   enum Change { case hold, release, warn }
@@ -83,6 +83,18 @@ enum Destination: Equatable {
     let want = tags(line)
     return jobs.indices.filter { !tags(jobs[$0]).isDisjoint(with: want) }
   }
+  static func isBackgroundText(_ line: String) -> Bool {
+    let words = line.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    // Music that plays in the background and things in the background of a picture are not web errands.
+    let other: Set<String> = ["play","listen","put","remove","blur","change","replace","erase","crop","set","make","add","keep","leave","edit","draw"]
+    if words.prefix(4).contains(where: other.contains) { return false }
+    let padded = " " + words.joined(separator: " ") + " "
+    return padded.contains(" in the background ")
+      || padded.contains(" in background ")
+      || padded.contains(" background research ")
+      || padded.contains(" in the bg ")
+  }
+
   // Newest action first. Never break a tie between two named tasks by recency.
   static func route(_ line: String, _ jobs: [String]) -> Destination {
     var w = words(line)
@@ -90,8 +102,11 @@ enum Destination: Equatable {
     let s = w.joined(separator: " ")
     if ["stop", "stop all", "stop everything", "please stop", "stop please"].contains(s) { return .all }
     guard let first = w.first, !jobs.isEmpty else { return .start }
-    if ["meanwhile","separately"].contains(first) { return .start }
-    if jobs.count == 1 && first != "stop" { return .more(0) }
+    if ["meanwhile","separately"].contains(first) || isBackgroundText(line) { return .start }
+    if jobs.count == 1 && first != "stop" {
+      if isBackgroundText(jobs[0]) && matches(line, jobs).isEmpty { return .start }
+      return .more(0)
+    }
     if first == "also" { return .start }
     let address = first == "in" ? w.prefix(while: { !["say","send","type","write","reply"].contains($0) }).joined(separator:" ") : line
     let hits = matches(address, jobs)
@@ -158,6 +173,7 @@ extension Composer {
       island.watching = automatic && signals != nil
     }
     dropWarm()
+    for job in backlog { bgCards.ended(job.id) }
     backlog.removeAll()
     unanswered.removeAll()
     choice = nil
@@ -165,6 +181,7 @@ extension Composer {
   }
 
   func stop(_ job: Work) {
+    if backlog.contains(where: { $0 === job }) { bgCards.ended(job.id) }
     backlog.removeAll { $0 === job }
     unanswered.removeAll { $0 === job }
     guard job.run != nil else { return }
@@ -299,6 +316,9 @@ extension Composer {
     job.confirmation = nil
     if running.count >= 3 || (!running.isEmpty && running.allSatisfy(\.cancelled)) {
       backlog.append(job)
+      if Destination.isBackgroundText(line) {
+        bgCards.addWaiting(id: job.id, title: job.label)
+      }
       mention("Queued · \(backlog.count) waiting")
       return
     }
@@ -308,5 +328,20 @@ extension Composer {
     work = job
     launch(line, nil, spoken: spoken)
     if run == nil, let current = running.first { work = current }
+  }
+
+  func takeOverBackground(_ id: String, url: String) {
+    guard let job = running.first(where: { $0.id == id && !$0.cancelled }), let input = job.pipe else {
+      // The task is over: the page simply opens in their own browser.
+      if let page = URL(string: url), ["http","https"].contains(page.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(page) }
+      return
+    }
+    let clean = url.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+    Self.write("\u{1}takeover " + clean, to: input)
+  }
+
+  func giveBackBackground(_ id: String) {
+    guard let job = running.first(where: { $0.id == id && !$0.cancelled }), let input = job.pipe else { return }
+    Self.write("\u{1}giveback", to: input)
   }
 }

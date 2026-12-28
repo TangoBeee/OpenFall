@@ -2254,6 +2254,7 @@ dependencies = [
  "x11rb",
  "xml-rs",
  "zbus",
+ "zune-jpeg",
 ]
 
 [[package]]

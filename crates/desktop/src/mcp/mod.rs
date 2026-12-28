@@ -79,6 +79,9 @@ impl Control {
         if !away { self.refresh.store(true, SeqCst); }
         self.away.store(away, SeqCst);
     }
+    pub(crate) fn set_paused(&self, on: bool) {
+        self.paused.store(on, SeqCst);
+    }
     pub fn pause_in_words(&self, words: &str) -> Option<&'static str> {
         let low = words.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
         match low.as_str() {

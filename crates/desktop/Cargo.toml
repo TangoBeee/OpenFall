@@ -36,6 +36,7 @@ windows = { version = "0.62", features = ["Media_Ocr", "Graphics_Imaging", "Stor
 
 [target.'cfg(any(target_os="linux",windows))'.dependencies]
 cpal = { version = "0.16", optional = true }
+zune-jpeg = "0.5"
 eframe = {version="0.31.1", default-features=false,features=["glow","default_fonts","x11","wayland"]}
 
 [target.'cfg(target_os="linux")'.dependencies]

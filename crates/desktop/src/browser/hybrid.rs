@@ -20,15 +20,21 @@ pub struct Hybrid {
     on_web: bool,
     ext: Option<Ext>,
     on_ext: bool,
+    background: bool,
+    background_request: String,
 }
 
 impl Hybrid {
     pub fn new(native: Box<dyn Desktop>) -> Self {
-        Self { native, web: None, on_web: false, ext: None, on_ext: false }
+        Self { native, web: None, on_web: false, ext: None, on_ext: false, background: false, background_request: String::new() }
     }
     #[cfg(test)]
     pub(crate) fn with_ext(native: Box<dyn Desktop>, ext: Ext) -> Self {
-        Self { native, web: None, on_web: false, ext: Some(ext), on_ext: false }
+        Self { native, web: None, on_web: false, ext: Some(ext), on_ext: false, background: false, background_request: String::new() }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_web(native: Box<dyn Desktop>, web: Web, background: bool, request: &str) -> Self {
+        Self { native, web: Some(web), on_web: true, ext: None, on_ext: false, background, background_request: request.to_owned() }
     }
     fn enabled() -> bool {
         matches!(std::env::var("OPENFALL_WEB").as_deref(), Ok("on" | "1" | "true"))
@@ -60,7 +66,8 @@ impl Hybrid {
 impl Desktop for Hybrid {
     fn document_url(&self) -> Option<String> {
         if self.on_ext { self.ext.as_ref().and_then(Ext::url) }
-        else if self.on_web { None }
+        else if self.on_web { self.web.as_ref().filter(|w| w.background).and_then(Web::url) }
+        else if self.background { None }
         else { self.native.document_url() }
     }
     fn landmarks(&self, area: Area) -> Result<Vec<Node>> { self.native.landmarks(area) }
@@ -144,6 +151,7 @@ impl Desktop for Hybrid {
     fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.native.path_for_window(path, had, gate) }
     fn install(&mut self, file: &std::path::Path, stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { self.native.install(file, stop) }
     fn show(&mut self, what: &str) -> Result<()> {
+        if self.background { return Err("Background tasks do not open desktop windows.".into()); }
         self.on_web = false;
         self.on_ext = false;
         self.native.show(what)
@@ -164,6 +172,14 @@ impl Desktop for Hybrid {
         self.native.held_mouse(at)
     }
     fn attach(&mut self, app: Option<&str>) -> Result<()> {
+        if self.background {
+            if self.web.as_mut().is_some_and(Web::alive) {
+                self.on_web = true;
+                self.on_ext = false;
+                return Ok(());
+            }
+            return Ok(());
+        }
         match app {
             Some(a) if self.is_ext_app(a) => {
                 self.on_ext = true;
@@ -196,6 +212,7 @@ impl Desktop for Hybrid {
         }
         match (&self.web, self.on_web) {
             (Some(w), true) => w.app(),
+            _ if self.background => "Background Browser".into(),
             _ => self.native.app(),
         }
     }
@@ -205,8 +222,10 @@ impl Desktop for Hybrid {
             self.drop_if_lost();
             return res;
         }
+        let bg = self.background;
         match self.page() {
             Some(w) => w.read(),
+            None if bg => Ok(vec![Node::new("wstart", "text", "No page is open yet. This task runs out of sight on web pages: go to an address.", "")]),
             None => self.native.read(),
         }
     }
@@ -227,12 +246,17 @@ impl Desktop for Hybrid {
             self.drop_if_lost();
             return res;
         }
+        let bg = self.background;
         match self.page() {
             Some(w) => w.perform(index, op),
+            None if bg => Err("Open a web page first in background mode.".into()),
             None => self.native.perform(index, op),
         }
     }
     fn open(&mut self, name: &str) -> Result<()> {
+        if self.background {
+            return Err("Background tasks only open web pages and never touch desktop apps.".into());
+        }
         if self.is_ext_app(name) {
             self.on_ext = true;
             self.on_web = false;
@@ -256,6 +280,24 @@ impl Desktop for Hybrid {
         self.native.resolve(name)
     }
     fn open_url(&mut self, url: &str, app: Option<&str>) -> Result<()> {
+        if self.background {
+            super::background::check_background_url(url, &self.background_request, crate::keep_out::rules()).into_result()?;
+            let browser = match app {
+                Some(a) if web::executable(a).is_some() => Some(a.to_string()),
+                // Their own browser may be one that cannot work out of sight: any that can will do.
+                _ => self.web.as_ref().map(|w| w.name.clone()).or_else(web::default_browser).or_else(web::any_chromium),
+            };
+            let reuse = self.web.as_mut().is_some_and(|w| w.alive() && browser.as_deref().is_none_or(|b| w.name == b));
+            if reuse {
+                self.web.as_mut().unwrap().navigate(url)?;
+            } else {
+                let b = browser.ok_or("Working in the background needs Chrome, Edge, Brave or Chromium on this computer.")?;
+                self.web = Some(Web::open_background(&b, url, &self.background_request)?);
+            }
+            self.on_web = true;
+            self.on_ext = false;
+            return Ok(());
+        }
         // Extension lane: chosen automatically when connected, never required.
         if !self.ext.as_ref().is_some_and(Ext::alive) {
             self.ext = Ext::connect();
@@ -302,6 +344,7 @@ impl Desktop for Hybrid {
         self.native.open_url(url, app)
     }
     fn open_folder(&mut self, folder: &str) -> Result<()> {
+        if self.background { return Err("Background tasks do not open folders.".into()); }
         self.on_web = false;
         self.on_ext = false;
         self.native.open_folder(folder)
@@ -312,8 +355,10 @@ impl Desktop for Hybrid {
             self.drop_if_lost();
             return res;
         }
+        let bg = self.background;
         match self.page() {
             Some(w) => w.find(text),
+            None if bg => Ok(vec![]),
             None => self.native.find(text),
         }
     }
@@ -348,13 +393,15 @@ impl Desktop for Hybrid {
             self.drop_if_lost();
             return res;
         }
-        if self.on_web { return Err("Use the listed page elements; screenshots are not needed for web pages.".into()) }
+        if self.on_web || self.background { return Err("Use the listed page elements; screenshots are not needed for web pages.".into()) }
         self.native.capture(full)
     }
     fn click_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> {
         if self.on_ext { return Err("Use the listed page elements in the browser extension tab.".into()); }
+        let bg = self.background;
         match self.page() {
             Some(w) => w.click_at(x, y),
+            None if bg => Err("Open a web page first in background mode.".into()),
             None => self.native.click_at(x, y, borrow),
         }
     }
@@ -373,10 +420,10 @@ impl Desktop for Hybrid {
     fn until_change(&mut self, d: Duration, gate: &dyn Gate) -> crate::engine::session::Result<()> {
         if self.in_browser() { gate.sleep(d) } else { self.native.until_change(d, gate) }
     }
-    fn in_front(&self) -> bool { self.in_browser() || self.native.in_front() }
-    fn moved_on(&self) -> bool { !self.in_browser() && self.native.moved_on() }
+    fn in_front(&self) -> bool { self.background || self.in_browser() || self.native.in_front() }
+    fn moved_on(&self) -> bool { !self.background && !self.in_browser() && self.native.moved_on() }
     fn elsewhere(&self) -> bool {
-        !self.in_browser() && self.native.elsewhere()
+        !self.background && !self.in_browser() && self.native.elsewhere()
     }
     fn gesture(&mut self, kind: Gesture, from: Point, to: Option<Point>, gate: &dyn Gate) -> Result<()> {
         if self.in_browser() { return Err("Drag gestures are not available on web pages yet".into()) }
@@ -416,8 +463,28 @@ impl Desktop for Hybrid {
             self.drop_if_lost();
             return res;
         }
-        if self.on_web { return Ok(false); }
+        if self.on_web || self.background { return Ok(false); }
         self.native.upload_file(index, path)
+    }
+    fn set_background(&mut self, on: bool, request: &str) {
+        self.background = on;
+        self.background_request = request.to_owned();
+        if on {
+            self.on_ext = false;
+            if let Some(w) = self.web.as_mut() {
+                w.background = true;
+            }
+        } else {
+            // Closes its tab too.
+            self.web = None;
+            self.on_web = false;
+        }
+    }
+    fn preview_frame(&mut self) -> Result<Option<Vec<u8>>> {
+        if let Some(w) = self.page() {
+            return w.capture_preview().map(Some);
+        }
+        Ok(None)
     }
 }
 
@@ -528,6 +595,170 @@ mod tests {
         assert_eq!(native_opens.load(Ordering::SeqCst), 1);
         core.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_web_uses_own_hidden_tab_never_activates_and_never_touches_native() {
+        use std::sync::{mpsc, Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+
+        let native_hits = Arc::new(AtomicUsize::new(0));
+        struct PanickingNative(Arc<AtomicUsize>);
+        impl Desktop for PanickingNative {
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { self.0.fetch_add(1, Ordering::SeqCst); Ok(()) }
+            fn app(&self) -> String { self.0.fetch_add(1, Ordering::SeqCst); "FrontApp".into() }
+            fn read(&mut self) -> Result<Vec<Node>> { self.0.fetch_add(1, Ordering::SeqCst); Ok(vec![]) }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { self.0.fetch_add(1, Ordering::SeqCst); Ok(()) }
+            fn open(&mut self, _: &str) -> Result<()> { self.0.fetch_add(1, Ordering::SeqCst); Ok(()) }
+            fn open_url(&mut self, _: &str, _: Option<&str>) -> Result<()> { self.0.fetch_add(1, Ordering::SeqCst); Ok(()) }
+        }
+
+        let (c2s_tx, c2s_rx) = mpsc::channel::<String>();
+        let (s2c_tx, s2c_rx) = mpsc::channel::<String>();
+        let methods = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let recorded = methods.clone();
+        let jpeg_b64 = crate::capture::shot::base64(&[0xFF, 0xD8, 0xFF, 0xD9]);
+        let server_jpeg = jpeg_b64.clone();
+        let server = std::thread::spawn(move || {
+            while let Ok(txt) = c2s_rx.recv() {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let method = v["method"].as_str().unwrap().to_string();
+                let params = v["params"].clone();
+                recorded.lock().unwrap().push((method.clone(), params.clone()));
+                let result = match method.as_str() {
+                    "Target.createTarget" => serde_json::json!({"targetId": "bg-tab-1"}),
+                    "Target.attachToTarget" => serde_json::json!({"sessionId": "bg-sess-1"}),
+                    "Page.getFrameTree" => serde_json::json!({"frameTree": {"frame": {"id": "frame-1"}}}),
+                    "Page.createIsolatedWorld" => serde_json::json!({"executionContextId": 42}),
+                    "Runtime.evaluate" => {
+                        let expr = params["expression"].as_str().unwrap_or("");
+                        if expr.contains("\"op\":\"quiet\"") {
+                            serde_json::json!({"result": {"value": {"ready": "complete", "idle": 500}}})
+                        } else if expr.contains("\"op\":\"snap\"") {
+                            serde_json::json!({"result": {"value": {"title": "Laptop Specs", "rows": [{"id": 1, "role": "text", "name": "Model A: 16GB"}]}}})
+                        } else if expr.contains("\"op\":\"edit\"") {
+                            serde_json::json!({"result": {"value": {"edit": true, "secure": true}}})
+                        } else {
+                            serde_json::json!({"result": {"value": {}}})
+                        }
+                    }
+                    "Page.getLayoutMetrics" => serde_json::json!({"cssVisualViewport": {"pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800}}),
+                    "Page.captureScreenshot" => serde_json::json!({"data": server_jpeg}),
+                    "Browser.getVersion" => serde_json::json!({"product": "Chrome/130"}),
+                    _ => serde_json::json!({}),
+                };
+                let _ = s2c_tx.send(serde_json::json!({"id": id, "result": result}).to_string());
+                if method == "Target.closeTarget" { break; }
+            }
+        });
+
+        let web = Web::start_background_fake(c2s_tx, s2c_rx, "Chrome", "https://reviews.example.org/laptops", "compare three laptops in the background").unwrap();
+        let mut desk = Hybrid::with_web(Box::new(PanickingNative(native_hits.clone())), web, true, "compare three laptops in the background");
+
+        // Never touches native desktop.
+        assert_eq!(desk.document_url().as_deref(), Some("https://reviews.example.org/laptops"));
+        assert!(desk.in_front() && !desk.moved_on() && !desk.elsewhere());
+        let nodes = desk.read().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "Model A: 16GB");
+        // Preview frame comes straight from CDP Page.captureScreenshot.
+        let frame = desk.preview_frame().unwrap().unwrap();
+        assert_eq!(frame, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+        // Local/private address and hidden Google are blocked in code.
+        assert!(desk.open_url("http://127.0.0.1:8080/secret", None).is_err());
+        assert!(desk.open_url("https://www.google.com/search?q=laptops", None).is_err());
+        // Password field typing is blocked even without prior read() of the field.
+        assert!(desk.perform(None, &Op::Type("hunter2".into())).is_err());
+        // Secret key typing is blocked in code.
+        let fake_key = ["sk", "-1234567890abcdefghijklmnop"].concat();
+        assert!(desk.perform(None, &Op::Type(fake_key)).is_err());
+        // Opening a native desktop app is blocked in background mode.
+        assert!(desk.open("Notes").is_err());
+        assert_eq!(native_hits.load(Ordering::SeqCst), 0, "background mode must never touch native desktop");
+
+        drop(desk);
+        let _ = server.join();
+        let calls = methods.lock().unwrap();
+        assert!(calls.iter().any(|(m, p)| m == "Target.createTarget" && p["background"] == true), "must create background tab");
+        assert!(!calls.iter().any(|(m, _)| m == "Target.activateTarget"), "must never activate tab");
+        assert!(calls.iter().any(|(m, p)| m == "Target.closeTarget" && p["targetId"] == "bg-tab-1"), "must close own tab on drop");
+    }
+
+    #[test]
+    fn background_session_stops_on_bot_check_and_asks_on_cross_site_and_risky_actions() {
+        use std::sync::{Arc, Mutex};
+        struct CountingGate(Arc<Mutex<Vec<String>>>, bool);
+        impl Gate for CountingGate {
+            fn check(&self) -> Result<()> { Ok(()) }
+            fn ask(&self, title: &str, _: &str) -> Result<()> {
+                self.0.lock().unwrap().push(title.to_owned());
+                if self.1 { Ok(()) } else { Err("Denied by user".into()) }
+            }
+        }
+        struct FakeBgDesk {
+            url: String,
+            title: String,
+            nodes: Vec<Node>,
+        }
+        impl Desktop for FakeBgDesk {
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn app(&self) -> String { format!("Chrome — {}", self.title) }
+            fn document_url(&self) -> Option<String> { Some(self.url.clone()) }
+            fn read(&mut self) -> Result<Vec<Node>> { Ok(self.nodes.clone()) }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
+            fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        }
+
+        // 1. Bot check stops immediately without solving.
+        let bot_desk = FakeBgDesk {
+            url: "https://shop.example.org/item".into(),
+            title: "Just a moment...".into(),
+            nodes: vec![Node::new("1", "checkbox", "Verify you are human", "")],
+        };
+        let mut s = Session::new(Box::new(bot_desk), false);
+        s.enable_background("compare laptops in the background");
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let gate = CountingGate(asked.clone(), true);
+        let err = crate::agent::run_local(&mut s, &gate, &["look".into()]).err().expect("bot check must stop");
+        assert!(err.to_lowercase().contains("bot check"), "{err}");
+
+        // 2. Signed-in page data cannot be typed into a different site without asking.
+        let mail_desk = FakeBgDesk {
+            url: "https://mail.example.com/inbox".into(),
+            title: "Inbox".into(),
+            nodes: vec![
+                Node::new("1", "button", "Sign out", ""),
+                Node::new("2", "text", "Private invoice #551920 for Mira", ""),
+            ],
+        };
+        let mut s = Session::new(Box::new(mail_desk), false);
+        s.enable_background("check inbox in the background");
+        let _ = crate::agent::run_local(&mut s, &gate, &["look".into()]).unwrap();
+        // Now verify cross-site guard requires asking on another origin.
+        assert_eq!(
+            s.cross_site.check_outbound("https://other.example.org/search", "Private invoice #551920 for Mira"),
+            crate::browser::background::CrossSiteDecision::AskUser {
+                from_origin: "https://mail.example.com".into(),
+                to_origin: "https://other.example.org".into(),
+            }
+        );
+
+        // 3. Risky action (Pay now) still asks via Gate::ask in background mode.
+        let mut pay_btn = Node::new("p1", "button", "Pay now", "");
+        pay_btn.click = true;
+        let pay_desk = FakeBgDesk {
+            url: "https://store.example.org/checkout".into(),
+            title: "Checkout".into(),
+            nodes: vec![pay_btn],
+        };
+        let mut s = Session::new(Box::new(pay_desk), false);
+        s.enable_background("check checkout in the background");
+        let asked_pay = Arc::new(Mutex::new(Vec::new()));
+        let deny_gate = CountingGate(asked_pay.clone(), false);
+        let _ = crate::agent::run_local(&mut s, &deny_gate, &["look".into()]).unwrap();
+        let res = crate::agent::run_local(&mut s, &deny_gate, &[r#"click "Pay now""#.into()]);
+        assert!(res.is_err(), "Pay now must be blocked when user denies");
+        assert!(!asked_pay.lock().unwrap().is_empty(), "Pay now must ask the person");
     }
     /// The whole agent path (session, safety checks, verification, settling) through the
     /// web lane, headless and in a throwaway profile. Opens example.com, so it needs the

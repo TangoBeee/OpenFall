@@ -16,7 +16,7 @@ const MOST: usize = 4 << 20;
 const NAME: &str = concat!("Openfall/", env!("CARGO_PKG_VERSION"));
 
 /// Is this the address of a computer that anybody can reach? A public name may lead to one at home.
-fn public(ip: IpAddr) -> bool {
+pub(crate) fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();

@@ -85,13 +85,80 @@ pub trait Model {
     }
 }
 
-/// Replace image parts of earlier user messages with a short note.
+/// Replace image parts of earlier user messages with a short note, and shorten older long page snapshots.
 fn strip_images(history: &mut [Value], kind: &str, note: Value) {
+    shorten_old_pages(history);
     for m in history.iter_mut() {
         if let Some(parts) = m["content"].as_array_mut() {
             for p in parts.iter_mut() {
                 if p["type"] == kind {
                     *p = note.clone();
+                }
+            }
+        }
+    }
+}
+
+/// Shorten older user page turns in the conversation so multi-page research does not blow up context.
+pub(super) fn shorten_old_pages(history: &mut [Value]) {
+    // Every cut makes the provider read the whole conversation again instead of from its cache, and
+    // loses facts. So nothing is cut before it is really long, and then everything old at once.
+    const LONG: usize = 160_000;
+    const KEEP: usize = 3;
+    const MAX_OLD_PAGE: usize = 1400;
+    let size = |m: &Value| -> usize {
+        m["content"].as_str().map_or(0, str::len)
+            + ["content", "parts"].iter().filter_map(|k| m[*k].as_array()).flatten().filter_map(|p| p["text"].as_str()).map(str::len).sum::<usize>()
+    };
+    if history.iter().map(size).sum::<usize>() < LONG {
+        return;
+    }
+    let user_indices: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"] == "user")
+        .map(|(i, _)| i)
+        .collect();
+    // The first user message (the task) and the latest pages stay whole.
+    if user_indices.len() <= KEEP + 1 {
+        return;
+    }
+    let shorten = |s: &str| -> Option<String> {
+        if s.len() <= MAX_OLD_PAGE {
+            return None;
+        }
+        let looks_like_page = s.starts_with("App:") || s.contains("\nApp:") || s.contains("Elements:") || s.contains("\n[");
+        if !looks_like_page {
+            return None;
+        }
+        #[cfg(feature = "realtime")]
+        { Some(crate::browser::background::shorten_page_text(s, MAX_OLD_PAGE)) }
+        #[cfg(not(feature = "realtime"))]
+        {
+            let header = s.lines().next().unwrap_or_default();
+            Some(format!("{header}\n[earlier page shortened]"))
+        }
+    };
+    for &idx in &user_indices[1..user_indices.len() - KEEP] {
+        let m = &mut history[idx];
+        if let Some(text) = m["content"].as_str() {
+            if let Some(short) = shorten(text) {
+                m["content"] = Value::String(short);
+            }
+        } else if let Some(parts) = m["content"].as_array_mut() {
+            for p in parts.iter_mut() {
+                if let Some(text) = p["text"].as_str() {
+                    if let Some(short) = shorten(text) {
+                        p["text"] = Value::String(short);
+                    }
+                }
+            }
+        } else if let Some(parts) = m["parts"].as_array_mut() {
+            for p in parts.iter_mut() {
+                if let Some(text) = p["text"].as_str() {
+                    if let Some(short) = shorten(text) {
+                        p["text"] = Value::String(short);
+                    }
                 }
             }
         }
@@ -476,4 +543,30 @@ thread_local! { pub(crate) static EXTRA: std::cell::Cell<u32> = const { std::cel
 fn extra() {
     EXTRA.set(EXTRA.get() + 1);
     crate::agent::trace(Instant::now(), "silent model extra request");
+}
+
+#[test]
+fn old_pages_are_cut_only_when_the_conversation_is_very_long() {
+    let page = |n: usize| format!("App: Chrome — Page {n}\n{}", "[1] link Laptop item\n".repeat(1900));
+    let talk = |pages: usize| {
+        let mut h = vec![json!({"role":"system","content":"rules"}), json!({"role":"user","content":"Compare laptops"})];
+        for n in 0..pages {
+            h.push(json!({"role":"assistant","content":"goto"}));
+            h.push(json!({"role":"user","content":page(n)}));
+        }
+        h
+    };
+    let mut short = talk(3);
+    let before = short.clone();
+    shorten_old_pages(&mut short);
+    assert_eq!(short, before, "an ordinary task keeps every word, and its cache");
+    let mut long = talk(6);
+    shorten_old_pages(&mut long);
+    assert_eq!(long[1]["content"], "Compare laptops");
+    let first = long[3]["content"].as_str().unwrap();
+    assert!(first.len() <= 1400 && first.contains("Page 0") && first.contains("Laptop item") && first.ends_with("shortened]"));
+    for n in 3..6 { assert_eq!(long[3 + 2 * n]["content"], page(n)); }
+    let once = long.clone();
+    shorten_old_pages(&mut long);
+    assert_eq!(long, once, "cut once, then left alone");
 }

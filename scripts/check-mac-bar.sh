@@ -12,7 +12,7 @@ dir=$(mktemp -d "$PWD/build/check.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
 app="$dir/Check.app/Contents"
 mkdir -p "$dir/src" "$app/MacOS" "$app/Resources"
-for f in main Shortcut Menu PermissionDrag Welcome CursorOverlay Listening Answer Ear Meaning Meant Mic Hearing Turn Tasks Island Motion Bubble Later Automatic Auto Watch Checks; do
+for f in main Shortcut Menu PermissionDrag Welcome CursorOverlay Listening Answer Ear Meaning Meant Mic Hearing Turn Tasks BackgroundCard Island Motion Bubble Later Automatic Auto Watch Checks; do
   # The same code, with windows that stay invisible and no icon in the Dock.
   sed -e 's/setActivationPolicy(\.regular)/setActivationPolicy(.accessory)/g' -e 's/activationPolicy() == \.regular/activationPolicy() == .accessory/g' \
     -e 's/\.orderFrontRegardless()/.unseenFront()/g' -e 's/\.makeKeyAndOrderFront(nil)/.unseenFront()/g' -e 's/alphaValue = 1/alphaValue = 0/g' "native/macos/$f.swift" > "$dir/src/$f.swift"

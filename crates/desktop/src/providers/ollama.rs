@@ -122,6 +122,7 @@ impl Model for Ollama {
     }
     fn turn(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
         // Only the newest screenshot stays: older ones are stale and take room.
+        super::shorten_old_pages(&mut self.history);
         for m in self.history.iter_mut().filter_map(Value::as_object_mut) { m.remove("images"); }
         let mut message = json!({"role":"user","content":user});
         if let Some(data) = self.image.take() { message["images"] = json!([data]); }

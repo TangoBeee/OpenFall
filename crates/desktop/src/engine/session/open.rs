@@ -94,6 +94,7 @@ impl Session {
         self.show.status(&format!("Opening {name}"));
         self.let_go();
         self.opened_tool = Some(name.to_string());
+        if self.background && !platform::is_browser(name) { self.leave_background(); }
         self.desk.open(name)?;
         self.taken_over(Some(name), gate)?;
         self.first_look(None, gate)?;
@@ -361,9 +362,25 @@ impl Session {
         // The results take longer than a page that only needs its search field.
         if let Some(r) = &self.at_results { self.next = if r.all { Next::Results } else { Next::Look }; }
         let url = self.at_results.as_ref().map_or(site.url, |r| r.url.clone());
+        #[cfg(feature = "realtime")]
+        if self.background {
+            crate::browser::background::check_background_url(&url, &self.user_request, crate::keep_out::rules()).into_result()?;
+            if let crate::browser::background::CrossSiteDecision::AskUser { from_origin, to_origin } = self.cross_site.check_outbound(&url, &url) {
+                gate.ask(
+                    &format!("Share information from {from_origin} with {to_origin}?"),
+                    &format!("{from_origin} -> {to_origin}"),
+                )?;
+                self.cross_site.approve(&from_origin, &to_origin);
+            }
+        }
         self.sought = crate::net::results::sought(&url);
         let tabs = if self.begun.is_some() { self.tabs_before() } else { None };
         self.desk.open_url(&url, browser.as_deref())?;
+        #[cfg(feature = "realtime")]
+        if self.background {
+            self.sources.record(&url);
+            self.emit_preview(&format!("Opening {}", bare(&site.host)));
+        }
         crate::agent::trace(began, "address sent");
         self.opened.insert(bare(&site.host).to_owned());
         // The next one is opened beside it at once: nothing is to be done on this page.

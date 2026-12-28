@@ -229,6 +229,17 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var windowWatches: [Int: () -> Void] = [:]
   var windowWatchRetries: [Int: Int] = [:]
   lazy var startWindowWatch: (Int, @escaping (String?) -> Void) -> (() -> Void)? = { [weak self] id, done in self?.spawnWindowWatch(id, done: done) }
+  lazy var bgCards: BgCardController = BgCardController(
+    onStop: { [weak self] id in
+      guard let self else { return }
+      self.bgCards.markStopped(id)
+      if let job = self.running.first(where: { $0.id == id }) ?? self.backlog.first(where: { $0.id == id }) {
+        self.stop(job)
+      }
+    },
+    onTakeOver: { [weak self] id, url in self?.takeOverBackground(id, url: url) },
+    onGiveBack: { [weak self] id in self?.giveBackBackground(id) }
+  )
   var watchRecorder: WatchRecorder?
   var timers = false
   var laterFile = ""
@@ -505,6 +516,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
           if status == "\u{1}awaits over" { self.watch(false); return }
           if status == "\u{1}watch-start" { self.startWatching(); return }
           if status == "\u{1}watch-stop" { self.stopWatching(); return }
+          if status.hasPrefix("\u{1}bg ") { self.bgCards.handleWire(status); return }
           if status.hasPrefix("\u{1}from ") { self.source = String(status.dropFirst(6)); return }
           if status.hasPrefix("\u{1}confirm ") { self.work.confirmation = String(status.dropFirst(9)); self.nextQuestion(); return }
           if status.hasPrefix("\u{1}settled ") { self.work.confirmation = nil; if self.owner === self.work { self.settled(Int(status.dropFirst(9)) ?? 0) }; return }
@@ -577,6 +589,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     let finished = work
     defer {
       if finished.run == nil {
+        bgCards.ended(finished.id)
         if finished.asked && !finished.cancelled && (!running.isEmpty || !unanswered.isEmpty) {
           finished.pendingSince = Date()
           unanswered.append(finished)
@@ -1095,6 +1108,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     endSpeech()
     show("")
     stopRun()
+    bgCards.closeAll()
     stopAllWindowWatches()
     CursorOverlay.shared.shutdown(into: home.map(global))
     guard home != nil, !Island.still() else { NSApp.terminate(nil); return }

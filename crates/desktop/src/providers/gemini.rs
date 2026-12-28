@@ -38,6 +38,7 @@ impl Gemini {
     }
 
     fn request(&mut self, user: &str) -> Value {
+        super::shorten_old_pages(&mut self.history);
         for message in &mut self.history {
             if let Some(parts) = message["parts"].as_array_mut() {
                 parts.retain(|part| part.get("inlineData").is_none());

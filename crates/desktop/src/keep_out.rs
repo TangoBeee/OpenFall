@@ -223,6 +223,8 @@ impl Desktop for Guard<'_> {
     fn replace_selection(&mut self, field: &FocusedText, with: &str, method: crate::engine::session::Replacement) -> Result<bool> { self.here()?; self.inner.replace_selection(field, with, method) }
     fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> { self.here()?; self.inner.replace_text_range(before, range, with) }
     fn upload_file(&mut self, index: usize, path: &std::path::Path) -> Result<bool> { self.here()?; self.inner.upload_file(index, path) }
+    fn set_background(&mut self, on: bool, request: &str) { self.inner.set_background(on, request) }
+    fn preview_frame(&mut self) -> Result<Option<Vec<u8>>> { self.here()?; self.inner.preview_frame() }
     fn watch_window(&mut self, window_id: Option<u64>) -> crate::agent::later::WatchSample {
         if window_id.is_none() {
             if let Err(why) = self.here() { return crate::agent::later::WatchSample::Refused(why); }

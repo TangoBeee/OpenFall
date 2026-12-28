@@ -2898,7 +2898,74 @@ extension Composer {
     setupDefaults.removeObject(forKey: "openfall.auto")
     onAuto = {}
     escape()
+    checkBackgroundCards()
     func escape() { _ = control(field, textView: NSTextView(), doCommandBy: #selector(NSResponder.cancelOperation(_:))) }
+  }
+
+  func checkBackgroundCards() {
+    // Background requests always start their own task and do not hijack foreground requests.
+    precondition(Destination.isBackgroundText("Compare these three laptops in the background"))
+    precondition(Destination.route("Compare these three laptops in the background", ["Open Notes"]) == .start)
+    precondition(Destination.route("Open Calculator", ["Compare these three laptops in the background"]) == .start)
+
+    var nowMs: UInt64 = 1000
+    var stopped: [String] = []
+    var taken: [(String, String)] = []
+    var givenBack: [String] = []
+    let ctrl = BgCardController(
+      onStop: { stopped.append($0) },
+      onTakeOver: { taken.append(($0, $1)) },
+      onGiveBack: { givenBack.append($0) },
+      clockMs: { nowMs }
+    )
+    ctrl.addWaiting(id: "t1", title: "Compare laptops")
+    precondition(ctrl.deck.card("t1")?.state == .waiting)
+    precondition(ctrl.handleWire("\u{1}bg start {\"id\":\"t1\",\"title\":\"Compare laptops\",\"step\":\"Opening reviews\"}"))
+    precondition(ctrl.deck.card("t1")?.state == .running)
+
+    let f1 = Data([1, 2, 3, 4]).base64EncodedString()
+    let f2 = Data([5, 6, 7, 8]).base64EncodedString()
+    nowMs = 1100
+    precondition(ctrl.handleWire("\u{1}bg update {\"id\":\"t1\",\"step\":\"Reading specs\",\"url\":\"https://a.example.org\",\"frame\":\"\(f1)\"}"))
+    // Identical frame while still: ignored.
+    nowMs = 2000
+    precondition(!ctrl.handleWire("\u{1}bg update {\"id\":\"t1\",\"step\":\"Reading specs\",\"url\":\"https://a.example.org\",\"frame\":\"\(f1)\"}"))
+    // Changed frame too soon: throttled.
+    nowMs = 1200
+    precondition(!ctrl.handleWire("\u{1}bg update {\"id\":\"t1\",\"step\":\"Reading specs\",\"url\":\"https://a.example.org\",\"frame\":\"\(f2)\"}"))
+    // Changed frame after interval: accepted.
+    nowMs = 1600
+    precondition(ctrl.handleWire("\u{1}bg update {\"id\":\"t1\",\"step\":\"Battery\",\"url\":\"https://b.example.org\",\"frame\":\"\(f2)\"}"))
+    precondition(ctrl.deck.card("t1")?.frameJPEG == Data([5, 6, 7, 8]))
+
+    // Pause for takeover, resume on give back, finish with answer + sources.
+    precondition(ctrl.handleWire("\u{1}bg paused {\"id\":\"t1\",\"url\":\"https://b.example.org\"}"))
+    precondition(ctrl.deck.card("t1")?.state == .pausedForUser)
+    precondition(ctrl.handleWire("\u{1}bg resumed {\"id\":\"t1\"}"))
+    precondition(ctrl.deck.card("t1")?.state == .running)
+    precondition(ctrl.handleWire("\u{1}bg done {\"id\":\"t1\",\"ok\":true,\"answer\":\"Model B lasts longest.\",\"sources\":[\"https://a.example.org\",\"https://b.example.org\"]}"))
+    precondition(ctrl.deck.card("t1")?.state == .done)
+    precondition(ctrl.deck.card("t1")?.sources == ["https://a.example.org", "https://b.example.org"])
+
+    precondition(!Destination.isBackgroundText("Play lofi music in the background"))
+    precondition(!Destination.isBackgroundText("Remove the tree in the background"))
+    // A finished card keeps its answer; one that was cut off never stays "running".
+    ctrl.ended("t1")
+    precondition(ctrl.deck.card("t1")?.state == .done)
+    ctrl.addWaiting(id: "t9", title: "Cut off")
+    ctrl.ended("t9")
+    precondition(ctrl.deck.card("t9")?.state == .stopped)
+    precondition(ctrl.handleWire("\u{1}bg gone {\"id\":\"t9\"}") && ctrl.deck.card("t9") == nil)
+
+    // Stacking layout in lower-right corner without overlap.
+    ctrl.addWaiting(id: "t2", title: "Task 2")
+    ctrl.addWaiting(id: "t3", title: "Task 3")
+    let rects = ctrl.deck.layoutRects(in: NSRect(x: 0, y: 0, width: 1440, height: 900))
+    precondition(rects.count == 3)
+    precondition(rects[0].1.maxX == 1440 - 16 && rects[0].1.minY == 16)
+    precondition(rects[1].1.minY == rects[0].1.maxY + 10)
+    precondition(rects[2].1.minY == rects[1].1.maxY + 10)
+    _ = (stopped, taken, givenBack)
   }
 }
 

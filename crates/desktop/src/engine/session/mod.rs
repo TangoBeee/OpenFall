@@ -128,7 +128,11 @@ impl Node {
         Self {
             key: key.into(),
             role: role.into(),
-            name: if matches!(role, "text" | "heading") { clip(name, NAME) } else { shorten(name, NAME) },
+            name: match role {
+                "page text" => clip(name, PAGE_TEXT),
+                "text" | "heading" => clip(name, NAME),
+                _ => shorten(name, NAME),
+            },
             value: clip(value, 2000),
             ..Default::default()
         }
@@ -562,7 +566,14 @@ pub trait Desktop {
     fn upload_file(&mut self, _index: usize, _path: &std::path::Path) -> Result<bool> {
         Ok(false)
     }
+    /// Put the browser lane into background mode (own tab / hidden window, never touches native desktop).
+    fn set_background(&mut self, _on: bool, _request: &str) {}
+    /// Capture a small JPEG preview frame of the background page without taking focus.
+    fn preview_frame(&mut self) -> Result<Option<Vec<u8>>> { Ok(None) }
 }
+
+/// How much of a page that is out of sight is read at once, in characters.
+pub(crate) const PAGE_TEXT: usize = 6000;
 
 pub trait Gate {
     fn woke(&self) -> bool { false }
@@ -883,6 +894,15 @@ pub struct Session {
     looked: Option<Instant>,
     /// A screenshot waiting to go to the model with the next turn.
     image: Option<Shot>,
+    /// Running a web task in the background (own browser tab/window, never touches front window).
+    pub background: bool,
+    #[cfg(feature = "realtime")]
+    pub(crate) sources: crate::browser::background::SourceTracker,
+    #[cfg(feature = "realtime")]
+    pub(crate) cross_site: crate::browser::background::CrossSiteGuard,
+    pub(crate) card_id: String,
+    pub(crate) last_preview_hash: u64,
+    pub(crate) last_preview_at: Option<Instant>,
 }
 
 /// Which of a long list to show: how it begins, and of the rest first the fields and what
@@ -1138,7 +1158,76 @@ impl Session {
             shot: None,
             looked: None,
             image: None,
+            background: false,
+            #[cfg(feature = "realtime")]
+            sources: Default::default(),
+            #[cfg(feature = "realtime")]
+            cross_site: Default::default(),
+            card_id: std::env::var("OPENFALL_TASK").unwrap_or_default(),
+            last_preview_hash: 0,
+            last_preview_at: None,
         }
+    }
+
+    /// Enable background web mode on this session and its desktop lane.
+    pub fn enable_background(&mut self, request: &str) {
+        self.background = true;
+        self.yield_to_user = false;
+        self.desk.set_background(true, request);
+    }
+
+    /// The task is over: its hidden tab goes with it.
+    pub fn close_background(&mut self) {
+        if self.background { self.desk.set_background(false, ""); }
+    }
+
+    /// It needs an app after all: from here on an ordinary task, in sight and without a card.
+    fn leave_background(&mut self) {
+        self.background = false;
+        self.yield_to_user = true;
+        self.desk.set_background(false, "");
+        if std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+            eprintln!("\u{1}bg gone {}", serde_json::json!({"id": self.card_id}));
+        }
+    }
+
+    /// Capture and emit a preview frame to the bar when the page changed (at most ~2 fps).
+    pub fn emit_preview(&mut self, step: &str) {
+        if !self.background || std::env::var_os("OPENFALL_BAR_STATUS").is_none() {
+            return;
+        }
+        let url = self.desk.document_url().unwrap_or_default();
+        #[cfg(feature = "realtime")]
+        if !url.is_empty() {
+            self.sources.record(&url);
+        }
+        let id = if self.card_id.is_empty() { "bg" } else { self.card_id.as_str() };
+        let short_step: String = step.chars().filter(|c| !c.is_control()).take(80).collect();
+        let can_snap = self.last_preview_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(450));
+        let mut frame_b64 = None;
+        if can_snap {
+            if let Ok(Some(jpeg)) = self.desk.preview_frame() {
+                let mut h: u64 = 14695981039346656037;
+                for &b in &jpeg {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(1099511628211);
+                }
+                if h != self.last_preview_hash {
+                    self.last_preview_hash = h;
+                    self.last_preview_at = Some(Instant::now());
+                    frame_b64 = Some(crate::capture::shot::base64(&jpeg));
+                }
+            }
+        }
+        let mut payload = serde_json::json!({
+            "id": id,
+            "step": short_step,
+            "url": url,
+        });
+        if let Some(b64) = frame_b64 {
+            payload["frame"] = serde_json::Value::String(b64);
+        }
+        eprintln!("\u{1}bg update {payload}");
     }
     /// In one line: a title with a line break in it could pass for a line of Openfall's own.
     pub fn app(&self) -> String {
@@ -1415,6 +1504,21 @@ impl Session {
         self.check_instance()?;
         self.fresh = None;
         let mut nodes = self.desk.read()?;
+        #[cfg(feature = "realtime")]
+        if self.background {
+            let url = self.desk.document_url().unwrap_or_default();
+            let title = self.desk.app();
+            if !url.is_empty() {
+                self.sources.record(&url);
+            }
+            if let Some(msg) = crate::browser::background::detect_bot_check(&title, &url, &nodes) {
+                return Err(msg.into());
+            }
+            let signed_in = crate::browser::background::looks_signed_in(&nodes, false);
+            self.cross_site.note_page(&url, signed_in, &nodes);
+            // The card names the page; which browser does the work is of no interest.
+            self.emit_preview(title.split_once(" — ").map_or(title.as_str(), |(_, page)| page));
+        }
         self.check_input_tab(&nodes)?;
         self.notice_private(&nodes);
         self.read_at = Some(Instant::now());

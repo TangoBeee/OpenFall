@@ -22,6 +22,19 @@ pub fn bare(text: &str) -> &str {
     s
 }
 
+/// True when a request asks to run in the background without taking the front window.
+pub fn is_background_text(text: &str) -> bool {
+    let low = text.to_lowercase();
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    // Music that plays in the background and things in the background of a picture are not web errands.
+    const OTHER: &[&str] = &[
+        "play", "listen", "put", "remove", "blur", "change", "replace", "erase", "crop", "set", "make", "add", "keep", "leave", "edit", "draw",
+    ];
+    if words.iter().take(4).any(|w| OTHER.contains(w)) { return false; }
+    let padded = format!(" {} ", words.join(" "));
+    [" in the background ", " in background ", " background research ", " in the bg "].iter().any(|p| padded.contains(p))
+}
+
 /// Safe short label for a task in the bar list and confirmation prompts.
 pub fn label(id: &str, last_text: &str) -> String {
     let lower = last_text.to_lowercase();
@@ -135,10 +148,13 @@ impl Destination {
         if jobs.is_empty() {
             return Self::Start;
         }
-        if matches!(first, "meanwhile" | "separately") {
+        if matches!(first, "meanwhile" | "separately") || is_background_text(line) {
             return Self::Start;
         }
         if jobs.len() == 1 && first != "stop" {
+            if is_background_text(jobs[0]) && Self::matches(line, jobs).is_empty() {
+                return Self::Start;
+            }
             return Self::More(0);
         }
         if first == "also" {
@@ -885,5 +901,36 @@ mod tests {
     fn private_task_label_hides_words() {
         assert_eq!(label("abc123", "open incognito window"), "Private task");
         assert_eq!(label("abc123", "12345"), "Task abc");
+    }
+
+    #[test]
+    fn background_tasks_get_own_processes_cap_at_three_and_never_hijack_foreground() {
+        for other in ["Play lofi music in the background", "Can you blur the people in the background", "remove the tree in the background"] {
+            assert!(!is_background_text(other), "{other}");
+        }
+        let mut tasks = Tasks::default();
+        // 4 background requests: first 3 start immediately, 4th waits in line.
+        let c1 = tasks.route("Compare these three laptops in the background", false);
+        assert!(matches!(c1.as_slice(), [TaskCmd::Start { id, .. }] if id == "t001"));
+        let c2 = tasks.route("Check train times in the background", false);
+        assert!(c2.iter().any(|c| matches!(c, TaskCmd::Start { id, shared: true, .. } if id == "t002")));
+        let c3 = tasks.route("Find hotel prices in the background", false);
+        assert!(c3.iter().any(|c| matches!(c, TaskCmd::Start { id, shared: true, .. } if id == "t003")));
+        assert_eq!(tasks.running.len(), 3);
+        let c4 = tasks.route("Research solar panels in the background", false);
+        assert_eq!(c4, vec![TaskCmd::Say("Queued · 1 waiting".into())]);
+        assert_eq!(tasks.backlog.len(), 1);
+
+        // Finishing one starts the waiting 4th task.
+        let resumed = tasks.on_finished("t001");
+        assert!(resumed.iter().any(|c| matches!(c, TaskCmd::Start { line, .. } if line == "Research solar panels in the background")));
+        assert_eq!(tasks.running.len(), 3);
+        assert!(tasks.backlog.is_empty());
+
+        // Foreground request while 1 background task is running starts a new task, not More(0).
+        let mut single = Tasks::default();
+        single.route("Compare these three laptops in the background", false);
+        let fg = single.route("Open Calculator", false);
+        assert!(fg.iter().any(|c| matches!(c, TaskCmd::Start { line, .. } if line == "Open Calculator")));
     }
 }

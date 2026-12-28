@@ -461,7 +461,7 @@ extension Composer {
     let phrase = Ear.bare(said)
     let alias = isVoiceShortcut(phrase)
     let lower = phrase.lowercased()
-    let definition = lower.hasPrefix("when i say ") || lower.hasPrefix("whenever i say ")
+    let definition = lower.hasPrefix("when i say ") || lower.hasPrefix("whenever i say ") || Ear.namesShortcut(lower)
     if asking == nil, run == nil, !speaker.on, !typing, field.stringValue.isEmpty,
       !moment.aside, Ear.named(said) || moment.first || moment.called,
       (sure ?? 1) >= Ear.Moment.clear, alias || definition {

@@ -12,6 +12,7 @@ use crate::{
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
+pub(crate) mod abroad;
 pub(crate) mod answer;
 pub(crate) mod app_notes;
 pub(crate) mod ask;
@@ -2536,7 +2537,21 @@ fn long_task_invalid_second_wait() {
 }
 
 fn thinking(request: &str, first: bool, trouble: bool) -> (bool, bool) {
-    (first && request.split_whitespace().nth(25).is_some(), trouble)
+    (first && much(request), trouble)
+}
+/// Is there enough in it to be worth a thought? Long, or many parts. Told by its shape, in any language;
+/// words in quotes are only to be written down.
+fn much(request: &str) -> bool {
+    let mut quoted = false;
+    let own: String = request.chars().map(|c| match c { '"' => { quoted = !quoted; ' ' } '“' | '«' | '「' => { quoted = true; ' ' } '”' | '»' | '」' => { quoted = false; ' ' } _ if quoted => ' ', c => c }).collect();
+    // A quote that never ends is none.
+    let own = if quoted { request } else { &own };
+    // Some languages write no spaces: two of their letters are about a word.
+    let dense = |c: &char| matches!(*c, '\u{0e00}'..='\u{0eff}' | '\u{1000}'..='\u{109f}' | '\u{1780}'..='\u{17ff}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}');
+    let size = |t: &str| t.split_whitespace().filter(|w| !w.chars().any(|c| dense(&c))).count() + t.chars().filter(dense).count() / 2;
+    let whole = size(own);
+    if whole > 25 { return true; }
+    whole >= 12 && own.split([',', ';', '.', '!', '?', '\n', '、', '。', '，', '；', '？', '！', '،', '؟', '।']).filter(|p| size(p) > 1).count().max(guard::parts(own)) >= 4
 }
 
 #[test]
@@ -2546,4 +2561,7 @@ fn thought_on_the_first_long_turn_and_after_trouble() {
     assert_eq!(thinking(&long, true, false), (true, false));
     assert_eq!(thinking(&long, false, false), (false, false));
     assert_eq!(thinking("open this", false, true), (false, true));
+    for r in ["Compara los tres vuelos, elige el más barato, evita las escalas largas, y guarda el resultado", "sort them by price, drop those without reviews, keep the five best, and write why", "请比较这三个航班的价格和时间，选出最便宜而且没有长时间转机的那一个，然后把结果和理由一起写进备忘录里，再告诉我明天几点出发。"] { assert!(much(r), "{r}"); }
+    for r in ["open notes, write hello and save it", "打开备忘录，写你好", "play some music", "write \"one, two, three, four, five, six, seven, eight, nine, ten, eleven, twelve, thirteen\" in the note", "it's 5\" wide"] { assert!(!much(r), "{r}"); }
+    assert!(much(&format!("a \"{}", "word ".repeat(26))));
 }

@@ -110,6 +110,7 @@ func checkSentences() {
   precondition(after("find a cheap cable", 0.5, finished: 0.95).ended && !after("find a cheap cable and", 1.7, finished: 0.95).ended)
   precondition(Ear.patience("एक सस्ता केबल ढूंढो", 0.95) < 0.4 && Ear.unfinished("open my"))
   precondition(Ear.bareOpen("Aapan fall open Amazon") && !Ear.bareOpen("Aapan fall open Amazon and search for pens"))
+  precondition(Ear.namesShortcut("wenn ich feierabend sage, spiel musik") && Ear.namesShortcut("jab main kaam bolun to notes kholo") && !Ear.namesShortcut("wenn ich morgen komme"))
 }
 
 /// Who a sentence is for.

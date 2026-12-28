@@ -19,7 +19,7 @@ fn evidence(s: &mut Session, said: &str) -> Match {
         || providers::limit::parse(said).is_some() || platform::setting::requested(said).is_some()
         || agent::later::mentions(said) || agent::cart::recognizes(said) || platform::layout_requested(&lower)
         || s.memory.match_shortcut(said).is_some()
-        || lower.starts_with("when i say ") || lower.starts_with("whenever i say ")
+        || lower.starts_with("when i say ") || lower.starts_with("whenever i say ") || agent::abroad::shortcut(said).is_some()
         || lower.split_whitespace().any(|w| matches!(w, "remember" | "forget" | "shortcuts" | "reminders" | "timer" | "scheduled"))
         || agent::shortcuts::volume_request(&lower) {
         return Match::Other(lower);

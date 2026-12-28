@@ -50,6 +50,14 @@ extension Ear {
   static let name = #"^(hey |hi |ok |okay |he |hey, )?((open|aapan|apan|aap|upon|up and|up) ?(fall|falls|fault|fold|foal|fowl|fal)\b|(aapan|apan) (phone|fone|full|for|fell|fault|call)\b|open (full|for|four|file|ball|fell)$|((open|aap|upon|up and) (phone|fone|full|call)|(often|i|top|top and) (fall|full|phone)),?(?= (open|close|click|search|find|add|remove|play|go to|send|message|reply|order|buy|book|write|type|create|scroll|show|turn|what|how|where|when|who|why|can you|please) \w| (stop|cancel|wait)\b)|open(?= open \w))[\s,.!?]*"#
   static func named(_ text: String) -> Bool { text.range(of: name, options: [.regularExpression, .caseInsensitive]) != nil }
   /// The sentence without its name in front.
+  /// "Cuando diga …", "wenn ich … sage": a shortcut of one's own is told. The engine reads the rest.
+  static func namesShortcut(_ low: String) -> Bool {
+    if ["cuando diga ", "cuando digo ", "cuando yo diga ", "quand je dis ", "lorsque je dis ", "quando eu disser ", "quando eu digo ", "quando eu falar "].contains(where: low.hasPrefix) { return true }
+    if low.hasPrefix("wenn ich ") { return low.split(whereSeparator: { " ,".contains($0) }).dropFirst(2).contains("sage") }
+    return ["जब मैं ", "jab main ", "jab mai "].contains(where: low.hasPrefix)
+      && low.split(whereSeparator: { " ,".contains($0) }).dropFirst(2).contains { ["कहूँ", "कहूं", "बोलूँ", "बोलूं", "kahun", "kahoon", "kahu", "bolun", "bolu", "boloon"].contains(String($0)) }
+  }
+
   static func bare(_ text: String) -> String {
     let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let r = text.range(of: name, options: [.regularExpression, .caseInsensitive]) else { return text }

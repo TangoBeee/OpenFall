@@ -28,7 +28,9 @@ fn dollars(s: &str) -> Option<f64> {
 
 pub(crate) fn parse(words: &str) -> Option<f64> {
     let s = words.trim().to_lowercase();
-    Some(match s.trim_end_matches('.') {
+    let s = s.trim_end_matches(['.', '!', '।']);
+    if let Some(said) = crate::agent::abroad::spending(s) { return amount(&said); }
+    Some(match s {
         "turn off the daily spending limit" => 0.,
         s => amount(s.strip_prefix("set ")?.trim_start_matches("my ").trim_start_matches("the ").strip_prefix("daily spending limit to ")?)?,
     })
@@ -179,6 +181,8 @@ fn a_daily_limit_asks_once_and_never_blocks_by_mistake() {
     assert_eq!(parse("set the daily spending limit to $2.50"),Some(2.5));
     assert_eq!(parse("turn off the daily spending limit"),Some(0.));
     assert_eq!(parse("set daily spending limit to $4 and send it"),None);
+    for (said, value) in [("Pon mi límite diario de gasto en 5 dólares.", 5.), ("mets ma limite de dépenses quotidienne à 2,50 dollars", 2.5), ("Setze mein tägliches Ausgabenlimit auf 10 Dollar", 10.), ("defina meu limite diário de gastos para $8", 8.), ("मेरी रोज़ की खर्च सीमा ५ डॉलर करो", 5.), ("meri daily kharch limit 7 dollar karo", 7.), ("quita el límite diario de gasto", 0.), ("schalte das tageslimit aus", 0.)] { assert_eq!(parse(said), Some(value), "{said}"); }
+    for said in ["pon mi límite diario de gasto en 5 dólares y mándalo", "was ist mein tageslimit", "quita el límite", "mets ma limite de dépenses quotidienne à zéro"] { assert_eq!(parse(said), None, "{said}"); }
     fs::remove_dir_all(dir).unwrap();
 }
 

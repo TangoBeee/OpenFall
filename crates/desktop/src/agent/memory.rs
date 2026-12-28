@@ -196,7 +196,8 @@ fn parse_shortcut_def(trimmed: &str) -> Option<(String, String)> {
             }
         }
         // Speech is often written down without its commas: the second part begins with what to do.
-        const DO: [&str; 24] = ["open", "play", "start", "run", "show", "close", "search", "turn", "set", "go", "launch", "find", "check", "read", "mute", "pause",
+        const DO: [&str; 45] = ["abre", "abra", "pon", "cierra", "busca", "muestra", "ouvre", "lance", "mets", "ferme", "cherche", "montre", "öffne", "starte", "spiel", "spiele", "schließe", "zeig", "toca", "fecha", "mostra",
+            "open", "play", "start", "run", "show", "close", "search", "turn", "set", "go", "launch", "find", "check", "read", "mute", "pause",
             "make", "create", "put", "move", "please", "then", "you", "i"];
         let at = rest.match_indices(' ').map(|(i, _)| i + 1)
             .find(|i| rest[*i..].split(' ').next().is_some_and(|w| DO.iter().any(|d| w.eq_ignore_ascii_case(d))))?;
@@ -212,6 +213,7 @@ fn parse_shortcut_def(trimmed: &str) -> Option<(String, String)> {
 
 /// The person speaks about their shortcuts.
 pub(crate) fn shortcut_command(text: &str) -> bool {
+    if super::abroad::shortcut(strip_wake(text.trim())).is_some() { return true; }
     let text = strip_wake(text.trim()).to_ascii_lowercase();
     ["when i say ", "whenever i say ", "forget ", "remove shortcut ", "remove the shortcut ",
         "delete shortcut ", "delete the shortcut "].iter().any(|p| text.starts_with(p))
@@ -508,7 +510,8 @@ impl Memory {
     /// Create, list, or forget voice shortcuts without a model.
     pub fn shortcut_command_with_ticket(&mut self, text: &str, ticket: &mut Option<PathBuf>) -> Result<Option<String>, String> {
         let raw = text.trim();
-        let trimmed = strip_wake(raw);
+        let english = super::abroad::shortcut(strip_wake(raw));
+        let trimmed = english.as_deref().unwrap_or(strip_wake(raw));
         let plain = trimmed.trim_end_matches(['.', '!', '?', '。', '！', '？', '।']).trim();
         if matches!(
             plain.to_ascii_lowercase().as_str(),

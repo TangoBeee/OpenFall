@@ -1,5 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot\.."
+# Slower to build and a sixth smaller; only packages need that.
+$env:CARGO_PROFILE_RELEASE_LTO = "fat"; $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1"
 cargo build --workspace --release --locked
 if ($LASTEXITCODE) { throw 'Release build failed' }
 $desktop = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages |

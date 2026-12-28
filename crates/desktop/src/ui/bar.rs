@@ -86,6 +86,7 @@ struct TaskProc {
 }
 
 struct Bar {
+    linked: linked::Linked,
     events: mpsc::Receiver<Event>,
     send: mpsc::Sender<Event>,
     practice: Option<usize>,
@@ -564,6 +565,7 @@ impl Bar {
     }
 
     fn tools(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Linked devices…").clicked() { self.linked.open = true; }
         ui.menu_button("Bar monitor", |ui| {
             for (id, [_,_,w,h]) in crate::platform::displays() {
                 if ui.button(format!("{id} · {w} × {h}")).clicked() {
@@ -720,6 +722,7 @@ impl Bar {
             return;
         }
         self.drop_check();
+        if crate::link::words(&text).is_some() { self.linked.open = true; return; }
         if let Some(on) = auto_wish(&text) {
             if on && !self.auto { (self.offers, self.expanded) = (true, true); return; }
             if !on { self.set_auto(false); }
@@ -979,6 +982,7 @@ impl Bar {
         changed
     }
     fn on_summon(&mut self, ctx: &egui::Context) {
+        self.linked.ready();
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         let voice_ready = (cfg!(feature = "mic") && self.provider == "realtime") || super::shortcut::whisper_ready();
@@ -1041,6 +1045,7 @@ fn drawable(ctx: &egui::Context, text: &str) -> String {
 }
 
 mod view;
+mod linked;
 
 fn check_update(tx: mpsc::Sender<Event>, ctx: egui::Context) {
     if crate::net::update::REPOSITORY.is_empty() { return; }
@@ -1115,6 +1120,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 focus_input: false,
                 _bar_lock: bar_lock,
                 save_failed: false,
+                linked: { let mut linked = linked::Linked::default(); linked.ready(); linked },
                 agents,
                 provider,
                 model: String::new(),

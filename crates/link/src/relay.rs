@@ -1,9 +1,9 @@
-//! One listener and database per vault. Expose the loopback socket through a secure tunnel.
+//! Opaque relay storage and authenticated links.
 use super::*;
 use rusqlite::{params, Connection};
 use std::{
     collections::HashMap,
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     path::Path,
     sync::{
         mpsc::{self, SyncSender},
@@ -11,19 +11,52 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tungstenite::{protocol::WebSocketConfig, Message, WebSocket};
+use tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig, stream::MaybeTlsStream, Message, WebSocket};
 
-type Socket = WebSocket<TcpStream>;
+type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 const DOWN: &str = "Linked memory is unavailable.";
+const ROSTER_LIMIT: usize = 32 * 1024;
 const TIME: Duration = Duration::from_secs(3);
 fn config() -> WebSocketConfig {
-    WebSocketConfig::default().max_message_size(Some(LIMIT + 33)).max_frame_size(Some(LIMIT + 33))
+    WebSocketConfig::default().max_message_size(Some(LIMIT + ROSTER_LIMIT + 36)).max_frame_size(Some(LIMIT + ROSTER_LIMIT + 36))
 }
 fn socket(s: TcpStream) -> Result<TcpStream> {
     s.set_read_timeout(Some(TIME)).map_err(|_| DOWN)?;
     s.set_write_timeout(Some(TIME)).map_err(|_| DOWN)?;
     s.set_nodelay(true).map_err(|_| DOWN)?;
     Ok(s)
+}
+fn tcp_mut(ws: &mut Socket) -> &mut TcpStream {
+    match ws.get_mut() {
+        MaybeTlsStream::Plain(tcp) => tcp,
+        MaybeTlsStream::Rustls(tls) => &mut tls.sock,
+        _ => unreachable!(),
+    }
+}
+fn client_tls() -> Result<Arc<rustls::ClientConfig>> {
+    use std::sync::OnceLock;
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(config) = CONFIG.get() { return Ok(config.clone()); }
+    let mut roots = rustls::RootCertStore::empty();
+    #[cfg(not(target_os = "android"))]
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    #[cfg(target_os = "android")]
+    {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let apex = Path::new("/apex/com.android.conscrypt/cacerts");
+        let system = if apex.is_dir() { apex } else { Path::new("/system/etc/security/cacerts") };
+        for entry in std::fs::read_dir(system).map_err(|_| DOWN)?.flatten() {
+            if let Ok(certs) = CertificateDer::pem_file_iter(entry.path()) {
+                roots.add_parsable_certificates(certs.flatten());
+            }
+        }
+    }
+    if roots.is_empty() { return Err("No system certificates are available for the relay."); }
+    #[allow(deprecated)] // ring is the TLS provider already used by the engine.
+    let cfg = Arc::new(rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions().map_err(|_| DOWN)?
+        .with_root_certificates(roots).with_no_client_auth());
+    Ok(CONFIG.get_or_init(|| cfg).clone())
 }
 fn send(ws: &mut Socket, b: Vec<u8>) -> Result<()> {
     ws.send(Message::Binary(b.into())).map_err(|_| DOWN)
@@ -38,16 +71,50 @@ fn read(ws: &mut Socket) -> Result<Vec<u8>> {
 pub struct Endpoint {
     pub address: SocketAddr,
     pub access: Key,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
 }
 impl Endpoint {
-    fn connect(&self, kind: u8) -> Result<Socket> {
-        if !self.address.ip().is_loopback() {
-            return Err(DOWN);
+    pub fn relay(url: &str, access: Key) -> Result<Self> {
+        let req = url.into_client_request().map_err(|_| DOWN)?;
+        if req.uri().scheme_str() != Some("wss") || req.uri().host().is_none()
+            || url.len() > 1024 || req.uri().authority().is_some_and(|a| a.as_str().contains('@'))
+        {
+            return Err("Enter a wss:// relay address.");
         }
+        Ok(Self { address: ([127, 0, 0, 1], 0).into(), access, url: Some(url.into()), direct: false })
+    }
+    pub fn direct(address: SocketAddr) -> Result<Self> {
+        let lan = match address.ip() {
+            std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
+            std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_loopback(),
+        };
+        if address.port() == 0 || !lan {
+            return Err("Enter the computer’s local network address and port.");
+        }
+        Ok(Self { address, access: [0; 32], url: None, direct: true })
+    }
+    fn websocket(&self) -> Result<Socket> {
+        if let Some(url) = &self.url {
+            let req = url.as_str().into_client_request().map_err(|_| DOWN)?;
+            if req.uri().scheme_str() != Some("wss") { return Err(DOWN); }
+            let host = req.uri().host().ok_or(DOWN)?.trim_matches(['[', ']']);
+            let addresses = (host, req.uri().port_u16().unwrap_or(443)).to_socket_addrs().map_err(|_| DOWN)?;
+            let tcp = addresses.take(4).find_map(|a| TcpStream::connect_timeout(&a, TIME).ok()).ok_or(DOWN)?;
+            let tls = tungstenite::Connector::Rustls(client_tls()?);
+            return tungstenite::client_tls_with_config(req, socket(tcp)?, Some(config()), Some(tls))
+                .map(|(ws, _)| ws).map_err(|_| DOWN);
+        }
+        if !self.direct && !self.address.ip().is_loopback() { return Err(DOWN); }
         let tcp = socket(TcpStream::connect_timeout(&self.address, TIME).map_err(|_| DOWN)?)?;
-        let (mut ws, _) =
-            tungstenite::client::client_with_config(format!("ws://{}/", self.address), tcp, Some(config()))
-                .map_err(|_| DOWN)?;
+        tungstenite::client::client_with_config(
+            format!("ws://{}/", self.address), MaybeTlsStream::Plain(tcp), Some(config()),
+        ).map(|(ws, _)| ws).map_err(|_| DOWN)
+    }
+    fn connect(&self, kind: u8) -> Result<Socket> {
+        let mut ws = self.websocket()?;
         send(&mut ws, [&[kind][..], &self.access].concat())?;
         Ok(ws)
     }
@@ -59,48 +126,93 @@ impl Endpoint {
         self.exchange(r, false, false)
     }
     fn exchange(&self, r: &mut Replica, publish: bool, repair: bool) -> Result<()> {
-        let mut copy = Replica::new(r.me.clone(), r.vault.clone())?;
+        if self.direct { return direct_sync(self, r); }
         let mut ws = self.connect(1)?;
-        let mut previous = [0; 32];
-        let mut seen = Vec::new();
+        let roster = read(&mut ws)?;
+        let mut records = Vec::new();
         loop {
             let data = read(&mut ws)?;
-            if data.is_empty() {
-                break;
-            }
-            if seen.len() >= 5 || data.len() < 244 || seen.contains(&data[44..76].to_vec()) {
+            if data.is_empty() { break; }
+            let writer = check(&data)?;
+            if records.len() >= 5 || data[4..36] != r.vault.id
+                || records.iter().any(|(id, _)| id == &writer)
+            {
                 return Err(BAD);
             }
-            check(&data)?;
-            if data[4..36] == r.vault.id && data[36..44] < r.vault.generation.to_be_bytes()[..] {
-                if r.me.member.sign != r.vault.admin || !publish {
-                    return Err(BAD);
-                }
-                seen.push(data[44..76].to_vec());
+            records.push((writer, data));
+        }
+        let generation = r.vault.generation.to_be_bytes();
+        let new = records.iter().find(|(_, data)| data[36..44] > generation[..]);
+        let vault = if let Some((_, data)) = new {
+            let v = unpack_roster(r, &roster)?;
+            if data[36..44] != v.generation.to_be_bytes() { return Err(BAD); }
+            v
+        } else { r.vault.clone() };
+        let mut copy = Replica::new(r.me.clone(), vault)?;
+        let mut previous = [0; 32];
+        for (writer, data) in records {
+            if data[36..44] < generation[..] && r.me.member.sign == r.vault.admin && publish {
                 continue;
             }
             copy.apply(&data)?;
-            seen.push(data[44..76].to_vec());
-            if data[44..76] == r.me.member.sign {
-                previous = Sha256::digest(&data).into()
-            }
+            if writer == r.me.member.sign { previous = Sha256::digest(&data).into(); }
         }
-        // Yrs snapshots compare both state vectors and deletion sets. Repair a
-        // rolled-back relay from the local copy even on a read.
         let remote = copy.doc.transact().snapshot();
-        copy.apply(&r.snapshot()?)?;
+        carry(&mut copy, r)?;
         if publish || repair && remote != copy.doc.transact().snapshot() {
             let record = copy.snapshot()?;
-            send(&mut ws, [previous.as_slice(), &record].concat())?;
-            if read(&mut ws)? != Sha256::digest(&record).as_slice() {
-                return Err(DOWN);
-            }
+            let roster = if copy.me.member.sign == copy.vault.admin { pack_roster(&copy)? } else { vec![] };
+            send(&mut ws, [previous.as_slice(), &(roster.len() as u32).to_be_bytes(), &roster, &record].concat())?;
+            if read(&mut ws)? != Sha256::digest(&record).as_slice() { return Err(DOWN); }
         } else {
-            send(&mut ws, vec![])?
+            send(&mut ws, vec![])?;
         }
         *r = copy;
         Ok(())
     }
+}
+
+pub(crate) fn carry(to: &mut Replica, from: &Replica) -> Result<()> {
+    let data = from.doc.transact().encode_state_as_update_v1(&StateVector::default());
+    to.doc.transact_mut().apply_update(Update::decode_v1(&data).map_err(|_| BAD)?).map_err(|_| BAD)
+}
+
+fn roster_noise() -> Result<snow::Builder<'static>> {
+    Ok(snow::Builder::new("Noise_X_25519_ChaChaPoly_SHA256".parse().map_err(|_| BAD)?))
+}
+
+fn pack_roster(r: &Replica) -> Result<Vec<u8>> {
+    let data = serde_json::to_vec(&r.vault).map_err(|_| BAD)?;
+    let mut packets = Vec::new();
+    let mut out = vec![0; data.len() + 128];
+    for member in &r.vault.members {
+        let mut hs = roster_noise()?.local_private_key(&r.me.private).map_err(|_| BAD)?
+            .remote_public_key(&member.transport).map_err(|_| BAD)?.build_initiator().map_err(|_| BAD)?;
+        let len = hs.write_message(&data, &mut out).map_err(|_| BAD)?;
+        packets.extend_from_slice(&(len as u16).to_be_bytes());
+        packets.extend_from_slice(&out[..len]);
+    }
+    if packets.len() > ROSTER_LIMIT { return Err(BAD); }
+    Ok(packets)
+}
+
+fn unpack_roster(r: &Replica, mut packets: &[u8]) -> Result<Vault> {
+    if packets.len() > ROSTER_LIMIT { return Err(BAD); }
+    let admin = r.vault.members.iter().find(|m| m.sign == r.vault.admin).ok_or(BAD)?;
+    for _ in 0..5 {
+        let n = u16::from_be_bytes(packets.get(..2).ok_or(BAD)?.try_into().map_err(|_| BAD)?) as usize;
+        let packet = packets.get(2..2 + n).ok_or(BAD)?;
+        packets = &packets[2 + n..];
+        let mut hs = roster_noise()?.local_private_key(&r.me.private).map_err(|_| BAD)?.build_responder().map_err(|_| BAD)?;
+        let mut plain = vec![0; n];
+        if let Ok(size) = hs.read_message(packet, &mut plain) {
+            if hs.get_remote_static() != Some(admin.transport.as_slice()) { return Err(BAD); }
+            let v: Vault = serde_json::from_slice(&plain[..size]).map_err(|_| BAD)?;
+            if v.admin != r.vault.admin || v.id != r.vault.id || v.generation <= r.vault.generation { return Err(BAD); }
+            return Ok(v);
+        }
+    }
+    Err(BAD)
 }
 
 struct Rate {
@@ -124,42 +236,92 @@ impl Rate {
     }
 }
 type Pipe = SyncSender<Vec<u8>>;
+type Rooms = HashMap<(Key, Key), (Pipe, SyncSender<Pipe>)>;
 struct Relay {
-    access: Key,
     db: Mutex<Connection>,
-    waiting: Mutex<HashMap<Key, (Pipe, SyncSender<Pipe>)>>,
+    waiting: Mutex<Rooms>,
+    active: Mutex<HashMap<Key, usize>>,
+}
+fn schema(db: &Connection) -> Result<()> {
+    db.busy_timeout(TIME).map_err(|_| DOWN)?;
+    db.execute_batch("PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS vaults (id BLOB PRIMARY KEY, roster BLOB NOT NULL DEFAULT x'');
+        CREATE TABLE IF NOT EXISTS snapshots (vault BLOB REFERENCES vaults(id) ON DELETE CASCADE,
+            writer BLOB, body BLOB NOT NULL, PRIMARY KEY(vault,writer));").map_err(|_| DOWN)
+}
+fn access_id(access: &Key) -> Key {
+    Sha256::digest(access).into()
+}
+pub fn provision(path: &Path, access: Key, enabled: bool) -> Result<()> {
+    let db = Connection::open(path).map_err(|_| DOWN)?;
+    schema(&db)?;
+    if enabled {
+        db.execute("INSERT OR IGNORE INTO vaults(id) VALUES(?1)", [access_id(&access).as_slice()])
+    } else {
+        db.execute_batch("PRAGMA secure_delete=ON").map_err(|_| DOWN)?;
+        db.execute("DELETE FROM vaults WHERE id=?1", [access_id(&access).as_slice()])
+    }.map_err(|_| DOWN)?;
+    Ok(())
 }
 impl Relay {
-    fn new(db: Connection, access: Key) -> Result<Self> {
-        db.execute_batch("CREATE TABLE IF NOT EXISTS records(writer BLOB PRIMARY KEY,body BLOB NOT NULL)")
-            .map_err(|_| DOWN)?;
-        Ok(Self { db: Mutex::new(db), access, waiting: Mutex::new(HashMap::new()) })
+    fn new(mut db: Connection, legacy: Option<Key>) -> Result<Self> {
+        schema(&db)?;
+        if let Some(access) = legacy {
+            let tx = db.transaction().map_err(|_| DOWN)?;
+            let id = access_id(&access);
+            tx.execute("INSERT OR IGNORE INTO vaults(id) VALUES(?1)", [id.as_slice()]).map_err(|_| DOWN)?;
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='records')", [], |r| r.get(0)).map_err(|_| DOWN)? {
+                tx.execute("INSERT OR IGNORE INTO snapshots SELECT ?1,writer,body FROM records", [id.as_slice()]).map_err(|_| DOWN)?;
+                tx.execute("DROP TABLE records", []).map_err(|_| DOWN)?;
+            }
+            tx.commit().map_err(|_| DOWN)?;
+        }
+        Ok(Self { db: Mutex::new(db), waiting: Mutex::new(HashMap::new()), active: Mutex::new(HashMap::new()) })
+    }
+    fn roster(db: &Connection, vault: &Key) -> Result<Vec<u8>> {
+        db.query_row("SELECT roster FROM vaults WHERE id=?1", [vault.as_slice()], |r| r.get(0)).map_err(|_| DOWN)
     }
     fn handle(&self, s: TcpStream) -> Result<()> {
-        let mut ws = tungstenite::accept_with_config(socket(s)?, Some(config())).map_err(|_| DOWN)?;
+        let mut ws = tungstenite::accept_with_config(MaybeTlsStream::Plain(socket(s)?), Some(config())).map_err(|_| DOWN)?;
         let hello = read(&mut ws)?;
-        if hello.len() != 33 || Sha256::digest(&hello[1..]) != Sha256::digest(self.access) {
-            return Err(DOWN);
+        let access: Key = hello.get(1..).ok_or(DOWN)?.try_into().map_err(|_| DOWN)?;
+        let vault = access_id(&access);
+        {
+            let db = self.db.lock().map_err(|_| DOWN)?;
+            Self::roster(&db, &vault)?;
         }
-        match hello[0] {
-            1 => self.records(&mut ws),
-            2 => self.live(&mut ws),
+        {
+            let mut active = self.active.lock().map_err(|_| DOWN)?;
+            let count = active.entry(vault).or_default();
+            if *count >= 8 { return Err(DOWN); }
+            *count += 1;
+        }
+        let result = match hello[0] {
+            1 => self.records(&mut ws, &vault),
+            2 => self.live(&mut ws, &vault),
             _ => Err(BAD),
+        };
+        let mut active = self.active.lock().map_err(|_| DOWN)?;
+        if let Some(count) = active.get_mut(&vault) {
+            *count -= 1;
+            if *count == 0 { active.remove(&vault); }
         }
+        result
     }
     // One complete Yrs update per writer. Compare and swap protects a restored or
     // racing writer from overwriting a snapshot it hasn't merged.
-    fn records(&self, ws: &mut Socket) -> Result<()> {
-        let rows = {
+    fn records(&self, ws: &mut Socket, vault: &Key) -> Result<()> {
+        let (roster, rows) = {
             let db = self.db.lock().map_err(|_| DOWN)?;
-            let mut q = db.prepare("SELECT body FROM records LIMIT 6").map_err(|_| DOWN)?;
+            let mut q = db.prepare("SELECT body FROM snapshots WHERE vault=?1 LIMIT 6").map_err(|_| DOWN)?;
             let rows = q
-                .query_map([], |r| r.get::<_, Vec<u8>>(0))
+                .query_map([vault.as_slice()], |r| r.get::<_, Vec<u8>>(0))
                 .map_err(|_| DOWN)?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|_| DOWN)?;
-            rows
+            (Self::roster(&db, vault)?, rows)
         };
+        send(ws, roster)?;
         for row in rows {
             send(ws, row)?
         }
@@ -168,37 +330,47 @@ impl Relay {
         if msg.is_empty() {
             return Ok(());
         }
-        let record = msg.get(32..).ok_or(BAD)?;
+        let n = u32::from_be_bytes(msg.get(32..36).ok_or(BAD)?.try_into().map_err(|_| BAD)?) as usize;
+        if n > ROSTER_LIMIT { return Err(BAD); }
+        let roster = msg.get(36..36 + n).ok_or(BAD)?;
+        let record = msg.get(36 + n..).ok_or(BAD)?;
         let writer = check(record)?;
         {
             use rusqlite::OptionalExtension;
             let mut db = self.db.lock().map_err(|_| DOWN)?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| DOWN)?;
             let first: Option<Vec<u8>> =
-                tx.query_row("SELECT body FROM records LIMIT 1", [], |r| r.get(0)).optional().map_err(|_| DOWN)?;
+                tx.query_row("SELECT body FROM snapshots WHERE vault=?1 LIMIT 1", [vault.as_slice()], |r| r.get(0)).optional().map_err(|_| DOWN)?;
             if let Some(old) = first {
                 if old.len() < 244 || old[4..36] != record[4..36] || old[36..44] > record[36..44] {
                     return Err(BAD);
                 }
                 // Each writer carries the admin's signed grant for this generation.
                 if old[36..44] < record[36..44] {
-                    tx.execute("DELETE FROM records", []).map_err(|_| DOWN)?;
+                    if n == 0 { return Err(BAD); }
+                    tx.execute("DELETE FROM snapshots WHERE vault=?1", [vault.as_slice()]).map_err(|_| DOWN)?;
                 }
             }
-            Self::prior(&tx, &writer, &msg[..32])?;
-            tx.execute("INSERT OR REPLACE INTO records VALUES(?1,?2)", params![writer.as_slice(), record])
+            Self::prior(&tx, vault, &writer, &msg[..32])?;
+            if n != 0 {
+                if writer.as_slice() != &record[4..36] { return Err(BAD); }
+                if tx.execute("UPDATE vaults SET roster=?1 WHERE id=?2", params![roster, vault.as_slice()]).map_err(|_| DOWN)? != 1 {
+                    return Err(DOWN);
+                }
+            }
+            tx.execute("INSERT OR REPLACE INTO snapshots VALUES(?1,?2,?3)", params![vault.as_slice(), writer.as_slice(), record])
                 .map_err(|_| DOWN)?;
-            if tx.query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0)).map_err(|_| DOWN)? > 5 {
+            if tx.query_row("SELECT count(*) FROM snapshots WHERE vault=?1", [vault.as_slice()], |r| r.get::<_, i64>(0)).map_err(|_| DOWN)? > 5 {
                 return Err(BAD);
             }
             tx.commit().map_err(|_| DOWN)?;
         }
         send(ws, Sha256::digest(record).to_vec())
     }
-    fn prior(db: &Connection, writer: &Key, digest: &[u8]) -> Result<()> {
+    fn prior(db: &Connection, vault: &Key, writer: &Key, digest: &[u8]) -> Result<()> {
         use rusqlite::OptionalExtension;
         let old: Option<Vec<u8>> = db
-            .query_row("SELECT body FROM records WHERE writer=?1", [writer.as_slice()], |r| r.get(0))
+            .query_row("SELECT body FROM snapshots WHERE vault=?1 AND writer=?2", params![vault.as_slice(),writer.as_slice()], |r| r.get(0))
             .optional()
             .map_err(|_| DOWN)?;
         match old {
@@ -207,8 +379,9 @@ impl Relay {
             _ => Err(DOWN),
         }
     }
-    fn live(&self, ws: &mut Socket) -> Result<()> {
+    fn live(&self, ws: &mut Socket, vault: &Key) -> Result<()> {
         let room: Key = read(ws)?.try_into().map_err(|_| BAD)?;
+        let room = (*vault, room);
         let (tx, rx) = mpsc::sync_channel(8);
         let (offer, answer) = mpsc::sync_channel(1);
         let other = {
@@ -232,9 +405,15 @@ impl Relay {
             }
         };
         drop(tx);
-        ws.get_mut().set_read_timeout(Some(Duration::from_millis(25))).map_err(|_| DOWN)?;
+        tcp_mut(ws).set_read_timeout(Some(Duration::from_millis(25))).map_err(|_| DOWN)?;
         let mut rate = Rate::new();
+        let mut checked = Instant::now();
         loop {
+            if checked.elapsed() >= Duration::from_secs(1) {
+                let db = self.db.lock().map_err(|_| DOWN)?;
+                Self::roster(&db, vault)?;
+                checked = Instant::now();
+            }
             loop {
                 match rx.try_recv() {
                     Ok(b) => send(ws, b)?,
@@ -257,14 +436,14 @@ impl Relay {
         }
     }
 }
-pub fn serve(listener: TcpListener, path: &Path, access: Key) -> Result<()> {
+pub fn serve(listener: TcpListener, path: &Path, access: Option<Key>) -> Result<()> {
     if !listener.local_addr().map_err(|_| DOWN)?.ip().is_loopback() {
         return Err(DOWN);
     }
     let relay = Arc::new(Relay::new(Connection::open(path).map_err(|_| DOWN)?, access)?);
     let mut rate = Rate::new();
     for stream in listener.incoming().flatten() {
-        if Arc::strong_count(&relay) > 16 || rate.take(12).is_err() {
+        if Arc::strong_count(&relay) > 128 || rate.take(120).is_err() {
             continue;
         }
         let relay = relay.clone();
@@ -295,6 +474,10 @@ impl Channel {
         Ok(())
     }
     pub(crate) fn receive_snapshot(&mut self, r: &mut Replica) -> Result<()> {
+        self.read_snapshot(r)?;
+        self.send(b"received")
+    }
+    pub(crate) fn read_snapshot(&mut self, r: &mut Replica) -> Result<()> {
         let n = u32::from_be_bytes(self.receive()?.try_into().map_err(|_| BAD)?) as usize;
         if n > LIMIT {
             return Err(BAD);
@@ -307,8 +490,7 @@ impl Channel {
             }
             data.extend(piece);
         }
-        r.apply(&data)?;
-        self.send(b"received")
+        r.apply(&data)
     }
     pub fn send(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.len() > 65519 {
@@ -346,10 +528,56 @@ impl Endpoint {
         pin: Option<&Member>,
         confirm: impl FnOnce(&Member, &str) -> bool,
     ) -> Result<Channel> {
+        if self.direct {
+            if initiator { return Err("Start the invitation on the listening computer."); }
+            let mut ws = self.websocket()?;
+            tcp_mut(&mut ws).set_read_timeout(Some(Duration::from_secs(90))).map_err(|_| DOWN)?;
+            return handshake(ws, me, false, &room, |peer, code| pin.map_or_else(|| confirm(peer, code), |m| m == peer));
+        }
         let mut ws = self.connect(2)?;
-        ws.get_mut().set_read_timeout(Some(Duration::from_secs(90))).map_err(|_| DOWN)?;
+        tcp_mut(&mut ws).set_read_timeout(Some(Duration::from_secs(90))).map_err(|_| DOWN)?;
         send(&mut ws, room.to_vec())?;
-        let builder = noise()?.local_private_key(&me.private).map_err(|_| BAD)?;
+        handshake(ws, me, initiator, &[], |peer, code| pin.map_or_else(|| confirm(peer, code), |m| m == peer))
+    }
+
+    pub fn accept_invite(
+        &self, listener: &TcpListener, me: &Identity, room: Key,
+        mut confirm: impl FnMut(&Member, &str) -> bool,
+    ) -> Result<Channel> {
+        if !self.direct { return Err(BAD); }
+        let until = Instant::now() + Duration::from_secs(90);
+        listener.set_nonblocking(true).map_err(|_| DOWN)?;
+        let result = (|| {
+            loop {
+                let stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                        std::thread::sleep(Duration::from_millis(40));
+                        continue;
+                    }
+                    Err(_) => return Err(DOWN),
+                };
+                let Ok(ws) = accept_direct(stream) else { continue };
+                let mut asked = false;
+                let result = handshake(ws, me, true, &room, |peer, code| {
+                    asked = true;
+                    confirm(peer, code)
+                });
+                if asked || Instant::now() >= until { return result; }
+            }
+        })();
+        listener.set_nonblocking(false).map_err(|_| DOWN)?;
+        result
+    }
+}
+
+fn accept_direct(s: TcpStream) -> Result<Socket> {
+    s.set_nonblocking(false).map_err(|_| DOWN)?;
+    tungstenite::accept_with_config(MaybeTlsStream::Plain(socket(s)?), Some(config())).map_err(|_| DOWN)
+}
+
+fn handshake(mut ws: Socket, me: &Identity, initiator: bool, prologue: &[u8], confirm: impl FnOnce(&Member, &str) -> bool) -> Result<Channel> {
+        let builder = noise()?.prologue(prologue).map_err(|_| BAD)?.local_private_key(&me.private).map_err(|_| BAD)?;
         let mut hs = if initiator { builder.build_initiator() } else { builder.build_responder() }.map_err(|_| BAD)?;
         let mut buf = [0; 2048];
         let mut remote = vec![];
@@ -374,29 +602,78 @@ impl Endpoint {
         {
             return Err(BAD);
         }
-        match pin {
-            Some(expected) if expected != &peer => return Err(BAD),
-            None if !confirm(&peer, &hex(&hs.get_handshake_hash()[..5])) => return Err(BAD),
-            _ => (),
+        if !prologue.is_empty() {
+            tcp_mut(&mut ws).set_read_timeout(Some(Duration::from_secs(90))).map_err(|_| DOWN)?;
         }
+        if !confirm(&peer, &hex(&hs.get_handshake_hash()[..5])) { return Err(BAD); }
         let mut ch = Channel { ws, state: hs.into_transport_mode().map_err(|_| BAD)?, peer };
         ch.send(b"confirmed")?;
         if ch.receive()? != b"confirmed" {
             return Err(BAD);
         }
         Ok(ch)
-    }
 }
+
+fn direct_sync(ep: &Endpoint, r: &mut Replica) -> Result<()> {
+    if r.me.member.sign == r.vault.admin { return Ok(()); }
+    let admin = r.vault.members.iter().find(|m| m.sign == r.vault.admin).ok_or(BAD)?;
+    let ws = ep.websocket()?;
+    let mut ch = handshake(ws, &r.me, false, &[], |m, _| m == admin)?;
+    let vault: Vault = serde_json::from_slice(&ch.receive()?).map_err(|_| BAD)?;
+    if vault.id != r.vault.id || vault.admin != r.vault.admin || vault.generation < r.vault.generation {
+        return Err(BAD);
+    }
+    let mut copy = Replica::new(r.me.clone(), vault)?;
+    ch.receive_snapshot(&mut copy)?;
+    carry(&mut copy, r)?;
+    ch.send_snapshot(&copy)?;
+    *r = copy;
+    Ok(())
+}
+
+fn direct_client(stream: TcpStream, path: &Path) -> Result<()> {
+    let ws = accept_direct(stream)?;
+    let (me, vault) = {
+        let local = local::Local::load(path)?;
+        (local.replica.me.clone(), local.replica.vault.clone())
+    };
+    if me.member.sign != vault.admin { return Err(BAD); }
+    let mut ch = handshake(ws, &me, true, &[], |m, _| m.sign != vault.admin && vault.members.contains(m))?;
+    let mut copy = {
+        let local = local::Local::load(path)?;
+        if !local.replica.vault.members.contains(&ch.peer) || local.replica.me.member != me.member { return Err(BAD); }
+        local.replica
+    };
+    ch.send(&serde_json::to_vec(&copy.vault).map_err(|_| BAD)?)?;
+    ch.send_snapshot(&copy)?;
+    ch.read_snapshot(&mut copy)?;
+    let mut local = local::Local::load(path)?;
+    if local.replica.vault.generation != copy.vault.generation { return Err(BAD); }
+    local.merge(&copy)?;
+    ch.send(b"received")
+}
+
+pub fn serve_direct(listener: TcpListener, path: &Path) -> Result<()> {
+    let path = Arc::new(path.to_path_buf());
+    let mut rate = Rate::new();
+    for stream in listener.incoming().flatten() {
+        if Arc::strong_count(&path) > 8 || rate.take(12).is_err() { continue; }
+        let path = path.clone();
+        let _ = std::thread::Builder::new().spawn(move || { let _ = direct_client(stream, &path); });
+    }
+    Err(DOWN)
+}
+
 
 #[cfg(test)]
 pub(crate) fn test_server(n: usize) -> (Endpoint, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let ep = Endpoint { address: listener.local_addr().unwrap(), access: random().unwrap() };
+    let ep = Endpoint { address: listener.local_addr().unwrap(), access: random().unwrap(), url: None, direct: false };
     let access = ep.access;
     (
         ep,
         std::thread::spawn(move || {
-            let server = Arc::new(Relay::new(Connection::open_in_memory().unwrap(), access).unwrap());
+            let server = Arc::new(Relay::new(Connection::open_in_memory().unwrap(), Some(access)).unwrap());
             let jobs: Vec<_> = listener
                 .incoming()
                 .take(n)
@@ -412,4 +689,81 @@ pub(crate) fn test_server(n: usize) -> (Endpoint, std::thread::JoinHandle<()>) {
             }
         }),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn link_direct_accepts_only_paired_devices() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let dir = tempfile::tempdir_in(root).unwrap();
+    let path = dir.path().join("linked.db");
+    let other = dir.path().join("other.db");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ep = Endpoint::direct(listener.local_addr().unwrap()).unwrap();
+    let host = Identity::new("Desk").unwrap();
+    let phone = Identity::new("Pocket").unwrap();
+    let removed = Identity::new("Slate").unwrap();
+    let mut vault = Vault::new(&host).unwrap();
+    vault.add(&host, removed.member()).unwrap();
+    let invite = room().unwrap();
+    let server_ep = ep.clone();
+    let client_path = path.clone();
+    let job = std::thread::spawn(move || {
+        let mut ch = server_ep.accept_invite(&listener, &host, invite, |peer, code| peer.name == "Pocket" && code.len() == 10).unwrap();
+        vault.add(&host, ch.peer.clone()).unwrap();
+        let mut local = local::Local::create(&client_path, Replica::new(host, vault).unwrap(), server_ep).unwrap();
+        local.remember("first").unwrap();
+        local.invite(&mut ch).unwrap();
+        local.remove(removed.member.sign).unwrap();
+        drop(local);
+        for allowed in [false, true] {
+            assert_eq!(direct_client(listener.accept().unwrap().0, &client_path).is_ok(), allowed);
+        }
+    });
+    let mut ch = ep.channel(&phone, invite, false, None, |peer, code| peer.name == "Desk" && code.len() == 10).unwrap();
+    let mut local = local::Local::join(&other, phone, ep.clone(), &mut ch).unwrap();
+    drop(ch);
+    let stranger = Identity::new("Stranger").unwrap();
+    let ws = ep.websocket().unwrap();
+    assert!(handshake(ws, &stranger, false, &[], |_, _| true).is_err());
+    local.remember("queued").unwrap();
+    local.sync().unwrap();
+    assert_eq!(local.replica.vault.members.len(), 2);
+    job.join().unwrap();
+    assert!(local::Local::peek(&path).unwrap().0.into_iter().flatten().any(|f| f == "queued"));
+}
+
+#[cfg(test)]
+#[test]
+fn link_relay_isolates_and_removes_vaults() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let dir = tempfile::tempdir_in(root).unwrap();
+    let path = dir.path().join("relay.db");
+    let access_a = room().unwrap();
+    let access_b = room().unwrap();
+    provision(&path, access_a, true).unwrap();
+    provision(&path, access_b, true).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = Endpoint { address: listener.local_addr().unwrap(), access: access_a, url: None, direct: false };
+    let b = Endpoint { access: access_b, ..a.clone() };
+    let server_path = path.clone();
+    let worker = std::thread::spawn(move || {
+        let relay = Relay::new(Connection::open(server_path).unwrap(), None).unwrap();
+        for _ in 0..4 { let _ = relay.handle(listener.accept().unwrap().0); }
+    });
+    let left = Identity::new("Desk").unwrap();
+    let right = Identity::new("Slate").unwrap();
+    let mut left = Replica::new(left.clone(), Vault::new(&left).unwrap()).unwrap();
+    let mut right = Replica::new(right.clone(), Vault::new(&right).unwrap()).unwrap();
+    left.add("one vault").unwrap();
+    right.add("another vault").unwrap();
+    a.sync(&mut left, true).unwrap();
+    b.sync(&mut right, true).unwrap();
+    provision(&path, access_a, false).unwrap();
+    assert!(a.sync(&mut left, true).is_err());
+    b.sync(&mut right, false).unwrap();
+    assert_eq!(right.facts().into_values().flatten().collect::<Vec<_>>(), ["another vault"]);
+    worker.join().unwrap();
+    let db = Connection::open(path).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM snapshots", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
 }

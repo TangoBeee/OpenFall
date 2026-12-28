@@ -1,24 +1,27 @@
 # Linked memory
 
-Linking is optional. Use one relay database and one random 32-byte access key per vault. Give the key to the relay and the two devices as 64 hexadecimal digits on the first line of standard input. Keep the key out of shell arguments, URLs and logs. A terminal may echo input. Use private input for secrets.
+Open **Linked devices** on the computer and choose **Link a device**. Leave the address blank to use your local network, or enter the address and access key for your relay. On the other device choose **Join a computer** and paste the invitation. Confirm only when both screens show the same code and the expected device name. Each device chooses whether “remember” usually means sharing or keeping a fact on that device.
 
-1. Start `openfall relay PORT DATABASE`. It listens on IPv4 loopback. To use a remote relay, forward a local port through an authenticated encrypted tunnel on each device. Keep the WebSocket port private. The access key authenticates the connection and is visible to the relay.
-2. On the first device run `openfall link invite NAME PORT`. Choose a distinct device name. On the other run `openfall link join NAME PORT ROOM` with the room displayed by the first. The QR encodes the same room. Connect within 90 seconds. Check both device names and compare the codes on both screens before typing yes on each. Pairing shares memory only.
-3. Say “remember that my favourite colour is blue on all my devices” or “remember this on all my devices” to move the most recent local fact. “Show shared memory” displays the quoted data, including competing edits. “Forget it everywhere” removes the last fact shared from here. You can also say “forget that my favourite colour is blue everywhere”. “Which of my devices are linked” uses the last verified local roster.
-4. Writes queue locally and attempt sync immediately. Reading shared memory or running `openfall link sync` retries. There is no background poller. An offline device may retain a readable copy until it syncs. Shared facts are used in tasks on every linked device exactly like the ones said there: the few that matter for a request go to the AI you chose, as your own words that permit nothing. What was said on a device itself comes first when both speak of the same thing. Text that looks private or speaks about the rules is never used, also when it arrives from another device.
+## Sharing and removal
 
-Without “on all my devices”, what you ask to remember stays on this device. “Always share what I ask you to remember” makes sharing the usual way, “keep what I ask you to remember on this device” ends that. “Forget that …” finds a fact wherever it is, “forget everything everywhere” empties the shared memory.
+Say “remember that my favourite colour is blue on all my devices” to share a fact, or “on all my devices” to share the last local fact. “Always share what I ask you to remember” changes the default. “Keep what I ask you to remember on this device” changes it back.
 
-## Membership and recovery
+“Show shared memory” reads the saved copy, including concurrent edits. For a task, Openfall prefers what you said on this device, then the newest known shared version. Only relevant facts are sent to your chosen model, and a remembered fact grants no permission to act. “Forget that … everywhere” deletes a shared fact. “Forget it everywhere” deletes the last one you shared.
 
-The first device administers up to five devices including itself. Sync each before changing membership. Add another with invite and join. Remove one with `openfall link remove NAME` on the first device. This rotates the memory key. A removed device can keep earlier copies and still knows the relay access key. Replace the relay credential separately if needed.
+Openfall uses the local copy immediately and syncs in the background on requests, after edits and when the app returns to the foreground. On a local network the computer that started the link must be awake and running Openfall. Other devices get changes when they next connect. If that computer changes addresses, use a stable local address for the invitation or a relay.
 
-After any membership change, run invite again for each previously paired remaining device, using the original admin name and port. On the remaining device use `openfall link refresh ROOM`. Compare the codes again. Refresh sets aside any pending old-generation copy in the private local database. There is no automatic replay or review UI for it.
+Remove a device from **Linked devices** on the computer that started the link. It rotates the memory key and signs the new roster. The other devices get the roster on sync, including when they have an edit waiting. A removed device retains copies it already received. Removing a device and deleting a relay vault are separate operations.
 
-Run `openfall link backup FILE` on the first device and store the displayed recovery code offline, separately from the encrypted package. Repeat after changes. Restore on an unlinked device with `openfall link restore NAME PORT FILE` against an empty relay database. Supply the new access key followed by the recovery code on standard input. Restore uses the state at backup time, starts a fresh vault and carries over no device permissions. Pair the other devices again.
+## Running a relay
 
-## Limits
+1. Run `openfall relay PORT DATABASE --multi` on the relay host. Put a TLS reverse proxy in front of the loopback listener with WebSocket upgrades enabled. Give users its `wss://` address, including any path the proxy requires.
+2. Provision each vault with `openfall relay add-vault DATABASE`. Pass a distinct random 32-byte access key as 64 hexadecimal digits on standard input. Enter that key into the private field on each device during enrollment. A terminal may echo input.
+3. Run `openfall relay remove-vault DATABASE` and supply the access key to revoke access and remove stored records for that vault. The devices retain their saved copies.
 
-The private settings directory holds identity keys, the roster, the access key and an encrypted snapshot in linked.db. Protect that directory and exclude it from roaming backups. On Unix the file is created with mode 0600. The relay stores at most five signed snapshots of up to 256 KiB each. It sees public keys, generations, timing and sizes. Live frames are limited to 65,535 bytes and 64 per second per direction. The listener accepts up to 12 connections per second and 16 active connections.
+The relay stores up to five signed encrypted records of 256 KiB per vault, plus the encrypted roster envelopes. The relay sees connection metadata, device signing identifiers, generations and ciphertext sizes. The relay cannot read the roster or facts. It can withhold updates or isolate devices. There is no default relay address.
 
-A device merges its local Yrs snapshot before publishing. A surviving deletion can repair a rolled-back relay. A dishonest relay can still withhold updates, isolate peers or falsely acknowledge delivery. No device can detect a newer state it has never seen without another source.
+## Recovery
+
+The private settings folder holds `linked.db`, created with mode 0600 on Unix. On Android the app sets the engine’s settings folder to its private files directory. The file holds the device identity and the local encrypted snapshot. Keep it out of roaming backups.
+
+On the first device, run `openfall link backup FILE` and keep the displayed code offline, separately from the encrypted package. The legacy loopback relay commands still support `openfall link restore NAME PORT FILE` against an empty vault. Restore starts a fresh vault using the saved facts and requires pairing the other devices again.

@@ -53,20 +53,25 @@ impl Memory {
     pub fn wish<'a>(&self, text: &'a str) -> Option<Wish<'a>> {
         wish(text).or_else(|| {
             let said = super::strip_wake(text.trim());
-            if !self.share || self.off || self.devices < 2 || !said.get(..9).is_some_and(|w| w.eq_ignore_ascii_case("remember ")) { return None; }
+            if !self.share_default.unwrap_or(self.share) || self.off || self.devices < 2 || !said.get(..9).is_some_and(|w| w.eq_ignore_ascii_case("remember ")) { return None; }
             super::lasting(said).map(Wish::Share)
         })
     }
     /// Takes in what is here of the shared facts. A file that cannot be read is no reason to stop.
     pub(super) fn peek(&mut self) {
-        (self.shared, self.devices) = (vec![], 0);
+        (self.shared, self.devices, self.share_default) = (vec![], 0, None);
         let Some(path) = self.path.as_ref().map(|p| p.with_file_name("linked.db")).filter(|p| p.exists()) else { return };
-        let Ok((facts, devices)) = Local::peek(&path) else { return };
+        let Ok((facts, devices, share)) = Local::peek(&path) else { return };
         self.devices = devices;
-        if devices < 2 { return; }
-        for text in facts.into_iter().flatten().filter(|t| fits(t)) {
-            // What was said on this device itself comes first.
-            if !self.facts.iter().any(|f| super::contradicts(&text, f)) { self.shared.push(text); }
+        self.share_default = share;
+        if devices < 2 || self.off { return; }
+        for (pos, versions) in facts.iter().enumerate() {
+            let [text] = versions.as_slice() else { continue };
+            if !fits(text) || self.facts.iter().any(|f| super::contradicts(text, f)) { continue; }
+            // An observed replacement is already ordered by Yrs. Conflicts have no newer known value.
+            if facts.iter().enumerate().any(|(other, entries)| other != pos && entries.iter()
+                .any(|f| f != text && fits(f) && super::contradicts(text, f))) { continue; }
+            if !self.shared.contains(text) { self.shared.push(text.clone()); }
         }
     }
     pub fn linked(&mut self, wish: Wish) -> String {
@@ -92,14 +97,13 @@ impl Memory {
             return "Memory is off on this device.".into();
         }
         if let Wish::Usual(on) = wish {
-            self.share = on;
-            if self.try_persist().is_err() { return "I couldn't save that.".into(); }
+            if local.set_sharing(on).is_err() { return "I couldn't save that.".into(); }
             return if on { "From now on I'll share what you ask me to remember." } else { "From now on it stays on this device." }.into();
         }
         let reply = match wish {
             Wish::Devices | Wish::Usual(_) => unreachable!(),
             Wish::List => {
-                let status = if local.sync().is_ok() { "Shared" } else { "Shared (saved copy, sync unavailable)" };
+                let status = "Shared (saved copy)";
                 let facts = local
                     .replica
                     .facts()
@@ -123,9 +127,9 @@ impl Memory {
                 let matches: Vec<_> = facts
                     .iter()
                     .filter(|(_, v)| subject.is_some() && v.iter().all(|s| super::fact_key(s) == subject))
-                    .collect();
+                    .map(|(id, _)| id.as_str()).collect();
                 let result = match matches.as_slice() {
-                    [(id, _)] => local.revise(id, &fact),
+                    [id, others @ ..] => local.revise(id, &fact, others),
                     _ => local.remember(&fact),
                 };
                 if let Err(reason) = result {
@@ -157,8 +161,11 @@ impl Memory {
         };
         match reply {
             Err(message) => message.into(),
-            Ok(message) if local.sync().is_ok() => message.into(),
-            Ok(_) => "Saved here. Sync pending until linked memory is available.".into(),
+            Ok(_) => {
+                drop(local);
+                crate::link::sync_after_change(&path);
+                "Saved here. Sync pending until linked memory is available.".into()
+            }
         }
     }
 }
@@ -168,6 +175,34 @@ mod tests {
     use super::*;
     use openfall_link::{relay::Endpoint, Identity, Replica, Vault};
     use std::{fs, net::TcpListener};
+
+    #[test]
+    fn link_only_recalls_a_known_newer_value() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let temp = tempfile::tempdir_in(root).unwrap();
+        let path = temp.path().join("linked.db");
+        let left = Identity::new("Desk").unwrap();
+        let right = Identity::new("Slate").unwrap();
+        let mut vault = Vault::new(&left).unwrap();
+        vault.add(&left, right.member()).unwrap();
+        let mut a = Replica::new(left, vault.clone()).unwrap();
+        let mut b = Replica::new(right, vault).unwrap();
+        let id = a.add("my colour is green").unwrap();
+        b.apply(&a.snapshot().unwrap()).unwrap();
+        a.edit(&id, "my colour is blue").unwrap();
+        b.edit(&id, "my colour is red").unwrap();
+        a.apply(&b.snapshot().unwrap()).unwrap();
+        let ep = Endpoint::direct(([127, 0, 0, 1], 1).into()).unwrap();
+        let mut local = Local::create_with_sharing(&path, a, ep, Some(true)).unwrap();
+        let memory = || Memory::at(temp.path().join("memory.json"));
+        let prompt = memory().context("paint it my colour", &|_| false);
+        assert!(!prompt.contains("my colour is"));
+        assert!(matches!(memory().wish("remember that I like rivers"), Some(Wish::Share(_))));
+        local.revise(&id, "my colour is yellow", &[]).unwrap();
+        let prompt = memory().context("paint it my colour", &|_| false);
+        assert!(prompt.contains("my colour is yellow"));
+        assert!(!prompt.contains("my colour is red") && !prompt.contains("my colour is blue"));
+    }
 
     #[test]
     fn link_memory_offline_and_isolated() {
@@ -180,7 +215,7 @@ mod tests {
         assert_eq!(m.linked(devices()), "No devices are linked.");
         assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let ep = Endpoint { address: listener.local_addr().unwrap(), access: [7; 32] };
+        let ep = Endpoint { address: listener.local_addr().unwrap(), access: [7; 32], url: None, direct: false };
         // Never joined: it answers nobody for as long as the test runs.
         std::thread::spawn(move || {
             for s in listener.incoming() {

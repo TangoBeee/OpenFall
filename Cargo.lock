@@ -2729,6 +2729,8 @@ dependencies = [
  "qrcode",
  "ring",
  "rusqlite",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2",
@@ -3950,6 +3952,9 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.10.5",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "sha1 0.11.0",
  "thiserror 2.0.21",
 ]

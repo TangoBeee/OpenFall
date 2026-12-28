@@ -217,6 +217,14 @@ final class Session {
         if (job != from) return;
         try {
             if (output) { from.output.append(line).append('\n'); return; }
+            else if (line.equals("\001linked-devices")) {
+                if (!locked() && screen != null) screen.openLinks();
+                else if (!locked()) {
+                    try { app.startActivity(new Intent(app,Main.class).setAction("org.openfall.LINKED").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+                    catch (RuntimeException denied) { }
+                }
+                return;
+            }
             else if (line.equals("\001nothing")) { from.nothing = true; return; }
             else if (line.startsWith("\001problem ")) {
                 String[] parts = line.split(" ",3);

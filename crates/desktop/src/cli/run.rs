@@ -71,7 +71,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     let mut early_live = mode == session::Mode::Run && !session.needs_access;
     let mut shown = false;
     // This process may have waited since before a shortcut was made: read when they begin to speak.
-    let mut remembered = demo || cfg!(target_os = "android");
+    let mut remembered = demo;
     let mut input = io::stdin().lock();
     let text = loop {
         let mut line = String::new();
@@ -115,7 +115,11 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         if let Some(other) = line.strip_prefix("\u{1}also ") { also = Some(agent::hearing::others(other)); continue; }
         if !line.starts_with('\u{1}') { received(); }
         if early.is_empty() && !session.needs_access { session.join(gate.as_ref()); }
-        if !remembered { session.memory = agent::memory::Memory::load(); remembered = true; }
+        if !remembered {
+            if !session.private_task && !session.private_place() { crate::link::sync_soon(); }
+            session.memory = agent::memory::Memory::load();
+            remembered = true;
+        }
         // The voice says that this is all of it. It is thought about, and nothing is done yet.
         if let Some(all) = line.strip_prefix("\u{1}pause ") {
             let mut ways = all.trim().split('\u{1f}');
@@ -218,9 +222,10 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     };
     drop(input);
     if !demo { session.memory = agent::memory::Memory::load(); }
-    let linked = session.memory.wish(&text).is_some();
+    let link_settings = crate::link::words(&text);
+    let linked = link_settings.is_some() || session.memory.wish(&text).is_some();
     #[cfg(target_os = "android")]
-    if !linked { session.memory.off = true; }
+    if !linked { session.memory.phone_task(); }
     let shortcut_allowed = mode == session::Mode::Run && !heard && !session.starts.fired() && open_question.is_none() && place.is_none() && early.is_empty();
     let shortcut = (shortcut_allowed && !linked).then(|| session.memory.match_shortcut(&text).cloned()).flatten();
     let shortcut_words = linked || shortcut_allowed && agent::memory::shortcut_command(&text);
@@ -375,7 +380,14 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             return Err("Linked memory needs a direct, non-private request.".into());
         }
         session.claim()?;
-        if let Some(wish) = session.memory.wish(&text) { println!("{}", session.memory.linked(wish)); }
+        if let Some(pair) = link_settings {
+            let words = if pair { "Open Linked devices to pair once with the code on both devices." }
+                else { "Open Linked devices and choose the device to remove." };
+            eprintln!("\u{1}linked-devices");
+            println!("{words}");
+        } else if let Some(wish) = session.memory.wish(&text) {
+            println!("{}", session.memory.linked(wish));
+        }
         return Ok(());
     }
     if let Some(request) = mini_request {
@@ -1171,7 +1183,7 @@ mod tests {
 
 // Local wishes bypass the agent. A pause must never settle which wish it was.
 fn needs_final(text: &str, automatic: bool) -> bool {
-    text.trim_start().get(..8).is_some_and(|w| w.eq_ignore_ascii_case("remember")) || agent::memory::shared::wish(text).is_some() || mini::wait_for_words(text) || agent::memory::shortcut_command(text) || automatic && agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
+    text.trim_start().get(..8).is_some_and(|w| w.eq_ignore_ascii_case("remember")) || crate::link::words(text).is_some() || agent::memory::shared::wish(text).is_some() || mini::wait_for_words(text) || agent::memory::shortcut_command(text) || automatic && agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
 }
 
 #[test]

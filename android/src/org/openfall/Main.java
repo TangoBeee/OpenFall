@@ -6,12 +6,19 @@ import android.app.role.RoleManager;
 import android.content.*;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
-import android.os.*;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
 import android.view.*;
 import android.view.inputmethod.EditorInfo;
 import android.widget.*;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import org.json.*;
 
 public final class Main extends Activity {
     private Session session;
@@ -21,6 +28,12 @@ public final class Main extends Activity {
     private boolean away, connected;
     private Ai maker = Ai.OPENROUTER;
     private String problem = "";
+    private volatile Process linkedListener;
+    private ConnectivityManager.NetworkCallback linkNetwork;
+    private boolean linking;
+    private JSONObject devices = new JSONObject();
+    private String linkMessage = "";
+    private int linkForm;
 
     static Intent listen(Context c) {
         return new Intent().setClassName(c,c.getPackageName()+".Listen").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -45,6 +58,7 @@ public final class Main extends Activity {
     private void route(Intent intent) {
         if (Endpoint.preview() && intent.hasExtra("page")) page = intent.getIntExtra("page",0);
         else if ("org.openfall.KEY".equals(intent.getAction()) && prefs.getBoolean("ready",false)) page = 3;
+        else if ("org.openfall.LINKED".equals(intent.getAction())) { openLinks(); return; }
         show(session.saving || session.saved != null ? 6 : page);
     }
 
@@ -78,12 +92,19 @@ public final class Main extends Activity {
         if (away && (page == 1 || page == 4 || page == 5)) show(page);
         away = false;
         session.draw();
+        linkedReady();
     }
 
     @Override protected void onPause() {
         if (session.screen == this) session.screen = null;
         session.draw();
         super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        if (linkNetwork != null) getSystemService(ConnectivityManager.class).unregisterNetworkCallback(linkNetwork);
+        stopLinkedListener();
+        super.onDestroy();
     }
 
     private int dp(int n) { return Math.round(n*getResources().getDisplayMetrics().density); }
@@ -291,7 +312,7 @@ public final class Main extends Activity {
             at.topMargin = dp(16);
             column.addView(mark,at);
         }
-        TextView title = text(new String[]{"Openfall","Let it use the screen","Talk to it","Choose your AI","Openfall","Settings",maker.title}[page],28,ink);
+        TextView title = text(new String[]{"Openfall","Let it use the screen","Talk to it","Choose your AI","Openfall","Settings",maker.title,"Linked devices"}[page],28,ink);
         title.setAccessibilityHeading(true);
         add(title,page == 5 ? 8 : 16);
         switch (page) {
@@ -317,6 +338,9 @@ public final class Main extends Activity {
                 break;
             case 6:
                 key();
+                break;
+            case 7:
+                linkedPage();
                 break;
             default:
                 options();
@@ -496,6 +520,7 @@ public final class Main extends Activity {
         LinearLayout first = group();
         Ai ai = new Vault(this).ai();
         row(first,"AI",ai != null ? ai.title : "None",() -> show(3));
+        row(first,"Linked devices","→",this::openLinks);
         LinearLayout island = group();
         boolean dot = prefs.getBoolean("dot",true);
         row(island,"Dot at the edge",dot,() -> {
@@ -523,8 +548,206 @@ public final class Main extends Activity {
         if (!free) add(text("Some phones stop apps to save battery. Allow Openfall there if the dot goes away.",14,quiet),16);
     }
 
+    private Process linkProcess(String action) throws IOException {
+        File home = getFilesDir();
+        ProcessBuilder builder = new ProcessBuilder(getApplicationInfo().nativeLibraryDir + "/libopenfall.so",
+            "link",action).directory(home).redirectError(new File("/dev/null"));
+        builder.environment().put("OPENFALL_HOME",home.getPath());
+        builder.environment().put("HOME",home.getPath());
+        builder.environment().put("OPENFALL_PARENT",Integer.toString(android.os.Process.myPid()));
+        return builder.start();
+    }
+
+    private synchronized void stopLinkedListener() {
+        Process old = linkedListener;
+        linkedListener = null;
+        if (old != null) old.destroy();
+    }
+
+    private void linkedReady() {
+        if (linking || isDestroyed() || !new File(getFilesDir(),"linked.db").isFile()) return;
+        if (linkNetwork == null) {
+            ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) { runOnUiThread(() -> syncLinks()); }
+            };
+            try {
+                getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(callback);
+                linkNetwork = callback;
+            } catch (RuntimeException unavailable) { }
+        }
+        syncLinks();
+    }
+
+    private void syncLinks() {
+        if (linking || isDestroyed()) return;
+        new Thread(() -> {
+            try {
+                synchronized (this) {
+                    if (isDestroyed()) return;
+                    if (linkedListener == null || !linkedListener.isAlive()) linkedListener = linkProcess("listen");
+                }
+                Process sync = linkProcess("sync");
+                sync.getOutputStream().close();
+                sync.waitFor();
+            } catch (Exception unavailable) { }
+        }).start();
+    }
+
+    void openLinks() {
+        linkForm = 0;
+        show(7);
+        loadLinks();
+    }
+
+    private void loadLinks() {
+        new Thread(() -> {
+            JSONObject status;
+            try {
+                Process p = linkProcess("devices-ui");
+                p.getOutputStream().close();
+                try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream(),StandardCharsets.UTF_8))) {
+                    status = new JSONObject(in.readLine());
+                }
+            } catch (Exception unavailable) {
+                status = new JSONObject();
+            }
+            JSONObject found = status;
+            runOnUiThread(() -> {
+                devices = found;
+                if (page == 7 && !linking && linkForm == 0) show(7);
+            });
+        }).start();
+    }
+
+    private EditText linkField(LinearLayout card,String hint,boolean secret) {
+        EditText field = new EditText(this);
+        field.setTextColor(ink);
+        field.setHintTextColor(quiet);
+        field.setHint(hint);
+        field.setSingleLine(true);
+        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | (secret ? InputType.TYPE_TEXT_VARIATION_PASSWORD : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS));
+        card.addView(field,new LinearLayout.LayoutParams(-1,-2));
+        return field;
+    }
+
+    private void linkedPage() {
+        if (!linkMessage.isEmpty()) label(linkMessage);
+        if (linking) return;
+        boolean linked = devices.optBoolean("linked"), admin = devices.optBoolean("admin");
+        if (linkForm != 0 && !linked) {
+            boolean joining = linkForm == 2;
+            label(joining ? "Paste the invitation from the computer." : "Leave the address blank to link on this network, or enter a wss:// relay address.");
+            LinearLayout card = group();
+            EditText name = linkField(card,"Name for this device",false);
+            EditText address = linkField(card,"Local address:port or wss:// relay",false);
+            EditText access = linkField(card,"Relay access key",true);
+            EditText room = joining ? linkField(card,"Invitation from the computer",false) : null;
+            CheckBox share = new CheckBox(this);
+            share.setText("Usually share what I ask Openfall to remember");
+            share.setTextColor(ink);
+            card.addView(share);
+            row(card,joining ? "Join computer" : "Continue","→",() -> {
+                try {
+                    JSONObject setup = new JSONObject().put("name",name.getText().toString()).put("address",address.getText().toString().trim())
+                        .put("access",access.getText().toString().trim()).put("share",share.isChecked());
+                    if (room != null) setup.put("room",room.getText().toString().trim());
+                    runLink(joining ? "join-ui" : "pair-ui",setup.toString());
+                } catch (JSONException invalid) { }
+            });
+            return;
+        }
+        if (!linked) label("Pair once and choose what to remember on all your devices.");
+        if (linked && !admin) label("Add or remove devices on the device that started the link.");
+        LinearLayout card = group();
+        JSONArray peers = devices.optJSONArray("peers");
+        for (int i = 0; peers != null && i < peers.length(); i++) {
+            JSONObject peer = peers.optJSONObject(i);
+            if (peer == null) continue;
+            String name = peer.optString("name");
+            row(card,name,admin ? "Remove…" : "Linked",() -> {
+                if (!admin) return;
+                new android.app.AlertDialog.Builder(this).setTitle("Remove " + name + "?")
+                    .setMessage("The device will stop receiving new shared facts.")
+                    .setNegativeButton("Cancel",null).setPositiveButton("Remove",(d,w) -> runLink("remove-ui",peer.optString("id"))).show();
+            });
+        }
+        if (!linked || admin) row(card,"Link a device","→",() -> {
+            if (linked) runLink("pair-ui","{}");
+            else { linkForm = 1; show(7); }
+        });
+        if (!linked) row(card,"Join a computer","→",() -> { linkForm = 2; show(7); });
+    }
+
+    private void runLink(String operation,String setup) {
+        if (linking) return;
+        linking = true;
+        linkMessage = "Waiting for the other device…";
+        show(7);
+        new Thread(() -> {
+            stopLinkedListener();
+            try {
+                Process p = linkProcess(operation);
+                OutputStream input = p.getOutputStream();
+                input.write((setup + "\n").getBytes(StandardCharsets.UTF_8));
+                input.flush();
+                try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream(),StandardCharsets.UTF_8))) {
+                    for (String line; (line = in.readLine()) != null;) {
+                        String event = line;
+                        runOnUiThread(() -> linkEvent(p,input,event));
+                    }
+                } finally { input.close(); }
+            } catch (Exception unavailable) {
+                runOnUiThread(() -> linkMessage = "Linked memory is unavailable.");
+            }
+            runOnUiThread(() -> {
+                linking = false;
+                linkForm = 0;
+                linkedReady();
+                loadLinks();
+            });
+        }).start();
+    }
+
+    private void linkEvent(Process p,OutputStream input,String line) {
+        try {
+            JSONObject event = new JSONObject(line);
+            JSONObject data = event.optJSONObject("data");
+            switch (event.optString("event")) {
+                case "invite":
+                    if (data == null) return;
+                    TextView code = text(data.optString("invitation"),16,ink);
+                    code.setTextIsSelectable(true);
+                    new android.app.AlertDialog.Builder(this).setTitle("Link a device")
+                        .setMessage("Choose Join a computer and paste this invitation within 90 seconds.")
+                        .setView(code).setPositiveButton("Continue",null).setNegativeButton("Cancel",(d,w) -> p.destroy())
+                        .setOnCancelListener(d -> p.destroy()).show();
+                    break;
+                case "confirm":
+                    if (data == null) return;
+                    new android.app.AlertDialog.Builder(this).setTitle("Pair with " + data.optString("name") + "?")
+                        .setMessage("Both devices must show " + data.optString("code") + ".")
+                        .setPositiveButton("Pair",(d,w) -> linkAnswer(input,"yes\n"))
+                        .setNegativeButton("Cancel",(d,w) -> linkAnswer(input,"no\n"))
+                        .setOnCancelListener(d -> linkAnswer(input,"no\n")).show();
+                    break;
+                default:
+                    linkMessage = event.optString("data","Linked memory is unavailable.");
+            }
+        } catch (JSONException plain) { linkMessage = line; }
+    }
+
+    private void linkAnswer(OutputStream input,String answer) {
+        new Thread(() -> {
+            try { input.write(answer.getBytes(StandardCharsets.UTF_8)); input.flush(); }
+            catch (IOException lost) { }
+        }).start();
+    }
+
     private void back() {
-        if (page == 5) show(4);
+        if (page == 7) {
+            if (linkForm != 0 && !linking) { linkForm = 0; show(7); } else show(5);
+        } else if (page == 5) show(4);
         else if (page == 6) show(3);
         else if (page == 3 && prefs.getBoolean("ready",false)) show(5);
         else if (page > 0 && page < 4) show(page-1);

@@ -252,7 +252,7 @@ fn link_signature_format() {
 fn link_full_snapshot_leaves_room_to_retry() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("linked.db");
-    let ep = relay::Endpoint { address: ([127, 0, 0, 1], 1).into(), access: [7; 32] };
+    let ep = relay::Endpoint { address: ([127, 0, 0, 1], 1).into(), access: [7; 32], url: None, direct: false };
     let (mut full, small, other) = group();
     let text = "星".repeat(200);
     for _ in 0..450 {
@@ -264,4 +264,29 @@ fn link_full_snapshot_leaves_room_to_retry() {
     drop(local::Local::create(&path, small, ep.clone()).unwrap());
     assert!(local::Local::create(&path, other, ep).is_err());
     assert!(local::Local::load(&path).unwrap().identity().member() == member);
+}
+
+#[test]
+fn link_remaining_device_rekeys_offline_changes() {
+    let (mut a, mut b, mut removed) = group();
+    let (ep, server) = relay::test_server(7);
+    let id = a.add("first choice").unwrap();
+    ep.sync(&mut a, true).unwrap();
+    ep.sync(&mut b, false).unwrap();
+    ep.sync(&mut removed, false).unwrap();
+    b.delete(&id).unwrap();
+    let queued = b.add("offline choice").unwrap();
+    a.remove(removed.me.member.sign).unwrap();
+    let next = a.add("new choice").unwrap();
+    ep.sync(&mut a, true).unwrap();
+    assert!(ep.sync(&mut removed, true).is_err());
+    ep.sync(&mut b, true).unwrap();
+    assert_eq!(b.vault.generation, a.vault.generation);
+    ep.sync(&mut a, false).unwrap();
+    assert_eq!(a.facts(), b.facts());
+    assert!(!a.facts().contains_key(&id));
+    assert_eq!(a.facts()[&queued], ["offline choice"]);
+    assert_eq!(a.facts()[&next], ["new choice"]);
+    assert!(!removed.facts().contains_key(&next));
+    server.join().unwrap();
 }

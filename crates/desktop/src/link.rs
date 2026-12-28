@@ -5,40 +5,212 @@ use openfall_link::{
     Identity, Member, Replica, Result, Vault,
 };
 use std::{
-    io::{self, Write},
-    net::TcpListener,
-    path::Path,
+    io::{self, BufRead, Read, Write},
+    net::{TcpListener, UdpSocket},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
-const USAGE:&str="Use link invite NAME PORT, join NAME PORT ROOM, refresh ROOM, remove NAME, sync, backup FILE or restore NAME PORT FILE. Supply the relay access key on stdin for a new link.";
+const USAGE:&str="Use link Linked devices is in Openfall’s settings. Terminal commands are invite NAME PORT, join NAME PORT ROOM, refresh ROOM, remove NAME, sync, backup FILE and restore NAME PORT FILE. For loopback pairing, supply the relay access key on stdin.";
 fn line() -> Result<String> {
     let mut text = String::new();
-    io::stdin().read_line(&mut text).map_err(|_| USAGE)?;
+    io::stdin().lock().take(8192).read_line(&mut text).map_err(|_| USAGE)?;
     Ok(text.trim().into())
 }
 fn endpoint(port: &str) -> Result<Endpoint> {
     let address = format!("127.0.0.1:{port}").parse().map_err(|_| USAGE)?;
     eprintln!("Relay access key on stdin");
-    Ok(Endpoint { address, access: key(&line()?)? })
+    Ok(Endpoint { address, access: key(&line()?)?, url: None, direct: false })
 }
 fn confirm(peer: &Member, code: &str) -> bool {
     eprintln!("Pair with {:?} for shared memory? Type yes only if both screens show {code}.", peer.name);
     line().is_ok_and(|s| s == "yes")
 }
 pub fn serve(args: &[String]) -> Result<()> {
-    let [port, file] = args else {
-        return Err("Use relay PORT DATABASE with a 64-digit hexadecimal access key on stdin.");
-    };
-    let ep = endpoint(port)?;
-    let listener = TcpListener::bind(ep.address).map_err(|_| "Cannot bind the relay port.")?;
-    relay::serve(listener, Path::new(file), ep.access)
+    match args {
+        [mode, file] if matches!(mode.as_str(), "add-vault" | "remove-vault") => {
+            relay::provision(Path::new(file), key(&line()?)?, mode == "add-vault")
+        }
+        [port, file, multi] if multi == "--multi" => {
+            let listener = TcpListener::bind(format!("127.0.0.1:{port}")).map_err(|_| "Cannot bind the relay port.")?;
+            relay::serve(listener, Path::new(file), None)
+        }
+        [port, file] => {
+            let ep = endpoint(port)?;
+            let listener = TcpListener::bind(ep.address).map_err(|_| "Cannot bind the relay port.")?;
+            relay::serve(listener, Path::new(file), Some(ep.access))
+        }
+        _ => Err("Use relay PORT DATABASE --multi, or relay add-vault/remove-vault DATABASE with an access key on stdin."),
+    }
 }
+
+fn database() -> Option<PathBuf> {
+    crate::providers::config_dir().map(|dir| dir.join("linked.db"))
+}
+
+pub fn sync_soon() {
+    if cfg!(test) { return; }
+    if let Some(path) = database().filter(|p| p.is_file()) {
+        let _ = std::thread::Builder::new().spawn(move || sync_after_change(&path));
+    }
+}
+
+pub fn sync_after_change(path: &Path) {
+    if cfg!(test) || database().as_deref() != Some(path) { return; }
+    let Ok(exe) = std::env::current_exe() else { return };
+    if let Ok(mut child) = Command::new(exe).args(["link", "sync"]).env_remove("OPENFALL_PARENT")
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    {
+        let _ = std::thread::Builder::new().spawn(move || { let _ = child.wait(); });
+    }
+}
+
+pub fn words(text: &str) -> Option<bool> {
+    let text = crate::agent::memory::strip_wake(text.trim()).trim_end_matches(['.', '!', '?']).trim().to_ascii_lowercase();
+    match text.as_str() {
+        "link my phone" | "link a device" => Some(true),
+        "unlink my phone" | "unlink a device" => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Pairing {
+    name: String,
+    address: String,
+    #[serde(default)]
+    access: String,
+    #[serde(default)]
+    share: bool,
+    #[serde(default)]
+    room: String,
+}
+
+fn event(kind: &str, data: serde_json::Value) {
+    println!("{}", serde_json::json!({"event": kind, "data": data}));
+    let _ = io::stdout().flush();
+}
+
+fn confirm_ui(peer: &Member, code: &str) -> bool {
+    event("confirm", serde_json::json!({"name": peer.name, "code": code}));
+    line().is_ok_and(|s| s == "yes")
+}
+
+fn lan_listener() -> Result<TcpListener> {
+    // Get the address selected by the routing table without sending a packet.
+    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|_| "Cannot find the local network address.")?;
+    socket.connect("192.0.2.1:9").map_err(|_| "Enter this device’s local network address and port.")?;
+    let ip = socket.local_addr().map_err(|_| "Cannot find the local network address.")?.ip();
+    Endpoint::direct((ip, 1).into())?;
+    TcpListener::bind((ip, 0)).map_err(|_| "Cannot listen at the local network address.")
+}
+
+fn pair_ui(path: &Path, joining: bool) -> Result<()> {
+    let mut setup: Pairing = serde_json::from_str(&line()?).map_err(|_| "Invalid pairing details.")?;
+    if joining {
+        if let Some((address, code)) = setup.room.trim().split_once(char::is_whitespace) {
+            setup.address = address.into();
+            setup.room = code.trim().into();
+        }
+    }
+    let from_setup = || {
+        if setup.address.starts_with("wss://") { Endpoint::relay(&setup.address, key(&setup.access)?) }
+        else { Endpoint::direct(setup.address.parse().map_err(|_| "Enter the computer’s local network address and port.")?) }
+    };
+    if joining && path.exists() { return Err("This device is already linked."); }
+    let mut bound = None;
+    let (me, endpoint, existing) = if path.exists() {
+        let local = Local::load(path)?;
+        if !local.is_admin() { return Err("Add devices on the computer that started the link."); }
+        (local.identity().clone(), local.endpoint.clone(), true)
+    } else {
+        let endpoint = if !joining && setup.address.is_empty() {
+            let listener = lan_listener()?;
+            let endpoint = Endpoint::direct(listener.local_addr().map_err(|_| "Cannot find the local network address.")?)?;
+            bound = Some(listener);
+            endpoint
+        } else { from_setup()? };
+        (Identity::new(&setup.name)?, endpoint, false)
+    };
+    let prepare = || std::fs::create_dir_all(path.parent().ok_or(USAGE)?).map_err(|_| "Cannot create private settings folder.");
+    if joining {
+        let mut ch = endpoint.channel(&me, key(&setup.room)?, false, None, confirm_ui)?;
+        prepare()?;
+        Local::join_with_sharing(path, me, endpoint, &mut ch, Some(setup.share))?;
+    } else {
+        let room = relay::room()?;
+        let listener = match bound {
+            Some(listener) => Some(listener),
+            None if endpoint.direct => Some(TcpListener::bind(endpoint.address).map_err(|_| "Cannot listen at that address.")?),
+            None => None,
+        };
+        let address = endpoint.url.clone().unwrap_or_else(|| endpoint.address.to_string());
+        event("invite", serde_json::json!({"address": address, "room": hex(&room), "invitation": format!("{address} {}", hex(&room))}));
+        let mut ch = if let Some(listener) = &listener {
+            endpoint.accept_invite(listener, &me, room, confirm_ui)?
+        } else {
+            endpoint.channel(&me, room, true, None, confirm_ui)?
+        };
+        prepare()?;
+        let mut local = if existing {
+            Local::load(path)?
+        } else {
+            let mut vault = Vault::new(&me)?;
+            vault.add(&me, ch.peer.clone())?;
+            Local::create_with_sharing(path, Replica::new(me.clone(), vault)?, endpoint, Some(setup.share))?
+        };
+        if local.identity().member() != me.member() { return Err("Device changed during pairing."); }
+        local.invite(&mut ch)?;
+    }
+    event("done", serde_json::json!("Device linked."));
+    Ok(())
+}
+
 pub fn command(args: &[String]) -> Result<()> {
     let dir = crate::providers::config_dir().ok_or("No private settings folder.")?;
     let path = dir.join("linked.db");
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let prepare = || std::fs::create_dir_all(&dir).map_err(|_| "Cannot create private settings folder.");
     match args.as_slice() {
+        ["pair-ui" | "join-ui"] => {
+            if let Err(message) = pair_ui(&path, args[0] == "join-ui") {
+                event("error", serde_json::json!(message));
+            }
+        }
+        ["devices-ui"] => {
+            let data = if !path.exists() {
+                serde_json::json!({"linked":false})
+            } else {
+                let local = Local::load(&path)?;
+                let me = local.identity().member();
+                let peers: Vec<_> = local.replica.vault().members().iter().filter(|m| m.sign != me.sign)
+                    .map(|m| serde_json::json!({"name":m.name,"id":hex(&m.sign)})).collect();
+                serde_json::json!({"linked":true,"admin":local.is_admin(),"host":local.is_host(),"peers":peers})
+            };
+            println!("{data}");
+        }
+        ["listen"] if path.exists() => {
+            let local = Local::load(&path)?;
+            if !local.is_host() || local.replica.vault().members().len() < 2 { return Ok(()); }
+            let bind = local.endpoint.address;
+            drop(local);
+            let listener = TcpListener::bind(bind).map_err(|_| "Cannot listen at the linked address.")?;
+            std::thread::spawn(|| {
+                let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+                std::process::exit(0)
+            });
+            relay::serve_direct(listener, &path)?;
+        }
+        ["listen" | "sync"] if !path.exists() => {}
+        ["remove-ui"] => {
+            let id = key(&line()?)?;
+            let mut local = Local::load(&path)?;
+            local.remove(id)?;
+            drop(local);
+            sync_after_change(&path);
+            println!("Device removed.");
+        }
         ["invite", name, port] => {
             let (me, ep) = if path.exists() {
                 let local = Local::load(&path)?;
@@ -80,7 +252,9 @@ pub fn command(args: &[String]) -> Result<()> {
             let mut local = Local::load(&path)?;
             let id = local.replica.vault().members().iter().find(|m| m.name == *name).ok_or(USAGE)?.sign;
             local.remove(id)?;
-            println!("Refresh remaining devices and make a new recovery kit.");
+            drop(local);
+            sync_after_change(&path);
+            println!("Device removed. Make a new recovery kit.");
         }
         ["backup", file] => {
             let mut local = Local::load(&path)?;

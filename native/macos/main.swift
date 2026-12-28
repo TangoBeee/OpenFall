@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Network
 import ScreenCaptureKit
 import Speech
 
@@ -255,6 +256,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var away = false, setupOnReturn = false
   var spokenRun: Bool { get { work.spokenRun } set { work.spokenRun = newValue } }
   var cancelled: Bool { get { work.cancelled } set { work.cancelled = newValue } }
+  var linkedListener: Process?
+  var linkedNetwork: NWPathMonitor?
+  var pairing = false
   var lastTranscript = ""
   var base = ""
 
@@ -509,6 +513,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
             return
           }
           if status == "\u{1}keep-out" || status == "\u{1}undo" { self.log("request: local " + String(status.dropFirst())); return }
+          if status == "\u{1}linked-devices" { self.linkedDevices(); return }
           if status == "\u{1}timer" { self.timers = true; return }
           if status == "\u{1}asks" { self.asks = true; return }
           if status == "\u{1}tick" { self.plain = true; return }

@@ -45,7 +45,7 @@ for mode in light dark large landscape; do
     case $mode in landscape) angle=1 ;; *) angle=0 ;; esac
     shell settings put system user_rotation "$angle"
     sleep 1
-    for page in 0 1 2 3 4 5 6; do
+    for page in 0 1 2 3 4 5 6 7; do
         shell am start -W -n org.openfall/.Main --ei page "$page" >/dev/null
         capture "setup-$page"
     done

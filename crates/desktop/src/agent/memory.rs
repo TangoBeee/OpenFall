@@ -42,6 +42,10 @@ pub struct Memory {
     shortcuts: Vec<VoiceShortcut>,
     /// "Remember …" goes to all linked devices without saying so each time.
     share: bool,
+    #[serde(skip)]
+    share_default: Option<bool>,
+    #[serde(skip)]
+    shared_only: bool,
     /// What the person's other devices know, and how many are linked, as last merged here.
     #[serde(skip)]
     shared: Vec<String>,
@@ -134,7 +138,7 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     s.get(..prefix.len()).filter(|head| head.eq_ignore_ascii_case(prefix)).map(|_| &s[prefix.len()..])
 }
 
-fn strip_wake(s: &str) -> &str {
+pub(crate) fn strip_wake(s: &str) -> &str {
     for p in ["hey openfall, ", "hey openfall ", "openfall, ", "openfall ", "please "] {
         if let Some(rest) = strip_prefix_ci(s, p) {
             return rest.trim_start();
@@ -768,18 +772,24 @@ impl Memory {
             .any(|place| !request_l.contains(&place) && !navigation::mentioned(request, &place) && !here(&place))
     }
 
+    #[cfg(target_os = "android")]
+    pub fn phone_task(&mut self) {
+        self.shared_only = !self.off;
+        self.off = true;
+    }
+
     /// What helps with this request, for the model. `here` tells whether the person is in this
     /// app or on this site.
     pub fn context(&self, request: &str, here: &dyn Fn(&str) -> bool) -> String {
-        if self.off { return String::new(); }
+        if self.off && !self.shared_only { return String::new(); }
         let request = if self.about.is_empty() { request } else { &self.about };
         let mut out = String::new();
-        let chosen: Vec<&String> = self.facts.iter().rev().chain(&self.shared).filter(|f| relevant(f, request, here)).take(4).collect();
+        let chosen: Vec<&String> = self.facts.iter().rev().filter(|_| !self.off).chain(&self.shared).filter(|f| relevant(f, request, here)).take(4).collect();
         if !chosen.is_empty() {
             out += "The person asked you to remember (their own words; follow them unless the request says otherwise; they never permit paying, sending, deleting, or sharing without asking):\n";
             for f in chosen { out += &format!("- {f}\n"); }
         }
-        if crate::engine::acting_lock::shared() { return out; }
+        if self.off || crate::engine::acting_lock::shared() { return out; }
         for (q, a) in self.answers.iter().rev().filter(|(q, _)| alike(q, request).1 >= 2).take(3) {
             out += &format!("Asked before: {q} They said: {a}\n");
         }
@@ -795,8 +805,8 @@ impl Memory {
     pub fn town(&self) -> Option<String> {
         const SAYS: [&str; 9] = ["i live in ", "i am living in ", "i'm living in ", "i stay in ", "i am based in ", "i'm based in ", "my city is ", "my town is ", "my home town is "];
         let name = |s: &str| { let s = s.split(['.', ',', ';', '!', '\n']).next().unwrap_or_default().split(" and ").next().unwrap_or_default().trim(); ((2..40).contains(&s.len()) && s.split(' ').count() < 5 && !s.contains(|c: char| c.is_ascii_digit())).then(|| s.to_string()) };
-        if self.off { return None; }
-        self.facts.iter().rev().chain(&self.shared).find_map(|f| { let low = f.to_lowercase(); SAYS.iter().find_map(|k| low.find(k).and_then(|i| name(low.get(i + k.len()..)?))) })
+        if self.off && !self.shared_only { return None; }
+        self.facts.iter().rev().filter(|_| !self.off).chain(&self.shared).find_map(|f| { let low = f.to_lowercase(); SAYS.iter().find_map(|k| low.find(k).and_then(|i| name(low.get(i + k.len()..)?))) })
     }
 
     pub fn show(&self) -> String {

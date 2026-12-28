@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Network
 import Carbon
 import ScreenCaptureKit
 import ServiceManagement
@@ -36,8 +37,9 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   func applicationDidFinishLaunching(_ notification: Notification) {
     defer {
       readyForShortcut = true
-      DispatchQueue.main.async { [weak self] in self?.configureAgent() }
+      DispatchQueue.main.async { [weak self] in self?.configureAgent(); self?.linkedReady() }
     }
+    NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(linkedWake), name: NSWorkspace.didWakeNotification, object: nil)
     // Started by the Mac at login: be ready for the shortcut, show nothing.
     let event = NSAppleEventManager.shared().currentAppleEvent
     let login = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
@@ -75,6 +77,8 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     bubble.settle()
   }
   func applicationWillTerminate(_ notification: Notification) {
+    linkedNetwork?.cancel()
+    try? (linkedListener?.standardInput as? Pipe)?.fileHandleForWriting.close()
     CursorOverlay.shared.shutdown()
     shortcut.remove()
     stopLive()
@@ -168,6 +172,180 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     if let input { try? feed.fileHandleForWriting.write(contentsOf: Data(input.utf8)); try? feed.fileHandleForWriting.close() }
     return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
   }
+  private static func linkedProcess(_ operation: String) -> Process? {
+    guard let executable = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("openfall") else { return nil }
+    let p = Process()
+    p.executableURL = executable
+    p.arguments = ["link", operation]
+    p.standardError = FileHandle.nullDevice
+    return p
+  }
+
+  @objc private func linkedWake(_ notification: Notification) { linkedReady() }
+
+  func linkedReady() {
+    let env = ProcessInfo.processInfo.environment
+    let root = env["OPENFALL_HOME"] ?? NSHomeDirectory() + "/Library/Application Support/Openfall"
+    guard FileManager.default.fileExists(atPath: root + "/linked.db"), !pairing else { return }
+    if linkedNetwork == nil {
+      let network = NWPathMonitor()
+      network.pathUpdateHandler = { path in
+        if path.status == .satisfied { DispatchQueue.main.async { [weak self] in self?.linkedReady() } }
+      }
+      linkedNetwork = network
+      network.start(queue: DispatchQueue.global(qos: .utility))
+    }
+    let start = linkedListener == nil ? Self.linkedProcess("listen") : nil
+    if let start {
+      start.standardInput = Pipe()
+      start.standardOutput = FileHandle.nullDevice
+      linkedListener = start
+      start.terminationHandler = { [weak self] stopped in
+        DispatchQueue.main.async { if self?.linkedListener === stopped { self?.linkedListener = nil } }
+      }
+    }
+    let sync = Self.linkedProcess("sync")
+    DispatchQueue.global(qos: .utility).async {
+      if let start, (try? start.run()) == nil {
+        DispatchQueue.main.async { [weak self] in if self?.linkedListener === start { self?.linkedListener = nil } }
+      }
+      sync?.standardOutput = FileHandle.nullDevice
+      try? sync?.run()
+    }
+  }
+
+  @objc func linkedDevices() {
+    guard !pairing, let process = Self.linkedProcess("devices-ui") else { return }
+    let out = Pipe()
+    process.standardOutput = out
+    DispatchQueue.global(qos: .utility).async {
+      try? process.run()
+      try? out.fileHandleForWriting.close()
+      let bytes = out.fileHandleForReading.readDataToEndOfFile()
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        guard let info = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any] else {
+          self.show("Linked memory is unavailable.")
+          return
+        }
+        self.linkedMenu(info)
+      }
+    }
+  }
+
+  private func linkedMenu(_ data: [String: Any]) {
+    let alert = NSAlert()
+    alert.messageText = "Linked devices"
+    let linked = data["linked"] as? Bool == true
+    let admin = data["admin"] as? Bool == true
+    let peers = data["peers"] as? [[String: String]] ?? []
+    alert.informativeText = linked
+      ? (peers.map { $0["name"] ?? "" }.joined(separator: ", ") + (admin ? "" : "\nManage devices on the computer that started the link."))
+      : "Pair on your local network or through a relay. Shared facts are encrypted."
+    alert.addButton(withTitle: "Done")
+    if !linked || admin { alert.addButton(withTitle: "Link a device…") }
+    if !linked { alert.addButton(withTitle: "Join a computer…") }
+    if admin {
+      for peer in peers { alert.addButton(withTitle: "Remove " + (peer["name"] ?? "device")) }
+    }
+    let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+    if index == 1 && (!linked || admin) { linkForm(joining: false, existing: linked); return }
+    if index == 2 && !linked { linkForm(joining: true, existing: false); return }
+    if admin, peers.indices.contains(index - 2), let id = peers[index - 2]["id"] {
+      linkRun("remove-ui", Data(id.utf8))
+    }
+  }
+
+  private func linkForm(joining: Bool, existing: Bool) {
+    if existing { linkRun("pair-ui", Data("{}".utf8)); return }
+    let form = NSAlert()
+    form.messageText = joining ? "Join a computer" : "Link a device"
+    form.informativeText = joining ? "Paste the invitation from the computer. Enter the access key if it uses a relay." : "Leave the address blank for a local network invitation. Enter a wss:// address and access key to use a relay."
+    let name = NSTextField(), address = NSTextField(), access = NSSecureTextField(), room = NSTextField()
+    let share = NSButton(checkboxWithTitle: "Usually share what I ask Openfall to remember", target: nil, action: nil)
+    name.placeholderString = "Name for this device"
+    address.placeholderString = "Local address:port or wss:// relay"
+    access.placeholderString = "Relay access key"
+    room.placeholderString = "Invitation from the computer"
+    let fields: [NSView] = joining ? [name, address, access, room, share] : [name, address, access, share]
+    let stack = NSStackView(views: fields)
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.frame = NSRect(x: 0, y: 0, width: 320, height: joining ? 132 : 106)
+    for field in fields { field.widthAnchor.constraint(equalToConstant: 320).isActive = true }
+    form.accessoryView = stack
+    form.addButton(withTitle: joining ? "Join" : "Continue")
+    form.addButton(withTitle: "Cancel")
+    guard form.runModal() == .alertFirstButtonReturn,
+          let data = try? JSONSerialization.data(withJSONObject: ["name": name.stringValue, "address": address.stringValue,
+            "access": access.stringValue, "room": room.stringValue, "share": share.state == .on]) else { return }
+    linkRun(joining ? "join-ui" : "pair-ui", data)
+  }
+
+  private func linkRun(_ operation: String, _ data: Data) {
+    guard !pairing, let process = Self.linkedProcess(operation) else { return }
+    pairing = true
+    let restart = linkedListener
+    linkedListener = nil
+    let out = Pipe(), input = Pipe()
+    process.standardInput = input
+    process.standardOutput = out
+    _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+    DispatchQueue.global(qos: .utility).async {
+      if let restart {
+        try? (restart.standardInput as? Pipe)?.fileHandleForWriting.close()
+        if restart.isRunning { restart.waitUntilExit() }
+      }
+      defer {
+        DispatchQueue.main.async { [weak self] in self?.pairing = false; self?.linkedReady() }
+      }
+      guard (try? process.run()) != nil else { return }
+      try? input.fileHandleForWriting.write(contentsOf: data + Data([10]))
+      var pending = Data()
+      while true {
+        let chunk = out.fileHandleForReading.availableData
+        if chunk.isEmpty { break }
+        pending.append(chunk)
+        while let end = pending.firstIndex(of: 10) {
+          let line = Data(pending[..<end])
+          pending.removeSubrange(...end)
+          DispatchQueue.main.async { [weak self] in self?.linkEvent(line, process, input) }
+        }
+      }
+    }
+  }
+
+  private func linkEvent(_ line: Data, _ process: Process, _ input: Pipe) {
+    guard let event = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+      show(String(decoding: line, as: UTF8.self))
+      return
+    }
+    let details = event["data"] as? [String: String] ?? [:]
+    let alert = NSAlert()
+    switch event["event"] as? String {
+    case "invite":
+      alert.messageText = "Link a device"
+      alert.informativeText = "Choose Join a computer on the other device. Paste this invitation within 90 seconds."
+      let field = NSTextField(string: details["invitation"] ?? "")
+      field.isEditable = false
+      field.isSelectable = true
+      field.maximumNumberOfLines = 3
+      field.frame = NSRect(x: 0, y: 0, width: 420, height: 56)
+      alert.accessoryView = field
+      alert.addButton(withTitle: "Continue")
+      alert.addButton(withTitle: "Cancel")
+      if alert.runModal() != .alertFirstButtonReturn, process.isRunning { process.terminate() }
+    case "confirm":
+      alert.messageText = "Pair with " + (details["name"] ?? "this device") + "?"
+      alert.informativeText = "Both devices must show " + (details["code"] ?? "") + "."
+      alert.addButton(withTitle: "Pair")
+      alert.addButton(withTitle: "Cancel")
+      let response = alert.runModal() == .alertFirstButtonReturn ? "yes\n" : "no\n"
+      try? input.fileHandleForWriting.write(contentsOf: Data(response.utf8))
+    default: show(event["data"] as? String ?? "Linked memory is unavailable.")
+    }
+  }
+
   @objc func toggleMemory(_ item: NSMenuItem) {
     engine(["memory", item.state == .on ? "off" : "on"])
     if listening { refreshVoiceShortcuts() }
@@ -557,6 +735,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     add(memory,"Remember on this Mac",#selector(toggleMemory)).state = remembers ? .on : .off
     add(memory,"What Openfall remembers…",#selector(showMemory))
     add(memory,"What Openfall did lately…",#selector(showLog)).isEnabled = remembers
+    add(memory,"Linked devices…",#selector(linkedDevices))
     row("Memory","brain").submenu = memory
     setting("API spending today", engine(["spending"]), "dollarsign.circle").submenu = {
       let menu = NSMenu()
@@ -789,7 +968,12 @@ extension Composer {
     ]
   }
 
-  func applicationDidBecomeActive(_ notification: Notification) { refreshAccess() }
+  func applicationDidBecomeActive(_ notification: Notification) {
+    refreshAccess()
+    #if !CHECK_UI
+    linkedReady()
+    #endif
+  }
   func refreshAccess() {
     guard step == .access, accessPanel != nil else { return }
     // Asking macOS takes some hundredths of a second: not while the window is drawn and clicked.

@@ -102,7 +102,28 @@ public class PersonTest {
         assert !source("Endpoint").contains("127.0.0.1") && !source("Endpoint").contains("return true;");
         assert !source("Main").contains("voice.quiet()") && !session.contains("screen != null || running()");
         Turn t = new Turn();
-        assert Turn.stop(" Stop! ") && !Turn.stop("stop later");
+        assert Turn.stop(" Stop! ") && Turn.stop("please stop now.") && Turn.stop("Hey Openfall, stop it!") && !Turn.stop("stop later");
+        assert "open notes".equals(Turn.addressed("Hey Openfall open notes"));
+        assert "remind me".equals(Turn.addressed("Openfall, remind me"));
+        assert Turn.addressed("plain words") == null;
+        assert Turn.correction("actually make it two") && Turn.correction("wait no") && !Turn.correction("waiting for mail");
+        assert Turn.stop("Never mind.") && Turn.stop("रुको") && !Turn.stop("cancel my order") && Turn.reply("Yes, please!") && Turn.reply("haan ji") && !Turn.reply("No, no.") && !Turn.reply("don’t")
+            && Turn.reply("okay") == null && Turn.reply("yes no") == null && Turn.reply("yes tomorrow") == null;
+        assert Turn.polite("Yeah, okay") && Turn.polite("thank you so much!") && !Turn.polite("the cheaper one") && Turn.certain("open maps") && !Turn.certain("open the door for him when he comes");
+        assert Turn.limit("the red one",true,999) == 0.5 && Turn.limit("no the red one",true,999) == 0.3 && Turn.limit("the red one",false,10) == 0.5 && Turn.limit("the red one",false,100) == 0.75;
+        assert "open maps".equals(Turn.bare("Okay, so open maps")) && "okay".equals(Turn.bare("okay"));
+        assert "good morning".equals(Turn.shortcut("  Good   Morning! "));
+        try (java.io.InputStream in = Files.newInputStream(Path.of("native/macos/meant/meant.bin"))) {
+            Meaning m = new Meaning(in);
+            double ask = m.score("open the calendar", false);
+            double talk = m.score("yeah I think we should probably head out soon", false);
+            assert ask > 0.5 && talk < 0.5 && ask > talk : "request should score above casual talk";
+        }
+        assert source("Voice").contains("isOnDeviceRecognitionAvailable") && source("Voice").contains("owner.first() && !said.isEmpty()");
+        assert session.contains("Meaning") && session.contains("phone-due") && session.contains("\\001later-changed") && session.contains("\\001shortcuts-changed") && session.contains("\\001phone-late ");
+        assert main.contains("\"Memory\"") && main.contains("\"API spending\"") && main.contains("\"Scheduled tasks\"") && main.contains("\"On-device\"") && main.contains("\"Unavailable\"");
+        assert hands.contains("s.work.update()");
+        assert read("scripts/package-android.sh").contains("meant.bin") && read("scripts/package-android.sh").contains("speech-NOTICE");
         assert Turn.more("再来", true).equals("\001perhaps 再来");
         assert Turn.more("one more", false).equals("\001more one more");
         assert Turn.more("a\n\001yes 1",false)==null && Turn.more("語".repeat(3000),true)==null;
@@ -120,7 +141,7 @@ public class PersonTest {
         int before = t.listen();
         t.ask(7);
         assert !t.accept(before);
-        assert t.answer(7,"yes please",false)==null && t.answer(6,"yes",false)==null;
+        assert t.answer(7,"yes tomorrow",false)==null && t.answer(6,"yes",false)==null;
         assert t.answer(7,"yes",true)==null && t.answer(7,"Yes.",false).equals("\001yes 7");
         assert t.answer(7,"yes",false)==null;
         t.ask(8);

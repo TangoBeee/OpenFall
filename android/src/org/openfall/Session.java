@@ -8,6 +8,8 @@ import android.os.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.*;
 import org.json.JSONObject;
 
@@ -26,8 +28,17 @@ final class Session {
     Work work;
     Job job;
     String step = "", reply = "", question = "";
-    boolean spoken, typing;
-    boolean active, listening, expanded, direct, computer;
+    boolean typing;
+    boolean active, listening, expanded, computer;
+    private long addressedUntil, endedAt = -1000000;
+    private Meaning meaning;
+    private Set<String> shortcuts = new HashSet<>();
+    private boolean loadingSpeech;
+    private final Runnable due = () -> { laterRequested = true; checkLater(); };
+    private boolean checkingLater, laterRequested;
+    private int lifetime;
+    private JSONObject waitingDue;
+    private long waitingSince;
     String action = "", retry = "", words = "";
     String preview = "", draft = "";
     android.graphics.Bitmap picture;
@@ -61,7 +72,8 @@ final class Session {
         active = true;
         typing = text || !mic();
         listening = !typing;
-        direct = listening;
+        addressedUntil = listening ? SystemClock.elapsedRealtime()+20000 : 0;
+        if (listening) refreshSpeech();
         if (!running()) dismiss();
         try { app.startForegroundService(new Intent(app,Work.class)); }
         catch (RuntimeException denied) { end(); }
@@ -75,6 +87,7 @@ final class Session {
         }
         if (turn.pending != 0) ask();
         else voice.listen();
+        laterChanged();
         draw();
     }
 
@@ -87,6 +100,7 @@ final class Session {
     void toggle() {
         if (typing) {
             typing = false;
+            resumeLater();
             voice.listen();
             draw();
         } else if (listening) pause();
@@ -105,6 +119,9 @@ final class Session {
     void end() {
         boolean was = active;
         active = listening = typing = false;
+        lifetime++;
+        ui.removeCallbacks(due);
+        voice.quiet();
         finish("");
         if (work != null) work.end();
         if (was && !locked()) android.widget.Toast.makeText(app,"Session ended",android.widget.Toast.LENGTH_SHORT).show();
@@ -161,17 +178,167 @@ final class Session {
         draw();
     }
 
-    void heard(String text) {
-        if (locked()) return;
-        if (Turn.stop(text)) { stop(); return; }
-        if (turn.pending != 0) {
-            if (!answer(turn.pending,text) && job != null && job.remote && Turn.valid(text)) submit(text,true);
-        } else if (Turn.valid(text)) submit(text,true);
-
-        else draw();
+    ProcessBuilder engine(String... args) {
+        File home = app.getFilesDir();
+        java.util.ArrayList<String> command = new java.util.ArrayList<>();
+        command.add(app.getApplicationInfo().nativeLibraryDir + "/libopenfall.so");
+        java.util.Collections.addAll(command,args);
+        ProcessBuilder result = new ProcessBuilder(command).directory(home);
+        result.environment().put("OPENFALL_PARENT",Integer.toString(android.os.Process.myPid()));
+        result.environment().put("OPENFALL_HOME",home.getPath());
+        result.environment().put("HOME",home.getPath());
+        result.environment().put("TMPDIR",app.getCacheDir().getPath());
+        return result;
     }
 
-    void submit(String text, boolean speech) {
+    String setting(String... args) throws Exception {
+        java.lang.Process child = engine(args).redirectError(new File("/dev/null")).start();
+        try {
+            child.getOutputStream().close();
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (InputStream in = child.getInputStream()) {
+                byte[] part = new byte[4096];
+                for (int n; (n = in.read(part)) != -1;) {
+                    if (bytes.size()+n > 131072) throw new IOException("Engine output too long");
+                    bytes.write(part,0,n);
+                }
+            }
+            if (child.waitFor() != 0) throw new IOException("Engine command failed");
+            return new String(bytes.toByteArray(),StandardCharsets.UTF_8).trim();
+        } finally { if (child.isAlive()) child.destroyForcibly(); }
+    }
+
+    void refreshSpeech() {
+        if (!active || loadingSpeech) return;
+        loadingSpeech = true;
+        Meaning loaded = meaning;
+        new Thread(() -> {
+            Meaning model = loaded;
+            if (model == null) {
+                try (InputStream in = app.getAssets().open("meant.bin")) { model = new Meaning(in); }
+                catch (IOException unavailable) {}
+            }
+            Set<String> keys = null;
+            try {
+                org.json.JSONArray list = new org.json.JSONArray(setting("memory","shortcut-phrases"));
+                keys = new HashSet<>();
+                for (int i = 0; i < list.length(); i++) keys.add(list.getString(i));
+            } catch (Exception unavailable) {}
+            Meaning result = model;
+            Set<String> phrases = keys;
+            ui.post(() -> {
+                meaning = result;
+                if (phrases != null) shortcuts = phrases;
+                loadingSpeech = false;
+            });
+        }).start();
+    }
+
+    void laterChanged() {
+        ui.removeCallbacks(due);
+        laterRequested = true;
+        resumeLater();
+    }
+
+    private void resumeLater() {
+        if (laterRequested && active && work != null && !locked() && !running() && !typing) {
+            ui.removeCallbacks(due);
+            ui.post(due);
+        }
+    }
+
+    private void checkLater() {
+        if (checkingLater || !active || work == null || locked() || running() || typing) return;
+        laterRequested = false;
+        if (waitingDue != null) {
+            JSONObject result = waitingDue;
+            waitingDue = null;
+            try {
+                if (result.has("text") && !result.has("question") && SystemClock.elapsedRealtime()-waitingSince > 1800000)
+                    result.put("question","“"+result.optString("text")+"” was due earlier, and I could not do it then. Shall I do it now?");
+            } catch (org.json.JSONException impossible) { }
+            deliverDue(result);
+            return;
+        }
+        checkingLater = true;
+        int session = lifetime;
+        new Thread(() -> {
+            JSONObject result = null;
+            try { if (!locked()) result = new JSONObject(setting("later","phone-due")); }
+            catch (Exception unavailable) {}
+            JSONObject found = result;
+            ui.post(() -> {
+                checkingLater = false;
+                if (found == null) return;
+                if (session != lifetime || !active || locked() || running() || typing) {
+                    laterRequested = true;
+                    // The engine has already taken it off its list: kept here until it can be done.
+                    if (found.has("text") || found.has("message")) { waitingDue = found; waitingSince = SystemClock.elapsedRealtime(); }
+                    resumeLater();
+                    return;
+                }
+                if (laterRequested && found.has("at")) resumeLater();
+                else deliverDue(found);
+            });
+        }).start();
+    }
+
+    private void deliverDue(JSONObject dueTask) {
+        if (dueTask.has("at")) {
+            long delay = dueTask.optLong("at")*1000 - System.currentTimeMillis();
+            ui.postDelayed(due,Math.max(250,delay));
+        } else if (dueTask.has("message")) {
+            String message = dueTask.optString("message");
+            if (screen != null) android.widget.Toast.makeText(app,message,android.widget.Toast.LENGTH_LONG).show();
+            finish(message);
+            ui.removeCallbacks(due);
+            ui.postDelayed(due,4000);
+        } else if (dueTask.has("text")) {
+            laterRequested = true;
+            begin(new Job(dueTask.optString("text"),false,false,dueTask));
+            draw();
+        }
+    }
+
+    void heard(String text) {
+        if (!canListen()) return;
+        if (Turn.stop(text)) { stop(); return; }
+        String called = Turn.addressed(text);
+        String request = called == null ? text.trim() : called;
+        if (!Turn.valid(request)) return;
+        if (turn.pending != 0) {
+            if (answer(turn.pending,request) || job == null) return;
+            if (job.remote) { if (called != null) submit(request,true,false); }
+            // "No, the other one": not this step, and what they want instead.
+            else if (called != null && !Turn.polite(request) || Turn.correction(request) && request.contains(" ")) {
+                answer(turn.pending,"no");
+                submit(request,true,false);
+            }
+            return;
+        }
+        boolean first = first();
+        double since = (SystemClock.elapsedRealtime()-endedAt)/1000.0;
+        boolean explicit = called != null || !running() && shortcuts.contains(Turn.shortcut(request));
+        if (!explicit && !first && Turn.polite(request)) return;
+        String bare = Turn.bare(request);
+        double score = Turn.certain(bare) ? 1 : meaning == null ? 0 : meaning.score(bare,false);
+        if (meaning != null && (running() || since < 90)) score = Math.max(score,meaning.score(bare,true));
+        if (running() && job.remote && !explicit) {
+            if (Turn.picture(request) || Turn.correction(request) && score >= 0.5) submit(request,true,false);
+        } else if (explicit || first && !Turn.polite(request) || score >= Turn.limit(request,running(),since)) {
+            submit(request,true,false);
+        } else if (running() && (score >= 0.15 || Turn.correction(request)) || since < 90 && score >= 0.3) {
+            // In doubt: the agent, which knows what it is doing, finds out whether it was for it.
+            submit(request,true,true);
+        }
+    }
+
+    // They have just turned the microphone on: what comes now is for it, and is shown as it is said.
+    boolean first() { return !running() && SystemClock.elapsedRealtime() <= addressedUntil; }
+
+    void submit(String text, boolean speech) { submit(text,speech,false); }
+
+    private void submit(String text, boolean speech, boolean ambient) {
         if (locked()) return;
         if (Turn.stop(text)) { stop(); return; }
         if (!Turn.valid(text) || !active || work == null) return;
@@ -197,19 +364,20 @@ final class Session {
         }
         typing = false;
         if (running()) {
-            job.write(Turn.more(text,speech));
+            job.write(Turn.more(text,ambient));
             voice.listen();
-        } else {
-            spoken = speech;
-            step = "Starting…";
-            dismiss();
-            job = new Job(text.trim());
-            direct = false;
-            job.started = true;
-            new Thread(job).start();
-            voice.listen();
-        }
+        } else begin(new Job(text.trim(),speech,ambient,null));
         draw();
+    }
+
+    private void begin(Job next) {
+        addressedUntil = 0;
+        step = "Starting…";
+        dismiss();
+        job = next;
+        job.started = true;
+        new Thread(job).start();
+        voice.listen();
     }
 
     boolean answer(int n, String words) {
@@ -251,6 +419,8 @@ final class Session {
                 }
                 return;
             }
+            else if (line.equals("\001later-changed")) { laterChanged(); return; }
+            else if (line.equals("\001shortcuts-changed")) { from.refreshShortcuts = true; return; }
             else if (line.equals("\001nothing")) { from.nothing = true; return; }
             else if (line.startsWith("\001problem ")) {
                 String[] parts = line.split(" ",3);
@@ -282,10 +452,10 @@ final class Session {
         Job old = job;
         job = null;
         if (old != null) old.cancel();
-        voice.quiet();
-        turn.ask(0);
+        if (old != null && !old.nothing) endedAt = SystemClock.elapsedRealtime();
+        voice.afterTask();
+        turn.pending = 0;
         question = step = "";
-        spoken = false;
         dismiss();
         Hands.idle();
         if (!locked() && active && !message.isEmpty()) {
@@ -298,6 +468,8 @@ final class Session {
             ui.postDelayed(hide,Math.min(30000,4000+reply.length()*55L));
         }
         voice.listen();
+        resumeLater();
+        if (old != null && listening && old.refreshShortcuts) refreshSpeech();
         draw();
     }
 
@@ -312,14 +484,20 @@ final class Session {
         String action = "", problem = "";
         final String request;
         final boolean remote;
-        final boolean ambient = spoken && !direct;
-        boolean nothing;
+        final boolean ambient;
+        boolean nothing, refreshShortcuts;
 
-        Job(String text) {
-            String directed = Turn.computer(text);
-            remote = computer || directed != null;
+        Job(String text,boolean spoken,boolean ambient,JSONObject dueTask) {
+            this.ambient = ambient;
+            String directed = dueTask == null ? Turn.computer(text) : null;
+            remote = dueTask == null && (computer || directed != null);
             request = directed == null ? text : directed;
             if (remote) { write(request); return; }
+            if (dueTask != null) {
+                write("\001fired");
+                if (dueTask.has("place") && !dueTask.isNull("place")) write("\001place "+dueTask.optString("place"));
+                if (dueTask.has("question")) write("\001phone-late "+dueTask.optString("question"));
+            }
             if (ambient) write("\001heard");
             if (spoken) write("\001also ");
             write(text);
@@ -364,13 +542,7 @@ final class Session {
         }
 
         private void runPhone() throws Exception {
-            File home = app.getFilesDir();
-            ProcessBuilder builder = new ProcessBuilder(app.getApplicationInfo().nativeLibraryDir + "/libopenfall.so",
-                "link","phone").directory(home);
-            builder.environment().put("OPENFALL_PARENT",Integer.toString(android.os.Process.myPid()));
-            builder.environment().put("HOME",home.getPath());
-            builder.environment().put("OPENFALL_HOME",home.getPath());
-            builder.environment().put("TMPDIR",app.getCacheDir().getPath());
+            ProcessBuilder builder = engine("link","phone");
             child = builder.start();
             new Thread(this::input).start();
             Thread events = new Thread(() -> read(child.getErrorStream(),false));
@@ -398,20 +570,14 @@ final class Session {
             try (Bridge link = new Bridge(Session.this)) {
                 bridge = link;
                 if (cancelled) return;
-                File home = app.getFilesDir();
-                ProcessBuilder builder = new ProcessBuilder(app.getApplicationInfo().nativeLibraryDir + "/libopenfall.so",
-                    "run","--provider",link.ai == null ? "local" : link.ai.engine).directory(home);
+                ProcessBuilder builder = engine("run","--provider",link.ai == null ? "local" : link.ai.engine);
                 Map<String,String> env = builder.environment();
                 if (link.ai == Ai.OPENFALL) env.put("OPENAI_BASE_URL",link.ai.base);
-                env.put("OPENFALL_PARENT",Integer.toString(android.os.Process.myPid()));
                 env.put("OPENFALL_SOCKET",link.name);
                 env.put("OPENFALL_WORD",link.word);
                 env.put("OPENFALL_ASKS","voice");
                 env.put("OPENFALL_BAR_STATUS","1");
                 env.put("OPENFALL_OVERLAY","0");
-                env.put("HOME",home.getPath());
-                env.put("OPENFALL_HOME",home.getPath());
-                env.put("TMPDIR",app.getCacheDir().getPath());
                 child = builder.start();
                 if (cancelled) return;
                 new Thread(link::serve).start();

@@ -62,7 +62,10 @@ compile() {
 compile "$@" "$work/org/openfall/R.java"
 "$tools/d8" --lib "$jar" --min-api 30 --output "$work" "$work"/classes/org/openfall/*.class
 cp THIRD-PARTY.md "$work/"
-(cd "$work" && zip -q -0 raw.apk THIRD-PARTY.md classes.dex lib/arm64-v8a/libopenfall.so)
+mkdir -p "$work/assets"
+cp native/macos/meant/meant.bin "$work/assets/"
+cp native/macos/meant/NOTICE "$work/assets/speech-NOTICE"
+(cd "$work" && zip -q -0 raw.apk THIRD-PARTY.md assets/meant.bin assets/speech-NOTICE classes.dex lib/arm64-v8a/libopenfall.so)
 "$tools/zipalign" -f 4 "$work/raw.apk" "$work/aligned.apk"
 # Android updates an installed app only with the same key. Give the permanent one for releases, with
 # its password in a file; without it a debug key is made once and kept in the build folder.

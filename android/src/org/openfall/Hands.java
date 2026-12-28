@@ -88,12 +88,15 @@ public final class Hands extends AccessibilityService {
             if (s.running() && s.job.bridge != null) s.job.bridge.changed();
             if (off) {
                 s.voice.quiet();
+                s.laterChanged();
                 s.dismiss();
                 s.typing = false;
                 island.clear();
+                if (s.work != null) s.work.update();
             } else {
                 if (s.turn.pending != 0) s.ask();
                 else s.voice.listen();
+                s.laterChanged();
                 s.draw();
             }
         }

@@ -35,6 +35,9 @@ public final class Main extends Activity {
     private String linkMessage = "";
     private int linkForm;
     private String invitation = "";
+    private String settingText = "", settingState = "";
+    private boolean readingSetting, forgetMemory;
+    private TextView sessionStatus;
 
     static Intent listen(Context c) {
         return new Intent().setClassName(c,c.getPackageName()+".Listen").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -103,6 +106,7 @@ public final class Main extends Activity {
         away = false;
         session.draw();
         linkedReady();
+        if (page >= 8) loadEnginePage(null);
     }
 
     @Override protected void onPause() {
@@ -289,6 +293,7 @@ public final class Main extends Activity {
         boolean changed = page != next && column != null;
         boolean back = next < page;
         page = next;
+        sessionStatus = null;
         connected = Hands.connected();
         boolean dark = (getResources().getConfiguration().uiMode & 48) == 32;
         ink = dark ? 0xfffafafa : 0xff101010;
@@ -322,7 +327,7 @@ public final class Main extends Activity {
             at.topMargin = dp(16);
             column.addView(mark,at);
         }
-        TextView title = text(new String[]{"Openfall","Let it use the screen","Talk to it","Choose your AI","Openfall","Settings",maker.title,"Linked devices"}[page],28,ink);
+        TextView title = text(new String[]{"Openfall","Let it use the screen","Talk to it","Choose your AI","Openfall","Settings",maker.title,"Linked devices","Memory","API spending","Scheduled tasks"}[page],28,ink);
         title.setAccessibilityHeading(true);
         add(title,page == 5 ? 8 : 16);
         switch (page) {
@@ -351,6 +356,9 @@ public final class Main extends Activity {
                 break;
             case 7:
                 linkedPage();
+                break;
+            case 8: case 9: case 10:
+                enginePage();
                 break;
             default:
                 options();
@@ -518,6 +526,11 @@ public final class Main extends Activity {
         hint.setGravity(Gravity.CENTER);
         hint.setPadding(0,dp(16),0,0);
         stage.addView(hint);
+        sessionStatus = text("",16,ink);
+        sessionStatus.setGravity(Gravity.CENTER);
+        sessionStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        stage.addView(sessionStatus);
+        showSessionStatus();
         LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(-1,-2,1);
         column.addView(stage,at);
         LinearLayout card = group();
@@ -538,6 +551,9 @@ public final class Main extends Activity {
         Ai ai = new Vault(this).ai();
         row(first,"AI",ai != null ? ai.title : "None",() -> show(3));
         row(first,"Linked devices","→",this::openLinks);
+        row(first,"Memory","→",() -> openEnginePage(8));
+        row(first,"API spending","→",() -> openEnginePage(9));
+        row(first,"Scheduled tasks","→",() -> openEnginePage(10));
         LinearLayout island = group();
         boolean dot = prefs.getBoolean("dot",true);
         row(island,"Dot at the edge",dot,() -> {
@@ -555,7 +571,8 @@ public final class Main extends Activity {
         }
         LinearLayout phone = group();
         row(phone,"Accessibility",on(Hands.connected()),() -> { away = true; settings(Settings.ACTION_ACCESSIBILITY_SETTINGS); });
-        row(phone,"Microphone",on(session.mic()),() -> {
+        String speech = !session.mic() ? "Off" : Voice.available(this) ? "On-device" : "Unavailable";
+        row(phone,"Microphone",speech,() -> {
             away = true;
             if (session.mic()) app();
             else requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},4);
@@ -563,6 +580,86 @@ public final class Main extends Activity {
         boolean free = getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
         row(phone,"Battery",free ? "Always ready" : "Limited",() -> { away = true; settings(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS); });
         if (!free) add(text("Some phones stop apps to save battery. Allow Openfall there if the dot goes away.",14,quiet),16);
+    }
+
+    private void openEnginePage(int next) {
+        settingText = settingState = "";
+        forgetMemory = false;
+        show(next);
+        loadEnginePage(null);
+    }
+
+    private void loadEnginePage(String change) {
+        if (readingSetting || Endpoint.preview()) return;
+        int current = page;
+        if (current < 8 || isDestroyed()) return;
+        if (change != null && session.running()) {
+            Toast.makeText(this,"Finish the current task first.",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        readingSetting = true;
+        new Thread(() -> {
+            String content, state = "";
+            try {
+                String command = current == 8 ? "memory" : current == 9 ? "spending" : "later";
+                if (change != null) session.setting(command,change);
+                content = session.setting(command);
+                if (current == 8) state = session.setting("memory","state");
+            } catch (Exception failed) {
+                content = "Could not read or update this setting.";
+            }
+            String result = content, mode = state;
+            runOnUiThread(() -> {
+                readingSetting = false;
+                if (!isDestroyed() && page == current && !session.locked()) {
+                    settingText = result;
+                    settingState = mode;
+                    show(page);
+                } else if (!isDestroyed() && page >= 8 && page != current) loadEnginePage(null);
+                if (change != null && current == 8) session.refreshSpeech();
+            });
+        }).start();
+    }
+
+    private void enginePage() {
+        if (page == 8) {
+            label("See what Openfall remembers, including facts you shared with linked devices.");
+            LinearLayout actions = group();
+            if (!settingState.isEmpty()) {
+                boolean on = "on".equals(settingState);
+                row(actions,"Remember between tasks",on,() -> loadEnginePage(on ? "off" : "on"));
+            }
+            if (forgetMemory) {
+                row(actions,"Forget memory on this phone","Forget",() -> {
+                    forgetMemory = false;
+                    loadEnginePage("forget");
+                });
+                row(actions,"Keep memory","Cancel",() -> { forgetMemory = false; show(8); });
+            } else row(actions,"Forget memory on this phone","→",() -> { forgetMemory = true; show(8); });
+            label("Say “when I say …, do …” to make a voice shortcut.");
+        } else if (page == 9) {
+            label("Today’s reported API costs and daily limit.");
+            LinearLayout actions = group();
+            EditText amount = linkField(actions,"Daily limit in US dollars",false);
+            amount.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+            row(actions,"Save daily limit","→",() -> {
+                String value = amount.getText().toString().trim();
+                if (!value.matches("[0-9]*[.]?[0-9]+")) {
+                    amount.setError("Enter a positive dollar amount.");
+                    return;
+                }
+                double parsed = Double.parseDouble(value);
+                if (!Double.isFinite(parsed) || parsed <= 0) {
+                    amount.setError("Enter a positive dollar amount.");
+                    return;
+                }
+                loadEnginePage(value);
+            });
+            row(actions,"Turn off daily limit","→",() -> loadEnginePage("off"));
+        } else {
+            label("Tasks and reminders run during an unlocked Openfall session. Say “what is scheduled” or “cancel the reminder”.");
+        }
+        if (!settingText.isEmpty()) add(text(settingText,16,ink),12);
     }
 
     private Process linkProcess(String action) throws IOException {
@@ -770,7 +867,8 @@ public final class Main extends Activity {
     private void back() {
         if (page == 7) {
             if (linkForm != 0 && !linking) { linkForm = 0; show(7); } else show(5);
-        } else if (page == 5) show(4);
+        } else if (page >= 8) show(5);
+        else if (page == 5) show(4);
         else if (page == 6) show(3);
         else if (page == 3 && prefs.getBoolean("ready",false)) show(5);
         else if (page > 0 && page < 4) show(page-1);
@@ -782,7 +880,7 @@ public final class Main extends Activity {
     private void start(String example) {
         if (!Hands.connected()) { show(4); return; }
         if (!example.isEmpty()) session.draft = example;
-        if (!session.active || !example.isEmpty()) startActivity(listen(this).putExtra("type",!example.isEmpty()));
+        if (!session.active || !session.listening || !example.isEmpty()) startActivity(listen(this).putExtra("type",!example.isEmpty()));
         moveTaskToBack(true);
     }
 
@@ -813,8 +911,16 @@ public final class Main extends Activity {
         }
     }
 
+    private void showSessionStatus() {
+        if (sessionStatus == null) return;
+        String content = session.locked() ? "" : session.reply.isEmpty() ? session.step : session.reply;
+        sessionStatus.setText(content);
+        sessionStatus.setVisibility(content.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
     void render() {
         if (Endpoint.preview()) return;
+        showSessionStatus();
         if (page == 1 && Hands.connected()) show(session.mic() ? 3 : 2);
         else if (page == 4 && connected != Hands.connected()) show(4);
     }

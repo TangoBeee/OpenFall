@@ -415,9 +415,16 @@ impl Later {
             std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
             open.open(&next)?.write_all(&serde_json::to_vec_pretty(&self.all)?)?;
             std::fs::rename(next, path)
-        })().map_err(|e| format!("Could not keep that for later: {e}"))
+        })().map_err(|e| format!("Could not keep that for later: {e}"))?;
+        #[cfg(target_os = "android")]
+        if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}later-changed"); }
+        Ok(())
     }
     pub fn all(&self) -> &[Task] { &self.all }
+    #[cfg(any(test, target_os = "android"))]
+    pub fn next_timed(&self) -> Option<i64> {
+        self.all.iter().filter(|t| !t.paused && t.event.is_none()).map(|t| t.at).min()
+    }
     /// Keep it. What the person is told.
     #[cfg(test)]
     pub fn keep(&mut self, plan: Plan, place: Option<Place>, now: DateTime<Local>) -> Result<String, String> {
@@ -443,7 +450,8 @@ impl Later {
         let id = self.all.iter().map(|t| t.id).max().unwrap_or(0).saturating_add(1).max(Local::now().timestamp_micros() as u64);
         self.all.push(Task { id, event, spoken, paused: false, recent: vec![], at: plan.when.at.timestamp(), every: plan.when.every, text: plan.text, remind: plan.remind, place });
         self.save()?;
-        Ok(told + if asleep { " (while the computer is awake and unlocked)." } else { "" })
+        Ok(told + if cfg!(target_os = "android") { " (during an unlocked Openfall session)." }
+            else if asleep { " (while the computer is awake and unlocked)." } else { "" })
     }
     pub fn cancel(&mut self, id: u64) -> bool {
         let Ok(_lock) = crate::engine::acting_lock::transaction("later.lock") else { return false };
@@ -491,6 +499,59 @@ impl Later {
         Ok((own.is_empty() && matches!(l[0].as_str(), "what" | "whats" | "what's" | "which" | "show" | "list" | "tell" | "do" | "any" | "anything" | "is" | "my" | "scheduled" | "reminders")).then(|| self.show(now)))
     }
 }
+#[cfg(any(test, not(target_os = "macos")))]
+pub const TOO_LATE: i64 = 1800;
+
+#[cfg(any(test, not(target_os = "macos")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeginAction {
+    Remind(String),
+    Refuse(String),
+    AskLate { text: String, question: String },
+    Run { text: String, place: Option<String>, file_event: Option<String> },
+}
+
+/// Decide how to handle a due task or fired event, using the bar’s lateness rules.
+#[cfg(any(test, not(target_os = "macos")))]
+pub fn begin_action(
+    task: &Task,
+    when: &str,
+    late: i64,
+    auto_mode: bool,
+    built_in: bool,
+    file_id: Option<u64>,
+) -> BeginAction {
+    if task.remind {
+        let suffix = if late > 120 { format!(" (this was for {when})") } else { String::new() };
+        return BeginAction::Remind(format!("⏰ {}{suffix}", task.text));
+    }
+    let short: String = task.text.chars().take(120).collect();
+    if task.place.is_some() && (late > TOO_LATE || !built_in) {
+        return BeginAction::Refuse(format!(
+            "I could not do this at {when} “{short}”. Ask me again when you are there."
+        ));
+    }
+    if auto_mode && late > 4 * TOO_LATE {
+        return BeginAction::Refuse(format!(
+            "“{short}” was for {when}, and I could not do it then. Ask me again if you still want it."
+        ));
+    }
+    if !auto_mode && late > TOO_LATE {
+        return BeginAction::AskLate {
+            text: task.text.clone(),
+            question: format!("“{short}” was for {when}, and I could not do it then. Shall I do it now?"),
+        };
+    }
+    let place = task.place.as_ref().and_then(|p| serde_json::to_string(p).ok());
+    let file_event = match (&task.event, file_id) {
+        (Some(ev), Some(fid)) if ev.kind == "file" && fid != 0 => {
+            serde_json::to_string(&[&ev.name, &ev.suffix, &fid.to_string()]).ok()
+        }
+        _ => None,
+    };
+    BeginAction::Run { text: task.text.clone(), place, file_event }
+}
+
 pub fn moment(at: i64) -> DateTime<Local> { Local.timestamp_opt(at, 0).single().unwrap_or_else(Local::now) }
 /// The next time that is still to come. By the clock, also where the clocks are changed in between.
 fn next(at: i64, every: Every, now: DateTime<Local>) -> i64 {

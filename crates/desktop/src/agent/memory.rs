@@ -44,8 +44,6 @@ pub struct Memory {
     share: bool,
     #[serde(skip)]
     share_default: Option<bool>,
-    #[serde(skip)]
-    shared_only: bool,
     /// What the person's other devices know, and how many are linked, as last merged here.
     #[serde(skip)]
     shared: Vec<String>,
@@ -455,10 +453,17 @@ impl Memory {
         open.open(&next)?.write_all(&serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(next, path)
     }
-    pub fn turn(&mut self, on: bool) { self.off = !on; self.save(); }
+    pub fn turn(&mut self, on: bool) {
+        self.off = !on;
+        self.save();
+        #[cfg(target_os = "android")]
+        if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}shortcuts-changed"); }
+    }
     pub fn clear(&mut self) {
         (self.facts, self.corrections, self.answers, self.ways, self.sites, self.names, self.shortcuts) = Default::default();
         self.persist();
+        #[cfg(target_os = "android")]
+        if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}shortcuts-changed"); }
     }
     pub fn shortcuts(&self) -> &[VoiceShortcut] { &self.shortcuts }
     /// Match a whole utterance in any language without a model.
@@ -772,19 +777,13 @@ impl Memory {
             .any(|place| !request_l.contains(&place) && !navigation::mentioned(request, &place) && !here(&place))
     }
 
-    #[cfg(target_os = "android")]
-    pub fn phone_task(&mut self) {
-        self.shared_only = !self.off;
-        self.off = true;
-    }
-
     /// What helps with this request, for the model. `here` tells whether the person is in this
     /// app or on this site.
     pub fn context(&self, request: &str, here: &dyn Fn(&str) -> bool) -> String {
-        if self.off && !self.shared_only { return String::new(); }
+        if self.off { return String::new(); }
         let request = if self.about.is_empty() { request } else { &self.about };
         let mut out = String::new();
-        let chosen: Vec<&String> = self.facts.iter().rev().filter(|_| !self.off).chain(&self.shared).filter(|f| relevant(f, request, here)).take(4).collect();
+        let chosen: Vec<&String> = self.facts.iter().rev().chain(&self.shared).filter(|f| relevant(f, request, here)).take(4).collect();
         if !chosen.is_empty() {
             out += "The person asked you to remember (their own words; follow them unless the request says otherwise; they never permit paying, sending, deleting, or sharing without asking):\n";
             for f in chosen { out += &format!("- {f}\n"); }
@@ -805,8 +804,8 @@ impl Memory {
     pub fn town(&self) -> Option<String> {
         const SAYS: [&str; 9] = ["i live in ", "i am living in ", "i'm living in ", "i stay in ", "i am based in ", "i'm based in ", "my city is ", "my town is ", "my home town is "];
         let name = |s: &str| { let s = s.split(['.', ',', ';', '!', '\n']).next().unwrap_or_default().split(" and ").next().unwrap_or_default().trim(); ((2..40).contains(&s.len()) && s.split(' ').count() < 5 && !s.contains(|c: char| c.is_ascii_digit())).then(|| s.to_string()) };
-        if self.off && !self.shared_only { return None; }
-        self.facts.iter().rev().filter(|_| !self.off).chain(&self.shared).find_map(|f| { let low = f.to_lowercase(); SAYS.iter().find_map(|k| low.find(k).and_then(|i| name(low.get(i + k.len()..)?))) })
+        if self.off { return None; }
+        self.facts.iter().rev().chain(&self.shared).find_map(|f| { let low = f.to_lowercase(); SAYS.iter().find_map(|k| low.find(k).and_then(|i| name(low.get(i + k.len()..)?))) })
     }
 
     pub fn show(&self) -> String {

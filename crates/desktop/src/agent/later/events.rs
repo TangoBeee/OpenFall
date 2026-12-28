@@ -354,6 +354,9 @@ pub fn control(s: &mut Session, text: &str, classify: impl FnOnce(&str) -> Optio
         return if parsed.is_some() { Err("I can’t keep that watch.".into()) } else { Ok(None) };
     }
     let Some((mut e, action, remind)) = parsed.or_else(|| if s.starts.on() { classified(text, classify) } else { None }) else { return Ok(None); };
+    if cfg!(target_os = "android") {
+        return Ok(Some("On this phone I can schedule by time. App, window, file and display watches are unavailable.".into()));
+    }
     if e.is_window() {
         let app = s.app_name();
         if !app.is_empty() { crate::keep_out::rules().app(&app)?; }

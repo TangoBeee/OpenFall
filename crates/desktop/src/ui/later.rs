@@ -3,7 +3,8 @@
 use crate::agent::later::Task;
 use std::collections::{HashMap, HashSet};
 
-pub const TOO_LATE: i64 = 1800;
+#[cfg(test)]
+use crate::agent::later::TOO_LATE;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stamp {
@@ -147,53 +148,7 @@ pub fn window_watch_outcome(line: Option<&str>, retries: u8) -> WindowWatchActio
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BeginAction {
-    Remind(String),
-    Refuse(String),
-    AskLate { text: String, question: String },
-    Run { text: String, place: Option<String>, file_event: Option<String> },
-}
-
-/// Decide how to handle a due task or fired event, matching the Mac bar's lateness & safety rules.
-pub fn begin_action(
-    task: &Task,
-    when: &str,
-    late: i64,
-    auto_mode: bool,
-    built_in: bool,
-    file_id: Option<u64>,
-) -> BeginAction {
-    if task.remind {
-        let suffix = if late > 120 { format!(" (this was for {when})") } else { String::new() };
-        return BeginAction::Remind(format!("⏰ {}{suffix}", task.text));
-    }
-    let short: String = task.text.chars().take(120).collect();
-    if task.place.is_some() && (late > TOO_LATE || !built_in) {
-        return BeginAction::Refuse(format!(
-            "I could not do this at {when} “{short}”. Ask me again when you are there."
-        ));
-    }
-    if auto_mode && late > 4 * TOO_LATE {
-        return BeginAction::Refuse(format!(
-            "“{short}” was for {when}, and I could not do it then. Ask me again if you still want it."
-        ));
-    }
-    if !auto_mode && late > TOO_LATE {
-        return BeginAction::AskLate {
-            text: task.text.clone(),
-            question: format!("“{short}” was for {when}, and I could not do it then. Shall I do it now?"),
-        };
-    }
-    let place = task.place.as_ref().and_then(|p| serde_json::to_string(p).ok());
-    let file_event = match (&task.event, file_id) {
-        (Some(ev), Some(fid)) if ev.kind == "file" && fid != 0 => {
-            serde_json::to_string(&[&ev.name, &ev.suffix, &fid.to_string()]).ok()
-        }
-        _ => None,
-    };
-    BeginAction::Run { text: task.text.clone(), place, file_event }
-}
+pub use crate::agent::later::{BeginAction, begin_action};
 
 #[derive(Clone, Debug, Default)]
 pub struct SystemSnapshot {

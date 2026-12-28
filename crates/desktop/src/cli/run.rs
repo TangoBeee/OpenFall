@@ -71,6 +71,9 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     let mut early_live = mode == session::Mode::Run && !session.needs_access;
     let mut shown = false;
     // This process may have waited since before a shortcut was made: read when they begin to speak.
+    #[cfg(target_os = "android")]
+    if !demo && std::env::var_os("OPENFALL_SOCKET").is_some() { session.starts = agent::later::Starts::On; }
+    let mut late = None;
     let mut remembered = demo;
     let mut input = io::stdin().lock();
     let text = loop {
@@ -86,6 +89,10 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             session.starts = agent::later::Starts::Fired;
             early_live = false;
             early_hear.stop();
+            continue;
+        }
+        if let Some(question) = line.trim_end().strip_prefix("\u{1}phone-late ") {
+            if cfg!(target_os = "android") && !demo && session.starts.fired() { late = Some(question.to_owned()); }
             continue;
         }
         match line.trim_end() {
@@ -224,8 +231,6 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     if !demo { session.memory = agent::memory::Memory::load(); }
     let link_settings = crate::link::words(&text);
     let linked = link_settings.is_some() || session.memory.wish(&text).is_some();
-    #[cfg(target_os = "android")]
-    if !linked { session.memory.phone_task(); }
     let shortcut_allowed = mode == session::Mode::Run && !heard && !session.starts.fired() && open_question.is_none() && place.is_none() && early.is_empty();
     let shortcut = (shortcut_allowed && !linked).then(|| session.memory.match_shortcut(&text).cloned()).flatten();
     let shortcut_words = linked || shortcut_allowed && agent::memory::shortcut_command(&text);
@@ -486,6 +491,8 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
                     gate.settle()?;
                     if let Some(message) = s.memory.shortcut_command_with_ticket(&text, &mut s.ticket)? {
                         s.private_answer = true;
+                        #[cfg(target_os = "android")]
+                        if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}shortcuts-changed"); }
                         s.finish(&message);
                         return Ok(agent::Outcome { message, ok: true });
                     }
@@ -504,6 +511,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             } else if shortcut.is_some() {
                 return Err("Shortcut unavailable in private work.".into());
             }
+            if let Some(question) = late.take() { gate.confirm(&question, request, &question)?; }
             if let Some(file) = arrival.take() {
                 return agent::later::arrival(s, gate.as_ref(), file, &text);
             }
@@ -540,8 +548,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     };
     let disabled = outcome.as_ref().is_ok_and(|o| o.message == agent::later::OFF);
     agent::diary::end(&outcome, disabled || session.overheard || session.private_answer);
-    #[cfg(not(target_os = "android"))]
-    if !disabled && !session.starts.fired() && !session.background && session.history.save(demo).is_err() { eprintln!("Could not update conversation history."); }
+    if !disabled && !session.overheard && !session.starts.fired() && !session.background && session.history.save(demo).is_err() { eprintln!("Could not update conversation history."); }
     match outcome {
         Ok(o) => {
             if session.background && std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
@@ -700,10 +707,6 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     let text = chosen.as_deref().unwrap_or(text);
     let plainly = !session.unconfirmed && !showing && !conflict;
     let localized = plainly.then(|| agent::words::normalize(text)).flatten();
-    #[cfg(target_os = "android")]
-    if native && plainly && !session.placed() && !session.needs_access {
-        if let Some(done) = platform::direct(session, gate, text)? { return Ok(done); }
-    }
     let watch = plain && !conflict && !session.demo && early.is_empty();
     if watch && !session.starts.on() && agent::later::disabled_watch_for(text, session.spoken) {
         session.finish(agent::later::OFF);
@@ -805,9 +808,12 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     if plainly { if let Some(done) = agent::ask::known(session, gate, text, open).map_err(providers::redact::scrub)? { return Ok(done); } }
     if plainly && !session.starts.fired() && session.mode == session::Mode::Run && !session.demo {
         if open.is_none() && early.is_empty() && !gate.talking() && !gate.waiting() {
-            if session.approve == session::Approve::Risky && !session.consent_per_app {
+            if cfg!(target_os = "android") || session.approve == session::Approve::Risky && !session.consent_per_app {
                 if session.ticket.is_some() && providers::limit::parse(text).is_some() { session.claim()?; }
-                if let Some(result) = providers::limit::command(text, gate).or_else(|| if session.needs_access { None } else { session.arrange(text, gate) }) {
+                if let Some(result) = providers::limit::command(text, gate).or_else(|| {
+                    if session.needs_access || session.approve != session::Approve::Risky || session.consent_per_app { None }
+                    else { session.arrange(text, gate) }
+                }) {
                     let message = result?;
                     session.finish(&message);
                     return Ok(agent::Outcome { message, ok: true });
@@ -838,6 +844,10 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     if let Some(said) = if plainly && !session.starts.fired() && !session.private_task { session.memory.command_with_ticket(text, &mut session.ticket)? } else { None } {
         session.show.end(&said);
         return Ok(agent::Outcome { message: said, ok: true });
+    }
+    #[cfg(target_os = "android")]
+    if (native || session.starts.fired() && plain && early.is_empty()) && plainly && !session.placed() && !session.needs_access {
+        if let Some(done) = platform::direct(session, gate, text)? { return Ok(done); }
     }
     if plainly && !session.starts.fired() && !session.private_task {
         if !session.memory.notice_with_ticket(text, &mut session.ticket)? {

@@ -13,12 +13,49 @@ pub fn later(args: &[String]) -> Result<()> {
         (Some("timer"), _) => if let Some(t) = l.take_timer(now) { println!("{}", row(&t)) },
         (Some("resume"), _) => { l.resume(now)?; println!("Ready"); }
         (Some("event"), Some(id)) => if let Some(t) = l.claim_due(now, Some(id.parse().map_err(|_| "Invalid task")?)) { println!("{}", row(&t)) },
+        #[cfg(target_os = "android")]
+        (Some("phone-due"), _) => println!("{}", phone_due(&mut l, now)),
         (Some("take"), _) => if let Some(t) = l.take(now) { println!("{}", row(&t)) },
         (Some("watch"), Some(id)) => watch_task(id, &args[2..])?,
         (Some("cancel"), Some(id)) => println!("{}", if l.cancel(id.parse().map_err(|_| "later cancel <number>")?) { "Cancelled." } else { "Nothing like that is waiting." }),
         _ => return Err("later show | list | take | watch <number> | cancel <number>".into()),
     }
     Ok(())
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn phone_due(later: &mut crate::agent::later::Later, now: chrono::DateTime<chrono::Local>) -> serde_json::Value {
+    use crate::agent::later::{BeginAction, begin_action};
+    use serde_json::json;
+    let Some(at) = later.next_timed() else { return json!({}); };
+    if at > now.timestamp() { return json!({ "at": at }); }
+    let Some(task) = later.take(now) else { return json!({ "at": now.timestamp() + 2 }); };
+    match begin_action(&task, &task.label(now), now.timestamp().saturating_sub(task.at).max(0), false, true, None) {
+        BeginAction::Remind(message) | BeginAction::Refuse(message) => json!({ "message": message }),
+        BeginAction::AskLate { text, question } => json!({ "text": text, "question": question }),
+        BeginAction::Run { text, place, .. } => json!({ "text": text, "place": place }),
+    }
+}
+
+#[test]
+fn phone_due_uses_the_engine_schedule_and_claims_only_once() {
+    use crate::agent::later::{Later, plan};
+    use chrono::{Duration, Local};
+    let now = Local::now();
+    // A private, isolated store with the same claim and recurrence behavior as the app.
+    let dir = tempfile::tempdir().unwrap();
+    let mut later = Later::at(dir.path().join("later.json"));
+    later.keep(plan("remind me in 5 minutes to stretch", now).unwrap(), None, now).unwrap();
+    let at = phone_due(&mut later, now)["at"].as_i64().unwrap();
+    assert_eq!(at, now.timestamp() + 300);
+    let due = now + Duration::minutes(5);
+    assert_eq!(phone_due(&mut later, due)["message"], "⏰ stretch");
+    assert_eq!(phone_due(&mut later, due), serde_json::json!({}));
+    later.keep(plan("every 5 minutes open Quill", now).unwrap(), None, now).unwrap();
+    assert_eq!(phone_due(&mut later, due)["text"], "open Quill");
+    assert!(phone_due(&mut later, due)["at"].as_i64().unwrap() > due.timestamp());
+    later.keep(plan("in 5 minutes open Slate", now).unwrap(), None, now).unwrap();
+    assert!(phone_due(&mut later, due + Duration::hours(1))["question"].is_string());
 }
 
 /// `openfall later watch <task id> [--provider P] [--model M]`: watch one window task and print one outcome line.

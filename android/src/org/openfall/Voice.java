@@ -48,6 +48,12 @@ final class Voice {
         reset(0);
     }
 
+    void afterTask() { if (speaker != null) quiet(); }
+
+    static boolean available(Context context) {
+        return Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context);
+    }
+
     private void reset(long delay) {
         owner.words = "";
         if (source != null) try { source.close(); } catch (java.io.IOException ignored) {}
@@ -71,10 +77,8 @@ final class Voice {
 
     void listen() {
         if (!owner.canListen() || mic != null || speaker != null || audio != null) return;
-        if (Build.VERSION.SDK_INT < 31 || !SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
-            owner.listening = false;
-            owner.reply = "On-device speech is unavailable, hold the island to type.";
-            owner.draw();
+        if (!available(context)) {
+            noSpeech();
             return;
         }
         if (Build.VERSION.SDK_INT >= 33 && !fallback) {
@@ -101,9 +105,9 @@ final class Voice {
                 }
                 public void onPartialResults(Bundle b) {
                     if (!owner.turn.accept(id)) return;
-                    owner.words = first(b);
-                    if (Turn.stop(owner.words)) owner.stop();
-                    else owner.draw();
+                    String said = first(b);
+                    if (Turn.stop(said) && owner.running()) owner.stop();
+                    else if (owner.first() && !said.isEmpty()) { owner.words = said; owner.draw(); }
                 }
                 public void onResults(Bundle b) {
                     if (!owner.turn.accept(id)) return;
@@ -121,6 +125,9 @@ final class Voice {
                         reset(120);
                         if (audio == null) ui.postDelayed(Voice.this::listen,120);
                         owner.draw();
+                    } else if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
+                            || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) {
+                        noSpeech();
                     } else {
                         if (audio != null && error == SpeechRecognizer.ERROR_CLIENT) fallback = true;
                         unavailable();
@@ -144,6 +151,13 @@ final class Voice {
         } catch (Exception failed) { unavailable(); }
     }
 
+    private void noSpeech() {
+        quiet();
+        owner.listening = false;
+        owner.reply = "On-device speech is unavailable. Hold the island to type.";
+        owner.draw();
+    }
+
     private void unavailable() {
         quiet();
         owner.draw();
@@ -159,6 +173,8 @@ final class Voice {
             quiet();
             listen();
         };
+        // The answer is waited for in any case, should the voice never say that it is through.
+        ui.postDelayed(done,6000+130L*text.length());
         try { speaker = new TextToSpeech(context, status -> ui.post(() -> {
             if (!owner.turn.accept(id)) return;
             try {

@@ -104,6 +104,11 @@ fn acquire_named(name: &str) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn mini_apps() -> Result<File, String> {
+    acquire_named("mini-apps.lock").map_err(|_| "Another mini app is being opened or changed.".into())
+}
+
 // A reservation names just one destination. It never holds the keyboard.
 pub(crate) fn reserve(destination: u64) -> Result<File, String> {
     acquire_named(&format!("place-{destination:x}.lock")).map_err(|_| "I can't take over this window or tab. Another task may be using it.".into())

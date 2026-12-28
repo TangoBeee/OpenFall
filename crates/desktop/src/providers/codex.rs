@@ -310,7 +310,7 @@ impl Codex {
                             return Err("Codex tried to use a tool. Stopped.".into());
                         }
                     }
-                    if !super::BRIEF.get() && env::var_os("OPENFALL_DEBUG_CODEX").is_some() { eprintln!("CODEX< {}", crate::providers::redact::scrub(v.to_string()).chars().take(300).collect::<String>()); }
+                    if !super::BRIEF.get() && !crate::agent::is_private() && env::var_os("OPENFALL_DEBUG_CODEX").is_some() { eprintln!("CODEX< {}", crate::providers::redact::scrub(v.to_string()).chars().take(300).collect::<String>()); }
                     return Ok(Some(v));
                 }
                 Err(RecvTimeoutError::Disconnected) => return Err(CODEX_FAIL.into()),

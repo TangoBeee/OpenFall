@@ -173,8 +173,12 @@ fn split_errors(stream: impl Read, mut live: impl Write) -> io::Result<Vec<u8>> 
         }
         if line.first() == Some(&(MARK as u8)) {
             let text = String::from_utf8_lossy(&line);
-            // Pointer events are numbers and times that must arrive unchanged.
-            let text = if text[1..].starts_with("overlay ") { text.into_owned() } else { redact::scrub(text) };
+            // These are private UI messages. Scrubbing would change their structured payload.
+            let text = if text[1..].starts_with("overlay ") || text[1..].starts_with("mini ") {
+                text.into_owned()
+            } else {
+                redact::scrub(text)
+            };
             let _ = live.write_all(text.trim_end_matches('\n').as_bytes()).and_then(|_| live.write_all(b"\n")).and_then(|_| live.flush());
         } else {
             let room = 16384usize.saturating_sub(rest.len());
@@ -372,6 +376,14 @@ mod tests {
         let rest = split_errors(&b"\x01status Opening\nbad thing\n\x01overlay {\"land\":1766412345678}\n"[..], &mut live).unwrap();
         assert_eq!(live, b"\x01status Opening\n\x01overlay {\"land\":1766412345678}\n");
         assert_eq!(rest, b"bad thing\n");
+    }
+    #[test]
+    fn mini_page_messages_are_forwarded_exactly() {
+        let wire = b"\x01mini {\"kind\":\"preview\",\"id\":\"0123456789abcdef0123456789abcdef\",\"page\":\"abcdefghijklmnopqrstuvwxyz0123456789\"}\n";
+        let mut live = vec![];
+        let rest = split_errors(&wire[..], &mut live).unwrap();
+        assert_eq!(live, wire);
+        assert!(rest.is_empty());
     }
     #[test]
     fn literal() {

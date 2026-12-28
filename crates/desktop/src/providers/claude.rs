@@ -228,7 +228,7 @@ impl Claude {
             match self.program.events.recv_timeout(Duration::from_millis(15)) {
                 Ok(Event::Gone) | Err(RecvTimeoutError::Disconnected) => return Err(FAIL.into()),
                 Ok(e) => {
-                    if !super::BRIEF.get() && env::var_os("OPENFALL_DEBUG_CLAUDE").is_some() {
+                    if !super::BRIEF.get() && !crate::agent::is_private() && env::var_os("OPENFALL_DEBUG_CLAUDE").is_some() {
                         let told = match &e { Event::Said(v) => v.to_string(), Event::Call { commands, .. } => format!("CALL {commands}"), Event::Gone => String::new() };
                         eprintln!("CLAUDE< {}", crate::providers::redact::scrub(told).chars().take(300).collect::<String>());
                     }

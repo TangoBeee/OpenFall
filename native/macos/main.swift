@@ -27,6 +27,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
     defer: false)
   let island = Island()
+  let miniWindows = MiniWindows()
   /// What a task ended with, beside the window in use; and short notices, right under the island.
   let bubble = Bubble(small: false), notice = Bubble(small: true)
   /// What is seen of the island on its way out, and the bird on its way in.
@@ -518,6 +519,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
           if status == "\u{1}awaits over" { self.watch(false); return }
           if status == "\u{1}watch-start" { self.startWatching(); return }
           if status == "\u{1}watch-stop" { self.stopWatching(); return }
+          if status.hasPrefix("\u{1}mini ") { self.miniWindows.wire(status, from: process, input: input); return }
           if status.hasPrefix("\u{1}bg ") { self.bgCards.handleWire(status); return }
           if status.hasPrefix("\u{1}from ") { self.source = String(status.dropFirst(6)); return }
           if status.hasPrefix("\u{1}confirm ") { self.work.confirmation = String(status.dropFirst(9)); self.nextQuestion(); return }
@@ -565,6 +567,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       let message = missed ? "I couldn’t mark it on screen." : String(decoding: data, as: UTF8.self).trimmingCharacters(
         in: .whitespacesAndNewlines)
       guard let self = self else { return }
+      self.miniWindows.end(process)
       let code: Int32 = missed ? 2 : process.terminationStatus
       if missed { self.log("request: overlay did not confirm drawing") }
       if self.checking?.process === process { self.checking = nil }
@@ -1268,6 +1271,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
     mic.turn(.mic, "Dictate on this Mac")
   }
 }
+
+if CommandLine.arguments == [CommandLine.arguments[0], "--mini-js"] { MiniJavaScript.serve(); exit(0) }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)

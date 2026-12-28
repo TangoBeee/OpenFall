@@ -17,3 +17,24 @@ check 34.9 "Install platform 35 or newer."
 check 37.0 "Android build tools missing."
 # The APK ships the same notices as the desktop packages.
 test -s THIRD-PARTY.md || { echo "Missing THIRD-PARTY.md" >&2; exit 1; }
+
+# A failed build must leave no staging directory behind.
+fixture=$sdk/fixture
+sdk35=$sdk/35
+ndk=$fixture/ndk
+case $(uname -s) in Darwin) host=darwin-x86_64 ;; Linux) host=linux-x86_64 ;; esac
+bin=$ndk/toolchains/llvm/prebuilt/$host/bin
+mkdir -p "$fixture/scripts" "$fixture/bin" "$sdk35/build-tools/35" "$bin"
+cp scripts/package-android.sh "$fixture/scripts/"
+printf '#!/bin/sh\necho "test cargo failure" >&2\nexit 42\n' > "$fixture/bin/cargo"
+for tool in "$sdk35/build-tools/35/aapt2" "$bin/aarch64-linux-android30-clang"; do
+    printf '#!/bin/sh\nexit 1\n' > "$tool"
+    chmod +x "$tool"
+done
+chmod +x "$fixture/bin/cargo"
+status=0
+result=$(PATH="$fixture/bin:$PATH" ANDROID_HOME="$sdk35" ANDROID_NDK_HOME="$ndk" sh "$fixture/scripts/package-android.sh" 2>&1) || status=$?
+[ "$status" -eq 42 ] && [ "$result" = "test cargo failure" ] || { echo "$result" >&2; exit 1; }
+for staging in "$fixture"/build/android.*; do
+    [ ! -d "$staging" ] || { echo "Android staging directory was left behind." >&2; exit 1; }
+done

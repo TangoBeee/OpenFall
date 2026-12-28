@@ -6,6 +6,9 @@ use std::{
     thread,
 };
 
+#[path = "mini.rs"]
+mod mini;
+
 /// The bar says that macOS does not let Openfall act in apps yet. What needs no more than an answer, a reminder
 /// or an app that opens is done all the same; for the rest the bar asks for that permission, and goes on then.
 const NO_ACCESS: &str = "Enable Accessibility for desktop control.";
@@ -258,6 +261,12 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
         (crate::keep_out::wish(&text), fw)
     } else { (None,None) };
+    let mini_request = if shortcut_allowed && !shortcut_words && shortcut.is_none() && !demo && !bg_requested
+        && keep_out.is_none() && file_wish.is_none()
+        && std::env::var_os("OPENFALL_RESUME").is_none() {
+        mini::request(&text)?
+    } else { None };
+    let mini_text = mini_request.as_ref().map(|_| text.clone());
     let mut text = if shortcut.is_some() || shortcut_words { text } else { agent::early::tidy(&text, &session).to_string() };
     if text.is_empty() {
         return Err("Enter a request.".into());
@@ -265,6 +274,13 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     // From here, closing stdin (Stop in the bar) cancels everything.
     let watcher = gate.clone();
     let private = session.private_flag();
+    let (mini_send, mini_replies) = match mini_request {
+        Some(_) => {
+            let (send, receive) = std::sync::mpsc::sync_channel(4);
+            (Some(send), Some(receive))
+        }
+        None => (None, None),
+    };
     thread::spawn(move || {
         let _privacy = agent::Privacy::share(private);
         let mut input = io::stdin().lock();
@@ -318,6 +334,9 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
                 "\u{1}go" => { *watcher.hold.lock().unwrap() = None; continue }
                 _ => {}
             }
+            if let Some(send) = &mini_send {
+                if let Some(result) = mini::reply(&line) { let _ = send.try_send(result); continue; }
+            }
             if let Some(answer) = mcp::Answer::read(line.trim_end()) {
                 (*watcher.answer.lock().unwrap(), *watcher.hold.lock().unwrap()) = (Some(answer), None);
                 continue;
@@ -347,6 +366,25 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
         watcher.closed.store(true, SeqCst);
     });
+    if let Some(request) = mini_request {
+        gate.hear_out()?;
+        gate.check()?;
+        if !direct_request(heard, &gate) { return Err("The request changed.".into()); }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (request, mini_text, mini_replies);
+            return Err("Sealed mini-app windows are unavailable on this platform.".into());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !platform::from_the_bar() { return Err("Openfall’s Mac bar is needed for a mini-app window.".into()); }
+            session.claim()?;
+            let _privacy = agent::Privacy::enter(&session.private, true);
+            let message = mini::run(request, &mini_text.unwrap(), &provider, &model, gate.as_ref(), &mini_replies.unwrap(), session.approve == session::Approve::All)?;
+            println!("{message}");
+            return Ok(());
+        }
+    }
     if keep_out.is_some() || file_wish.is_some() {
         use session::Gate;
         if std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
@@ -1118,7 +1156,7 @@ mod tests {
 
 // Local wishes bypass the agent. A pause must never settle which wish it was.
 fn needs_final(text: &str, automatic: bool) -> bool {
-    agent::memory::shortcut_command(text) || automatic && agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
+    mini::wait_for_words(text) || agent::memory::shortcut_command(text) || automatic && agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
 }
 
 #[test]

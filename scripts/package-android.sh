@@ -30,6 +30,7 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android30-cl
 umask 077
 mkdir -p build
 work=$(mktemp -d "$PWD/build/android.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/classes" "$work/lib/arm64-v8a"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 cargo build --offline --locked --release --no-default-features -p openfall --target aarch64-linux-android

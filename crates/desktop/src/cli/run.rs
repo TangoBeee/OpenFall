@@ -261,12 +261,12 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
         (crate::keep_out::wish(&text), fw)
     } else { (None,None) };
-    let mini_request = if shortcut_allowed && !shortcut_words && shortcut.is_none() && !demo && !bg_requested
+    let mini_text = shortcut.as_ref().map_or(&text, |s| &s.target).clone();
+    let mini_request = if shortcut_allowed && !shortcut_words && shortcut.as_ref().is_none_or(|s| s.workflow.is_none()) && !demo && !bg_requested
         && keep_out.is_none() && file_wish.is_none()
         && std::env::var_os("OPENFALL_RESUME").is_none() {
-        mini::request(&text)?
+        mini::request(&mini_text)?
     } else { None };
-    let mini_text = mini_request.as_ref().map(|_| text.clone());
     let mut text = if shortcut.is_some() || shortcut_words { text } else { agent::early::tidy(&text, &session).to_string() };
     if text.is_empty() {
         return Err("Enter a request.".into());
@@ -380,7 +380,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             if !platform::from_the_bar() { return Err("Openfall’s Mac bar is needed for a mini-app window.".into()); }
             session.claim()?;
             let _privacy = agent::Privacy::enter(&session.private, true);
-            let message = mini::run(request, &mini_text.unwrap(), &provider, &model, gate.as_ref(), &mini_replies.unwrap(), session.approve == session::Approve::All)?;
+            let message = mini::run(request, &mini_text, &provider, &model, gate.as_ref(), &mini_replies.unwrap(), session.approve == session::Approve::All)?;
             println!("{message}");
             return Ok(());
         }

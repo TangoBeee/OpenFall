@@ -596,7 +596,10 @@ impl EarlyHear {
             if last || found.is_empty() || !found.iter().all(|p| self.placed().contains(p)) { break; }
             rest = rest[used..].trim_start();
         }
-        rest
+        // "…and write hello in it": only the whole sentence says what "it" is. Placing it again changes nothing.
+        let points_back = rest.split(|c: char| !c.is_alphanumeric())
+            .any(|w| ["it", "its", "there", "that", "this", "them", "both", "one"].iter().any(|p| w.eq_ignore_ascii_case(p)));
+        if points_back { text } else { rest }
     }
 
     pub fn covers_all(&self, final_text: &str, open: &[String], front: Option<&str>) -> bool {
@@ -960,6 +963,7 @@ mod tests {
         let mut h = EarlyHear::new(None, Arc::new(OpenGate));
         h.arranger = arr;
         assert_eq!(h.remaining("put Notes left and read the first line", &open, None), "read the first line");
+        assert_eq!(h.remaining("put Notes left and write hello in it", &open, None), "put Notes left and write hello in it");
         // Simulate next turn: previous change is now in history.change, and "undo that" restores before.
         s.history.change = s.history.current;
         let undone = s.arrange("undo that", &Allow).unwrap().unwrap();

@@ -57,6 +57,14 @@ impl Screen {
         Ok(q)
     }
 
+    pub fn perform(&self,index:Option<usize>,op:&Op,mut call:impl FnMut(Value)->Result<Value>) -> Result<()> {
+        // Each click scans again. Only the original, unspent ticket can authorize it.
+        match call(self.action(index,op)?) {
+            Err(e) if e == STALE && matches!(op,Op::Click) => call(self.action(index,op)?).map(drop),
+            result => result.map(drop),
+        }
+    }
+
     pub fn hit(&self,(x,y):(f64,f64)) -> Option<&Node> {
         self.nodes.iter().rev().find(|n| n.rect.is_some_and(|[l,t,w,h]| x>=l && x<l+w && y>=t && y<t+h))
     }
@@ -116,6 +124,36 @@ mod tests {
             "id":"0.0","name":name,"role":if edit {"textfield"} else {"button"},"value":"",
             "focused":edit,"selected":false,"enabled":true,"edit":edit,"sensitive":false,
             "click":true,"bounds":[0,0,100,50]}]})
+    }
+
+    #[test]
+    fn stale_click_rescans_once_with_original_ticket() {
+        for (error, recover, count) in [
+            ("The Android window or control changed. Observe again.",true,2),
+            ("The Android window or control changed. Observe again.",false,2),
+            (LOST,false,1), (BLOCK,false,1), ("Android could not do that.",false,1),
+        ] {
+            let s = Screen::read("ink",7,|_| Ok(tree("Apply",false))).unwrap();
+            let mut calls = 0;
+            let result = s.perform(Some(0),&Op::Click,|q| {
+                assert_eq!(q,json!({"op":"click","package":"ink","window":7,"ticket":51,"id":"0.0"}));
+                calls += 1;
+                if recover && calls == 2 { Ok(Value::Null) } else { Err(error.into()) }
+            });
+            assert_eq!(calls,count);
+            assert_eq!(result.is_ok(),recover);
+        }
+    }
+
+    #[test]
+    fn stale_text_is_never_replayed() {
+        let s = Screen::read("ink",7,|q| Ok(if q["op"] == "tree" { tree("Topic",true) } else { json!({"0.0":""}) })).unwrap();
+        let mut calls = 0;
+        assert!(s.perform(Some(0),&Op::Type("Sky".into()),|_| {
+            calls += 1;
+            Err(STALE.into())
+        }).is_err());
+        assert_eq!(calls,1);
     }
 
     #[test]

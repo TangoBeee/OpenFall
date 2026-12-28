@@ -101,18 +101,41 @@ final class MiniMarkup: NSObject, XMLParserDelegate {
   }
 }
 
+/// What a page shows or fills in: words, a number or a tick.
+enum MiniValue: Decodable, Equatable {
+  case words(String), tick(Bool)
+  init(from decoder: Decoder) throws {
+    let value = try decoder.singleValueContainer()
+    if let tick = try? value.decode(Bool.self) { self = .tick(tick) }
+    else if let number = try? value.decode(Double.self) {
+      self = .words(number == number.rounded() && abs(number) < 1e15 ? String(Int64(number)) : String(number))
+    } else { self = .words(try value.decode(String.self)) }
+  }
+  var plain: Any { switch self { case .words(let words): return words; case .tick(let tick): return tick } }
+  var words: String { switch self { case .words(let words): return words; case .tick(let tick): return tick ? "true" : "false" } }
+}
+
 struct MiniResult: Decodable {
-  var text: [String: String]?
+  private var text: [String: MiniValue]?
+  private var fields: [String: MiniValue]?
   var notes: String?
   var after: Int?
 
   static func decode(_ data: Data) -> MiniResult? {
     guard data.count <= 36 * 1024, let result = try? JSONDecoder().decode(Self.self, from: data),
           result.notes?.utf8.count ?? 0 <= MiniMarkup.notesLimit,
-          result.text?.count ?? 0 <= 96,
-          result.text?.values.reduce(0, { $0 + $1.utf8.count }) ?? 0 <= 16 * 1024,
+          (result.text?.count ?? 0) + (result.fields?.count ?? 0) <= 192,
+          result.text?.values.reduce(0, { $0 + $1.words.utf8.count }) ?? 0 <= 16 * 1024,
+          result.fields?.values.reduce(0, { $0 + $1.words.utf8.count }) ?? 0 <= 16 * 1024,
           result.after.map({ (100...86_400_000).contains($0) }) ?? true else { return nil }
     return result
+  }
+  /// Only what the page has is shown or filled in; anything else is passed over.
+  func shown(_ page: MiniMarkup) -> [String: String] {
+    (text ?? [:]).filter { page.outputs.contains($0.key) }.mapValues(\.words)
+  }
+  func filled(_ page: MiniMarkup) -> [String: Any] {
+    (text ?? [:]).merging(fields ?? [:]) { $1 }.filter { page.inputs.contains($0.key) }.mapValues(\.plain)
   }
 }
 
@@ -328,8 +351,7 @@ final class MiniWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDe
     guard let newline = pendingData.firstIndex(of: 10) else { return }
     guard busy, newline == pendingData.count - 1,
           let line = try? JSONDecoder().decode(String.self, from: Data(pendingData.prefix(newline))),
-          let bytes = Data(base64Encoded: line), let result = MiniResult.decode(bytes),
-          Set(result.text?.keys.map { $0 } ?? []).isSubset(of: markup.outputs) else { fail(); return }
+          let bytes = Data(base64Encoded: line), let result = MiniResult.decode(bytes) else { fail(); return }
     pendingData.removeAll()
     let status = """
       for (const [id, value] of Object.entries(text)) {
@@ -337,8 +359,14 @@ final class MiniWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDe
         if (!output || output.tagName !== 'OUTPUT') throw new Error();
         output.textContent = value;
       }
+      for (const [id, value] of Object.entries(fields)) {
+        const input = document.getElementById(id);
+        if (!input || input.tagName !== 'INPUT') throw new Error();
+        if (input.type === 'checkbox') input.checked = value === true || value === 'true';
+        else if (input.value !== String(value)) input.value = String(value).slice(0, 4096);
+      }
       """
-    web.callAsyncJavaScript(status, arguments: ["text": result.text ?? [:]], in: nil, in: Self.world) { [weak self] reply in
+    web.callAsyncJavaScript(status, arguments: ["text": result.shown(markup), "fields": result.filled(markup)], in: nil, in: Self.world) { [weak self] reply in
       guard let self, !self.failed else { return }
       if case .failure = reply { self.fail(); return }
       self.deadline?.cancel()

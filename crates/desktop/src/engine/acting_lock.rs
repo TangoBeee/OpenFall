@@ -371,7 +371,7 @@ fn test_locks_leave_no_files() {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "engine::acting_lock::test_locks_leave_no_files"])
         .env(CHILD, "1")
-        .env("TMPDIR", &root).env("TMP", &root).env("TEMP", &root).status().unwrap();
+        .env("TMPDIR", &root).env("TMP", &root).env("TEMP", &root).output().unwrap().status;
     assert!(status.success());
     std::fs::remove_dir(root).unwrap();
 }

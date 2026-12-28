@@ -31,7 +31,7 @@ final class Screen {
     private String verdict;
     private long ticket;
     private List<Item> seen;
-    private boolean clean;
+    private boolean clean, complete, seenComplete;
     private Rect area;
     private long deadline;
     private int count;
@@ -191,12 +191,14 @@ final class Screen {
             || variant == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD || variant == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD);
     }
 
-    private static final class Item {
+    private static final class Item extends Control {
         final AccessibilityNodeInfo node;
         final JSONObject data;
         final Rect box;
         final int start, end;
-        Item(AccessibilityNodeInfo n, Rect r, JSONObject d) {
+        Item(AccessibilityNodeInfo n, Rect r, JSONObject d, String position) throws Exception {
+            super(n.getWindowId(), d.getString("id"), text(n.getClassName()), d.getString("label"),
+                d.getString("name"), d.getString("role"), position);
             node = n; box = r; data = d;
             start = n.getTextSelectionStart(); end = n.getTextSelectionEnd();
         }
@@ -205,13 +207,16 @@ final class Screen {
         }
     }
 
-    private void visit(AccessibilityNodeInfo n, String id, int depth, List<Item> items) throws Exception {
-        if (++count > 1024 || depth > 40 || SystemClock.uptimeMillis() > deadline) { clean = false; return; }
+    private void visit(AccessibilityNodeInfo n, String id, int depth, Rect bounds, String position, List<Item> items) throws Exception {
+        if (++count > 1024 || depth > 40 || SystemClock.uptimeMillis() > deadline) { complete = clean = false; return; }
         require(n.getWindowId() == window && owner.contentEquals(text(n.getPackageName())));
         if (hidden(n)) { clean = false; return; }
         Rect r = new Rect();
         n.getBoundsInScreen(r);
-        if (n.isVisibleToUser() && r.intersect(area)) {
+        // A recycled list cell can keep both its path and its label.
+        AccessibilityNodeInfo.CollectionItemInfo cell = n.getCollectionItemInfo();
+        if (cell != null) position += "/" + cell.getRowIndex() + "," + cell.getColumnIndex();
+        if (n.isVisibleToUser() && r.intersect(bounds)) {
             boolean edit = n.isEditable() || n.getActionList().contains(AccessibilityAction.ACTION_SET_TEXT);
             String hint = text(n.getHintText());
             String name = text(n.getContentDescription());
@@ -238,29 +243,31 @@ final class Screen {
                     .put("click", n.isClickable()).put("long", n.isLongClickable()).put("edit", edit)
                     .put("scroll", n.isScrollable()).put("sensitive", false);
                 require((size += d.toString().length()) < 250000);
-                items.add(new Item(n, r, d));
+                items.add(new Item(n, r, d, position));
             }
         }
         int children = n.getChildCount();
         for (int i = 0; i < children; ++i) {
             AccessibilityNodeInfo child = n.getChild(i);
-            if (child == null) continue;
-            visit(child, id + "." + i, depth + 1, items);
+            if (child == null) { complete = false; continue; }
+            visit(child, id + "." + i, depth + 1, bounds, position, items);
         }
     }
 
-    private List<Item> scan() throws Exception {
+    private List<Item> scan(Rect bounds) throws Exception {
         AccessibilityWindowInfo w = activeWindow();
-        Rect bounds = new Rect();
+        boolean fixed = bounds == null;
+        if (fixed) bounds = new Rect();
         w.getBoundsInScreen(bounds);
-        require(bounds.equals(area));
+        if (fixed) require(bounds.equals(area));
+        complete = true;
         count = size = 0;
         deadline = SystemClock.uptimeMillis() + 450;
         List<Item> items = new ArrayList<>();
         AccessibilityNodeInfo root = w.getRoot();
         require(root != null && root.refresh());
-        visit(root, "0", 0, items);
-        check();
+        visit(root, "0", 0, bounds, "", items);
+        if (fixed) check();
         return items;
     }
 
@@ -310,7 +317,7 @@ final class Screen {
                     if (!"public".equals(verdict)) return error(verdict);
                     clean = true;
                     long wc = service.windowChanges;
-                    items = scan();
+                    items = scan(null);
                     if (!items.isEmpty()) {
                         boolean stable = wc == service.windowChanges
                             && (!settlingWindow || (prev != null && area.equals(prevArea) && sameItems(prev, items)));
@@ -334,12 +341,14 @@ final class Screen {
             for (Item item : items) nodes.put(item.data);
             ticket = Hands.serial.incrementAndGet();
             seen = items;
+            seenComplete = complete;
             return ok(new JSONObject().put("public", true).put("clean", clean).put("package", owner).put("window", window)
                 .put("ticket", ticket).put("nodes", nodes));
         }
         require(seen != null && ticket == q.getLong("ticket"));
-        check();
+        if (op.equals("click")) return click(q.getString("id"), stopped);
         if (op.equals("values")) {
+            activeWindow();
             JSONObject values = new JSONObject();
             for (Item item : seen) if (item.data.getBoolean("edit")) {
                 String value = item.value();
@@ -347,14 +356,20 @@ final class Screen {
                 item.data.put("value", value);
                 values.put(item.data.getString("id"), value);
             }
-            check();
+            activeWindow();
             return ok(values);
         }
+        check();
         return act(q, stopped);
     }
 
     private List<Item> fresh(String targetId) throws Exception {
-        List<Item> live = scan();
+        List<Item> live = scan(null);
+        verify(live, targetId);
+        return live;
+    }
+
+    private void verify(List<Item> live, String targetId) throws Exception {
         require(live.size() == seen.size());
         for (int i = 0; i < live.size(); i++) {
             Item a = seen.get(i), b = live.get(i);
@@ -373,7 +388,34 @@ final class Screen {
                 || !"text".equals(a.data.getString("role"));
             require(!interactive && !a.data.getString("id").equals(targetId) && a.box.equals(b.box));
         }
-        return live;
+    }
+
+    private JSONObject click(String id, BooleanSupplier stopped) throws Exception {
+        require(seenComplete);
+        Rect bounds = new Rect();
+        List<Item> live = scan(bounds);
+        Item target = Control.find(seen, live, id);
+        require(complete && target != null && target.node.isEnabled());
+        boolean direct = target.node.getActionList().contains(AccessibilityAction.ACTION_CLICK);
+        if (direct) activeWindow();
+        else {
+            // A coordinate fallback still needs the entire original layout.
+            require(area.equals(bounds));
+            verify(live, id);
+            check();
+        }
+        require(!stopped.getAsBoolean());
+        long before = service.changes;
+        seen = null;
+        try {
+            Rect r = target.box;
+            boolean sent = direct ? target.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                : gesture(r.centerX(), r.centerY(), r.centerX(), r.centerY(), "tap", stopped);
+            return sent ? ok(service.changed(before, stopped)) : error("failed");
+        } catch (Exception uncertain) {
+            // Dispatch may already have succeeded. Never invite a retry.
+            return error("failed");
+        }
     }
 
     private JSONObject act(JSONObject q, BooleanSupplier stopped) throws Exception {
@@ -407,11 +449,6 @@ final class Screen {
             Rect r = target.box;
             switch (action) {
                 case "focus": sent = n.performAction(AccessibilityNodeInfo.ACTION_FOCUS); break;
-                case "click":
-                    sent = n.getActionList().contains(AccessibilityAction.ACTION_CLICK)
-                        ? n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                        : gesture(r.centerX(), r.centerY(), r.centerX(), r.centerY(), "tap", stopped);
-                    break;
                 case "scroll":
                     boolean down = q.getBoolean("down");
                     AccessibilityAction scroll = down ? AccessibilityAction.ACTION_SCROLL_FORWARD : AccessibilityAction.ACTION_SCROLL_BACKWARD;

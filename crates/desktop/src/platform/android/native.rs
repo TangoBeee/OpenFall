@@ -151,7 +151,7 @@ impl Desktop for Native {
         Ok(())
     }
     fn perform(&mut self,index:Option<usize>,op:&Op) -> Result<()> {
-        call(self.screen.take().ok_or(BLOCK)?.action(index,op)?).map(drop)
+        self.screen.take().ok_or(BLOCK)?.perform(index,op,call)
     }
     fn capture(&mut self,full:bool) -> Result<crate::capture::shot::Shot> {
         self.screen.as_ref().ok_or(BLOCK)?.picture(call,full)

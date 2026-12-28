@@ -66,6 +66,8 @@ struct Page { name: String, html: String }
 impl Page {
     fn parse(raw: &str) -> Option<Self> {
         if raw.len() > MAX_PAGE * 2 { return None; }
+        // Some models put code marks or a word around the object.
+        let raw = raw.get(raw.find('{')?..=raw.rfind('}')?)?;
         let page: Self = serde_json::from_str(raw).ok()?;
         (page.name.len() <= 80 && !page.name.chars().any(char::is_control)
             && key(&page.name).is_some() && !page.html.is_empty() && page.html.len() <= MAX_PAGE).then_some(page)
@@ -144,7 +146,7 @@ pub(super) fn request(text: &str) -> Result<Option<Request>> {
 
 #[cfg(target_os = "macos")]
 const RULES: &str = r#"Write a small offline Openfall mini app. Return only JSON {"name":"short name","html":"one XML-compatible HTML page"}. For edits keep the name. Use only data explicitly given in this request or already in the page being edited. No links, assets, CSS, external data, imports or browser APIs.
-HTML format: <html><body>...<script><![CDATA[function step(event, fields, notes) { return {text:{result:"..."}, notes:"...", after:1000}; }]]></script></body></html>. Exactly one script, last in body. Escape XML in markup. Allowed tags h1,h2,p,div,span,strong,em,ul,ol,li,label,input,button,output,section,small,br; allowed attributes id, label for, input type (text,number,checkbox), input value and placeholder. Close empty tags with />. Give inputs and buttons unique ASCII ids. Use ids on output elements to update their plain text. The host calls step with event "start", "input", "tick", or a button's id, the current fields keyed by id (strings or booleans), and the last notes string (initially empty). Return a plain object with optional text (output id to string), notes (UTF-8 string up to 4096 bytes, omitted to leave them alone), after (milliseconds until a tick, omitted to stop ticking). Use notes as JSON if needed. For countdowns use Date.now() and return after while running. Controls and status must be usable in a small window."#;
+HTML format: <html><body>...<script><![CDATA[function step(event, fields, notes) { return {text:{result:"..."}, notes:"...", after:1000}; }]]></script></body></html>. Exactly one script, last in body. Escape XML in markup. Allowed tags h1,h2,p,div,span,strong,em,ul,ol,li,label,input,button,output,section,small,br; allowed attributes id, label for, input type (text,number,checkbox), input value and placeholder. Close empty tags with />. Give inputs, buttons and outputs unique ASCII ids; the ids start, input and tick are taken, use for example go or begin. Use ids on output elements to update their plain text. The host calls step with event "start", "input", "tick", or a button's id, the current fields keyed by id (strings or booleans), and the last notes string (initially empty). Return a plain object with optional text (output id to string), fields (input id to string or boolean, to fill in, tick or reset inputs), notes (UTF-8 string up to 4096 bytes, omitted to leave them alone), after (milliseconds until a tick, omitted to stop ticking). Use notes as JSON if needed. The page starts empty each time it is opened: what was typed or ticked must be put in notes at every event, and at "start" be read from notes and returned in fields, or it is lost. For countdowns use Date.now() and return after while running. Controls and status must be usable in a small window."#;
 
 #[cfg(any(target_os = "macos", test))]
 fn make(
@@ -162,7 +164,7 @@ fn make(
             let prompt = serde_json::json!({
                 "request": text, "existing_page": old,
                 "repair": attempt > 0, "failed_page": failed_page,
-                "instruction": if attempt > 0 { "The first page did not load. Fix it and return the complete replacement." } else { "" }
+                "instruction": if attempt > 0 { "The first page did not load. Check it against the HTML format: only allowed tags and attributes, no style, class or min, no reserved ids, valid XML, one script that is last in body. Return the complete replacement." } else { "" }
             });
             let raw = generate(&prompt.to_string())?;
             let Some(page) = Page::parse(&raw).filter(|p| old.is_none_or(|o| o.name == p.name)) else {
@@ -282,6 +284,33 @@ pub(super) fn reply(line: &str) -> Option<(usize, bool)> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    /// Pages by a real model, tried by the checker of scripts/check-mac-bar.sh: MINI_CHECK=<program> BENCH=<provider> BENCH_MODEL=<model>
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn mini_pages_by_a_real_model() {
+        let var = |n| std::env::var(n).unwrap();
+        let mut good = 0;
+        let wishes = ["Make me a tip calculator", "a timer for three eggs", "a packing list", "Build me a water counter with a reset button"];
+        for (n, text) in wishes.iter().enumerate() {
+            let begun = std::time::Instant::now();
+            let tries = Cell::new(0);
+            let mut model = crate::providers::connect(&var("BENCH"), &var("BENCH_MODEL"), RULES, &TestGate).unwrap();
+            let made = make(None, text, &TestGate, |p| model.turn(p, &TestGate, &mut |_| true), |page| {
+                tries.set(tries.get() + 1);
+                let file = std::env::temp_dir().join(format!("openfall-mini-page-{}-{n}", std::process::id()));
+                std::fs::write(&file, &page.html).unwrap();
+                let out = std::process::Command::new(var("MINI_CHECK")).arg("--page").arg(&file).output().unwrap();
+                println!("{}", String::from_utf8_lossy(&out.stdout));
+                if !out.status.success() { println!("{}", page.html); }
+                let _ = std::fs::remove_file(file);
+                Ok(out.status.success())
+            }, || println!("repair"));
+            println!("{text}: {} in {:.1} s, {} pages", made.as_ref().map_or_else(|e| e.clone(), |m| m.0.name.clone()), begun.elapsed().as_secs_f32(), tries.get());
+            good += usize::from(made.is_ok());
+        }
+        assert_eq!(good, wishes.len());
+    }
     struct TestGate;
     impl Gate for TestGate {
         fn check(&self) -> Result<()> { Ok(()) }
@@ -301,6 +330,7 @@ mod tests {
         assert_eq!(wish("Delete my Trail kit"), Some(Wish::Delete("Trail kit")));
         assert_eq!(key("TRAIL  kit"), key("Trail kit"));
         assert!(key("../../another").is_none());
+        assert_eq!(Page::parse("```json\n{\"name\":\"Tip\",\"html\":\"<html/>\"}\n```").unwrap().name, "Tip");
     }
 
     #[test]

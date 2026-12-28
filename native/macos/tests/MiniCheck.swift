@@ -2,8 +2,27 @@ import Foundation
 
 @main
 struct MiniCheck {
+  /// Starts a page that a model wrote, fills its fields, and presses each of its buttons.
+  static func tryPage(_ file: String) -> Int32 {
+    guard let html = try? String(contentsOfFile: file, encoding: .utf8), let page = MiniMarkup.parse(html) else { print("not accepted"); return 1 }
+    guard let runtime = MiniJavaScript(page.code) else { print("no step function"); return 1 }
+    var notes = "", fields: [String: Any] = [:]
+    for id in page.inputs { fields[id] = html.range(of: "type=\"checkbox\"") != nil && html.range(of: "id=\"\(id)\"[^>]*checkbox|checkbox\"[^>]*id=\"\(id)\"", options: .regularExpression) != nil ? true as Any : "3" }
+    let person = fields
+    var typed = false
+    for event in ["start", "input"] + page.buttons.filter { !$0.contains("reset") && !$0.contains("clear") }.sorted() + ["tick", "start"] + page.buttons.sorted() {
+      guard let data = runtime.step(event, fields: fields, notes: notes), let result = MiniResult.decode(data) else { print("failed at \(event)"); return 1 }
+      notes = result.notes ?? notes
+      fields.merge(result.filled(page)) { $1 }
+      // Then they type; at the second start the window was closed in between.
+      if event == "start", notes.isEmpty || !typed { fields = person; typed = true }
+      print("\(event): \(result.shown(page)) fills \(result.filled(page).values.map { "\($0)" }.sorted())\(result.after.map { " again in \($0) ms" } ?? "")")
+    }
+    return 0
+  }
   static func main() {
     if CommandLine.arguments.dropFirst() == ["--mini-js"] { MiniJavaScript.serve(); return }
+    if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--page" { exit(tryPage(CommandLine.arguments[2])) }
     func page(_ body: String, _ js: String = "function step() { return {}; }") -> String {
       "<html><body>\(body)<script><![CDATA[\(js)]]></script></body></html>"
     }
@@ -20,7 +39,7 @@ struct MiniCheck {
     let html = String(decoding: doc.document, as: UTF8.self)
     precondition(!html.contains("function step") && !html.contains("<img"))
     let calc = MiniJavaScript(doc.code)!
-    precondition(MiniResult.decode(calc.step("input", fields: ["bill": "25"], notes: "")!)?.text == ["amount": "5.00"])
+    precondition(MiniResult.decode(calc.step("input", fields: ["bill": "25"], notes: "")!)?.shown(doc) == ["amount": "5.00"])
     print("mini_calculator_uses_only_form_inputs passed")
 
     let bad = [
@@ -69,6 +88,7 @@ struct MiniCheck {
       let worker = MiniJavaScript("function step() { \(expression); return {text:{out:'escaped'}}; }")!
       precondition(worker.step("start", fields: [:], notes: "") == nil, expression)
     }
+    let out = MiniMarkup.parse(page("<output id=\"out\"/><input id=\"item\"/><input id=\"packed\" type=\"checkbox\"/>"))!
     let importing = MiniJavaScript("""
       var outcome = "pending";
       function step(event) {
@@ -78,7 +98,7 @@ struct MiniCheck {
       }
       """)!
     _ = importing.step("start", fields: [:], notes: "")
-    precondition(MiniResult.decode(importing.step("tick", fields: [:], notes: "")!)?.text?["out"] == "blocked")
+    precondition(MiniResult.decode(importing.step("tick", fields: [:], notes: "")!)?.shown(out)["out"] == "blocked")
     print("mini_javascript_has_no_browser_file_clipboard_or_engine_apis passed")
 
     let notes = MiniJavaScript("""
@@ -87,7 +107,11 @@ struct MiniCheck {
       }
       """)!
     let result = MiniResult.decode(notes.step("start", fields: ["item": "cord"], notes: "hat")!)!
-    precondition(result.notes == "cord" && result.text?["out"] == "hat" && result.after == 250)
+    precondition(result.notes == "cord" && result.shown(out)["out"] == "hat" && result.after == 250)
+    // Saved ticks and values come back; numbers are shown as they are; what the page does not have is passed over.
+    let back = MiniResult.decode(Data(#"{"text":{"out":3,"item":"rope","none":"x"},"fields":{"packed":true,"out":"no"}}"#.utf8))!
+    precondition(back.shown(out) == ["out": "3"] && back.filled(out).count == 2)
+    precondition(back.filled(out)["packed"] as? Bool == true && back.filled(out)["item"] as? String == "rope")
     precondition(notes.step("start", fields: ["item": String(repeating: "é", count: 2049)], notes: "") == nil)
     precondition(MiniMarkup.parse(page("<output id=\"_mini_status\"/>")) == nil)
     precondition(MiniResult.decode(Data(#"{"after":0}"#.utf8)) == nil)
@@ -106,7 +130,7 @@ struct MiniCheck {
     let line = fromChild.fileHandleForReading.readDataToEndOfFile()
     child.waitUntilExit()
     let base64 = try! JSONDecoder().decode(String.self, from: line)
-    precondition(child.terminationStatus == 0 && MiniResult.decode(Data(base64Encoded: base64)!)?.text == ["amount": "10.00"])
+    precondition(child.terminationStatus == 0 && MiniResult.decode(Data(base64Encoded: base64)!)?.shown(doc) == ["amount": "10.00"])
     print("mini_worker_pipe_runs_without_an_app_or_window passed")
   }
 }

@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
+const STALE: &str = "The Android window or control changed. Observe again.";
 const LOST: &str = "Android service disconnected.";
 const BLOCK: &str = "Cannot verify that this Android window is safe to read or control.";
 
@@ -21,7 +22,7 @@ fn exchange(io: &mut std::io::BufReader<impl std::io::Read + Write>, request: Va
         Some("protected") => BLOCK,
         Some("unknown") => "Android could not verify window protection. Access blocked.",
         Some("secure") => "Android protects this secure window. Access blocked.",
-        Some("stale") => "The Android window or control changed. Observe again.",
+        Some("stale") => STALE,
         Some("service") => "Enable Openfall in Accessibility settings.",
         _ => "Android could not do that.",
     }.into()); }

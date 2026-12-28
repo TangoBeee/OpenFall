@@ -583,7 +583,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   }
   /// Fastest first among what is set up: an OpenAI key, other API keys, then signed-in agents, then local.
   func bestAgent() -> String? {
-    let order = ["openai","anthropic","realtime","gemini","openrouter","codex","claude","ollama","lmstudio"]
+    let order = ["openfall","openai","anthropic","realtime","gemini","openrouter","codex","claude","ollama","lmstudio"]
     return order.first { id in agents.contains { $0.id == id && $0.available } }
       // Then a server the person saved, before no AI at all.
       ?? agents.first { $0.available && $0.route == "builtin" }?.id ?? "local"
@@ -617,14 +617,15 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   }
   @objc func refreshAgents(){loadAgents()}
   @objc func addKey() {
-    let ids = ["openai", "anthropic", "gemini", "openrouter"]
+    let plan = agents.contains { $0.id == "openfall" }
+    let ids = (plan ? ["openfall"] : []) + ["openai", "anthropic", "gemini", "openrouter"]
     let pick = NSPopUpButton(frame: NSRect(x: 0, y: 34, width: 300, height: 26))
-    pick.addItems(withTitles: ["OpenAI", "Anthropic", "Gemini", "OpenRouter"])
+    pick.addItems(withTitles: (plan ? ["Openfall licence"] : []) + ["OpenAI", "Anthropic", "Gemini", "OpenRouter"])
     let key = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
     let box = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 62))
     box.addSubview(pick); box.addSubview(key)
     let alert = NSAlert()
-    alert.messageText = "Add an API key"
+    alert.messageText = plan ? "Add a licence or an API key" : "Add an API key"
     alert.accessoryView = box
     alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Cancel")
     alert.window.initialFirstResponder = key
@@ -632,7 +633,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     guard alert.runModal() == .alertFirstButtonReturn, !key.stringValue.isEmpty else { return }
     // The engine says on its output that it was saved, and nothing there when it was not.
     let saved = engine(["key", ids[pick.indexOfSelectedItem]], input: key.stringValue + "\n")
-    show(saved.isEmpty ? "That does not look like a key. Nothing was saved." : "Saved the \(pick.titleOfSelectedItem ?? "") key.")
+    show(saved.isEmpty ? "That does not look like a key. Nothing was saved." : ids[pick.indexOfSelectedItem] == "openfall" ? "Saved your licence." : "Saved the \(pick.titleOfSelectedItem ?? "") key.")
     loadAgents()
   }
   @objc func chooseModel(_ sender:NSMenuItem) {
@@ -703,7 +704,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     auto.state = autoAgent ? .on : .off
     providers.addItem(.separator())
     for choice in agents {
-      let hint = choice.id == "agy" ? "requires agy" : ["anthropic","openai","gemini","openrouter","realtime"].contains(choice.id) ? "needs an API key" : ["ollama","lmstudio"].contains(choice.id) ? "start it, then refresh" : "unavailable"
+      let hint = choice.id == "agy" ? "requires agy" : choice.id == "openfall" ? "needs your licence" : ["anthropic","openai","gemini","openrouter","realtime"].contains(choice.id) ? "needs an API key" : ["ollama","lmstudio"].contains(choice.id) ? "start it, then refresh" : "unavailable"
       let option = add(providers,choice.name + (choice.available ? "" : "  ·  " + hint),#selector(chooseAgent(_:)),choice.id)
       option.isEnabled = choice.available
       option.state = !autoAgent && choice.id == agent ? .on : .off

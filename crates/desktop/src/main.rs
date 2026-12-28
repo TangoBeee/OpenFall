@@ -108,6 +108,7 @@ fn run() -> Result<(), String> {
         #[cfg(feature = "realtime")]
         Some("live") => cli::live::live(flag(&args, "--model").unwrap_or_default(), demo, args.iter().any(|a| a == "--events"), args.iter().any(|a| a == "--mic"))?,
         Some("key") => cli::key::command(&args)?,
+        Some("plan") => println!("{}", providers::plan::status()?),
         Some("mcp") => cli::mcp::command(demo),
         Some("run") => cli::run::request(
             flag(&args, "--provider").unwrap_or_else(|| "codex".into()),

@@ -825,7 +825,7 @@ extension Composer: NSWindowDelegate {
   private func brain(_ page: Page) {
     page.head("Pick my brain", "Which AI should think for me?\nYou can change it any time in the menu bar.")
     let icons = ["codex": "terminal", "claude": "terminal", "ollama": "desktopcomputer", "lmstudio": "desktopcomputer", "local": "command"]
-    let why = ["openai": "Your API key", "anthropic": "Your API key", "gemini": "Your API key", "openrouter": "Your API key, with many models", "realtime": "Your OpenAI key, live voice", "codex": "On this Mac, with your ChatGPT plan",
+    let why = ["openfall": "The AI is included in your plan", "openai": "Your API key", "anthropic": "Your API key", "gemini": "Your API key", "openrouter": "Your API key, with many models", "realtime": "Your OpenAI key, live voice", "codex": "On this Mac, with your ChatGPT plan",
                "claude": "On this Mac, with your own sign-in", "ollama": "On this Mac: nothing leaves it", "lmstudio": "On this Mac: nothing leaves it", "agy": "Your Antigravity", "local": "No AI, only simple commands"]
     let how = [("codex", "Codex", "Install it and sign in, to use your ChatGPT plan"), ("claude", "Claude Code", "Install it and sign in"), ("ollama", "Ollama", "Free, on this Mac. The menu bar can set it up")]
     // Three that are ready, and among them always the one that was picked in the menu. With fewer, also what else there is.
@@ -839,7 +839,7 @@ extension Composer: NSWindowDelegate {
     let add = Key("Add an API key…", .soft, self, #selector(addBrain))
     add.fit(32)
     page.add(add, gap: 14)
-    page.add(words("What you ask, and what I see for that, goes to the AI you pick.\nI have no servers, and I collect nothing.", 11.5, .regular, 0.45, wide: 420, center: true), gap: 16)
+    page.add(words(agents.contains { $0.id == "openfall" } ? "What you ask, and what I see for that, goes to the AI you pick.\nI keep none of it." : "What you ask, and what I see for that, goes to the AI you pick.\nI have no servers, and I collect nothing.", 11.5, .regular, 0.45, wide: 420, center: true), gap: 16)
     showBrain(on: page)
   }
   private func trial(_ page: Page) {

@@ -139,7 +139,13 @@ fn everyone_can_see_what_default_means() {
 }
 fn entries((codex, made): (Vec<String>, Option<String>), ollama: Vec<String>, lmstudio: Vec<String>, own: Vec<(String, Server)>) -> Value {
     let ant = crate::providers::has_key("anthropic") || installed("ant");
-    let mut all = vec![
+    let mut all = vec![];
+    // First: who has a licence pays for it already.
+    if crate::providers::plan::address().is_some() {
+        all.push(json!({"id":"openfall","name":"Openfall plan","route":"builtin","available":crate::providers::has_key("openfall"),"models":[],
+            "hint":"The AI is included. Needs your Openfall licence."}));
+    }
+    all.extend([
         json!({"id":"realtime","name":"OpenAI Realtime","route":"builtin","available":crate::providers::has_key("openai") && cfg!(feature = "realtime"),"models":["gpt-realtime-2.1-mini","gpt-realtime-2.1"],
          "hint":"Fastest: one live session, first step in about a second. Needs an OpenAI API key."}),
         json!({"id":"codex","name":"Codex","route":"builtin","available":installed("codex"),"models":codex,
@@ -157,7 +163,7 @@ fn entries((codex, made): (Vec<String>, Option<String>), ollama: Vec<String>, lm
          "hint":"Local models, nothing leaves this computer. Listed while Ollama runs. Needs a capable model (8B+ recommended)."}),
         json!({"id":"lmstudio","name":"LM Studio","route":"builtin","available":!lmstudio.is_empty(),"models":lmstudio,
          "hint":"Local models, nothing leaves this computer. Listed while its server runs."}),
-    ];
+    ]);
     all.extend(own.into_iter().map(|(name, server)| json!({"id":name,"name":name,"route":"builtin","available":true,"models":[server.model],
         "hint":format!("Your own server at {}.", server.base)})));
     all.extend([
@@ -228,7 +234,7 @@ pub struct Server {
 }
 
 pub(crate) fn file(name: &str) -> Result<PathBuf> {
-    if !valid_name(name) || matches!(name,"auto"|"openai"|"anthropic"|"gemini"|"openrouter"|"realtime"|"local"|"lmstudio"|"ollama"|"codex"|"claude"|"agy") {
+    if !valid_name(name) || matches!(name,"auto"|"openai"|"anthropic"|"gemini"|"openrouter"|"realtime"|"local"|"lmstudio"|"ollama"|"codex"|"claude"|"agy"|"openfall") {
         return Err("Invalid or reserved server name".into());
     }
     Ok(crate::providers::config_dir().ok_or("No config folder")?.join("servers").join(format!("server-{name}.json")))

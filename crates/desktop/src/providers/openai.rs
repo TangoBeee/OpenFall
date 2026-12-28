@@ -104,7 +104,7 @@ impl OpenAi {
             history: vec![json!({"role":"system","content":system})],
             label: format!("{provider} {model}"),
             // Other servers run many text-only models: images only when asked for.
-            vision: matches!(provider, "openai" | "openrouter") || asked_for_pictures(),
+            vision: matches!(provider, "openai" | "openrouter" | super::plan::NAME) || asked_for_pictures(),
             image: None,
             cut: false, careful: false, ponder: false, must_think: false, refused: vec![], room: None,
             #[cfg(feature = "realtime")]
@@ -112,6 +112,8 @@ impl OpenAi {
         }
     }
     fn hosted(&self) -> bool { self.url.starts_with("https://api.openai.com/") }
+    /// The service whose licence is paid by the month, not by the word.
+    fn plan(&self) -> bool { super::plan::owns(&self.url) }
     fn router(&self) -> bool {
         self.url.strip_prefix("https://").and_then(|s| s.split_once('/'))
             .is_some_and(|(authority, _)| authority.split(':').next().is_some_and(|host| host.eq_ignore_ascii_case("openrouter.ai")))
@@ -122,7 +124,7 @@ impl OpenAi {
     fn effort(&self) -> Option<String> { self.effort_from(super::requested_effort()) }
     fn effort_from(&self, set: Option<String>) -> Option<String> {
         // Not every server knows the field: elsewhere it is sent only when the person asks for it.
-        if set.is_none() && !self.hosted() && !self.router() { return None; }
+        if set.is_none() && !self.hosted() && !self.router() && !self.plan() { return None; }
         let effort = set.unwrap_or_else(|| if self.ponder { "medium" } else if self.careful { "low" } else { "none" }.into());
         if effort == "none" && self.must_think { return Some("low".into()); }
         (!effort.is_empty() && effort != "default").then_some(effort)
@@ -247,7 +249,8 @@ impl Model for OpenAi {
         self.vision
     }
     fn turn(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
-        if !self.headers.is_empty() { super::limit::begin(gate)?; }
+        let paid = !self.headers.is_empty() && !self.plan();
+        if paid { super::limit::begin(gate)?; }
         let old = |h: &mut [Value]| strip_images(h, "image_url", json!({"type":"text","text":"(earlier screenshot removed)"}));
         #[cfg(feature = "realtime")]
         let kept = self.socket.as_mut().is_some_and(|s| s.keeps_pictures());
@@ -317,7 +320,7 @@ impl Model for OpenAi {
             }
         };
         self.cut = cut;
-        crate::providers::usage::record(&self.model, usage, !self.headers.is_empty());
+        crate::providers::usage::record(&self.model, usage, paid);
         result.or_else(|e| if e == EARLY { Ok(()) } else { Err(e) })
         .inspect_err(|_| {
             self.history.pop();

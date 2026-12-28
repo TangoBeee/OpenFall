@@ -32,7 +32,11 @@ impl Failure {
             Some(p) => format!("check the API key (openfall key {p})"),
             None => "check the API key".into(),
         };
+        let plan = super::plan::owns(url);
         match self.status {
+            // The service says itself what is wrong with the licence or the allowance.
+            Some(401..=403) if plan => "to go on now, pick another agent in the Openfall menu".into(),
+            Some(429) if plan => "try again shortly".into(),
             // Only a server on this computer is asked without TLS.
             _ if self.network && url.starts_with("http://") => "start the model server on this computer".into(),
             _ if self.network => "check the connection".into(),

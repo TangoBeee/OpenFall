@@ -45,6 +45,7 @@ pub(crate) mod redact;
 pub(crate) mod stuck;
 pub(crate) mod usage;
 pub(crate) mod limit;
+pub(crate) mod plan;
 
 use anthropic::Anthropic;
 use claude::Claude;
@@ -233,6 +234,7 @@ pub fn connect(provider: &str, model: &str, system: &str, gate: &dyn Gate) -> Re
         "realtime" => Err("This build has no realtime support.".into()),
         "anthropic" => Ok(Box::new(Anthropic::new(model, system)?)),
         "openai" | "openrouter" => Ok(Box::new(OpenAi::new(provider, model, system)?)),
+        plan::NAME => Ok(Box::new(plan::connect(system)?)),
         "ollama" => Ok(Box::new(ollama::Ollama::new(&local::ollama()?, model, system)?)),
         "lmstudio" => Ok(Box::new(OpenAi::lmstudio(local::LMSTUDIO, model, system)?)),
         "gemini" => Ok(Box::new(crate::providers::gemini::Gemini::new(model, system)?)),
@@ -363,6 +365,7 @@ pub fn has_key(provider: &str) -> bool {
         "anthropic" => env::var_os("ANTHROPIC_API_KEY").is_some() || key_saved("anthropic"),
         "openai" => env::var_os("OPENAI_API_KEY").is_some() || key_saved("openai"),
         "openrouter" => env::var_os("OPENROUTER_API_KEY").is_some() || key_saved("openrouter"),
+        plan::NAME => key_saved(plan::NAME),
         _ => false,
     }
 }
@@ -523,6 +526,8 @@ pub(crate) fn post_stream(url: &str, headers: &[String], body: &Value, gate: &dy
             failure::record(Some(f));
             let hint = if hint.is_empty() { String::new() } else { format!(" ({hint})") };
             Err(crate::providers::redact::scrub(match code {
+                // Its own words are for the person already.
+                401..=403 | 429 if plan::owns(url) => format!("{msg}{hint}"),
                 401 | 403 => format!("The provider rejected the key ({code}). {msg}{hint}"),
                 429 if failure::key_limit(&msg, url).is_some() => failure::key_limit(&msg, url).unwrap_or_default(),
                 429 => format!("Rate limited or out of quota ({code}). {msg}{hint}"),

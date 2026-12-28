@@ -751,3 +751,19 @@ fn batch_replay_timed() {
     let (_, out, _) = replay("open the fifth letter and wait one second", world(11), vec!["click 14\nwait 1\nlook", "done \"Opened and waited\""]);
     assert!(out.ok && began.elapsed() >= Duration::from_secs(1));
 }
+
+/// "Done" written before the page was seen that the last step opened. All of these came from a real model.
+#[test]
+fn a_step_on_the_way_is_not_the_end() {
+    for (i, reply) in [
+        (8, "click 5\ndone \"Opened Mum's dinner email to check the details\""),
+        (7, "click 2\nclick \"Dark\"\nclick 3\nfind \"chess\"\ndone \"Dark mode is on, and chess notifications are off\""),
+        (7, "click 2\nclick \"Dark mode\"\nclick 3\ndone \"Dark mode is on, and I've gone to Notifications to find chess.\""),
+        (11, "click 14\ndone \"Opened the next page of the inbox to find Priya's message\""),
+        (16, "click 3\nfill 6 \"plain black t-shirt\"\nclick 7\ndone \"सादी काली टी-शर्ट सर्च कर दी है\""),
+    ] {
+        let (request, start, _) = tasks().remove(i);
+        let (_, _, p) = replay(request, start, vec![reply, "ask \"x\""]);
+        assert!(p.len() > 1, "{request}: taken for finished after {reply:?}");
+    }
+}

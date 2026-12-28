@@ -50,6 +50,16 @@ pub fn big_change(step: &Step, result: &Value) -> bool {
         || c["added"].as_array().is_some_and(|a| a.iter().filter_map(Value::as_str).any(|r| r.contains("(in open dialog)")))
 }
 
+/// Did this press lead somewhere else, however small that page is? Its name is another one, or it has
+/// controls that were not there. Told by what is on the screen, never by words of one language.
+pub fn new_place(was: &str, now: &str, result: &Value) -> bool {
+    let control = |r: &&str| r.split_whitespace().nth(1).is_some_and(|role| !matches!(role, "text" | "heading" | "image" | "row" | "cell"));
+    let count = |k: &str| result["changes"][k].as_array().map_or(0, |a| a.iter().filter_map(Value::as_str).filter(control).count());
+    // The next page of a list keeps its buttons, and they belong to rows that are new. When a row goes, none is.
+    let rows = result["changes"]["added"].as_array().map_or(0, Vec::len);
+    was != now || result["changes"]["replaced"] == true || count("added") > 1 || rows > 1 && count("changed") > 2
+}
+
 /// Did something open on top of the page?
 pub fn covers(result: &Value) -> bool {
     ["added", "untrusted_elements"].iter().filter_map(|k| result["changes"][k].as_array()).flatten()

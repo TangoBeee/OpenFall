@@ -652,6 +652,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         let mut changed = false;
         // Something opened on top of the page: what is under it has to wait.
         let mut covered = false;
+        // The last step led somewhere the model has not been shown: whatever it calls done, it wrote before.
+        let mut new_place = false;
         let mut finish: Option<(bool, String)> = None;
         let mut ran = 0;
         let mut rows_acted_on = vec![];
@@ -1137,7 +1139,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     let row = if let Step::Click { id, .. } = &step {
                         session.owner_of_click(guard::by_id(&act).unwrap_or(*id), *id)
                     } else { None };
-                    let (there, was) = (session.in_sight(), (big, changed));
+                    let (there, was, place) = (session.in_sight(), (big, changed), session.app());
                     each.goes(session, &step);
                     let item = if session.book.is_some() { each.checkpoint(session, &step)? } else { None };
                     session.passing = by_code.get() && each.passes(&step);
@@ -1253,7 +1255,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                 if matches!(step, Step::CopyType) {
                                     (typed, copied) = (true, true);
                                     // The page has told how it went: that is the answer. If not, the model looks.
-                                    match v["result"].as_str() { Some(r) => (finish, big) = (Some((true, format!("{r} in the typing test."))), false), None => halted = true }
+                                    match v["result"].as_str() { Some(r) => (finish, big, new_place) = (Some((true, format!("{r} in the typing test."))), false, false), None => halted = true }
                                 }
                                 if (matches!(step, Step::GestureAt { .. }) || session.hits_paper(&step)) && (crafts.0 || session.easel()) { drew = true; }
                                 if matches!(step, crate::engine::session::Step::Draw { .. }) {
@@ -1263,6 +1265,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                     other_now += 1;
                                 }
                                 covered |= guard::covers(&v);
+                                if matches!(step, Step::Click { .. } | Step::ClickAt { .. } | Step::Key { .. } | Step::Menu { .. }) { new_place = !proof && guard::new_place(&place, &session.app(), &v); }
+                                else if matches!(step, Step::Open { .. } | Step::Goto { .. }) { new_place = turn > 0 || ran > 1; }
                                 let put = proof || !asked && matches!(step, Step::Click { .. } | Step::ClickAt { .. } | Step::Key { .. }) && guard::buys(&label);
                                 if put && !added { named_it = its_own; }
                                 added |= put;
@@ -1573,9 +1577,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             }
         }
         // Redrawing a list can replace every id. Check the rows themselves before asking again.
-        if big && !halted && !covered && !followed && ran > 0 && ran == rows_acted_on.len()
+        if (big || new_place) && !halted && !covered && !followed && ran > 0 && ran == rows_acted_on.len()
             && matches!(finish, Some((true, _))) && !gate.waiting() && session.mode == Mode::Run {
-            big = !session.rows_gone(&rows_acted_on, gate)?;
+            if session.rows_gone(&rows_acted_on, gate)? { (big, new_place) = (false, false); }
         }
         // The one thing it was about is in the cart, says the shop itself: there is nothing left to
         // ask the model. On another page only what it did not say before counts for that.
@@ -1815,7 +1819,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 return Ok(Outcome { message: text, ok: true });
             } else if done && big && !halted && !(by_code && proof) && !over {
                 feedback.push("(done ignored: the screen changed after your steps. Check the new elements below; finish with done only if the request is complete.)".into());
-            } else if done && !halted && !all_there && !(unverified == 0 && ran > 0 && gone_home(session)) && session.mode == Mode::Run && (followed || counted == Some(turn) || ran > 0 && (guard::unfinished(&text) || items > 0 && !proof || guard::many(request) || guard::finds_out(request)
+            } else if done && !halted && !all_there && !(unverified == 0 && ran > 0 && gone_home(session)) && session.mode == Mode::Run && (followed || new_place && ran > 0 && !over || counted == Some(turn) || ran > 0 && (guard::unfinished(&text) || items > 0 && !proof || guard::many(request) || guard::finds_out(request)
                 || opened && guard::parts(request) > 1 || useful == 0)) {
                 feedback.push(format!("(done ignored: you have not seen what the last step showed. The request was: {request:?}. If the elements now show all of it is done, call done with no steps; otherwise do the rest.)"));
             // What lay under a notice when it was to be pressed is there again, and was forgotten.

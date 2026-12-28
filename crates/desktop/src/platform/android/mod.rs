@@ -246,20 +246,26 @@ fn events(mut io: impl BufRead, gate: &dyn Gate, line: &mut dyn FnMut(&str) -> R
     let kind = fields.next().unwrap_or("");
     let delay = fields.next().and_then(|v| v.parse().ok()).filter(|v| *v > 0);
     if code != 200 {
-        let f = match (code,kind) {
+        let mut f = match (code,kind) {
             (0,"vault") => Failure::default(),
             (0,_) => lost(),
             _ => failure::of("",code,if kind == "quota" { "quota" } else { "" },"",delay),
         };
+        f.quota |= kind == "quota";
         return Err(failure::phone(f,kind));
     }
+    // Not every service ends with [DONE]: the others say in the last piece that it was the last.
+    let mut last = false;
     loop {
         gate.check()?;
         let mut event = String::new();
-        if io.by_ref().take(1024 * 1024).read_line(&mut event).is_err() || !event.ends_with('\n') {
+        let read = io.by_ref().take(1024 * 1024).read_line(&mut event);
+        if last && matches!(read,Ok(0)) { return Ok(()); }
+        if read.is_err() || !event.ends_with('\n') {
             return Err(failure::phone(lost(),"cut"));
         }
         if event.trim_end() == "data: [DONE]" { return Ok(()); }
+        last |= event.starts_with("data:") && ["\"message_stop\"","\"finishReason\"","\"finish_reason\":\""].iter().any(|w| event.contains(w));
         line(event.trim_end())?;
     }
 }
@@ -278,6 +284,8 @@ fn model_stream_requires_a_complete_reply() {
         ("401 refused 0","key",false), ("403 refused 0","key",false),
         ("404 model 0","model",false), ("429 quota 0","credit",false),
         ("429 busy 12","limit",true), ("500 busy 0","busy",true),
+        ("402 refused 0","credit",false), ("400 quota 0","credit",false), ("400 key 0","key",false),
+        ("400 effort 0","reasoning",false), ("400 tier 0","service tier",false), ("400 temperature 0","temperature",false),
         ("0 network 0","internet",true), ("0 timeout 0","time",true), ("0 vault 0","read",false)
     ] {
         let data = format!("{header}\ndata: private\n");
@@ -288,5 +296,9 @@ fn model_stream_requires_a_complete_reply() {
         assert_eq!(f.transient(),retry);
         if header.ends_with("12") { assert_eq!(f.wait(),12); }
     }
-    assert!(events(&b"200 ok 0\ndata: partial\n"[..],&Ready,&mut |_| Ok(())).is_err());
+    let end = |data: &str| events(format!("200 ok 0\n{data}").as_bytes(),&Ready,&mut |_| Ok(()));
+    assert!(end("data: partial\n").is_err());
+    assert!(end("data: {\"text\":\"say \\\"finishReason\\\"\"}\n").is_err());
+    for whole in ["event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n","data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\r\n\r\n"] { end(whole).unwrap(); }
+    assert!(end("data: {\"choices\":[{\"finish_reason\":null}]}\n").is_err());
 }

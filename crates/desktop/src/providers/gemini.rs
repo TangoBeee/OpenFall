@@ -25,8 +25,9 @@ impl Gemini {
         if !model.starts_with("gemini-") || !model.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
             return Err("Invalid Gemini model".into());
         }
-        let key = std::env::var("GEMINI_API_KEY").ok().filter(|k| !k.trim().is_empty())
-            .or_else(|| providers::stored_key("gemini")).ok_or("Run openfall key gemini first.")?;
+        // On Android the app adds the key, which never comes here.
+        let key = if cfg!(target_os = "android") { String::new() } else { std::env::var("GEMINI_API_KEY").ok().filter(|k| !k.trim().is_empty())
+            .or_else(|| providers::stored_key("gemini")).ok_or("Run openfall key gemini first.")? };
         Ok(Self {
             model: model.into(),
             system: system.into(),

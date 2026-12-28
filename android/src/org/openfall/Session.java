@@ -111,17 +111,22 @@ final class Session {
     private Session(Context c) { app = c; voice = new Voice(this,c); }
 
     boolean saving;
-    Boolean saved;
-    void save(String value) {
+    String saved;
+    // Tried once with the service: only a clear no keeps a key out, not a missing connection.
+    void save(Ai ai,String value) {
         saving = true;
         new Thread(() -> {
-            boolean ok;
-            try { new Vault(app).save(value); ok = true; }
-            catch (Exception failed) { ok = false; }
-            boolean result = ok;
+            String result = "";
+            try {
+                if (!value.isEmpty() && Provider.wrong(Endpoint.open(ai.base+ai.probe),ai,value.getBytes(StandardCharsets.UTF_8)))
+                    result = ai.title+" doesn’t know this key. Copy it again and paste all of it.";
+            } catch (IOException offline) { }
+            try { if (result.isEmpty()) new Vault(app).save(ai,value); }
+            catch (Exception failed) { result = "Android couldn’t save the key, unlock your phone and try again."; }
+            String told = result;
             ui.post(() -> {
                 saving = false;
-                saved = result;
+                saved = told;
                 if (screen != null) screen.saved();
             });
         }).start();
@@ -320,8 +325,9 @@ final class Session {
                 if (cancelled) return;
                 File home = app.getFilesDir();
                 ProcessBuilder builder = new ProcessBuilder(app.getApplicationInfo().nativeLibraryDir + "/libopenfall.so",
-                    "run","--provider",link.online ? "openai" : "local").directory(home);
+                    "run","--provider",link.ai == null ? "local" : link.ai.engine).directory(home);
                 Map<String,String> env = builder.environment();
+                if (link.ai == Ai.OPENFALL) env.put("OPENAI_BASE_URL",link.ai.base);
                 env.put("OPENFALL_PARENT",Integer.toString(android.os.Process.myPid()));
                 env.put("OPENFALL_SOCKET",link.name);
                 env.put("OPENFALL_WORD",link.word);

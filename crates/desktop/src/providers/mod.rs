@@ -424,9 +424,9 @@ fn short(url: &str, headers: &[String], body: Option<&Value>, seconds: &str) -> 
 pub(crate) fn post_stream(url: &str, headers: &[String], body: &Value, gate: &dyn Gate, on_line: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
     failure::record(None);
     #[cfg(target_os = "android")]
-    if url == "https://api.openai.com/v1/chat/completions" && headers.is_empty() {
+    if url.starts_with("https://") {
         limit::task_check()?;
-        return crate::platform::completion(body, gate, on_line);
+        return crate::platform::completion(url, headers, body, gate, on_line);
     }
     // A model on this computer may need many minutes to read a screen; Stop ends it at any time.
     let most = if BRIEF.get() { 6 } else if url.starts_with("http://") { 1800 } else { 300 };

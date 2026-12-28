@@ -13,25 +13,40 @@ import org.json.*;
 final class Endpoint {
     static boolean preview() { return true; }
     private static volatile String mode = "";
-    private static volatile int calls;
+    private static volatile int calls, probes;
     private static ServerSocket server;
 
-    static HttpURLConnection open() throws IOException {
+    static HttpURLConnection open(String url) throws IOException {
         if (server == null) throw new IOException();
-        return (HttpURLConnection)new URL("http://127.0.0.1:"+server.getLocalPort()+"/").openConnection(Proxy.NO_PROXY);
+        return (HttpURLConnection)new URL("http://127.0.0.1:"+server.getLocalPort()+"/"+url).openConnection(Proxy.NO_PROXY);
     }
 
     private static void serve(ServerSocket socket) {
         while (!socket.isClosed()) try (Socket peer = socket.accept()) {
             peer.setSoTimeout(4000);
             BufferedReader in = new BufferedReader(new InputStreamReader(peer.getInputStream(),StandardCharsets.ISO_8859_1));
-            String header;
-            boolean fake = false;
+            String header, first = in.readLine();
+            Ai ai = null;
+            for (Ai one : Ai.values()) if (one.shown() && first.contains(" /"+one.base)) ai = one;
+            boolean fake = false, version = false;
             int length = 0;
             while (!(header = in.readLine()).isEmpty()) {
-                if (header.equalsIgnoreCase("Authorization: Bearer pretend")) fake = true;
+                fake |= header.equalsIgnoreCase(switch (ai) {
+                    case ANTHROPIC -> "x-api-key: sk-ant-pretend";
+                    case GEMINI -> "x-goog-api-key: AIza-pretend";
+                    case OPENROUTER -> "Authorization: Bearer sk-or-pretend";
+                    default -> "Authorization: Bearer sk-pretend";
+                });
+                version |= header.toLowerCase(java.util.Locale.ROOT).startsWith("anthropic-version:");
                 if (header.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:"))
                     length = Integer.parseInt(header.substring(15).trim());
+            }
+            if (first.startsWith("GET ")) {
+                probes++;
+                PrintWriter out = new PrintWriter(peer.getOutputStream(),true);
+                out.print("HTTP/1.1 "+(fake && (ai != Ai.ANTHROPIC || version) ? 200 : 401)+" Test\r\nConnection: close\r\n\r\n{}");
+                out.flush();
+                continue;
             }
             if (!fake || length <= 0 || length > 4194304) continue;
             char[] chars = new char[length];
@@ -41,8 +56,21 @@ final class Endpoint {
                 i += n;
             }
             JSONObject request = new JSONObject(new String(new String(chars).getBytes(StandardCharsets.ISO_8859_1),StandardCharsets.UTF_8));
-            if (!request.getBoolean("stream") || !"gpt-6-luna".equals(request.getString("model"))
-                    || !request.has("reasoning_effort") || !request.has("messages")) continue;
+            if (!switch (ai) {
+                case ANTHROPIC -> version && request.getString("model").startsWith("claude-") && first.contains("/messages ");
+                case GEMINI -> request.has("contents") && first.contains(":streamGenerateContent?alt=sse ");
+                case OPENROUTER -> request.getJSONObject("provider").getBoolean("zdr") && request.has("messages");
+                default -> "gpt-6-luna".equals(request.getString("model")) && request.has("reasoning_effort") && request.has("messages");
+            }) continue;
+            if (ai == Ai.GEMINI) {
+                JSONArray messages = new JSONArray(), contents = request.getJSONArray("contents");
+                for (int i=0;i<contents.length();i++) {
+                    JSONArray parts = contents.getJSONObject(i).getJSONArray("parts");
+                    messages.put(new JSONObject().put("role",contents.getJSONObject(i).getString("role"))
+                        .put("content",parts.getJSONObject(parts.length()-1).getString("text")));
+                }
+                request.put("messages",messages);
+            }
             int count = calls++;
             String test = mode;
             int code = test.equals("quota") ? 429 : test.matches("[0-9]+") ? Integer.parseInt(test) : 200;
@@ -54,10 +82,13 @@ final class Endpoint {
             else {
                 String id = Check.elementId(request,"Star");
                 String response = count == 0 && id != null ? "click "+id : "done \"Finished\"";
-                out.println("data: "+new JSONObject().put("choices",new JSONArray().put(new JSONObject()
-                    .put("delta",new JSONObject().put("content",response)).put("finish_reason","stop"))));
-                out.println();
-                out.println("data: [DONE]");
+                String said = JSONObject.quote(response);
+                out.println(switch (ai) {
+                    case ANTHROPIC -> "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+                        +"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":"+said+"}}\n\ndata: {\"type\":\"message_stop\"}\n";
+                    case GEMINI -> "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":"+said+"}]},\"finishReason\":\"STOP\"}]}\n";
+                    default -> "data: {\"choices\":[{\"delta\":{\"content\":"+said+"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]";
+                });
             }
         } catch (Exception disconnected) { }
     }
@@ -75,12 +106,19 @@ final class Endpoint {
 
     static boolean run(Context c,String test) throws Exception {
         Session s = Session.get(c);
-        if (test.equals("save")) {
+        // The key itself tells whose it is, whatever was chosen on the page.
+        if (test.startsWith("save-")) {
             if (s.screen == null) return false;
+            if (server != null) server.close();
+            server = new ServerSocket(0,4,InetAddress.getByName("127.0.0.1"));
+            ServerSocket socket = server;
+            probes = 0;
+            new Thread(() -> serve(socket)).start();
             View view = s.screen.getWindow().getDecorView();
-            ((EditText)find(view,null)).setText(" pretend \n");
+            ((EditText)find(view,null)).setText(" "+test.substring(5)+" \n");
             return find(view,"Save key").performClick();
         }
+        if (test.startsWith("has-")) return !s.saving && probes == 1 && String.valueOf(new Vault(c).ai()).equals(test.substring(4));
         if (test.equals("start")) {
             if (s.screen == null || !new Vault(c).enabled()) return false;
             return find(s.screen.getWindow().getDecorView(),"Start Openfall").performClick();
@@ -110,7 +148,7 @@ final class Endpoint {
             calls = 0;
             if (mode.equals("network") || mode.equals("offline")) socket.close();
             else new Thread(() -> serve(socket)).start();
-            if (mode.equals("offline")) new Vault(c).save("");
+            if (mode.equals("offline")) new Vault(c).save(Ai.OPENAI,"");
             if (mode.equals("good")) { s.type(); return true; }
             s.submit("Please find the star control on this screen and switch it on for me",false);
             return true;

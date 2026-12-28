@@ -61,6 +61,8 @@ const PHONE: &[&str] = &[
     "The provider’s rate limit was reached, try again shortly.",
     "The provider is busy, try again shortly.",
     "The provider refused this request, try a shorter one.",
+    "The provider refused the service tier.",
+    "The provider refused the temperature.",
 ];
 
 #[cfg(any(test,target_os = "android"))]
@@ -73,6 +75,7 @@ pub(crate) fn phone_error(error: &str) -> (&'static str,&'static str) {
         }
     }
     if error.contains("needs an AI") { ("key","This needs AI, add a key in settings.") }
+    else if ["declined this request","rejected or interrupted"].iter().any(|w| error.contains(w)) { ("none","The AI declined this, say it in other words.") }
     else if error.contains("time limit") || error.contains("timed out") { ("retry","Time ran out, try a smaller task.") }
     else if error.contains("safe to read") { ("none","Leave the protected screen and try again.") }
     else if error.contains("window or control changed") { ("retry","The screen changed, try again.") }
@@ -85,7 +88,10 @@ pub(crate) fn phone(f: Failure, kind: &str) -> String {
         ("vault",_) => PHONE[0],
         ("timeout",_) => PHONE[1],
         ("cut",_) => PHONE[2],
-        ("effort",Some(400)) => PHONE[3],
+        ("effort",_) => PHONE[3],
+        ("tier",_) => PHONE[11],
+        ("temperature",_) => PHONE[12],
+        ("key",_) => PHONE[6],
         _ if f.network => PHONE[4],
         _ if f.quota => PHONE[5],
         (_,Some(401 | 403)) => PHONE[6],
@@ -123,6 +129,14 @@ pub fn midway(error: &Value) -> Failure {
     });
     if status == 429 { return of("", status, error["message"].as_str().unwrap_or_default(), "", None); }
     Failure { status: Some(status), quota: status == 402, ..Default::default() }
+}
+
+/// The words for such an error, which decide too whether it is tried again.
+pub(super) fn inside(error: &Value, words: String) -> String {
+    #[cfg(target_os = "android")]
+    { let _ = words; phone(midway(error), "") }
+    #[cfg(not(target_os = "android"))]
+    { record(Some(midway(error))); crate::providers::redact::scrub(words) }
 }
 
 // The thread that talks to the model is also the one that decides about trying again.

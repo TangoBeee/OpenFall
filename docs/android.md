@@ -16,8 +16,15 @@ sh scripts/package-android.sh
 adb install build/openfall.apk
 ```
 
-The script makes a new debug signing key on each build. A differently signed
-build cannot replace the installed copy. Uninstalling erases local settings and the saved key.
+The first build makes a debug signing key and keeps it as `build/android-debug.p12`, so the next
+build installs over the last one. For a release give the permanent key and a file with its password:
+
+```sh
+OPENFALL_ANDROID_KEYSTORE=/path/key.p12 OPENFALL_ANDROID_PASSWORD_FILE=/path/password sh scripts/package-android.sh
+```
+
+Keep that key safe and out of the repository: Android refuses an update signed with another one, and
+uninstalling erases local settings and the saved key. The version comes from the engine's Cargo.toml.
 
 ## Platform and distribution limits
 
@@ -67,7 +74,8 @@ Offline commands use exact matches: “open settings”, “go home”, “go ba
 “show recent apps”, “show notifications”, “open alarms”, “set an alarm for 7:30”,
 “dial ...” or “share ...”. Dialing and sharing ask first and open Android’s
 dialer or chooser so you finish the call or send yourself. For general multi-step
-tasks across apps, choose an OpenAI API key in Setup. Requests, control text and
+tasks across apps, choose OpenRouter, OpenAI, Anthropic or Gemini in Setup
+and paste a key of your own. It is tried once, and a pasted key also tells which service it belongs to. Requests, control text and
 — only when controls are insufficient on Android 14+ and never for a secure or
 blocked window — a separate window image can then go to that provider and incur
 charges. Android Keystore protects the saved key, which stays out of backups.

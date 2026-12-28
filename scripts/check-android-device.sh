@@ -63,38 +63,58 @@ done
 island() { device shell am broadcast -n org.openfall/.Check --es island "$1" | grep -q 'result=71'; }
 keypath() {
     for right in POST_NOTIFICATIONS RECORD_AUDIO; do device shell pm grant org.openfall android.permission.$right; done
-    device shell am start -W -n org.openfall/.Main --ei page 3 >/dev/null
-    island save || return 1
-    sleep 1
+    keep wrong null || return 1
+    for pair in sk-or-pretend:OPENROUTER sk-ant-pretend:ANTHROPIC AIza-pretend:GEMINI; do
+        keep "${pair%:*}" "${pair#*:}" && engine && one good || return 1
+        island end || return 1
+        echo "${pair#*:} passed"
+    done
+    keep sk-pretend OPENAI && engine || return 1
+    for test in good 401 403 404 quota 429 500 cut network offline; do one "$test" || return 1; done
+    island end
+}
+# Paste a key and see whose it was taken for.
+keep() {
+    device shell am start -W -n org.openfall/.Main --ei page 6 >/dev/null
+    island "save-$1" || return 1
+    n=0
+    until island "has-$2"; do
+        n=$((n+1))
+        if [ "$n" -ge 10 ]; then echo "key $1 was not taken for $2" >&2; return 1; fi
+        sleep 0.5
+    done
+}
+engine() {
+    device shell am start -W -n org.openfall/.Main --ei page 4 >/dev/null
     island start || return 1
     sleep 1
     device shell input keyevent KEYCODE_HOME
     device shell am start -W -S -n org.openfall.fixture/.Page --es screen engine --ez verify true >/dev/null
-    for test in good 401 403 404 quota 429 500 cut network offline; do
-        n=0
-        # A window that has just opened needs a moment.
-        until island "$test"; do
-            n=$((n+1))
-            if [ "$n" -ge 5 ]; then echo "$test did not start" >&2; return 1; fi
-            sleep 1
-        done
-        if [ "$test" = good ]; then
-            sleep 1
-            device shell input text Please%sfind%sthe%sstar%scontrol%son%sthis%sscreen%sand%sswitch%sit%son%sfor%sme
-            device shell input keyevent KEYCODE_ENTER
-        fi
-        n=0
-        until island check; do
-            n=$((n+1))
-            if [ "$n" -ge 35 ]; then echo "$test timed out" >&2; return 1; fi
-            sleep 1
-        done
-        if [ "$test" = good ]; then
-            device shell am broadcast -n org.openfall/.Check --es screen pressed | grep -q 'result=71' || return 1
-        fi
-        echo "key path $test passed"
+}
+one() {
+    test=$1
+    n=0
+    # A window that has just opened needs a moment.
+    until island "$test"; do
+        n=$((n+1))
+        if [ "$n" -ge 5 ]; then echo "$test did not start" >&2; return 1; fi
+        sleep 1
     done
-    island end
+    if [ "$test" = good ]; then
+        sleep 1
+        device shell input text Please%sfind%sthe%sstar%scontrol%son%sthis%sscreen%sand%sswitch%sit%son%sfor%sme
+        device shell input keyevent KEYCODE_ENTER
+    fi
+    n=0
+    until island check; do
+        n=$((n+1))
+        if [ "$n" -ge 35 ]; then echo "$test timed out" >&2; return 1; fi
+        sleep 1
+    done
+    if [ "$test" = good ]; then
+        device shell am broadcast -n org.openfall/.Check --es screen pressed | grep -q 'result=71' || return 1
+    fi
+    echo "key path $test passed"
 }
 if ! keypath; then failed=1; failures="$failures keypath"; fi
 echo "total $(( $(date +%s) - t0 ))s"

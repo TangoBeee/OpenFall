@@ -21,16 +21,16 @@ final class Bridge implements Closeable {
     volatile boolean closed;
     private final Session session;
     private final Vault vault;
-    final boolean online;
+    final Ai ai;
     private final LocalServerSocket model;
     private final java.util.Set<Completion> calls = new java.util.HashSet<>();
 
     Bridge(Session session) throws IOException {
         this.session = session;
         vault = new Vault(session.app);
-        online = vault.enabled();
+        ai = vault.ai();
         server = new LocalServerSocket(name);
-        try { model = online ? new LocalServerSocket(name + ".model") : null; }
+        try { model = ai != null ? new LocalServerSocket(name + ".model") : null; }
         catch (IOException failed) { server.close(); throw failed; }
     }
 
@@ -87,13 +87,17 @@ final class Bridge implements Closeable {
                 if (!authorized(client,in)) return;
                 OutputStream out = client.getOutputStream();
                 send(out, new JSONObject().put("ok",true));
+                JSONObject to = read(in);
+                org.json.JSONArray given = to.getJSONArray("headers");
+                String[] headers = new String[given.length()];
+                for (int i=0;i<headers.length;i++) headers[i] = given.getString(i);
                 java.io.DataInputStream input = new java.io.DataInputStream(in);
                 int size = input.readInt();
                 if (size <= 0 || size > 4194304) return;
                 byte[] body = new byte[size];
                 input.readFully(body);
                 unlocked();
-                vault.stream(body,out,this);
+                vault.stream(ai,to.getString("url"),headers,body,out,this);
             } catch (Exception | OutOfMemoryError failed) {
                 // EOF before the final event is an error to the engine.
             } finally { synchronized (Bridge.this) { calls.remove(this); } }
@@ -117,7 +121,7 @@ final class Bridge implements Closeable {
     }
 
     void serve() {
-        if (online) new Thread(this::completions).start();
+        if (ai != null) new Thread(this::completions).start();
         try {
             while (!closed) {
                 LocalSocket next = server.accept();

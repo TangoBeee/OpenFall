@@ -18,7 +18,10 @@ pub struct Anthropic {
 }
 impl Anthropic {
     pub(super) fn new(model: &str, system: &str) -> Result<Self> {
-        let auth = if let Some(k) = env::var("ANTHROPIC_API_KEY").ok().filter(|k| !k.is_empty()).or_else(|| stored_key("anthropic")) {
+        let auth = if cfg!(target_os = "android") {
+            // The app adds the key, which never comes here.
+            String::new()
+        } else if let Some(k) = env::var("ANTHROPIC_API_KEY").ok().filter(|k| !k.is_empty()).or_else(|| stored_key("anthropic")) {
             format!("x-api-key: {k}")
         } else {
             // Fall back to an `ant auth login` profile, if present.
@@ -156,8 +159,7 @@ impl Model for Anthropic {
                     stop = ev["delta"]["stop_reason"].as_str().unwrap_or_default().to_owned();
                 }
                 Some("error") => {
-                    failure::record(Some(failure::midway(&ev["error"])));
-                    return Err(crate::providers::redact::scrub(format!("Anthropic error: {}", ev["error"]["message"].as_str().unwrap_or("unknown"))));
+                    return Err(failure::inside(&ev["error"], format!("Anthropic error: {}", ev["error"]["message"].as_str().unwrap_or("unknown"))));
                 }
                 _ => {}
             }

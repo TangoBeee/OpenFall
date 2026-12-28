@@ -432,6 +432,7 @@ public final class Check extends BroadcastReceiver {
                         OutputStream out = socket.getOutputStream();
                         if (!authSocket(socket, in, word)) continue;
                         sendLineJson(out, new JSONObject().put("ok", true));
+                        need(readLineJson(in).getString("url").equals("https://api.openai.com/v1/chat/completions"), "wrong address");
                         DataInputStream input = new DataInputStream(in);
                         int size = input.readInt();
                         if (size <= 0 || size > 4194304) continue;

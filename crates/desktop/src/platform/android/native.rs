@@ -39,11 +39,15 @@ fn connect(suffix: &str) -> Result<Link> {
     Ok(io)
 }
 
-pub(crate) fn completion(body: &Value, gate: &dyn Gate, line: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+pub(crate) fn completion(url: &str, headers: &[String], body: &Value, gate: &dyn Gate, line: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
     gate.check()?;
     let mut io = connect(".model")?;
     let bytes = body.to_string();
     if bytes.len() > 4194304 { return Err("Request too large.".into()); }
+    // Where it goes and what this service wants to be told. A key never comes from here: the app has it.
+    let plain: Vec<_> = headers.iter().filter(|h| h.starts_with("anthropic-")).collect();
+    let to = json!({"url":url,"headers":plain}).to_string() + "\n";
+    io.get_mut().write_all(to.as_bytes()).map_err(|_| LOST)?;
     io.get_mut().write_all(&(bytes.len() as u32).to_be_bytes()).map_err(|_| LOST)?;
     io.get_mut().write_all(bytes.as_bytes()).map_err(|_| LOST)?;
     super::events(io,gate,line)

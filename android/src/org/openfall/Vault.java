@@ -18,6 +18,31 @@ final class Vault {
     Vault(Context c) { file = new AtomicFile(new File(c.getNoBackupFilesDir(),"provider")); }
     boolean enabled() { return file.getBaseFile().exists(); }
 
+    // The file begins with the name of the service. One from before there was a choice has none.
+    private byte[] all() throws IOException {
+        try (FileInputStream in = file.openRead()) {
+            long size = in.getChannel().size();
+            if (size < 29 || size > 1100) throw new IOException();
+            byte[] all = new byte[(int)size];
+            new DataInputStream(in).readFully(all);
+            return all;
+        }
+    }
+    private static Ai named(byte[] all) {
+        for (Ai ai : Ai.values()) {
+            byte[] name = (ai.name()+"\n").getBytes(StandardCharsets.US_ASCII);
+            if (all.length > name.length && Arrays.equals(name,Arrays.copyOf(all,name.length))) return ai;
+        }
+        return null;
+    }
+    Ai ai() {
+        if (!enabled()) return null;
+        try {
+            Ai named = named(all());
+            return named != null ? named : Ai.OPENAI;
+        } catch (IOException unreadable) { return Ai.OPENAI; }
+    }
+
     private SecretKey key(String alias, boolean create) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
@@ -29,7 +54,7 @@ final class Vault {
         return generator.generateKey();
     }
 
-    void save(String value) throws Exception {
+    void save(Ai ai, String value) throws Exception {
         if (value.isEmpty()) {
             file.delete();
             if (enabled()) throw new IOException();
@@ -40,16 +65,18 @@ final class Vault {
         byte[] sealed = Envelope.seal(key(NAME+".v2",true),value.getBytes(StandardCharsets.UTF_8));
         FileOutputStream out = file.startWrite();
         try {
+            out.write((ai.name()+"\n").getBytes(StandardCharsets.US_ASCII));
             out.write(sealed);
             file.finishWrite(out);
         } catch (Exception failed) { file.failWrite(out); throw failed; }
     }
 
-    private byte[] read() throws Exception {
-        byte[] sealed;
-        try (FileInputStream in = file.openRead()) {
-            sealed = Envelope.read(in,in.getChannel().size());
-        }
+    private byte[] read(Ai ai) throws Exception {
+        byte[] all = all();
+        Ai named = named(all);
+        if ((named != null ? named : Ai.OPENAI) != ai) throw new IOException();
+        int from = named == null ? 0 : named.name().length()+1;
+        byte[] sealed = Envelope.read(new ByteArrayInputStream(all,from,all.length-from),all.length-from);
         SecretKey current = key(NAME+".v2",false);
         if (current != null) {
             try { return Envelope.open(current,sealed); }
@@ -58,19 +85,20 @@ final class Vault {
         return Envelope.open(key(NAME,false),sealed);
     }
 
-    void stream(byte[] body, OutputStream out, Bridge.Completion call) throws Exception {
+    void stream(Ai ai, String url, String[] headers, byte[] body, OutputStream out, Bridge.Completion call) throws Exception {
+        if (!ai.allows(url)) { Provider.status(out,0,"network",0); return; }
         byte[] secret;
-        try { secret = read(); }
+        try { secret = read(ai); }
         catch (Exception unavailable) {
             Thread.sleep(350);
-            try { secret = read(); }
+            try { secret = read(ai); }
             catch (Exception failed) { Provider.status(out,0,"vault",0); return; }
         }
         try {
-            HttpURLConnection c = Endpoint.open();
+            HttpURLConnection c = Endpoint.open(url);
             call.connection = c;
             if (call.closed()) { c.disconnect(); return; }
-            Provider.stream(c,body,secret,out);
+            Provider.stream(c,ai,headers,body,secret,out);
         } finally {
             Arrays.fill(secret,(byte)0);
             call.connection = null;

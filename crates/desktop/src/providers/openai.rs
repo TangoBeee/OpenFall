@@ -45,9 +45,11 @@ impl OpenAi {
     const DEFAULT: &'static str = "gpt-6-luna";
     pub(super) fn new(provider: &str, model: &str, system: &str) -> Result<Self> {
         #[cfg(target_os = "android")]
-        if provider == "openai" {
-            let model = if model.is_empty() { Self::DEFAULT } else { model };
-            return Ok(Self::build(provider, "https://api.openai.com/v1", model, vec![], system));
+        if matches!(provider, "openai" | "openrouter") {
+            // The app adds the key, which never comes here.
+            let own = env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
+            let (base, usual) = if provider == "openai" { (own.as_str(), Self::DEFAULT) } else { ("https://openrouter.ai/api/v1", super::models::ROUTER_DEFAULT) };
+            return Ok(Self::build(provider, base, if model.is_empty() { usual } else { model }, vec![], system));
         }
         let (base, key, default_model) = match provider {
             "openrouter" => (
@@ -281,12 +283,7 @@ impl Model for OpenAi {
                 if let Ok(ev) = serde_json::from_str::<Value>(data) {
                     usage.observe(&ev);
                     if let Some(e) = ev["error"]["message"].as_str() {
-                        #[cfg(target_os = "android")]
-                        if self.hosted() && self.headers.is_empty() {
-                            return Err(failure::phone(failure::midway(&ev["error"]), ""));
-                        }
-                        failure::record(Some(failure::midway(&ev["error"])));
-                        return Err(crate::providers::redact::scrub(format!("Provider error: {e}")));
+                        return Err(failure::inside(&ev["error"], format!("Provider error: {e}")));
                     }
                     cut |= ev["choices"][0]["finish_reason"] == "length";
                     let delta = &ev["choices"][0]["delta"];

@@ -19,6 +19,8 @@ public final class Main extends Activity {
     private LinearLayout column;
     private int page, ink, paper, soft, quiet;
     private boolean away, connected;
+    private Ai maker = Ai.OPENROUTER;
+    private String problem = "";
 
     static Intent listen(Context c) {
         return new Intent().setClassName(c,c.getPackageName()+".Listen").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -31,14 +33,19 @@ public final class Main extends Activity {
         session = Session.get(this);
         prefs = getSharedPreferences("setup",MODE_PRIVATE);
         page = prefs.getBoolean("ready",false) ? 4 : 0;
-        if (state != null) page = state.getInt("page",page);
+        Ai has = new Vault(this).ai();
+        if (has != null) maker = has;
+        if (state != null) {
+            page = state.getInt("page",page);
+            maker = Ai.values()[state.getInt("maker",0)];
+        }
         route(getIntent());
     }
 
     private void route(Intent intent) {
         if (Endpoint.preview() && intent.hasExtra("page")) page = intent.getIntExtra("page",0);
         else if ("org.openfall.KEY".equals(intent.getAction()) && prefs.getBoolean("ready",false)) page = 3;
-        show(session.saving || session.saved != null ? 3 : page);
+        show(session.saving || session.saved != null ? 6 : page);
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -60,6 +67,7 @@ public final class Main extends Activity {
 
     @Override protected void onSaveInstanceState(Bundle out) {
         out.putInt("page",page);
+        out.putInt("maker",maker.ordinal());
         super.onSaveInstanceState(out);
     }
 
@@ -67,7 +75,7 @@ public final class Main extends Activity {
         super.onResume();
         session.screen = this;
         saved();
-        if (away && (page == 1 || page >= 4)) show(page);
+        if (away && (page == 1 || page == 4 || page == 5)) show(page);
         away = false;
         session.draw();
     }
@@ -188,7 +196,7 @@ public final class Main extends Activity {
             }
             row.setContentDescription("Step "+(page+1)+" of 4");
         } else if (page != 4) {
-            ImageView back = icon(R.drawable.back,"Back",() -> show(page == 5 ? 4 : 5));
+            ImageView back = icon(R.drawable.back,"Back",this::back);
             back.setTranslationX(-dp(12));
             row.addView(back,dp(48),dp(48));
         } else {
@@ -283,7 +291,7 @@ public final class Main extends Activity {
             at.topMargin = dp(16);
             column.addView(mark,at);
         }
-        TextView title = text(new String[]{"Openfall","Let it use the screen","Talk to it","Choose your AI","Openfall","Settings"}[page],28,ink);
+        TextView title = text(new String[]{"Openfall","Let it use the screen","Talk to it","Choose your AI","Openfall","Settings",maker.title}[page],28,ink);
         title.setAccessibilityHeading(true);
         add(title,page == 5 ? 8 : 16);
         switch (page) {
@@ -306,6 +314,9 @@ public final class Main extends Activity {
                 break;
             case 4:
                 home();
+                break;
+            case 6:
+                key();
                 break;
             default:
                 options();
@@ -376,15 +387,23 @@ public final class Main extends Activity {
     }
 
     private void ai() {
-        if (session.saving) { label("Saving…"); return; }
-        boolean has = new Vault(this).enabled();
-        label("Paste your OpenAI key. Your requests and what is on the screen go to OpenAI, which charges you for use.");
+        Ai used = new Vault(this).ai();
+        label("It does the thinking. You bring a key and pay that service for what you use.");
+        LinearLayout card = group();
+        for (Ai ai : Ai.values()) if (ai.shown()) row(card,ai.title,ai == used ? "In use" : "→",() -> { maker = ai; show(6); });
+        space();
+        button(used != null ? "Remove key" : "Go on without AI",false,() -> save(""));
+    }
+
+    private void key() {
+        if (session.saving) { label("Trying your key…"); return; }
+        label("Your requests and what is on the screen go to "+maker.title+".");
         LinearLayout field = new LinearLayout(this);
         field.setGravity(Gravity.CENTER_VERTICAL);
         field.setBackground(shape(soft,16));
         EditText key = new EditText(this);
         key.setSingleLine(true);
-        key.setHint("OpenAI key");
+        key.setHint(maker.title+" key");
         key.setTextSize(16);
         key.setTextColor(ink);
         key.setHintTextColor(quiet);
@@ -408,7 +427,8 @@ public final class Main extends Activity {
         });
         field.addView(paste);
         add(field,24);
-        TextView wrong = label("");
+        TextView wrong = label(problem);
+        problem = "";
         wrong.setTextColor(ink);
         wrong.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         space();
@@ -419,9 +439,13 @@ public final class Main extends Activity {
                 return;
             }
             key.getText().clear();
+            maker = Ai.of(value,maker);
             save(value);
         });
-        button(has ? "Remove key" : "Go on without AI",false,() -> save(""));
+        if (!maker.site.isEmpty()) button("Get a key",false,() -> {
+            try { startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(maker.site))); }
+            catch (ActivityNotFoundException none) { wrong.setText(maker.site); }
+        });
     }
 
     private void home() {
@@ -470,7 +494,8 @@ public final class Main extends Activity {
 
     private void options() {
         LinearLayout first = group();
-        row(first,"AI",new Vault(this).enabled() ? "OpenAI" : "None",() -> show(3));
+        Ai ai = new Vault(this).ai();
+        row(first,"AI",ai != null ? ai.title : "None",() -> show(3));
         LinearLayout island = group();
         boolean dot = prefs.getBoolean("dot",true);
         row(island,"Dot at the edge",dot,() -> {
@@ -498,12 +523,15 @@ public final class Main extends Activity {
         if (!free) add(text("Some phones stop apps to save battery. Allow Openfall there if the dot goes away.",14,quiet),16);
     }
 
-    @Override public void onBackPressed() {
+    private void back() {
         if (page == 5) show(4);
+        else if (page == 6) show(3);
         else if (page == 3 && prefs.getBoolean("ready",false)) show(5);
         else if (page > 0 && page < 4) show(page-1);
         else super.onBackPressed();
     }
+
+    @Override public void onBackPressed() { back(); }
 
     private void start(String example) {
         if (!Hands.connected()) { show(4); return; }
@@ -514,19 +542,15 @@ public final class Main extends Activity {
 
     private void save(String value) {
         if (session.saving) return;
-        session.save(value);
-        show(3);
+        session.save(maker,value);
+        if (!value.isEmpty()) show(6);
     }
 
     void saved() {
         if (session.saved == null) return;
-        boolean ok = session.saved;
+        problem = session.saved;
         session.saved = null;
-        if (!ok) {
-            show(3);
-            Toast.makeText(this,"Android couldn’t save the key, unlock your phone and try again.",Toast.LENGTH_LONG).show();
-            return;
-        }
+        if (!problem.isEmpty()) { show(6); return; }
         boolean first = !prefs.getBoolean("ready",false);
         prefs.edit().putBoolean("ready",true).apply();
         show(4);

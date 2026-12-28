@@ -1,0 +1,42 @@
+package org.openfall;
+
+import java.net.HttpURLConnection;
+import java.nio.charset.StandardCharsets;
+
+// The services that can do the thinking. Requests go only to these addresses.
+enum Ai {
+    OPENROUTER("openrouter","OpenRouter","https://openrouter.ai/api/v1/","key","https://openrouter.ai/settings/keys","sk-or-"),
+    OPENAI("openai","OpenAI","https://api.openai.com/v1/","models","https://platform.openai.com/api-keys","sk-"),
+    ANTHROPIC("anthropic","Anthropic","https://api.anthropic.com/v1/","models?limit=1","https://platform.claude.com/settings/keys","sk-ant-"),
+    GEMINI("gemini","Gemini","https://generativelanguage.googleapis.com/v1beta/","models?pageSize=1","https://aistudio.google.com/apikey","AIza"),
+    // A hosted service with an access key. Not shown while it has no address.
+    OPENFALL("openai","Openfall","","models","","of-");
+
+    final String engine, title, base, probe, site;
+    private final String start;
+    Ai(String engine,String title,String base,String probe,String site,String start) {
+        this.engine = engine; this.title = title; this.base = base; this.probe = probe; this.site = site; this.start = start;
+    }
+
+    boolean shown() { return !base.isEmpty(); }
+
+    // A key usually shows whose it is, so a wrong choice on the page does not matter.
+    static Ai of(String key,Ai chosen) {
+        Ai found = chosen;
+        int length = 0;
+        for (Ai ai : values()) if (ai.shown() && key.startsWith(ai.start) && ai.start.length() > length) { found = ai; length = ai.start.length(); }
+        // Other services of the same kind may use the short beginning too.
+        return found == OPENAI && chosen == OPENFALL ? chosen : found;
+    }
+
+    boolean allows(String url) {
+        return shown() && url.startsWith(base) && !url.contains("..") && url.substring(base.length()).matches("[A-Za-z0-9_./:?=-]{1,200}");
+    }
+
+    void sign(HttpURLConnection c,byte[] secret) {
+        String key = new String(secret,StandardCharsets.UTF_8);
+        if (this == ANTHROPIC) c.setRequestProperty("x-api-key",key);
+        else if (this == GEMINI) c.setRequestProperty("x-goog-api-key",key);
+        else c.setRequestProperty("Authorization","Bearer "+key);
+    }
+}

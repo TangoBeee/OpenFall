@@ -52,7 +52,10 @@ if [ "$variant" = --device-test ]; then
     done
     out=build/openfall-check.apk
 fi
-"$tools/aapt2" link -I "$jar" --java "$work" --manifest "$manifest" -o "$work/raw.apk" "$work/res.zip"
+# 0.3.1 becomes 3001: a newer version has a higher number.
+version=$(sed -n 's/^version = "\([0-9.]*\)".*/\1/p' crates/desktop/Cargo.toml | head -1)
+code=$(printf '%s\n' "$version" | awk -F. '{ print $1*1000000 + $2*1000 + $3 }')
+"$tools/aapt2" link --version-code "$code" --version-name "$version" -I "$jar" --java "$work" --manifest "$manifest" -o "$work/raw.apk" "$work/res.zip"
 compile() {
     javac --release 17 -proc:none -encoding UTF-8 -classpath "$jar" -d "$work/classes" "$@"
 }
@@ -61,9 +64,22 @@ compile "$@" "$work/org/openfall/R.java"
 cp THIRD-PARTY.md "$work/"
 (cd "$work" && zip -q -0 raw.apk THIRD-PARTY.md classes.dex lib/arm64-v8a/libopenfall.so)
 "$tools/zipalign" -f 4 "$work/raw.apk" "$work/aligned.apk"
-keytool -genkeypair -keystore "$work/debug.p12" -alias debug -storepass android -keypass android \
-    -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Openfall Debug"
-"$tools/apksigner" sign --ks "$work/debug.p12" --ks-pass pass:android --out "$out" "$work/aligned.apk"
+# Android updates an installed app only with the same key. Give the permanent one for releases, with
+# its password in a file; without it a debug key is made once and kept in the build folder.
+if [ -n "${OPENFALL_ANDROID_KEYSTORE:-}" ] && [ "$variant" = normal ]; then
+    key=$OPENFALL_ANDROID_KEYSTORE
+    pass=file:${OPENFALL_ANDROID_PASSWORD_FILE:?Set OPENFALL_ANDROID_PASSWORD_FILE to the file with its password}
+    [ -f "$key" ] && [ -f "${pass#file:}" ] || { echo "The signing key or its password file is missing." >&2; exit 1; }
+else
+    key=${OPENFALL_ANDROID_DEBUG_KEY:-build/android-debug.p12} pass=pass:android
+    if [ ! -f "$key" ]; then
+        keytool -genkeypair -keystore "$work/debug.p12" -alias debug -storepass android -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Openfall Debug"
+        mv "$work/debug.p12" "$key"
+    fi
+fi
+sign() { "$tools/apksigner" sign --ks "$key" --ks-pass "$pass" --out "$1" "$2"; }
+sign "$out" "$work/aligned.apk"
 "$tools/apksigner" verify "$out"
 echo "$out"
 if [ "$variant" = --device-test ]; then
@@ -73,6 +89,6 @@ if [ "$variant" = --device-test ]; then
     "$tools/d8" --lib "$jar" --min-api 30 --output "$work/fixture" "$work"/classes/org/openfall/fixture/*.class
     (cd "$work/fixture" && zip -q -0 raw.apk classes.dex)
     "$tools/zipalign" -f 4 "$work/fixture/raw.apk" "$work/fixture/aligned.apk"
-    "$tools/apksigner" sign --ks "$work/debug.p12" --ks-pass pass:android --out build/fixture.apk "$work/fixture/aligned.apk"
+    sign build/fixture.apk "$work/fixture/aligned.apk"
     "$tools/apksigner" verify build/fixture.apk
 fi

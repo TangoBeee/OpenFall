@@ -13,9 +13,11 @@ fn id(text: &str) -> Id { digest(&SHA256, text.as_bytes()).as_ref().try_into().u
 // of task words and small counts. Never cut off a qualifier and resume a different instruction.
 fn goal(text: &str) -> String {
     let words = "please open visit check review read summarize approve reject accept archive delete remove close send submit pay download save mark as done unread all each every both the these those of in this list one by first last only up to no more than at most and then links link pages page items item documents files requests forms messages invitations tickets issues articles";
+    // Beside a verb that gives something away, a number may be the message, the sum or the code itself.
+    let given = text.split_whitespace().any(|w| ["send", "submit", "pay"].iter().any(|v| w.trim_end_matches(['.', ',']).eq_ignore_ascii_case(v)));
     if text.len() <= 256 && text.split_whitespace().all(|w| {
         let w = w.trim_end_matches(['.', ',']);
-        words.split_whitespace().any(|s| w.eq_ignore_ascii_case(s)) || w.len() <= 4 && w.parse::<u16>().is_ok()
+        words.split_whitespace().any(|s| w.eq_ignore_ascii_case(s)) || !given && w.len() <= 4 && w.parse::<u16>().is_ok()
     }) { text.into() } else { String::new() }
 }
 
@@ -53,12 +55,12 @@ impl List {
     fn done(&self) -> usize { self.0.iter().filter(|i| i.status == Status::Done).count() }
     fn next(&self) -> Option<Id> {
         self.0.iter().find(|i| i.status == Status::Waiting).or_else(||
-            self.0.iter().find(|i| matches!(i.status, Status::Failed(_)) && i.tries == 1)).map(|i| i.key)
+            self.0.iter().find(|i| i.status == Status::Failed(Reason::Unavailable) && i.tries == 1)).map(|i| i.key)
     }
     fn start(&mut self, key: Id) -> Result<(), String> {
         let waiting = self.0.iter().any(|i| i.status == Status::Waiting);
         let item = self.0.iter_mut().find(|i| i.key == key).ok_or(ERROR)?;
-        if item.status != Status::Waiting && !(matches!(item.status, Status::Failed(_)) && !waiting && item.tries == 1) {
+        if item.status != Status::Waiting && !(item.status == Status::Failed(Reason::Unavailable) && !waiting && item.tries == 1) {
             return Err("Blocked: that item was already attempted.".into());
         }
         item.tries += 1;
@@ -131,7 +133,16 @@ fn load(path: &Path, time: u64) -> Option<State> {
     Some(state)
 }
 
+// Atomic saves replace the file. Hold a separate lock from first save through completion.
+fn own(path: &Path) -> Result<fs::File, String> {
+    let key = id(path.to_str().ok_or(ERROR)?);
+    let tag = u128::from_le_bytes(key[..16].try_into().unwrap());
+    crate::engine::acting_lock::acquire_named(&format!("checkpoint-{tag:x}.lock"))
+        .map_err(|_| "I couldn't take over this checkpoint. It may still be in use.".into())
+}
+
 pub(crate) struct Book {
+    owner: Option<fs::File>,
     path: PathBuf, state: State, hidden: bool, request: Option<String>,
     writing: Option<std::thread::JoinHandle<io::Result<()>>>,
 }
@@ -139,7 +150,7 @@ impl Book {
     pub(crate) fn new(path: PathBuf, request: &str) -> Self {
         let state = State { offered: false, list: List::default(), opening: false, version: 1, updated: 0,
             goal: String::new(), plan: vec![], place: [0;32], done: vec![], pending: None };
-        Self { path, state, request: Some(request.into()), hidden: false, writing: None }
+        Self { owner: None, path, state, request: Some(request.into()), hidden: false, writing: None }
     }
     pub(crate) fn items<'a>(&mut self, urls: impl Iterator<Item=&'a str>, opening: bool) {
         if self.hidden || !self.state.list.0.is_empty() { return; }
@@ -180,7 +191,7 @@ impl Book {
     pub(crate) fn private(&mut self) {
         self.hidden = true;
         let _ = self.wait();
-        if !self.path.as_os_str().is_empty() { let _ = fs::remove_file(&self.path); }
+        if self.owner.is_some() { let _ = fs::remove_file(&self.path); }
     }
     fn ensure_path(&mut self) -> Result<(), String> {
         if let Some(request) = self.request.take() {
@@ -198,6 +209,7 @@ impl Book {
             };
             self.path = directory().ok_or(ERROR)?.join(format!("{name}.json"));
         }
+        if self.owner.is_none() { self.owner = Some(own(&self.path)?); }
         Ok(())
     }
     fn flush(&mut self) -> Result<(), String> {
@@ -255,6 +267,7 @@ impl Session {
 fn valid(name: &str) -> bool { name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()) }
 fn directory() -> Option<PathBuf> { Some(crate::providers::config_dir()?.join("checkpoints")) }
 fn offer(path: &Path) -> Option<String> {
+    let _owner = own(path).ok()?;
     let mut state = load(path, now())?;
     if state.offered { return None; }
     state.offered = true;
@@ -319,6 +332,7 @@ pub(crate) fn resume(session: &mut Session, gate: &dyn crate::engine::session::G
 }
 
 pub(crate) fn resume_at(session: &mut Session, gate: &dyn crate::engine::session::Gate, path: PathBuf) -> Result<String, String> {
+    let owner = own(&path)?;
     let mut state = load(&path, now()).ok_or("I couldn't read that checkpoint. Nothing was repeated.")?;
     session.claim()?;
     session.observe(None, gate)?;
@@ -330,6 +344,7 @@ pub(crate) fn resume_at(session: &mut Session, gate: &dyn crate::engine::session
     let mut found = std::collections::HashMap::new();
     for url in links { found.entry(id(&url)).or_insert(url); }
     let mut book = Book::new(path, &state.goal);
+    book.owner = Some(owner);
     book.state = state;
     book.flush()?;
     session.user_request = book.state.goal.clone();
@@ -398,13 +413,14 @@ mod tests {
         let p = path("offer");
         let mut b = Book::new(p.0.clone(), "send all invitations");
         b.before(Action::Click).unwrap();
+        assert!(offer(&p.0).is_none());
+        drop(b);
         assert!(offer(&p.0).is_some());
         assert!(offer(&p.0).is_none());
         let mut saved = load(&p.0, now()).unwrap();
         assert!(saved.reconcile(None).is_err());
         assert!(saved.reconcile(Some("https://test.invalid/1")).is_err());
         assert!(saved.pending.is_some());
-        b.private();
     }
     #[test]
     fn restart_checks_the_actual_destination() {
@@ -438,6 +454,21 @@ mod tests {
         assert_eq!(visits, vec![1;500]);
         assert_eq!(b.state.list.done(), 500);
         b.private();
+    }
+    #[test]
+    fn unverified_open_is_not_retried_after_restart() {
+        let p = path("unclear");
+        let mut book = Book::new(p.0.clone(), "open all links");
+        book.items(["one","two"].into_iter(), true);
+        book.start_item("one").unwrap();
+        book.finish_item("one", false).unwrap();
+        let mut list = load(&p.0, now()).unwrap().list;
+        assert_eq!(list.next(), Some(id("two")));
+        list.start(id("two")).unwrap();
+        list.finish(id("two"), None);
+        assert_eq!(list.next(), None);
+        assert!(list.start(id("one")).is_err());
+        assert!(list.report().contains("could not be verified"));
     }
     #[test]
     fn same_names_and_one_permanent_failure() {
@@ -479,6 +510,13 @@ mod tests {
         book.proven(Action::Open, "desk", true).unwrap();
         drop(book);
         assert!(!p.0.parent().unwrap().exists());
+    }
+    #[test]
+    fn message_or_payment_is_not_a_count() {
+        for text in ["send 1234", "pay 4321", "send 12 34", "send 1234 messages", "open all links then send 1234"] {
+            assert!(goal(text).is_empty());
+        }
+        for text in ["open the first 12 links", "download all files", "send all invitations"] { assert_eq!(goal(text), text); }
     }
     #[test]
     fn proven_only_and_expiry() {

@@ -27,7 +27,7 @@ final class Screen {
     final Hands service;
     final String owner;
     final int window;
-    volatile String activity;
+    final String activity;
     private String verdict;
     private long ticket;
     private List<Item> seen;
@@ -107,7 +107,7 @@ final class Screen {
                         finally { hardware.recycle(); }
                         try { answer.complete(model ? encode(pixels) : probe(pixels)); }
                         finally { pixels.recycle(); }
-                    } catch (Exception failed) { answer.complete("unknown"); }
+                    } catch (Exception | OutOfMemoryError failed) { answer.complete("unknown"); }
                 }
             };
             if (Build.VERSION.SDK_INT >= 34) service.takeScreenshotOfWindow(window, Runnable::run, callback);
@@ -115,7 +115,7 @@ final class Screen {
         } catch (IllegalStateException settling) {
             if (retries > 0) new Handler(service.getMainLooper()).postDelayed(() -> picture(answer, model, retries - 1), 200);
             else answer.complete("unknown");
-        } catch (Exception failed) { answer.complete("unknown"); }
+        } catch (Exception | OutOfMemoryError failed) { answer.complete("unknown"); }
     }
 
     private Object picture(boolean model) throws Exception {
@@ -224,6 +224,10 @@ final class Screen {
             if (edit) {
                 AccessibilityNodeInfo by = n.getLabeledBy();
                 if (by != null) {
+                    if (by.getWindowId() != window || !owner.contentEquals(text(by.getPackageName())) || hidden(by) || by.isEditable()) {
+                        clean = false;
+                        return;
+                    }
                     String lt = text(by.getText());
                     if (!lt.isEmpty()) name = (name + " " + lt).trim();
                 }

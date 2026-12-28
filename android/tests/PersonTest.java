@@ -32,9 +32,25 @@ public class PersonTest {
         if (source("Work").contains("session.step")) failures.add("task text in notification");
         if (!source("Vault").contains("if (enabled()) throw")) failures.add("silent key removal failure");
         if (!source("Voice").contains("list.get(0) == null")) failures.add("null recognition result");
+        String hands = source("Hands"), screen = source("Screen"), work = source("Work");
+        if (!main.contains("R.string.service_description") || !read("android/res/values/strings.xml").contains("screenshot"))
+            failures.add("setup does not disclose screen access");
+        if (!screen.contains("final String activity") || !hands.contains("!front.activity.equals(act)"))
+            failures.add("protection reused across activities");
+        if (!screen.contains("hidden(by)") || !screen.contains("by.getWindowId()"))
+            failures.add("sensitive field used as label");
+        if (!hands.contains("current != this") || !hands.contains("isInteractive()")
+                || !hands.contains("if (blocked(stopped)) return") || !hands.contains("session.stop()"))
+            failures.add("late launch or detached service");
+        if (!screen.contains("OutOfMemoryError")) failures.add("screenshot allocation failure");
+        if (!work.contains("session.spoken && session.mic()") || !session.contains("if (spoken && !locked()"))
+            failures.add("typed work activates microphone");
         assert failures.isEmpty() : failures;
         assert bridge.contains("getPeerCredentials().getUid() != Process.myUid()") && bridge.contains("MessageDigest.isEqual");
-        assert read("android/res/xml/accessibility.xml").contains("android:canRetrieveWindowContent=\"false\"");
+        assert read("android/res/xml/accessibility.xml").contains("android:canRetrieveWindowContent=\"true\"");
+        assert read("android/AndroidManifest.xml").contains("android.permission.BIND_ACCESSIBILITY_SERVICE");
+        assert !has("receiver",".Check") && !has("activity",".Check");
+        assert read("scripts/package-android.sh").contains("out=build/openfall-check.apk");
         assert !source("Hands").contains("getSource(") && !source("Hands").contains("getText(");
         Turn t = new Turn();
         assert Turn.stop(" Stop! ") && !Turn.stop("stop later");

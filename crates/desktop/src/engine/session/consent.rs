@@ -13,7 +13,7 @@ pub(super) struct Leave {
     /// What was left out once, as nobody had asked for it.
     out: HashSet<String>,
     /// The sum they agreed to, and the buttons that were pressed for it.
-    paid: Option<(Option<f64>, HashSet<String>)>,
+    pub(super) paid: Option<(Option<f64>, HashSet<String>)>,
 }
 
 /// A question that only the person can answer.

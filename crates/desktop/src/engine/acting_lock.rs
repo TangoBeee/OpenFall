@@ -120,7 +120,7 @@ fn open_lock(name: &str) -> io::Result<File> {
     Ok(file)
 }
 
-fn acquire_named(name: &str) -> io::Result<File> {
+pub(crate) fn acquire_named(name: &str) -> io::Result<File> {
     let file = open_lock(name)?;
     lock(&file)?;
     Ok(file)

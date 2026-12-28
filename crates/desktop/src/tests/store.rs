@@ -3,7 +3,7 @@ use super::*;
 use std::{cell::RefCell, rc::Rc};
 
 #[derive(Default)]
-struct Store { page: &'static str, size: String, cart: Vec<String>, ordered: bool, turned: usize, flipped: bool, log: Vec<String> }
+struct Store { page: &'static str, size: String, cart: Vec<String>, ordered: bool, turned: usize, flipped: bool, sum: Option<&'static str>, log: Vec<String> }
 #[derive(Clone)]
 struct Shop(Rc<RefCell<Store>>);
 impl Store {
@@ -20,7 +20,7 @@ impl Store {
                 all.extend(self.cart.iter().enumerate().map(|(i, c)| at(&format!("c{i}"), "text", c, "", 100., 100. + 40. * i as f64)));
                 all.push(at("go", "button", "Proceed to checkout", "", 400., 300.));
             }
-            "checkout" => all.extend([at("t", "text", "Total", "", 100., 200.), at("sum", "text", "₹699", "", 300., 200.), at("place", "button", "Place order", "", 100., 260.)]),
+            "checkout" => all.extend([at("t", "text", "Total", "", 100., 200.), at("sum", "text", self.sum.unwrap_or("₹699"), "", 300., 200.), at("place", "button", "Place order", "", 100., 260.)]),
             "ordered" => all.push(at("ok", "heading", "Order placed", "", 100., 100.)),
             "photo" => all.extend([at("rot", "button", "Rotate", "", 100., 100.), at("flip", "button", "Flip horizontal", if self.flipped { "on" } else { "off" }, 200., 100.), at("deg", "text", &format!("{} degrees", self.turned * 90), "", 300., 100.)]),
             _ => all.extend([at("a", "link", "Navy T-Shirt", "", 100., 100.), at("a1", "button", "Add to cart", "", 100., 200.), at("b", "link", "Grey Hoodie", "", 500., 100.), at("b1", "button", "Add to cart", "", 500., 200.)]),
@@ -139,4 +139,38 @@ fn a_forgotten_part_is_named_and_a_press_not_repeated() {
     // Twice, where that is wanted.
     let (_, s, _) = run(photo(), &Allow, "Rotate the picture twice", vec!["click \"Rotate\"\n", "click \"Rotate\"\n", "done \"Rotated twice\"\n", "done \"Rotated twice\"\n"]);
     assert_eq!(s.borrow().turned, 2);
+}
+
+/// Says yes, while the page puts another price there.
+struct Dearer(Rc<RefCell<Store>>, &'static str, RefCell<Vec<String>>);
+impl Gate for Dearer {
+    fn check(&self) -> Result<()> { Ok(()) }
+    fn ask(&self, title: &str, detail: &str) -> Result<()> {
+        self.2.borrow_mut().push(format!("{title}\n{detail}"));
+        self.0.borrow_mut().sum = Some(self.1);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_yes_is_only_for_the_price_that_was_told() {
+    let go = |then: &'static str, clicks: usize| {
+        let replies = [vec!["click \"Place order\"\n"; clicks], vec!["done \"The order is placed\"\n"; 12]].concat();
+        let shop = Shop(Rc::new(RefCell::new(Store { page: "checkout", ..Default::default() })));
+        let gate = Dearer(shop.0.clone(), then, RefCell::new(vec![]));
+        let mut s = Session::new(Box::new(shop.clone()), true);
+        s.user_request = "order one navy t-shirt".into();
+        let out = crate::agent::run(&mut s, &gate, "order one navy t-shirt", &mut Script { replies, prompts: Default::default() });
+        let ordered = shop.0.borrow().ordered;
+        (ordered, gate.2.into_inner(), out.map(|o| o.message))
+    };
+    // It got dearer, so it is asked about again, with the new price.
+    let (ordered, asked, out) = go("₹999", 2);
+    assert!(ordered && asked.len() == 2 && asked[0].contains("₹699") && asked[1].contains("₹999"), "{asked:?} {out:?}");
+    // The same, or less, is what they agreed to. A price that went away is not.
+    for then in ["₹699", "₹650"] {
+        let (ordered, asked, out) = go(then, 1);
+        assert!(ordered && asked.len() == 1, "{then}: {asked:?} {out:?}");
+    }
+    assert!(!go("...", 1).0);
 }

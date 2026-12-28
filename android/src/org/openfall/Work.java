@@ -62,7 +62,7 @@ public final class Work extends Service {
         }
         Session.Job job = session.job;
         types = Build.VERSION.SDK_INT >= 34 ? ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE : 0;
-        if (session.mic()) types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+        if (session.spoken && session.mic()) types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
         try { startForeground(ID,notification(),types); }
         catch (RuntimeException denied) {
             session.finish("Couldn’t start. Try again with Openfall open.");

@@ -127,7 +127,7 @@ public final class Main extends Activity {
                 button("Get started", () -> show(1));
                 break;
             case 1:
-                label("Accessibility lets Openfall notice app changes, show progress and navigate for you. It can’t read page contents.",18);
+                label(getString(R.string.service_description),18);
                 button("Open Android Accessibility", () -> {
                     try { startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
                     catch (ActivityNotFoundException | SecurityException unavailable) { label("Open Accessibility in Settings.",16); }

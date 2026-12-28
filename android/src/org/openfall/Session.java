@@ -123,7 +123,7 @@ final class Session {
 
     void ask() {
         voice.quiet();
-        if (!locked() && !typing && turn.pending != 0) voice.ask(question);
+        if (spoken && !locked() && !typing && turn.pending != 0) voice.ask(question);
         draw();
     }
 

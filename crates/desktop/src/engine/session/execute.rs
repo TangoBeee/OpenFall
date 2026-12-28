@@ -593,6 +593,14 @@ impl Session {
                     return Err("The window changed during approval. Nothing was sent.".into());
                 }
             }
+            // Their yes was to that sum, and to no other.
+            if let Some(was) = self.total().filter(|_| subject.is_some_and(risk::orders)) {
+                let now = super::shop::total_of(&fresh);
+                if now.as_deref().and_then(stakes::worth).is_none_or(|n| stakes::worth(&was).is_some_and(|w| n > w * 1.005 + 0.01)) {
+                    self.leave.paid = None;
+                    return Err(format!("The price changed during approval: {} became {}. Nothing was ordered. Ask again with the new price.", visible(&was), visible(now.as_deref().unwrap_or("unreadable"))));
+                }
+            }
         // Words may stand there before the pointer does.
         } else if matches!(op, Op::Click) || crate::platform::rhythm::slow() { self.show.pause(); }
         gate.check()?;

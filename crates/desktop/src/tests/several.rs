@@ -131,6 +131,10 @@ fn checkpoint_restart_uses_the_live_links() {
         book.start_item(url).unwrap();
         book.finish_item(url, true).unwrap();
     }
+    let rival = Hub(Rc::new(RefCell::new(State::default())));
+    let mut other = Session::new(Box::new(rival.clone()), false);
+    assert!(crate::agent::checkpoint::resume_at(&mut other, &Allow, path.clone()).is_err());
+    assert!(rival.0.borrow().opened.is_empty());
     drop(book);
     let hub = Hub(Rc::new(RefCell::new(State::default())));
     let mut s = Session::new(Box::new(hub.clone()), false);

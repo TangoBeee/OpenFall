@@ -283,6 +283,16 @@ mod tests {
     const TAP:Step = Step::Click {id:1,expect:None};
 
     #[test]
+    fn invisible_formatting_cannot_hide_consent() {
+        for name in ["S\u{200b}end","D\u{2060}elete","P\u{ad}ay","B\u{feff}uy","C\u{200e}all","S\u{34f}end","P\u{61c}ay","B\u{e0100}uy"] {
+            let gate = Stop::default();
+            let (mut s,sent) = start(name,&gate);
+            let _ = s.run(&TAP,&gate);
+            assert_eq!((gate.asks.get(),sent.get()),(1,0),"{name:?}");
+        }
+    }
+
+    #[test]
     fn send_and_stop() {
         let gate = Stop::default();
         let (mut s,sent) = start("Send",&gate);

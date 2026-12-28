@@ -300,7 +300,13 @@ pub(crate) fn priced(text: &str) -> bool {
 /// Look at a label as it is and with disguised letters put right: taking an invisible sign out
 /// can also join two words.
 fn pressed(label: &str, look: impl Fn(&str) -> Option<Act>) -> Option<Act> {
-    look(&folded(label)).or_else(|| if label.is_ascii() { None } else { look(&label.to_lowercase().replace('’', "'")) })
+    let normalized = folded(label);
+    look(&normalized).or_else(|| {
+        if label.is_ascii() { return None; }
+        let invisible = |c| matches!(c, '\u{34f}' | '\u{61c}' | '\u{180b}'..='\u{180f}' | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}');
+        look(&label.to_lowercase().replace('’', "'")).or_else(||
+            normalized.contains(invisible).then(|| look(&normalized.replace(invisible, ""))).flatten())
+    })
 }
 /// The label without the mark that it was read from the screen's pixels.
 pub(crate) fn label(n: &Node) -> &str { n.name.strip_prefix("[OCR, untrusted] ").unwrap_or(&n.name) }

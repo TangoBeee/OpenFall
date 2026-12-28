@@ -10,6 +10,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Rect;
 import android.net.Uri;
+import android.os.PowerManager;
 import android.provider.AlarmClock;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
@@ -89,7 +90,11 @@ public final class Hands extends AccessibilityService {
     @Override public void onDestroy() {
         getAccessibilityButtonController().unregisterAccessibilityButtonCallback(button);
         if (island != null) island.show("", "");
-        if (current == this) current = null;
+        if (current == this) {
+            current = null;
+            Session session = Session.get(this);
+            if (session.running()) session.stop();
+        }
         front = null;
         super.onDestroy();
     }
@@ -109,6 +114,7 @@ public final class Hands extends AccessibilityService {
                     } catch (Exception ignored) {
                         if (!activities.containsKey(id)) activities.put(id, c);
                     }
+                    if (front != null && front.window == id && !front.activity.equals(activities.get(id))) front = null;
                 }
             }
             windowChanges++;
@@ -260,10 +266,8 @@ public final class Hands extends AccessibilityService {
                 if (pkg != null && id >= 0) {
                     synchronized (this) {
                         String act = activities.getOrDefault(id, "");
-                        if (front == null || front.window != id || !front.owner.equals(pkg)) {
+                        if (front == null || front.window != id || !front.owner.equals(pkg) || !front.activity.equals(act)) {
                             front = new Screen(this, pkg, id, act);
-                        } else if (!act.isEmpty()) {
-                            front.activity = act;
                         }
                         return front;
                     }
@@ -303,9 +307,14 @@ public final class Hands extends AccessibilityService {
         return service.dispatch(q,stopped);
     }
 
+    private boolean blocked(BooleanSupplier stopped) {
+        return current != this || !getSystemService(PowerManager.class).isInteractive()
+            || getSystemService(KeyguardManager.class).isKeyguardLocked() || stopped.getAsBoolean();
+    }
+
     private JSONObject dispatch(JSONObject q, BooleanSupplier stopped) throws Exception {
         JSONObject ok = new JSONObject().put("ok", true);
-        if (stopped.getAsBoolean() || getSystemService(KeyguardManager.class).isKeyguardLocked())
+        if (blocked(stopped))
             return new JSONObject().put("error","protected");
         long before = changes;
         Intent intent;
@@ -359,17 +368,19 @@ public final class Hands extends AccessibilityService {
                 Screen screen = resolveFront(stopped);
                 if (screen == null || !allowed(screen.owner, screen.activity, null))
                     return new JSONObject().put("error", "protected");
-                try { return screen.request(q, stopped); }
+                try { return screen.request(q, () -> blocked(stopped)); }
                 catch (SecurityException blocked) { return new JSONObject().put("error", "protected"); }
                 catch (Exception stale) { return new JSONObject().put("error", "stale"); }
             }
         }
+        if (blocked(stopped)) return new JSONObject().put("error","protected");
         startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         if (q.getString("op").equals("open") || q.getString("op").equals("settings")) changed(before, stopped);
         return ok;
     }
 
     private JSONObject global(int action, long before, BooleanSupplier stopped) throws Exception {
+        if (blocked(stopped)) return new JSONObject().put("error","protected");
         if (!performGlobalAction(action)) return new JSONObject().put("error","failed");
         return new JSONObject().put("ok",true).put("data",changed(before,stopped));
     }

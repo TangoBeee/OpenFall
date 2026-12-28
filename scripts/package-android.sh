@@ -47,11 +47,11 @@ if [ "${OPENFALL_DEVICE_TEST:-}" = 1 ]; then
     set -- "$@" android/tests/Check.java
     out=build/openfall-check.apk
 fi
-"$tools/aapt2" link -I "$jar" --manifest "$manifest" -o "$work/raw.apk" "$work/res.zip"
+"$tools/aapt2" link -I "$jar" --java "$work" --manifest "$manifest" -o "$work/raw.apk" "$work/res.zip"
 compile() {
     javac --release 17 -proc:none -encoding UTF-8 -classpath "$jar" -d "$work/classes" "$@"
 }
-compile "$@"
+compile "$@" "$work/org/openfall/R.java"
 "$tools/d8" --lib "$jar" --min-api 30 --output "$work" "$work"/classes/org/openfall/*.class
 cp THIRD-PARTY.md "$work/"
 (cd "$work" && zip -q -0 raw.apk THIRD-PARTY.md classes.dex lib/arm64-v8a/libopenfall.so)

@@ -1361,6 +1361,16 @@ impl Session {
         Ok(())
     }
 
+    /// The task is over for good: its screenshots go. Between two parts of it they are still needed.
+    pub fn drop_large_buffers(&mut self) {
+        self.sight = None;
+        self.shot = None;
+        self.image = None;
+        self.dragged = None;
+        self.drawn = None;
+        self.asis = None;
+    }
+
     fn check_instance(&self) -> Result<()> {
         self.check_place(self.instance.as_ref())?;
         if self.attached && self.instance != self.desk.instance()? {

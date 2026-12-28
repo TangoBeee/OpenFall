@@ -48,6 +48,7 @@ final class Ear {
   lazy var deaf: () -> Double = { [weak self] in self?.mic?.deaf ?? 0 }
   lazy var renewMic: () -> Void = { [weak self] in self?.openMic() }
   static var clock = { ProcessInfo.processInfo.systemUptime }
+  static var lowPower = { ProcessInfo.processInfo.isLowPowerModeEnabled }
 
   private var mic: Mic?
   /// When the microphone was last replaced, when it is the next time, and the wait after that.
@@ -116,8 +117,9 @@ final class Ear {
   }
   /// Fast 100 ms ticks only while speaking, transcribing, closing, or retrying; slow coalesced ticks while waiting.
   private func installTimer(fast: Bool) {
-    let interval = fast ? 0.1 : 2.0
-    let tolerance = fast ? 0.02 : 1.0
+    let saving = Ear.lowPower()
+    let interval = fast ? 0.1 : saving ? 4.0 : 2.0
+    let tolerance = fast ? 0.02 : saving ? 2.0 : 1.0
     guard timer == nil || interval != timerInterval else { return }
     timer?.invalidate()
     let next = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }

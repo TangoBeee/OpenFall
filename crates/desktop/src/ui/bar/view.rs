@@ -11,8 +11,14 @@ impl eframe::App for Bar {
             self.on_summon(ctx);
         }
         self.poll_later(ctx);
-        if self.automatic || !self.waiting_tasks.is_empty() {
-            ctx.request_repaint_after(Duration::from_secs(1));
+        if let Some(wait) = crate::ui::later::next_poll_wait(
+            self.automatic,
+            &self.waiting_tasks,
+            !self.window_hits.is_empty() || !self.window_watches.is_empty(),
+            !self.signals.pending.is_empty(),
+            chrono::Local::now().timestamp(),
+        ) {
+            ctx.request_repaint_after(wait);
         }
         // First typed key while listening ends listening immediately and is kept in the draft.
         if self.listening.is_some() {

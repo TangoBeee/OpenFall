@@ -556,6 +556,30 @@ impl SystemProbe for NativeProbe {
     }
 }
 
+/// How long the bar may sleep before polling scheduled/automatic tasks again.
+/// None when nothing can come. Otherwise a few seconds at most: another process may add a nearer task.
+pub fn next_poll_wait(
+    automatic: bool,
+    tasks: &[Task],
+    has_window_activity: bool,
+    has_pending_signals: bool,
+    now_unix: i64,
+) -> Option<std::time::Duration> {
+    if has_pending_signals {
+        return Some(std::time::Duration::from_millis(200));
+    }
+    if has_window_activity {
+        return Some(std::time::Duration::from_secs(1));
+    }
+    let has_event = automatic && tasks.iter().any(|t| !t.paused && t.event.is_some());
+    if has_event {
+        return Some(std::time::Duration::from_secs(1));
+    }
+    if tasks.is_empty() && !automatic { return None; }
+    let next = tasks.iter().filter(|t| !t.paused && t.event.is_none()).map(|t| t.at - now_unix).min();
+    Some(std::time::Duration::from_secs(next.map_or(5, |s| s.clamp(1, 5)) as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +729,25 @@ mod tests {
         );
         assert_eq!(window_watch_outcome(None, 0), WindowWatchAction::Retry);
         assert!(matches!(window_watch_outcome(None, 1), WindowWatchAction::Cancel(_)));
+    }
+
+    #[test]
+    fn next_poll_wait_avoids_idle_1s_wakeups() {
+        let now = 1_000_000;
+        let secs = |n| Some(std::time::Duration::from_secs(n));
+        let at = |seconds: i64| -> Task { serde_json::from_value(serde_json::json!({"id": 1, "at": now + seconds, "text": "remind"})).unwrap() };
+        assert_eq!(next_poll_wait(false, &[], false, false, now), None);
+        assert_eq!(next_poll_wait(true, &[], false, false, now), secs(5));
+        assert_eq!(next_poll_wait(false, &[at(3600)], false, false, now), secs(5));
+        assert_eq!(next_poll_wait(false, &[at(3600), at(2)], false, false, now), secs(2));
+        assert_eq!(next_poll_wait(false, &[at(-9)], false, false, now), secs(1));
+        // Active event watch polls every 1s when automatic is on.
+        let ev: Task = serde_json::from_value(serde_json::json!({
+            "id": 4, "at": 0, "text": "open Notes",
+            "event": { "kind": "open", "name": "Quill", "suffix": "", "words": "Quill opens" }
+        })).unwrap();
+        assert_eq!(next_poll_wait(true, &[ev], false, false, now), Some(std::time::Duration::from_secs(1)));
+        // Pending signal wakes promptly.
+        assert_eq!(next_poll_wait(true, &[], false, true, now), Some(std::time::Duration::from_millis(200)));
     }
 }

@@ -60,6 +60,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       CursorOverlay.shared.tasks(running)
       if !running.isEmpty, light == nil {
         powerTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.checkTaskPower() }
+        powerTimer?.tolerance = 5.0
         light = ProcessInfo.processInfo.beginActivity(options: [.idleDisplaySleepDisabled, .userInitiatedAllowingIdleSystemSleep], reason: "A task is running")
         pause()
       } else if running.isEmpty, let done = light {
@@ -879,6 +880,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       guard let self else { return }
       if self.run == nil && self.warm == nil { self.releaseApps() } else { self.releaseLater(130) }
     }
+    idleTimer?.tolerance = min(60, seconds * 0.1)
   }
 
   static var trusted = { AXIsProcessTrusted() }
@@ -888,7 +890,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   /// While it listens the next request can come at any moment, and mostly soon after the one before. The other
   /// agents are ready before a sentence is over.
   func standBy() {
-    if listening, !away, Self.programs.contains(agent) { prewarm() }
+    if listening, !away, !Ear.lowPower(), Self.programs.contains(agent) { prewarm() }
   }
   func prewarm() {
     guard live == nil, !recording, run == nil, warm == nil, selection == nil, browserTarget == nil,
@@ -905,6 +907,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       guard let self else { return }
       if self.fed, self.ear?.text.isEmpty == false { self.giveUp(in: 10) } else { self.dropWarm() }
     }
+    warmTimer?.tolerance = min(10, seconds * 0.1)
   }
   func dropWarm() {
     (begun, fed) = (false, false)

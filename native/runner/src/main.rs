@@ -133,10 +133,17 @@ fn words(data: &[u8]) -> String {
 /// A line that starts with this byte is a message between the bar and the engine.
 const MARK: char = '\u{1}';
 
-/// What the bar sent: words for the engine, or the end (it closed the pipe or broke the rules).
+/// What woke the pump: words from the bar, stdin closed, or one of the child's stdio pipes closed.
 enum FromBar {
     Line(String),
     Closed,
+    PipeClosed,
+}
+
+/// How long `pump` sleeps when nothing wakes it. The end of the child closes its pipes and wakes it
+/// at once; but something the child started may hold them open for ever, so it also looks by itself.
+fn pump_wait(open_pipes: u8) -> Duration {
+    Duration::from_millis(if open_pipes == 0 { 20 } else { 500 })
 }
 
 /// Pass the bar's lines on in order. One plain line is the request; marked lines (words heard
@@ -179,13 +186,24 @@ fn split_errors(stream: impl Read, mut live: impl Write) -> io::Result<Vec<u8>> 
 fn pump(mut child: std::process::Child) -> io::Result<()> {
     let mut input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let mut requested = false;
+    let mut open_pipes: u8 = 2;
     let (tx, rx) = mpsc::channel();
     // Unbuffered per line on purpose: the bar's stop must never sit in a buffer.
-    thread::spawn(move || relay(io::stdin(), tx));
+    let tx_in = tx.clone();
+    thread::spawn(move || relay(io::stdin(), tx_in));
     let err = child.stderr.take().unwrap();
-    let errors = thread::spawn(move || split_errors(err, io::stderr()));
+    let tx_err = tx.clone();
+    let errors = thread::spawn(move || {
+        let res = split_errors(err, io::stderr());
+        let _ = tx_err.send(FromBar::PipeClosed);
+        res
+    });
     let out = child.stdout.take().unwrap();
-    let output = thread::spawn(move || reply(out));
+    let output = thread::spawn(move || {
+        let res = reply(out);
+        let _ = tx.send(FromBar::PipeClosed);
+        res
+    });
     let deadline = Instant::now() + Duration::from_secs(600);
     loop {
         if let Some(status) = child.try_wait()? {
@@ -202,8 +220,8 @@ fn pump(mut child: std::process::Child) -> io::Result<()> {
             }
             return Ok(());
         }
-        let closed = match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(FromBar::Line(line)) => {
+        let closed = match rx.recv_timeout(pump_wait(open_pipes)).ok() {
+            Some(FromBar::Line(line)) => {
                 if !line.starts_with(MARK) {
                     requested = true;
                 }
@@ -211,8 +229,12 @@ fn pump(mut child: std::process::Child) -> io::Result<()> {
                 let _ = input.write_all(format!("{line}\n").as_bytes());
                 false
             }
-            Ok(FromBar::Closed) => true,
-            Err(_) => false,
+            Some(FromBar::Closed) => true,
+            Some(FromBar::PipeClosed) => {
+                open_pipes = open_pipes.saturating_sub(1);
+                false
+            }
+            None => false,
         };
         if closed || (!requested && Instant::now() >= deadline) {
             // Closing stdin cancels cleanly; kill only if it does not exit promptly.
@@ -341,7 +363,7 @@ mod tests {
     fn words_before_and_after_the_request_are_passed_on() {
         let (tx, rx) = mpsc::channel();
         relay(&b"\x01early open\n\x01early open notes and\nopen notes and type hi\n\x01more in bold\nsecond request\n\x01more late\n"[..], tx);
-        let got: Vec<_> = rx.iter().map(|m| match m { FromBar::Line(l) => l, FromBar::Closed => "closed".into() }).collect();
+        let got: Vec<_> = rx.iter().map(|m| match m { FromBar::Line(l) => l, FromBar::Closed => "closed".into(), FromBar::PipeClosed => "pipe".into() }).collect();
         assert_eq!(got, ["\u{1}early open", "\u{1}early open notes and", "open notes and type hi", "\u{1}more in bold", "closed"]);
     }
     #[test]
@@ -355,6 +377,12 @@ mod tests {
     fn literal() {
         let s = "--help 世界 $(example)";
         assert_eq!(request_line(&mut format!("{s}\n").as_bytes()).unwrap(), s);
+    }
+    #[test]
+    fn pump_sleeps_long_but_never_for_ever() {
+        assert_eq!(pump_wait(2), Duration::from_millis(500));
+        assert_eq!(pump_wait(1), Duration::from_millis(500));
+        assert_eq!(pump_wait(0), Duration::from_millis(20));
     }
     #[test]
     fn snapshot_excludes_mcp() {

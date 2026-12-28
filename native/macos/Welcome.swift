@@ -775,6 +775,7 @@ extension Composer: NSWindowDelegate {
   }
   private func watch(every seconds: Double, _ look: @escaping () -> Void) {
     let timer = Timer(timeInterval: seconds, repeats: true) { _ in look() }
+    timer.tolerance = seconds * 0.2
     RunLoop.main.add(timer, forMode: .common)
     accessTimer = timer
   }

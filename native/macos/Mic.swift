@@ -30,6 +30,7 @@ final class Mic {
   private var clearAt = 0.0
   // Used on `control` only.
   private var timer: DispatchSourceTimer?
+  private var pollRate = 0.0
   private var device = AudioObjectID(0), reader: AudioDeviceIOProcID?, silent = AudioObjectID(0)
   private var openedAt = 0.0, lookedAt = 0.0, pause = 0.2
   private var engine: AVAudioEngine?, changes: NSObjectProtocol?
@@ -38,16 +39,31 @@ final class Mic {
   private var converter: AVAudioConverter?
   private var plain = Loudness(), clean = Loudness(), channels = 0
 
+  /// How often it looks after itself: a microphone that has gone quiet is noticed within half a
+  /// second, or words are lost.
+  static func pollInterval(healthy: Bool, lowPower: Bool) -> (interval: Double, leeway: Double) {
+    if !healthy { return (0.1, 0.02) }
+    return lowPower ? (0.5, 0.1) : (0.25, 0.05)
+  }
+  private func scheduleWatchdog(healthy: Bool) {
+    guard let timer else { return }
+    let spec = Self.pollInterval(healthy: healthy, lowPower: Ear.lowPower())
+    guard spec.interval != pollRate else { return }
+    pollRate = spec.interval
+    timer.schedule(deadline: .now() + spec.interval, repeating: spec.interval, leeway: .milliseconds(Int(spec.leeway * 1000)))
+  }
+
   func open() {
     lock.lock(); isOpen = true; signalAt = now; lock.unlock()
     control.async { [self] in
       guard timer == nil else { return }
       read()
       let timer = DispatchSource.makeTimerSource(queue: control)
-      timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
       timer.setEventHandler { [weak self] in self?.look() }
-      timer.resume()
       self.timer = timer
+      pollRate = 0
+      scheduleWatchdog(healthy: false)
+      timer.resume()
     }
   }
   func close() {
@@ -55,6 +71,7 @@ final class Mic {
     control.async { [self] in
       timer?.cancel()
       timer = nil
+      pollRate = 0
       stopReading()
       stopCancelling()
     }
@@ -85,6 +102,8 @@ final class Mic {
       if wanted { failed += 1; tryAt = now + 5 }
       stopCancelling()
     } else if engine == nil, wanted, failed < 3, now >= tryAt { startCancelling() } else if engine != nil, clean < 0.5, now - engineAt > 30 { failed = 0 }
+    let healthy = reader != nil && still <= 0.4 && mute <= 0.5 && (engine != nil) == wanted
+    scheduleWatchdog(healthy: healthy)
   }
 
   /// Taking the Mac's own sound out has left nothing: no pieces for `clean` seconds, or only zeros

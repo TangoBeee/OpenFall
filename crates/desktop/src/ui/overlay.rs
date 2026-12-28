@@ -263,6 +263,38 @@ impl Overlay {
             self.hidden = true;
         }
     }
+    /// Next wake needed for animation or expiry; None when completely still (stdin wakes us).
+    fn next_repaint(&self, now: Instant) -> Option<Duration> {
+        let mut wake: Option<Duration> = None;
+        let mut need = |d: Duration| {
+            wake = Some(match wake { Some(cur) => cur.min(d), None => d });
+        };
+        if now.saturating_duration_since(self.moved) < self.way() + Duration::from_millis(50) {
+            return Some(Duration::from_millis(16));
+        }
+        if let Some(at) = self.closing {
+            if now >= at {
+                return Some(Duration::from_millis(16));
+            }
+            need(at.saturating_duration_since(now));
+        }
+        let marks_left = Duration::from_secs(6).checked_sub(now.saturating_duration_since(self.last));
+        if let Some(left) = marks_left {
+            if self.target.is_some() {
+                need(if self.reduce_motion { left } else { Duration::from_millis(120).min(left) });
+            } else if self.live.is_some() {
+                need(left);
+            }
+        }
+        if !self.badges.is_empty() {
+            if let Some(left) = Duration::from_secs(20).checked_sub(now.saturating_duration_since(self.numbered)) {
+                need(left);
+            }
+        }
+        #[cfg(windows)]
+        need(Duration::from_millis(120));
+        wake
+    }
 }
 
 fn arrow(at: Pos2, color: Color32, size: f32) -> Vec<Shape> {
@@ -368,8 +400,9 @@ impl eframe::App for Overlay {
                 }
             }
         }
-        let busy = self.moved.elapsed() < self.way() + Duration::from_millis(50) || self.closing.is_some();
-        ctx.request_repaint_after(if busy { Duration::from_millis(16) } else { Duration::from_millis(120) });
+        if let Some(wait) = self.next_repaint(Instant::now()) {
+            ctx.request_repaint_after(wait);
+        }
     }
 }
 
@@ -597,4 +630,22 @@ fn draw_clear_and_colors_work_on_non_mac_overlay() {
     assert_eq!(o.sketches.len(), 1);
     o.apply(&ctx, serde_json::json!({"ev":"clear"}));
     assert!(o.sketches.is_empty());
+}
+
+#[test]
+fn idle_overlay_stops_repainting() {
+    let mut o = Overlay::new(mpsc::channel().1, Duration::from_millis(120));
+    let now = Instant::now();
+    // Moving right after creation: 60 fps.
+    assert_eq!(o.next_repaint(now), Some(Duration::from_millis(16)));
+    // Settled and nothing active: no periodic repaint (except Windows escape check).
+    let settled = now + Duration::from_secs(10);
+    #[cfg(not(windows))]
+    assert_eq!(o.next_repaint(settled), None);
+    // Scheduled close in the future waits until fade starts rather than spinning at 60 fps.
+    o.closing = Some(settled + Duration::from_secs(5));
+    #[cfg(not(windows))]
+    assert_eq!(o.next_repaint(settled), Some(Duration::from_secs(5)));
+    // Once fade starts, animates at 60 fps.
+    assert_eq!(o.next_repaint(settled + Duration::from_secs(5)), Some(Duration::from_millis(16)));
 }

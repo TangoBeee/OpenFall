@@ -81,13 +81,29 @@ extension Composer {
     return session["CGSSessionScreenIsLocked"] as? Bool != true && session["kCGSSessionOnConsoleKey"] as? Bool != false
       && CGDisplayIsAsleep(CGMainDisplayID()) == 0
   }
-  /// Every second while listening is on, and whenever something changes: open or close the
-  /// microphone to fit. It looks at how things are, so no missed message leaves it closed.
+  /// Cadence and tolerance for `tender`. It never stops while listening is on: the message about an
+  /// unlocked screen can come before the screen counts as unlocked, and nothing else would open the
+  /// microphone again.
+  static func tenderCadence(attended: Bool, lowPower: Bool) -> (interval: Double, tolerance: Double) {
+    if !attended { return (5, 2) }
+    return lowPower ? (2, 0.5) : (1, 0.3)
+  }
+  private func scheduleTender(attended: Bool) {
+    guard listening else { return }
+    let spec = Self.tenderCadence(attended: attended, lowPower: Ear.lowPower())
+    if let existing = tender, existing.timeInterval == spec.interval { return }
+    tender?.invalidate()
+    let timer = Timer(timeInterval: spec.interval, repeats: true) { [weak self] _ in self?.tend() }
+    timer.tolerance = spec.tolerance
+    RunLoop.main.add(timer, forMode: .common)
+    tender = timer
+  }
+  /// While listening is on, and whenever something changes: open or close the microphone to fit.
+  /// It looks at how things are, so no missed message leaves it closed.
   func tend() {
-    if listening, tender == nil {
-      let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tend() }
-      RunLoop.main.add(timer, forMode: .common)
-      tender = timer
+    let attended = Self.attended()
+    scheduleTender(attended: attended && !away)
+    if listening, watchers.isEmpty {
       let center = NSWorkspace.shared.notificationCenter
       func watch(_ center: NotificationCenter, _ names: [Notification.Name], _ act: @escaping (Notification) -> Void) {
         for name in names { watchers.append((center, center.addObserver(forName: name, object: nil, queue: .main, using: act))) }
@@ -95,6 +111,7 @@ extension Composer {
       watch(center, [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
                      NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification]) { [weak self] _ in self?.tend() }
       watch(DistributedNotificationCenter.default(), [.init("com.apple.screenIsLocked"), .init("com.apple.screenIsUnlocked")]) { [weak self] _ in self?.tend() }
+      watch(NotificationCenter.default, [.NSProcessInfoPowerStateDidChange]) { [weak self] _ in self?.tend() }
       watch(center, [NSWorkspace.didActivateApplicationNotification]) { [weak self] n in
         self?.noteApp(n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
       }
@@ -113,7 +130,7 @@ extension Composer {
       return
     }
     #endif
-    let open = listening && !away && live == nil && !recording && Self.attended()
+    let open = listening && !away && live == nil && !recording && attended
     if open, ear == nil {
       openEar()
       log("microphone open")
@@ -121,7 +138,7 @@ extension Composer {
       ear.stop()
       self.ear = nil
       trouble = nil
-      if listening { log("microphone closed: " + (away ? "put away" : Self.attended() ? "used by dictation" : "nobody at the desk")) }
+      if listening { log("microphone closed: " + (away ? "put away" : attended ? "used by dictation" : "nobody at the desk")) }
     }
     if let ear {
       let before = moment.aside

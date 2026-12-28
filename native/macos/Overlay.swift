@@ -1108,6 +1108,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
       }
       if !stillThere { self.clearDrawings(broadcast: false) }
     }
+    sketchWatch?.tolerance = 0.25
   }
 
   func clearDrawings(broadcast: Bool) {

@@ -128,6 +128,7 @@ final class PermissionDrag {
 
   func start() {
     timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.update() }
+    timer?.tolerance = 0.05
     update()
   }
   @objc func stop() {

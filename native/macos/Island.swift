@@ -211,8 +211,8 @@ final class Island: NSView {
   /// Nothing to do, at work, waiting for the person, or only on the watch for something that is still to come.
   enum Mood { case rests, works, waits, watches }
   static let height: CGFloat = 36, most: CGFloat = 440
-  /// The person wants fewer movements: things fade instead.
-  static var still = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+  /// The person wants fewer movements, or Low Power Mode is on: things fade instead.
+  static var still = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled }
   /// As wide as what it shows. In steps, so that a number that changes does not make it tremble.
   static func width(_ form: Form, text: CGFloat = 0) -> CGFloat {
     switch form {

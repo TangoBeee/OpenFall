@@ -429,8 +429,8 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             let mine = |all: Vec<String>| all.into_iter().filter(|m| agent::hearing::perhaps(m).is_none()).collect::<Vec<_>>().join(" ");
             (outcome.is_ok() && gate.speech.lock().unwrap().own > 0).then(|| mine(gate.added())).filter(|m| !m.is_empty())
         });
-        if session.starts.fired() { break outcome; }
-        let Some(more) = more else { break outcome };
+        if session.starts.fired() { session.drop_large_buffers(); break outcome; }
+        let Some(more) = more else { session.drop_large_buffers(); break outcome };
         agent::diary::add(&format!("it went on: {more}"));
         text = more;
         early.clear();

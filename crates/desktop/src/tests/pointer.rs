@@ -16,6 +16,9 @@ fn click_at_needs_a_screenshot_and_maps_its_pixels() {
     // 400x200 image over a 200x100 point window at (100, 50).
     assert!((x - 150.25).abs() < 1e-9 && (y - 80.25).abs() < 1e-9 && !borrow, "{x},{y}");
     assert!(s.run(&Step::ClickAt { x: 400, y: 10, label: String::new() }, &Allow).unwrap_err().contains("outside"));
+    s.drop_large_buffers();
+    assert!(s.take_image().is_none());
+    assert!(s.run(&Step::ClickAt { x: 100, y: 60, label: "Play".into() }, &Allow).unwrap_err().contains("look first"));
 }
 
 #[test]

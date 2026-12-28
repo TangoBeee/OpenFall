@@ -668,6 +668,32 @@ func checkListening() {
   room.say("open Amazon and find a pen")
   precondition(room.said == ["open Amazon and find a pen"] && room.ear.idle && room.ear.timerInterval >= 2.0)
   room.ear.stop()
+
+  // Quiet words after a long silence reach the recogniser from the first one on.
+  room = Room()
+  room.sound(10, 0.002)
+  let heardBefore = room.writer.samples
+  room.sound(1, 0.0035)
+  precondition(room.writer.samples - heardBefore >= 16_000, "quiet words were kept from the recogniser")
+  room.writer.write("open Notes and write hello")
+  let afterSilence = room.writer
+  room.pass(3) { if afterSilence.ended, !afterSilence.cancelled { afterSilence.finish("open Notes and write hello") } }
+  precondition(room.said == ["open Notes and write hello"], "request straight after silence: \(room.said)")
+  room.ear.stop()
+
+  // Low power mode slows idle timers and watchdog polling.
+  let savedLowPower = Ear.lowPower
+  Ear.lowPower = { true }
+  room = Room()
+  precondition(room.ear.idle && room.ear.timerInterval >= 4.0 && room.ear.timerTolerance >= 2.0)
+  room.ear.stop()
+  Ear.lowPower = savedLowPower
+  precondition(Mic.pollInterval(healthy: false, lowPower: false).interval == 0.1)
+  precondition(Mic.pollInterval(healthy: true, lowPower: false) == (0.25, 0.05))
+  precondition(Mic.pollInterval(healthy: true, lowPower: true) == (0.5, 0.1))
+  precondition(Composer.tenderCadence(attended: false, lowPower: false) == (5, 2))
+  precondition(Composer.tenderCadence(attended: true, lowPower: false) == (1, 0.3))
+  precondition(Composer.tenderCadence(attended: true, lowPower: true) == (2, 0.5))
 }
 
 extension Composer {
@@ -724,12 +750,12 @@ extension Composer {
 
     // Hours without a word, a locked screen, a sleeping display, closed from the menu, a restart.
     for _ in 0..<200 { later(60) }
-    precondition(ear != nil)
+    precondition(ear != nil && tender?.timeInterval == 1)
     there = false; later(1)
-    precondition(ear == nil && listening, "it never listens to an empty room")
+    precondition(ear == nil && tender?.timeInterval == 5 && listening, "it never listens to an empty room, and still looks whether anybody is back")
     later(9 * 3600)
     there = true; later(1)
-    precondition(ear != nil)
+    precondition(ear != nil && tender?.timeInterval == 1)
     dismiss()
     precondition(ear == nil && listening)
     later(600)

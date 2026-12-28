@@ -141,6 +141,7 @@ extension Composer {
     laterTimer?.invalidate()
     guard clockEnabled else { return }
     let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in self?.startLater() }
+    timer.tolerance = seconds > 10 ? 0.5 : 0.1
     RunLoop.main.add(timer, forMode: .common)
     laterTimer = timer
   }

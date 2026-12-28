@@ -28,7 +28,8 @@ final class Review: NSObject {
     panel.contentView = view
     layout()
     panel.orderFrontRegardless()
-    Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+    let t = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+    t.tolerance = 0.1
   }
   func tick() {
     let left = 45 - Int(ProcessInfo.processInfo.systemUptime - start)

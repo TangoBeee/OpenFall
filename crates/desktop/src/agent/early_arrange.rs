@@ -361,6 +361,7 @@ pub struct EarlyArranger {
     questions: usize,
     last_asked: Option<(String, bool)>,
     last_plan: Option<WindowPlan>,
+    planned_for: String,
     sure: Vec<WindowPlace>,
     placed: Vec<WindowPlace>,
     names: usize,
@@ -438,6 +439,7 @@ impl EarlyArranger {
         let plan = WindowPlan::parse(answer, &|name| match_open(name, open, front));
         let prev = self.last_plan.as_ref().map(|p| p.places.as_slice()).unwrap_or(&[]);
         self.sure = plan.sure_places(current, prev);
+        current.clone_into(&mut self.planned_for);
         self.last_plan = Some(plan);
         let candidates = self.sure.clone();
         self.take_new(candidates)
@@ -472,7 +474,7 @@ impl EarlyArranger {
             at += used;
             let found = certain_clause(clause, open, front);
             if found.is_empty() {
-                return self.last_plan.as_ref().is_some_and(|p| p.is_all && p.places.iter().all(|wp| self.placed.contains(wp)));
+                return trimmed == self.planned_for && self.last_plan.as_ref().is_some_and(|p| p.is_all && p.places.iter().all(|wp| self.placed.contains(wp)));
             }
             all.extend(found);
         }
@@ -576,6 +578,26 @@ impl EarlyHear {
     }
 
     pub fn placed(&self) -> &[WindowPlace] { self.arranger.placed() }
+
+    pub fn place(&mut self, wp: &WindowPlace, session: &mut crate::engine::session::Session, gate: &dyn Gate) {
+        if !matches!(session.arrange(&wp.place.command(&wp.app), gate), Some(Ok(_))) {
+            self.arranger.placed.retain(|p| p != wp);
+            self.arranger.aborted = true;
+        }
+    }
+
+    pub fn remaining<'a>(&self, text: &'a str, open: &[String], front: Option<&str>) -> &'a str {
+        if self.covers_all(text, open, front) { return ""; }
+        if blocked(text) { return text; }
+        let mut rest = text;
+        while !rest.is_empty() {
+            let (clause, used, last) = next_clause(rest);
+            let found = certain_clause(clause, open, front);
+            if last || found.is_empty() || !found.iter().all(|p| self.placed().contains(p)) { break; }
+            rest = rest[used..].trim_start();
+        }
+        rest
+    }
 
     pub fn covers_all(&self, final_text: &str, open: &[String], front: Option<&str>) -> bool {
         self.arranger.covers_all(final_text, open, front)
@@ -685,6 +707,7 @@ impl EarlyHear {
             match ans.kind {
                 QuestionKind::Arrange if can_arrange => {
                     let placed = self.arranger.apply_answer(&ans.reply, trimmed, open, front_arrange);
+                    self.arranger.planned_for = ans.asked_for;
                     ready.places.extend(placed);
                 }
                 QuestionKind::Open(step) if ready.open.is_none() && !early::place_words(trimmed) => {
@@ -801,6 +824,15 @@ mod tests {
     use super::*;
 
     fn apps() -> Vec<String> { vec!["Notes".into(), "Calendar".into(), "Terminal".into()] }
+
+    #[test]
+    fn review_partial_plan_cannot_finish_a_longer_request() {
+        let mut arr = EarlyArranger::default();
+        let said = "could Notes go on the left";
+        arr.prepare_question(said, &apps(), None, false, true);
+        arr.apply_answer("window: left: Notes", said, &apps(), None);
+        assert!(!arr.covers_all(&format!("{said} and read the first line"), &apps(), None));
+    }
 
     #[test]
     fn certain_in_code_needs_finished_clause_and_no_model() {
@@ -925,11 +957,18 @@ mod tests {
         let placed = arr.hear("put Notes left and", &open, Some("Notes"), s.person_busy(), &mut |_| None);
         assert_eq!(placed.len(), 1);
         assert!(s.arrange(&placed[0].place.command(&placed[0].app), &Allow).unwrap().is_ok());
+        let mut h = EarlyHear::new(None, Arc::new(OpenGate));
+        h.arranger = arr;
+        assert_eq!(h.remaining("put Notes left and read the first line", &open, None), "read the first line");
         // Simulate next turn: previous change is now in history.change, and "undo that" restores before.
         s.history.change = s.history.current;
         let undone = s.arrange("undo that", &Allow).unwrap().unwrap();
         assert_eq!(undone, "Window placed.");
         assert_eq!(s.history.current.unwrap().window.unwrap().after, [100., 100., 500., 400.]);
+        let mut h = EarlyHear::new(None, Arc::new(OpenGate));
+        let failed = h.arranger.hear("put Notes right and", &open, None, false, &mut |_| None);
+        h.place(&failed[0], &mut s, &Allow);
+        assert!(!h.covers_all("put Notes right", &open, None));
     }
 
     struct OpenGate;

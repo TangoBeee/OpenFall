@@ -618,6 +618,8 @@ mod tests {
         let recorded = methods.clone();
         let jpeg_b64 = crate::capture::shot::base64(&[0xFF, 0xD8, 0xFF, 0xD9]);
         let server_jpeg = jpeg_b64.clone();
+        let events = s2c_tx.clone();
+        let mut edits = 0;
         let server = std::thread::spawn(move || {
             while let Ok(txt) = c2s_rx.recv() {
                 let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
@@ -637,7 +639,12 @@ mod tests {
                         } else if expr.contains("\"op\":\"snap\"") {
                             serde_json::json!({"result": {"value": {"title": "Laptop Specs", "rows": [{"id": 1, "role": "text", "name": "Model A: 16GB"}]}}})
                         } else if expr.contains("\"op\":\"edit\"") {
-                            serde_json::json!({"result": {"value": {"edit": true, "secure": true}}})
+                            edits += 1;
+                            match edits {
+                                1 => serde_json::json!({"result": {"value": {"edit": true, "secure": true}}}),
+                                2 => serde_json::json!({}),
+                                _ => serde_json::json!({"result": {"value": {"edit": true, "secure": false}}}),
+                            }
                         } else {
                             serde_json::json!({"result": {"value": {}}})
                         }
@@ -648,13 +655,18 @@ mod tests {
                     _ => serde_json::json!({}),
                 };
                 let _ = s2c_tx.send(serde_json::json!({"id": id, "result": result}).to_string());
-                if method == "Target.closeTarget" { break; }
+
             }
         });
 
         let web = Web::start_background_fake(c2s_tx, s2c_rx, "Chrome", "https://reviews.example.org/laptops", "compare three laptops in the background").unwrap();
         let mut desk = Hybrid::with_web(Box::new(PanickingNative(native_hits.clone())), web, true, "compare three laptops in the background");
 
+        for (opener, tab) in [("bg-tab-1", "child-a"), ("bg-tab-1", "child-b"), ("unrelated", "other")] {
+            events.send(serde_json::json!({"method":"Target.targetCreated","params":{"targetInfo":{
+                "type":"page","openerId":opener,"targetId":tab
+            }}}).to_string()).unwrap();
+        }
         // Never touches native desktop.
         assert_eq!(desk.document_url().as_deref(), Some("https://reviews.example.org/laptops"));
         assert!(desk.in_front() && !desk.moved_on() && !desk.elsewhere());
@@ -669,6 +681,8 @@ mod tests {
         assert!(desk.open_url("https://www.google.com/search?q=laptops", None).is_err());
         // Password field typing is blocked even without prior read() of the field.
         assert!(desk.perform(None, &Op::Type("hunter2".into())).is_err());
+        let unknown = desk.perform(None, &Op::Type("unknown".into()));
+        desk.perform(None, &Op::Type("one\ntwo".into())).unwrap();
         // Secret key typing is blocked in code.
         let fake_key = ["sk", "-1234567890abcdefghijklmnop"].concat();
         assert!(desk.perform(None, &Op::Type(fake_key)).is_err());
@@ -681,7 +695,12 @@ mod tests {
         let calls = methods.lock().unwrap();
         assert!(calls.iter().any(|(m, p)| m == "Target.createTarget" && p["background"] == true), "must create background tab");
         assert!(!calls.iter().any(|(m, _)| m == "Target.activateTarget"), "must never activate tab");
-        assert!(calls.iter().any(|(m, p)| m == "Target.closeTarget" && p["targetId"] == "bg-tab-1"), "must close own tab on drop");
+        let mut closed: Vec<_> = calls.iter().filter(|(m, _)| m == "Target.closeTarget")
+            .map(|(_, p)| p["targetId"].as_str().unwrap()).collect();
+        closed.sort();
+        let keys = calls.iter().any(|(m, _)| m == "Input.dispatchKeyEvent");
+        assert_eq!((unknown.is_err(), keys, closed), (true, false, vec!["bg-tab-1", "child-a", "child-b"]));
+        assert!(calls.iter().any(|(m, p)| m == "Input.insertText" && p["text"] == "one\ntwo"));
     }
 
     #[test]

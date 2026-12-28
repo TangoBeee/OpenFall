@@ -407,7 +407,17 @@ impl Memory {
         crate::providers::config_dir().map(|d| Self::at(d.join("memory.json"))).unwrap_or_default()
     }
     fn at(path: PathBuf) -> Self {
-        let mut m: Self = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut m: Self = std::fs::read(&path).ok().and_then(|b| {
+            if let Ok(m) = serde_json::from_slice(&b) { return Some(m); }
+            // A broken shortcut must not turn memory back on.
+            let mut data: serde_json::Value = serde_json::from_slice(&b).ok()?;
+            let shortcuts = data.as_object_mut()?.remove("shortcuts");
+            let mut m: Self = serde_json::from_value(data).ok()?;
+            if let Some(serde_json::Value::Array(rows)) = shortcuts {
+                m.shortcuts = rows.into_iter().filter_map(|r| serde_json::from_value(r).ok()).take(SHORTCUTS).collect();
+            }
+            Some(m)
+        }).unwrap_or_default();
         m.ways = std::mem::take(&mut m.ways).into_iter().map(Way::plain).collect();
         m.path = Some(path);
         m
@@ -984,6 +994,17 @@ mod tests {
         let mut m = Memory::at(path.clone());
         assert!(m.corrected_with_ticket("no, use Firefox instead", &mut Some(std::env::temp_dir())).is_err());
         assert!(m.corrections.is_empty() && !path.exists());
+    }
+
+    #[test]
+    fn broken_shortcut_keeps_memory_off() {
+        let path = std::env::temp_dir().join(format!("openfall-shortcut-row-{}.json", std::process::id()));
+        std::fs::write(&path, br#"{"off":true,"shortcuts":[42,{"phrase":"sunrise","target":"open calendar"}]}"#).unwrap();
+        let m = Memory::at(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert!(m.off);
+        assert_eq!(m.shortcuts().len(), 1);
+        assert!(m.match_shortcut("sunrise").is_none());
     }
 
     #[test]

@@ -108,17 +108,28 @@ extension Composer {
     p.standardOutput = out
     p.standardInput = feed
     _ = fcntl(feed.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+    // Stop queues behind launch. A late exit must not remove a new watch with the same id.
+    let queue = DispatchQueue(label: "Openfall.windowWatch")
+    var cancelled = false
+    let report: (String?) -> Void = { line in
+      DispatchQueue.main.async { if !cancelled { done(line) } }
+    }
     p.terminationHandler = { _ in
       let data = out.fileHandleForReading.readDataToEndOfFile()
       let text = String(decoding: data, as: UTF8.self)
       let line = text.split(whereSeparator: \.isNewline).first.map { String($0).trimmingCharacters(in: .whitespaces) }
-      try? feed.fileHandleForWriting.close()
-      DispatchQueue.main.async { done(line) }
+      queue.async { try? feed.fileHandleForWriting.close() }
+      report(line)
     }
-    guard (try? p.run()) != nil else { return nil }
+    queue.async {
+      do { try p.run() } catch { report(nil) }
+    }
     return {
-      try? feed.fileHandleForWriting.close()
-      if p.isRunning { p.terminate() }
+      cancelled = true
+      queue.async {
+        try? feed.fileHandleForWriting.close()
+        if p.isRunning { p.terminate() }
+      }
     }
   }
 

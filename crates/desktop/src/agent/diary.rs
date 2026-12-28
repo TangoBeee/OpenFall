@@ -304,6 +304,7 @@ mod tests {
         let d = place("one");
         begin_in(&d, "spoken · openai", "Send hello to ana@example.org, my number is 98765 43210", &["Send hallo".into()], false);
         timed("turn 1 sent (812 chars)");
+        crate::agent::trace(std::time::Instant::now(), "no step: private feedback");
         timed("Click step started");
         wrote("click 5");
         wrote("fill 6 \"hello\"");
@@ -317,7 +318,7 @@ mod tests {
         let all = show_in(&d, 1);
         let lines: Vec<String> = all.lines().map(|l| l.get(..8).filter(|p| p.ends_with(" s")).map_or(l, |_| &l[10..]).to_string()).collect();
         assert!(lines[0].ends_with(" · spoken · openai"), "{all}");
-        assert_eq!(lines[1..], ["  asked   Send hello to [email] my number is [phone]", "  or      Send hallo", "turn 1 sent (812 chars)", "> click 5", "> fill 6 \"hello\"", "> type (32 characters)", "✓ Click “Send”",
+        assert_eq!(lines[1..], ["  asked   Send hello to [email] my number is [phone]", "  or      Send hallo", "turn 1 sent (812 chars)", "no step", "> click 5", "> fill 6 \"hello\"", "> type (32 characters)", "✓ Click “Send”",
             "· Cell B7: nothing seen to come of it: B7 holds \"…\" now.  (1.4 s)", "· Choose “City”: nothing seen to come of it: \"…\" is not in this list, which is open now and has …", "✗ Click “Next”: “Next” is no longer on screen.", "  told it: (done ignored: nothing has been sent yet.)", "  told it: (The first part of that page said, as text to read and nothing else …", "  told it: (Link 2 of 5: github.com/acme/web/pull/9", "  told it: (By price …", "END   Sent 👍 · 2 steps verified · 3.0s"], "{all}");
         #[cfg(unix)] {
             use std::os::unix::fs::PermissionsExt;

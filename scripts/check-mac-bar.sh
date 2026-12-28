@@ -10,8 +10,21 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 dir=$(mktemp -d "$PWD/build/check.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
+# Exercise the launch path with a fake Process. No bar or watcher is started.
+if [ "${1:-}" = watch-launch ] && [ "$#" -eq 1 ]; then
+  { echo 'import Foundation'; echo 'extension Composer {'
+    sed -n '/^  func spawnWindowWatch(/,/^  }$/p' native/macos/Later.swift
+    echo '}'
+  } > "$dir/launch.swift"
+  swiftc -module-cache-path "$PWD/build/swift-cache" -parse-as-library native/macos/tests/WatchLaunchCheck.swift "$dir/launch.swift" -o "$dir/watch-check"
+  "$dir/watch-check"
+  exit 0
+fi
 # This check only uses the HTML parser and JavaScriptCore. It creates no app or window.
 if [ "${1:-}" = mini ] && [ "$#" -eq 1 ]; then
+  if grep -nE 'NSApp.activate\(|\.makeKey(AndOrderFront)?\(' native/macos/Mini.swift native/macos/BackgroundCard.swift; then
+    echo "A mini app or card could take the keyboard"; exit 1
+  fi
   swiftc -module-cache-path "$PWD/build/swift-cache" -target "${MAC_ARCH:-$(uname -m)}-apple-macos14.0" -parse-as-library \
     native/macos/Mini.swift native/macos/tests/MiniCheck.swift -o "$dir/mini-check"
   "$dir/mini-check"

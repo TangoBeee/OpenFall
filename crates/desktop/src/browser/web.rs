@@ -163,6 +163,7 @@ pub struct Web {
     loading: bool,
     navigated: bool,
     new_tab: Option<String>,
+    owned_tabs: Vec<String>,
     closed: bool,
     dialog: Option<String>,
     /// Page ids of the last read, in order: index → id.
@@ -187,8 +188,11 @@ pub struct Web {
 
 impl Drop for Web {
     fn drop(&mut self) {
-        if self.background && !self.closed && !self.target.is_empty() {
-            let _ = self.call_browser("Target.closeTarget", json!({"targetId": self.target}));
+        if self.background && !self.target.is_empty() {
+            // A popup may replace the active tab, or several may open before the next read.
+            for tab in std::mem::take(&mut self.owned_tabs).into_iter().rev() {
+                if self.send("Target.closeTarget", json!({"targetId": tab}), false).is_err() { return; }
+            }
             if self.unseen {
                 let others = self.call_browser("Target.getTargets", json!({})).ok().is_none_or(|t| {
                     t["targetInfos"].as_array().into_iter().flatten()
@@ -312,7 +316,7 @@ impl Web {
         super::background::check_background_url(url, request, crate::keep_out::rules()).into_result()?;
         let mut w = Self {
             ws, seq: 0, session: String::new(), target: String::new(), frame: String::new(), world: None,
-            loading: false, navigated: false, new_tab: None, closed: false, dialog: None, ids: vec![],
+            loading: false, navigated: false, new_tab: None, owned_tabs: vec![], closed: false, dialog: None, ids: vec![],
             title: String::new(), name: name.to_string(), pid: None, soft: false,
             background: true, unseen: false, frame_clip: None, url: String::new(), request: request.to_string(),
         };
@@ -323,6 +327,7 @@ impl Web {
         let target = w.call_browser("Target.createTarget", json!({"url": url, "background": true}))?["targetId"]
             .as_str().ok_or(LOST)?.to_string();
         w.url = url.to_string();
+        w.owned_tabs.push(target.clone());
         w.target = target.clone();
         w.attach(&target)?;
         // A tab behind others is otherwise slowed down and never drawn.
@@ -338,7 +343,7 @@ impl Web {
     fn start(ws: WebSocket<TcpStream>, name: &str) -> Result<Self> {
         let mut w = Self {
             ws: Wire::Tcp(ws), seq: 0, session: String::new(), target: String::new(), frame: String::new(), world: None,
-            loading: false, navigated: false, new_tab: None, closed: false, dialog: None, ids: vec![],
+            loading: false, navigated: false, new_tab: None, owned_tabs: vec![], closed: false, dialog: None, ids: vec![],
             title: String::new(), name: name.to_string(), pid: None, soft: false,
             background: false, unseen: false, frame_clip: None, url: String::new(), request: String::new(),
         };
@@ -544,11 +549,19 @@ impl Web {
             }
             Some("Target.targetCreated") => {
                 let t = &p["targetInfo"];
-                if t["type"] == "page" && t["openerId"] == self.target.as_str() {
-                    self.new_tab = t["targetId"].as_str().map(str::to_owned);
+                if t["type"] == "page" {
+                    if let (Some(parent), Some(tab)) = (t["openerId"].as_str(), t["targetId"].as_str()) {
+                        if self.background && self.owned_tabs.iter().any(|id| id == parent) && !self.owned_tabs.iter().any(|id| id == tab) {
+                            self.owned_tabs.push(tab.into());
+                        }
+                        if !parent.is_empty() && parent == self.target { self.new_tab = Some(tab.into()); }
+                    }
                 }
             }
-            Some("Target.targetDestroyed") if p["targetId"] == self.target.as_str() => self.closed = true,
+            Some("Target.targetDestroyed") => {
+                if p["targetId"] == self.target.as_str() { self.closed = true; }
+                self.owned_tabs.retain(|id| p["targetId"] != id.as_str());
+            }
             Some("Target.detachedFromTarget") if p["sessionId"] == self.session.as_str() => self.closed = true,
             _ => {}
         }
@@ -731,6 +744,10 @@ impl Web {
     }
 
     fn insert(&mut self, text: &str) -> Result<()> {
+        if self.background {
+            // Enter can submit the form. Only an explicit key step may do that.
+            return self.call("Input.insertText", json!({"text":text})).map(|_| ());
+        }
         // Line breaks as Enter so forms and chat boxes see them; the rest as one input.
         for (i, part) in text.split('\n').enumerate() {
             if i > 0 {
@@ -776,10 +793,12 @@ impl Web {
         if super::background::contains_secret_key(text) {
             return Err("Openfall never types passwords or keys.".into());
         }
-        if let Ok(r) = self.eval(json!({"op":"edit"})) {
-            if r["secure"] == true {
-                return Err("Openfall never types into password, card or code fields. Type it yourself.".into());
-            }
+        let r = self.eval(json!({"op":"edit"}))?;
+        if r["secure"] == true {
+            return Err("Openfall never types into password, card or code fields. Type it yourself.".into());
+        }
+        if r["secure"] != false || r["edit"] != true {
+            return Err("Check the focused field before typing.".into());
         }
         Ok(())
     }

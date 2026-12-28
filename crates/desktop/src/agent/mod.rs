@@ -103,6 +103,7 @@ pub(crate) fn public_text(text: &str) -> &str {
 pub(crate) fn trace(started: Instant, what: &str) {
     if is_private() { return; }
     let started = times::clock(started);
+    let what = if what.starts_with("no step:") { "no step" } else { what };
     diary::timed(what);
     if std::env::var_os("OPENFALL_TRACE").is_some() {
         eprintln!("[{:>7.1} ms] {}", started.elapsed().as_secs_f64() * 1000., crate::providers::redact::scrub(what));
@@ -126,7 +127,6 @@ fn window_place_private_timing() {
 fn timing(dir: &std::path::Path, started: Instant, what: &str) -> std::io::Result<()> {
     use std::io::Write;
     if is_private() { return Ok(()); }
-    let what = if what.starts_with("no step:") { "no step" } else { what };
     let path = dir.join("timing.log");
     let full = std::fs::symlink_metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
     let mut open = std::fs::OpenOptions::new();

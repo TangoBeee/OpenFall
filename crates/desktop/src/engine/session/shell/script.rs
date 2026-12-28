@@ -496,6 +496,9 @@ mod tests {
     use std::{cell::Cell, fs};
 
     struct Computer(PathBuf, bool);
+    impl Drop for Computer {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
     impl Desktop for Computer {
         fn home(&self) -> Option<PathBuf> { Some(self.0.clone()) }
         fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
@@ -522,11 +525,15 @@ mod tests {
         }
     }
     fn desk(name: &str, n: usize) -> (Session, Ask, PathBuf) {
+        script_desk(name, n, false)
+    }
+    fn script_desk(name: &str, n: usize, pretend: bool) -> (Session, Ask, PathBuf) {
         let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target").canonicalize().unwrap().join(format!("script-{}-{name}",std::process::id()));
+        fs::create_dir(&home).unwrap();
         let dir = home.join("Pebbles");
         fs::create_dir_all(&dir).unwrap();
         for i in 0..n { fs::write(dir.join(format!("stone{i}")), "blue").unwrap(); }
-        let mut s = Session::new(Box::new(Computer(home,false)),false);
+        let mut s = Session::new(Box::new(Computer(home,pretend)),false);
         s.user_request = format!("rename {n} files in Pebbles with prefix sky");
         (s, Ask(Cell::new(0)), dir)
     }
@@ -536,6 +543,13 @@ mod tests {
     fn batch() -> Reply {
         if cfg!(windows) { reply("Get-ChildItem Pebbles -File | Rename-Item -NewName { 'sky' + $_.Name }","Get-ChildItem Pebbles") }
         else { reply(r#"for f in Pebbles/*; do mv "$f" "Pebbles/sky${f##*/}"; done"#,"ls Pebbles") }
+    }
+    #[test]
+    fn script_fixture_leaves_no_files() {
+        let (s, _, dir) = desk("cleanup", 1);
+        assert!(dir.join("stone0").is_file());
+        drop(s);
+        assert!(!dir.parent().unwrap().exists());
     }
     #[test]
     fn repair_destination() {
@@ -654,8 +668,7 @@ mod tests {
     }
     #[test]
     fn script_checks_disk_and_never_replays() {
-        let (mut s,g,d) = desk("proof",6);
-        s.desk = Box::new(Computer(d.parent().unwrap().into(),true));
+        let (mut s,g,d) = script_desk("proof",6,true);
         let mut m = batch();
         let out = s.script(&g,&mut m,false).unwrap().unwrap();
         assert!(!out.ok && out.message.contains("No changes verified"));
@@ -819,6 +832,5 @@ mod tests {
         s.user_request = "join the files in Pebbles".into();
         let script = Script { change: "Join".into(), script: "cat Pebbles/* > Other/joined.txt".into(), check: "test -f Other/joined.txt".into() };
         assert!(s.prepare_script(&script, home, &|| false).unwrap().ask);
-        let _ = fs::remove_dir_all(home);
     }
 }

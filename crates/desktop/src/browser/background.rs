@@ -30,27 +30,14 @@ impl UrlCheck {
 
 /// Extract normalized scheme and host from a URL string.
 pub(crate) fn scheme_and_host(url: &str) -> Option<(String, String)> {
-    let trimmed = url.trim();
-    let (scheme, rest) = trimmed.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority.rsplit('@').next().unwrap_or_default();
-    let host = if let Some(h) = host_port.strip_prefix('[') {
-        h.split(']').next().unwrap_or_default()
-    } else {
-        host_port.split(':').next().unwrap_or_default()
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    (!host.is_empty()).then_some((scheme, host))
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    Some((parsed.scheme().into(), parsed.host_str()?.into()))
 }
 
-/// Extract origin (`scheme://host[:port]`) for cross-site comparison.
+/// Use the browser's origin, including non-default ports.
 pub(crate) fn origin_of(url: &str) -> Option<String> {
-    let (scheme, host) = scheme_and_host(url)?;
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    Some(format!("{scheme}://{host}"))
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
 }
 
 /// True when `host` refers to this computer or a local/private network.
@@ -351,6 +338,12 @@ mod tests {
     use crate::keep_out::Rules;
 
     #[test]
+    fn review_distinct_ports_require_separate_approval() {
+        assert_eq!(origin_of("https://study.example:443/a"), origin_of("https://study.example/b"));
+        assert_ne!(origin_of("https://study.example:8443/a"), origin_of("https://study.example/b"));
+    }
+
+    #[test]
     fn detects_background_requests() {
         assert!(is_background_request("Compare these three laptops in the background"));
         assert!(is_background_request("In the background, check prices for these phones."));
@@ -365,6 +358,9 @@ mod tests {
         // Local & private addresses are Forbidden (distinct from Unsupported).
         for bad in [
             "http://127.0.0.1:8080/admin",
+            "http://127.1/",
+            "http://0177.0.0.1/",
+            "http://127.0.0.1\\@study.example/",
             "https://localhost/api",
             "http://192.168.1.1/",
             "http://10.0.0.5/secret",

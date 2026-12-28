@@ -757,8 +757,8 @@ extension Composer: NSWindowDelegate {
     // The keyboard only when they are in Openfall anyway, as at its first start.
     if NSApp.isActive { window.makeKeyAndOrderFront(nil) } else { window.orderFrontRegardless() }
     if fresh {
-      window.alphaValue = 0
-      NSAnimationContext.runAnimationGroup { $0.duration = 0.2; window.animator().alphaValue = 1 }
+      // Animate the guide. A window animator can keep the closed panel alive.
+      guide.layer?.go("opacity", 0, 1, 0.2)
       if !Island.still() { guide.layer?.add(Spring.grow(Guide.size, from: CGPoint(x: 0.5, y: 0.5), by: 0.96), forKey: "grow") }
     }
     // Now for real: the bird flies up to where it lives, and the island opens round it.
@@ -787,7 +787,8 @@ extension Composer: NSWindowDelegate {
     window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     (window.hidesOnDeactivate, window.isReleasedWhenClosed, window.isFloatingPanel) = (false, false, false)
     (window.level, window.animationBehavior) = (.normal, .none)
-    (window.backgroundColor, window.appearance) = (.night, NSAppearance(named: .darkAqua))
+    window.isOpaque = false
+    (window.backgroundColor, window.appearance) = (.clear, NSAppearance(named: .darkAqua))
     for name in [NSWindow.ButtonType.miniaturizeButton, .zoomButton] { window.standardWindowButton(name)?.isHidden = true }
     window.delegate = self
     window.contentView = Guide(self, back: #selector(previousSetup), next: #selector(nextSetup))
@@ -937,9 +938,18 @@ extension Composer: NSWindowDelegate {
     accessTimer?.invalidate()
     (accessTimer, tried, onAuto) = (nil, nil, {})
     if let window = accessPanel {
-      NSAnimationContext.runAnimationGroup { $0.duration = 0.16; window.animator().alphaValue = 0 }
+      let fade = CABasicAnimation(keyPath: "opacity")
+      (fade.fromValue, fade.toValue, fade.duration) = (window.contentView?.layer?.presentation()?.opacity ?? 1, 0, 0.16)
+      window.contentView?.layer?.stay(fade, as: "opacity")
       if !Island.still() { window.contentView?.layer?.stay(Spring.move("transform", NSValue(caTransform3D: CATransform3DIdentity), NSValue(caTransform3D: Spring.shrunk(Guide.size, to: CGPoint(x: 0.5, y: 0.5), by: 0.97))), as: "grow") }
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { window.orderOut(nil) }
+      // This panel is never reused. Release its looping film when the fade ends.
+      window.delegate = nil
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+        autoreleasepool {
+          window.close()
+          window.contentView = nil
+        }
+      }
     }
     accessPanel = nil
     dragHelp?.stop()

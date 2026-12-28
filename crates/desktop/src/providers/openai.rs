@@ -109,7 +109,10 @@ impl OpenAi {
         }
     }
     fn hosted(&self) -> bool { self.url.starts_with("https://api.openai.com/") }
-    fn router(&self) -> bool { self.url.starts_with("https://openrouter.ai/") }
+    fn router(&self) -> bool {
+        self.url.strip_prefix("https://").and_then(|s| s.split_once('/'))
+            .is_some_and(|(authority, _)| authority.split(':').next().is_some_and(|host| host.eq_ignore_ascii_case("openrouter.ai")))
+    }
     /// Short replies only. Most screens make the next steps plain, and thinking about them
     /// doubles the time of a turn. The loop asks for care when something went wrong.
     /// OPENFALL_EFFORT overrides.
@@ -366,6 +369,9 @@ fn router_keeps_privacy_and_caches_claude() {
     assert!(again.get("service_tier").is_none());
     assert_eq!(again["provider"], first["provider"]);
     assert_eq!(again["model"], first["model"]);
+    let base = super::models::base_url("https://OpenRouter.ai:443/api/v1").unwrap();
+    let custom = OpenAi::build("openai", &base, "unknown/model", vec![], "rules");
+    assert_eq!(custom.body(None)["provider"], json!({"zdr":true,"data_collection":"deny"}));
     let chosen = at("qwen/example").body(None);
     assert_eq!(chosen["provider"], json!({"zdr":true,"data_collection":"deny"}));
     assert_eq!(chosen["model"], "qwen/example");

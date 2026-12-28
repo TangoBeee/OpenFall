@@ -269,10 +269,7 @@ final class MiniWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDe
         scheduleTick()
       }
     }
-    #if !CHECK_UI
-    NSApp.activate(ignoringOtherApps: true)
-    #endif
-    window.makeKeyAndOrderFront(nil)
+    window.orderFrontRegardless()
   }
   func close() { stop(); window.close() }
   func windowWillClose(_ notification: Notification) { stop(); closed?() }

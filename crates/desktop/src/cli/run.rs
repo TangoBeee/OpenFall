@@ -186,7 +186,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
                     session.show = show::Show::start();
                     shown = true;
                 }
-                let _ = session.arrange(&wp.place.command(&wp.app), gate.as_ref());
+                early_hear.place(&wp, &mut session, gate.as_ref());
             }
             if early.is_empty() {
                 if let Some(step) = ready.open {
@@ -235,7 +235,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
                 session.show = show::Show::start();
                 shown = true;
             }
-            let _ = session.arrange(&wp.place.command(&wp.app), gate.as_ref());
+            early_hear.place(&wp, &mut session, gate.as_ref());
         }
         if early.is_empty() {
             if let Some(step) = ready.open {
@@ -483,10 +483,12 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             if let Some(file) = arrival.take() {
                 return agent::later::arrival(s, gate.as_ref(), file, &text);
             }
-            if !early_hear.placed().is_empty() {
+            let mut request = request;
+            if !early_hear.placed().is_empty() && early.is_empty() && open_question.is_none() && shortcut.is_none() && !showing {
                 let open = s.open_apps();
                 let front = (!s.app_name().is_empty()).then(|| s.app_name());
-                if early_hear.covers_all(&text, &open, front.as_deref()) {
+                request = early_hear.remaining(request, &open, front.as_deref());
+                if request.is_empty() {
                     s.finish("Window placed.");
                     return Ok(agent::Outcome { message: "Window placed.".into(), ok: true });
                 }
@@ -507,6 +509,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         agent::diary::add(&format!("it went on: {more}"));
         text = more;
         early.clear();
+        early_hear = agent::early_arrange::EarlyHear::new(None, gate.clone());
         session.hearings.clear();
         session.ahead = None;
         warm = connect();

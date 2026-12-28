@@ -187,6 +187,26 @@ fn split_errors(stream: impl Read, mut live: impl Write) -> io::Result<Vec<u8>> 
     }
 }
 
+fn finish_pipes(rx: &mpsc::Receiver<FromBar>, open: u8, output: thread::JoinHandle<io::Result<Vec<u8>>>,
+    errors: thread::JoinHandle<io::Result<Vec<u8>>>, timeout: Duration) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    // Another process may have inherited a pipe. Only join readers that reached EOF.
+    let until = Instant::now() + timeout;
+    let mut left = open;
+    while left > 0 {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+        match rx.recv_timeout(remaining) {
+            Ok(FromBar::PipeClosed) => left -= 1,
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(io::ErrorKind::TimedOut.into()),
+            Err(_) => return Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+    let data = output.join().map_err(|_| io::ErrorKind::BrokenPipe)??;
+    let error = errors.join().map_err(|_| io::ErrorKind::BrokenPipe)??;
+    Ok((data, error))
+}
+
 fn pump(mut child: std::process::Child) -> io::Result<()> {
     let mut input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let mut requested = false;
@@ -212,8 +232,7 @@ fn pump(mut child: std::process::Child) -> io::Result<()> {
     loop {
         if let Some(status) = child.try_wait()? {
             drop(input);
-            let data = output.join().map_err(|_| io::ErrorKind::BrokenPipe)??;
-            let error = errors.join().map_err(|_| io::ErrorKind::BrokenPipe)??;
+            let (data, error) = finish_pipes(&rx, open_pipes, output, errors, Duration::from_secs(2))?;
             if data.is_empty() && !error.is_empty() {
                 io::stderr().write_all(redact::scrub(String::from_utf8_lossy(&error)).as_bytes())?;
             } else {
@@ -395,6 +414,18 @@ mod tests {
         assert_eq!(pump_wait(2), Duration::from_millis(500));
         assert_eq!(pump_wait(1), Duration::from_millis(500));
         assert_eq!(pump_wait(0), Duration::from_millis(20));
+    }
+    #[test]
+    fn inherited_pipe_cannot_hold_the_runner_after_exit() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(FromBar::Closed).unwrap();
+        tx.send(FromBar::PipeClosed).unwrap();
+        let held = thread::spawn(|| { thread::sleep(Duration::from_millis(100)); Ok(vec![]) });
+        let err = finish_pipes(&rx, 2, held, thread::spawn(|| Ok(vec![])), Duration::from_millis(10)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        tx.send(FromBar::PipeClosed).unwrap();
+        let result = finish_pipes(&rx, 1, thread::spawn(|| Ok(vec![7])), thread::spawn(|| Ok(vec![])), Duration::from_secs(1));
+        assert_eq!(result.unwrap(), (vec![7], vec![]));
     }
     #[test]
     fn snapshot_excludes_mcp() {

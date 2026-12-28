@@ -5,16 +5,38 @@ use std::{
     path::PathBuf,
 };
 
-#[cfg(unix)]
+// Keep the same inode for every contender until the test process exits.
+#[cfg(test)]
+static TEST_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn directory() -> io::Result<PathBuf> {
+    extern "C" fn cleanup() {
+        if let Some(dir) = TEST_DIR.get() { let _ = std::fs::remove_dir_all(dir); }
+    }
+    extern "C" { fn atexit(callback: extern "C" fn()) -> i32; }
+    Ok(TEST_DIR.get_or_init(|| {
+        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("openfall-locks-{}-{stamp}", std::process::id()));
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir).unwrap();
+        #[cfg(windows)]
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(unsafe { atexit(cleanup) }, 0);
+        dir
+    }).clone())
+}
+
+#[cfg(all(unix, not(test)))]
 fn directory() -> io::Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     extern "C" {
         fn geteuid() -> u32;
     }
     let uid = unsafe { geteuid() };
-    #[cfg(not(any(test, target_os = "android")))]
+    #[cfg(not(target_os = "android"))]
     let dir = PathBuf::from(format!("/tmp/openfall-{uid}"));
-    #[cfg(any(test, target_os = "android"))]
+    #[cfg(target_os = "android")]
     let dir = std::env::temp_dir().join(format!("openfall-{uid}"));
     match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
@@ -27,7 +49,7 @@ fn directory() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn directory() -> io::Result<PathBuf> {
     Ok(std::env::temp_dir())
 }
@@ -252,15 +274,17 @@ fn exclusive_until_closed() {
 fn crash_releases_turn() {
     const CHILD: &str = "OPENFALL_TEST_LOCK_CHILD";
     if let Some(parent) = std::env::var(CHILD).ok().and_then(|v| v.parse::<u32>().ok()) {
+        TEST_DIR.set(std::env::var_os("OPENFALL_TEST_LOCK_DIR").unwrap().into()).unwrap();
         let _turn = turn(&format!("crash-{parent}"), false, Duration::ZERO).unwrap();
         std::process::exit(42);
     }
     let pid = std::process::id();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "engine::acting_lock::crash_releases_turn"])
-        .env(CHILD, pid.to_string()).status().unwrap();
+        .env(CHILD, pid.to_string()).env("OPENFALL_TEST_LOCK_DIR", directory().unwrap()).status().unwrap();
     assert_eq!(status.code(), Some(42));
     let name = format!("crash-{pid}");
+    assert!(directory().unwrap().join(&name).is_file());
     drop(acquire_named(&name).unwrap());
     std::fs::remove_file(directory().unwrap().join(name)).unwrap();
 }
@@ -331,4 +355,23 @@ fn whole_dialog_excludes_another_writer() {
     drop(held);
     other.join().unwrap();
     rx.recv().unwrap();
+}
+
+#[test]
+fn test_locks_leave_no_files() {
+    const CHILD: &str = "OPENFALL_TEST_LOCK_CLEANUP";
+    if std::env::var_os(CHILD).is_some() {
+        let _place = reserve(7).unwrap();
+        let _focus = focus_locked(false).unwrap();
+        let _write = transaction("later.lock").unwrap();
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("lock-check-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "engine::acting_lock::test_locks_leave_no_files"])
+        .env(CHILD, "1")
+        .env("TMPDIR", &root).env("TMP", &root).env("TEMP", &root).status().unwrap();
+    assert!(status.success());
+    std::fs::remove_dir(root).unwrap();
 }

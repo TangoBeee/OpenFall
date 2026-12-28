@@ -79,17 +79,26 @@ fn status(dir: &Path, day: u64) -> &'static str {
 fn confirm(dir: &Path, day: u64, ask: impl FnOnce() -> Result<()>) -> Result<()> {
     if approved(dir, day) { return Ok(()); }
     let file = decision(dir, day);
+    let claim = file.with_extension("asking");
     // A question that ended with its process holds nothing up.
-    if fs::metadata(&file).is_ok_and(|m| m.len() == 0 && m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e > STALE))) {
-        let _ = fs::remove_file(&file);
+    if fs::metadata(&claim).is_ok_and(|m| m.len() == 0 && m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e > STALE))) {
+        let _ = fs::remove_file(&claim);
     }
     // Claimed before it is asked, so that two tasks never ask at once.
-    fs::OpenOptions::new().create_new(true).write(true).open(&file).map_err(|_| STOP)?;
-    match ask() {
-        Ok(()) => { let _ = fs::write(&file, "yes"); Ok(()) }
-        Err(e) if e == crate::mcp::NO => { let _ = fs::write(&file, "no"); Err(STOP.into()) }
-        Err(e) => { let _ = fs::remove_file(&file); Err(e) }
-    }
+    fs::OpenOptions::new().create_new(true).write(true).open(&claim).map_err(|_| STOP)?;
+    // Read again after claiming. A torn answer is neither permission nor a refusal.
+    let answer = match fs::read(&file).as_deref() {
+        Ok(b"yes") => Ok(()),
+        Ok(b"no") => Err(STOP.into()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(STOP.into()),
+        _ => match ask() {
+            Ok(()) => { let _ = fs::write(&file, "yes"); Ok(()) }
+            Err(e) if e == crate::mcp::NO => { let _ = fs::write(&file, "no"); Err(STOP.into()) }
+            Err(e) => Err(e),
+        },
+    };
+    let _ = fs::remove_file(claim);
+    answer
 }
 
 /// The tests never read or write the person's own numbers.
@@ -159,6 +168,8 @@ fn a_daily_limit_asks_once_and_never_blocks_by_mistake() {
     assert_eq!(status(&dir, day), "");
     assert_eq!(status(&dir, day + 1), "");
     fs::remove_file(decision(&dir, day)).unwrap();
+    fs::write(decision(&dir, day), "ye").unwrap();
+    assert!(confirm(&dir, day, || Ok(())).is_ok());
     // More money, and a broken setting falls back to the usual limit.
     set(&dir, 20.).unwrap();
     assert_eq!(status(&dir, day), "");

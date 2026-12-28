@@ -2781,16 +2781,27 @@ extension Composer {
     finishAccess()
     Self.lacks = false
     welcome()
+    let dismissed = accessPanel!
     dismiss()
     patient { left().isEmpty }
+    precondition(dismissed.delegate == nil && dismissed.contentView == nil)
     precondition(left().isEmpty, "\(left())")
     summon()
     precondition(panel.isVisible && accessPanel == nil)
     // Nothing of a closed window is kept, and its film does not go on somewhere.
     weak var gone: NSPanel?
-    autoreleasepool { welcome(); gone = accessPanel; settle(0.1); finishAccess() }
-    patient { gone == nil }
+    weak var film: NSView?
+    autoreleasepool {
+      welcome()
+      gone = accessPanel
+      film = guide.page.subviews.first { $0 is Demo }
+      precondition(film != nil)
+      settle(0.1)
+      finishAccess()
+    }
+    patient { gone == nil && film == nil }
     precondition(gone == nil)
+    precondition(film == nil)
     let asked = (try? String(contentsOfFile: paper, encoding: .utf8)) ?? ""
     precondition(asked == "What is 18% of 2450?\nOpen Calculator\ntype hello\n", asked)
   }

@@ -126,7 +126,7 @@ pub(crate) fn acquire_named(name: &str) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "android"))]
 pub(crate) fn mini_apps() -> Result<File, String> {
     acquire_named("mini-apps.lock").map_err(|_| "Another mini app is being opened or changed.".into())
 }

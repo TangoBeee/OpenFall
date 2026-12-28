@@ -1,9 +1,9 @@
 use crate::engine::session::Result;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(not(target_os = "android"), test))]
 use crate::engine::session::Gate;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
 
 const MAX_PAGE: usize = 24 * 1024;
@@ -86,20 +86,28 @@ fn read(dir: &Path, id: &str) -> Result<Option<Page>> {
     Page::parse(&text).filter(|page| key(&page.name).as_deref() == Some(id)).map(Some).ok_or_else(|| "The saved mini app is damaged.".into())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "android"))]
 fn save(dir: &Path, id: &str, page: &Page) -> Result<()> {
-    use std::{io::Write, os::unix::fs::{DirBuilderExt, OpenOptionsExt}};
+    use std::io::Write;
     let dir = dir.join(id);
     let mut nonce = [0; 12];
     getrandom::fill(&mut nonce).map_err(|_| "Could not save the mini app.")?;
     let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(&dir) {
         Ok(()) => {},
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
         Err(_) => return Err("Could not save the mini app.".into()),
     }
     let temp = dir.join(format!(".{nonce}.new"));
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp).map_err(|_| "Could not save the mini app.")?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&temp).map_err(|_| "Could not save the mini app.")?;
     let result = (|| {
         file.write_all(&serde_json::to_vec(page)?)?;
         file.sync_all()?;
@@ -110,13 +118,13 @@ fn save(dir: &Path, id: &str, page: &Page) -> Result<()> {
     result.map_err(|_| "Could not save the mini app.".into())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "android"))]
 pub(super) struct Request { dir: PathBuf, operation: Operation }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "android")]
 pub(super) struct Request;
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "android"))]
 enum Operation { Make, Open(Page), Edit(Page), Delete(Page) }
 
 pub(super) fn request(text: &str) -> Result<Option<Request>> {
@@ -131,7 +139,7 @@ pub(super) fn request(text: &str) -> Result<Option<Request>> {
             Some(page)
         }
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "android"))]
     let request = Request { dir, operation: match (wish, page) {
         (Wish::Open(_), Some(page)) => Operation::Open(page),
         (Wish::Edit(_), Some(page)) => Operation::Edit(page),
@@ -139,16 +147,16 @@ pub(super) fn request(text: &str) -> Result<Option<Request>> {
         (Wish::Make, None) => Operation::Make,
         _ => unreachable!(),
     } };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "android")]
     let request = { drop(page); Request };
     Ok(Some(request))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "android"))]
 const RULES: &str = r#"Write a small offline Openfall mini app. Return only JSON {"name":"short name","html":"one XML-compatible HTML page"}. For edits keep the name. Use only data explicitly given in this request or already in the page being edited. No links, assets, CSS, external data, imports or browser APIs.
 HTML format: <html><body>...<script><![CDATA[function step(event, fields, notes) { return {text:{result:"..."}, notes:"...", after:1000}; }]]></script></body></html>. Exactly one script, last in body. Escape XML in markup. Allowed tags h1,h2,p,div,span,strong,em,ul,ol,li,label,input,button,output,section,small,br; allowed attributes id, label for, input type (text,number,checkbox), input value and placeholder. Close empty tags with />. Give inputs, buttons and outputs unique ASCII ids; the ids start, input and tick are taken, use for example go or begin. Use ids on output elements to update their plain text. The host calls step with event "start", "input", "tick", or a button's id, the current fields keyed by id (strings or booleans), and the last notes string (initially empty). Return a plain object with optional text (output id to string), fields (input id to string or boolean, to fill in, tick or reset inputs), notes (UTF-8 string up to 4096 bytes, omitted to leave them alone), after (milliseconds until a tick, omitted to stop ticking). Use notes as JSON if needed. The page starts empty each time it is opened: what was typed or ticked must be put in notes at every event, and at "start" be read from notes and returned in fields, or it is lost. For countdowns use Date.now() and return after while running. Controls and status must be usable in a small window."#;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(not(target_os = "android"), test))]
 fn make(
     old: Option<&Page>, text: &str, gate: &dyn Gate,
     mut generate: impl FnMut(&str) -> Result<String>,
@@ -181,12 +189,11 @@ fn make(
     Err("The mini app failed to load after one repair.".into())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "android"))]
 pub(super) fn run(
     request: Request, text: &str, provider: &str, model: &str, gate: &dyn Gate,
     replies: &std::sync::mpsc::Receiver<(usize, bool)>, approve_all: bool,
 ) -> Result<&'static str> {
-    use std::os::unix::fs::DirBuilderExt;
     let Request { dir, operation } = request;
     let _lock = crate::engine::acting_lock::mini_apps()?;
     let (old, text) = match &operation {
@@ -202,9 +209,12 @@ pub(super) fn run(
         if !read(&dir, &key(&old.name).unwrap())?.is_some_and(|p| p.html == old.html) { return Err("The saved mini app changed. Try again.".into()); }
     }
     if approve_all && !matches!(operation, Operation::Open(_)) { gate.ask("Save this mini app?", "Save the new mini app locally.")?; }
-    match std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
-        Ok(()) => {}
-        Err(_) => return Err("Could not create the mini-app folder.".into()),
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    if builder.create(&dir).is_err() {
+        return Err("Could not create the mini-app folder.".into());
     }
     let mut connection = None;
     let mut sequence = 0;
@@ -234,7 +244,7 @@ pub(super) fn run(
     Ok(if changed { "Saved and opened the mini app." } else { "Opened the mini app." })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "android"))]
 fn delete(dir: &Path, page: &Page, gate: &dyn Gate, closed: impl FnOnce(&str)) -> Result<()> {
     let id = key(&page.name).unwrap();
     gate.ask("Delete this mini app and its saved notes?", &page.name)?;
@@ -252,7 +262,7 @@ fn delete(dir: &Path, page: &Page, gate: &dyn Gate, closed: impl FnOnce(&str)) -
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "android"))]
 fn exchange(
     replies: &std::sync::mpsc::Receiver<(usize, bool)>, gate: &dyn Gate,
     sequence: usize, mut wire: serde_json::Value,
@@ -357,7 +367,7 @@ mod tests {
         assert!(make(Some(&old), "Change my Trail kit", &TestGate, |_| Ok(replies.borrow_mut().next().unwrap()),
             |_| panic!("unsafe page reached rendering"), || {}).is_err());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn mini_saved_edit_and_confirmed_delete() {
         struct Answer(bool);

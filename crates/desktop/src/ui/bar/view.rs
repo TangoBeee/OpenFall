@@ -385,6 +385,7 @@ impl eframe::App for Bar {
         });
         self.linked.show(ctx);
         self.show_background_cards(ctx);
+        self.minis.show(ctx);
     }
 }
 

@@ -399,14 +399,20 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         gate.hear_out()?;
         gate.check()?;
         if !direct_request(heard, &gate) { return Err("The request changed.".into()); }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "android")]
         {
             let _ = (request, mini_text, mini_replies);
             return Err("Sealed mini-app windows are unavailable on this platform.".into());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "android"))]
         {
-            if !platform::from_the_bar() { return Err("Openfall’s Mac bar is needed for a mini-app window.".into()); }
+            if !platform::from_the_bar() {
+                return Err(if cfg!(target_os = "macos") {
+                    "Openfall’s Mac bar is needed for a mini-app window."
+                } else {
+                    "Openfall’s bar is needed for a mini-app window."
+                }.into());
+            }
             session.claim()?;
             let _privacy = agent::Privacy::enter(&session.private, true);
             let message = mini::run(request, &mini_text, &provider, &model, gate.as_ref(), &mini_replies.unwrap(), session.approve == session::Approve::All)?;

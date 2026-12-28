@@ -76,6 +76,7 @@ enum TaskEvent {
     Watch(bool),
     Timer,
     Bg(crate::ui::cards::CardEvent),
+    Mini(String),
     Done(End, bool, Option<String>),
 }
 
@@ -134,6 +135,7 @@ struct Bar {
     ticked: Option<Instant>,
     tasks: Tasks,
     cards: crate::ui::cards::CardDeck,
+    minis: mini::MiniWindows,
     /// The drawn preview of each card, with the picture it was made from.
     card_pictures: HashMap<String, (u64, eframe::egui::TextureHandle)>,
     procs: HashMap<String, TaskProc>,
@@ -832,6 +834,8 @@ impl Bar {
                                 proof = Some(data.to_owned());
                             } else if let Some(ev) = crate::ui::cards::parse_wire(&line) {
                                 let _ = updates.send(TaskEvent::Bg(ev));
+                            } else if line.starts_with("\u{1}mini ") {
+                                let _ = updates.send(TaskEvent::Mini(line));
                             } else if let Some(msg) = line.strip_prefix("\u{1}status ") {
                                 let _ = updates.send(TaskEvent::Status(msg.to_owned()));
                             } else if line == "\u{1}acted" {
@@ -932,6 +936,12 @@ impl Bar {
                         let now_ms = self.started.elapsed().as_millis() as u64;
                         self.cards.apply(ev, now_ms);
                     }
+                    TaskEvent::Mini(line) => {
+                        if let Some(proc) = self.procs.get(&id) {
+                            let tx = proc.tx.clone();
+                            self.minis.wire(&line, &id, &tx, ctx);
+                        }
+                    }
                     TaskEvent::Done(done, checking, proof) => {
                         finished.push((id.clone(), done, checking, proof));
                     }
@@ -943,6 +953,7 @@ impl Bar {
         }
         for (id, done, checking, proof) in finished {
             self.linked.finish(&id,&done);
+            self.minis.end(&id);
             let proc = self.procs.remove(&id);
             self.cards.ended(&id);
             if self.tasks.running.len() == 1 {
@@ -1029,6 +1040,7 @@ impl Bar {
 impl Drop for Bar {
     fn drop(&mut self) {
         self.drop_warm();
+        self.minis.close_all();
         for proc in self.procs.values() {
             let _ = proc.tx.send(Tell::Stop);
         }
@@ -1049,6 +1061,7 @@ fn drawable(ctx: &egui::Context, text: &str) -> String {
 
 mod view;
 mod linked;
+pub(super) mod mini;
 
 fn check_update(tx: mpsc::Sender<Event>, ctx: egui::Context) {
     if crate::net::update::REPOSITORY.is_empty() { return; }
@@ -1154,6 +1167,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 ticked: None,
                 tasks: Tasks::default(),
                 cards: crate::ui::cards::CardDeck::default(),
+                minis: mini::MiniWindows::default(),
                 card_pictures: HashMap::new(),
                 procs: HashMap::new(),
                 checking: None,

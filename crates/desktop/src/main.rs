@@ -51,6 +51,11 @@ const USAGE: &str = concat!("Openfall ", env!("CARGO_PKG_VERSION"), " — let yo
   openfall agents                        list agents and models found on this computer");
 
 fn main() {
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
+    if env::args_os().nth(1).is_some_and(|a| a == "mini-js") && env::args_os().nth(2).is_none() {
+        ui::serve_mini_js();
+        return;
+    }
     #[cfg(target_os = "android")]
     if let Ok(parent) = std::env::var("OPENFALL_PARENT") {
         // Check after arming the signal in case the service died during startup.

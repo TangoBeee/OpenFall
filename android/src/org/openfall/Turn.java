@@ -15,6 +15,18 @@ final class Turn {
 
     static boolean send(String s, boolean down) { return down && valid(s); }
 
+    static boolean picture(String s) {
+        return s.trim().matches("(?i)(show me( the window)?|show (the )?window|let me see)[.!?]?");
+    }
+
+    static String computer(String s) {
+        String text = s.trim();
+        String device = "(?i)on my (?:mac|computer|pc|desktop|laptop)";
+        String request = text.replaceFirst("^" + device + "[, ]+","")
+            .replaceFirst("[, ]+" + device + "[.!?]?$","").trim();
+        return request.equals(text) || !valid(request) ? null : request;
+    }
+
     static boolean valid(String s) {
         return !s.trim().isEmpty() && s.chars().noneMatch(Character::isISOControl)
             && s.getBytes(StandardCharsets.UTF_8).length < 8180;

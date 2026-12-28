@@ -3,6 +3,7 @@ use super::*;
 impl eframe::App for Bar {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
+        self.poll_phone(ctx);
         if self.edit.as_ref().is_some_and(|(until,_)| *until <= Instant::now()) { self.edit = None; }
         let signal = crate::providers::config_dir()
             .is_some_and(|d| crate::ui::shortcut::take_summon_signal(&d, &mut self.summon_seen));
@@ -353,7 +354,8 @@ impl eframe::App for Bar {
                         for w in &self.tasks.running {
                             ui.horizontal(|ui| {
                                 let mark = if w.watches { "◷" } else { "•" };
-                                ui.label(drawable(ctx, &format!("{mark} {} · {}", w.label(), w.progress)));
+                                let title = self.linked.name(&w.id).map(|name| format!("{name} is working")).unwrap_or_else(|| w.label());
+                                ui.label(drawable(ctx, &format!("{mark} {title} · {}", w.progress)));
                                 if !w.cancelled && ui.button("Stop").clicked() {
                                     stop_id = Some(w.id.clone());
                                 }

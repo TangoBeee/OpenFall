@@ -722,6 +722,7 @@ impl Bar {
             return;
         }
         self.drop_check();
+        self.stop_phone();
         if crate::link::words(&text).is_some() { self.linked.open = true; return; }
         if let Some(on) = auto_wish(&text) {
             if on && !self.auto { (self.offers, self.expanded) = (true, true); return; }
@@ -909,6 +910,7 @@ impl Bar {
             }
             for ev in events {
                 changed = true;
+                if self.linked.progress(&id,&ev) { continue; }
                 match ev {
                     TaskEvent::Status(s) => {
                         if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id == id) {
@@ -940,6 +942,7 @@ impl Bar {
             }
         }
         for (id, done, checking, proof) in finished {
+            self.linked.finish(&id,&done);
             let proc = self.procs.remove(&id);
             self.cards.ended(&id);
             if self.tasks.running.len() == 1 {
@@ -982,7 +985,7 @@ impl Bar {
         changed
     }
     fn on_summon(&mut self, ctx: &egui::Context) {
-        self.linked.ready();
+        self.linked.ready(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         let voice_ready = (cfg!(feature = "mic") && self.provider == "realtime") || super::shortcut::whisper_ready();
@@ -1120,7 +1123,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 focus_input: false,
                 _bar_lock: bar_lock,
                 save_failed: false,
-                linked: { let mut linked = linked::Linked::default(); linked.ready(); linked },
+                linked: { let mut linked = linked::Linked::default(); if !review { linked.ready(&cc.egui_ctx); } linked },
                 agents,
                 provider,
                 model: String::new(),

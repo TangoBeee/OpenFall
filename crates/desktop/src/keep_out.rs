@@ -11,14 +11,16 @@ pub struct Rules { apps: Vec<String>, sites: Vec<String>, unreadable: bool }
 
 pub fn rules() -> &'static Rules {
     static LIST: OnceLock<Rules> = OnceLock::new();
-    LIST.get_or_init(|| {
-        if cfg!(test) { return Rules::default(); }
-        let Some(dir) = crate::providers::config_dir() else { return Rules::default() };
-        match fs::read_to_string(dir.join(FILE)) {
-            Ok(text) => Rules::parse(&text),
-            Err(e) => Rules { unreadable: e.kind() != std::io::ErrorKind::NotFound, ..Default::default() },
-        }
-    })
+    LIST.get_or_init(current)
+}
+
+pub(crate) fn current() -> Rules {
+    if cfg!(test) { return Rules::default(); }
+    let Some(dir) = crate::providers::config_dir() else { return Rules::default() };
+    match fs::read_to_string(dir.join(FILE)) {
+        Ok(text) => Rules::parse(&text),
+        Err(e) => Rules { unreadable: e.kind() != std::io::ErrorKind::NotFound, ..Default::default() },
+    }
 }
 
 fn host(url: &str) -> String {
@@ -112,6 +114,10 @@ pub(crate) fn save(name: &str) -> Result<()> {
 pub fn protect(inner: Box<dyn Desktop>) -> Box<dyn Desktop> {
     if !rules().active() { return inner; }
     Box::new(Guard { inner, rules: rules() })
+}
+
+pub(crate) fn guarded(inner: Box<dyn Desktop>, rules: &Rules) -> impl Desktop + '_ {
+    Guard { inner, rules }
 }
 
 struct Guard<'a> { inner: Box<dyn Desktop>, rules: &'a Rules }

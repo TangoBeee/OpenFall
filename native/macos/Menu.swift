@@ -195,13 +195,15 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
       linkedNetwork = network
       network.start(queue: DispatchQueue.global(qos: .utility))
     }
-    let start = linkedListener == nil ? Self.linkedProcess("listen") : nil
+    let start = linkedListener == nil ? Self.linkedProcess("host") : nil
     if let start {
-      start.standardInput = Pipe()
-      start.standardOutput = FileHandle.nullDevice
+      let input = Pipe()
+      _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+      start.standardInput = input
+      start.standardOutput = Pipe()
       linkedListener = start
       start.terminationHandler = { [weak self] stopped in
-        DispatchQueue.main.async { if self?.linkedListener === stopped { self?.linkedListener = nil } }
+        DispatchQueue.main.async { if self?.linkedListener === stopped { self?.stopPhone(); self?.linkedListener = nil } }
       }
     }
     let sync = Self.linkedProcess("sync")
@@ -211,6 +213,21 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
       }
       sync?.standardOutput = FileHandle.nullDevice
       try? sync?.run()
+      if let start, start.isRunning, let output = start.standardOutput as? Pipe {
+        var pending = Data()
+        while true {
+          let chunk = output.fileHandleForReading.availableData
+          if chunk.isEmpty { break }
+          pending.append(chunk)
+          while let end = pending.firstIndex(of: 10) {
+            let line = Data(pending[..<end])
+            pending.removeSubrange(...end)
+            DispatchQueue.main.async { [weak self] in
+              if self?.linkedListener === start { self?.phoneEvent(line) }
+            }
+          }
+        }
+      }
     }
   }
 
@@ -248,7 +265,18 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     if admin {
       for peer in peers { alert.addButton(withTitle: "Remove " + (peer["name"] ?? "device")) }
     }
+    if data["host"] as? Bool == true {
+      for peer in peers {
+        let action = peer["tasks"] == "true" ? "Stop tasks from " : "Allow tasks from "
+        alert.addButton(withTitle: action + (peer["name"] ?? "device"))
+      }
+    }
     let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+    let taskIndex = index - 2 - peers.count
+    if admin, peers.indices.contains(taskIndex), let id = peers[taskIndex]["id"] {
+      linkRun(peers[taskIndex]["tasks"] == "true" ? "deny-ui" : "allow-ui", Data(id.utf8))
+      return
+    }
     if index == 1 && (!linked || admin) { linkForm(joining: false, existing: linked); return }
     if index == 2 && !linked { linkForm(joining: true, existing: false); return }
     if admin, peers.indices.contains(index - 2), let id = peers[index - 2]["id"] {
@@ -285,6 +313,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   private func linkRun(_ operation: String, _ data: Data) {
     guard !pairing, let process = Self.linkedProcess(operation) else { return }
     pairing = true
+    stopPhone()
     let restart = linkedListener
     linkedListener = nil
     let out = Pipe(), input = Pipe()
@@ -331,16 +360,41 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
       field.isSelectable = true
       field.maximumNumberOfLines = 3
       field.frame = NSRect(x: 0, y: 0, width: 420, height: 56)
-      alert.accessoryView = field
+      let rows = (details["qr"] ?? "").split(separator: "\n")
+      if !rows.isEmpty {
+        alert.informativeText = "Scan with your camera or enter the address and code in Join a computer within 90 seconds. Then choose Continue."
+        let size = CGFloat((rows.count + 8) * 5)
+        let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+          NSColor.white.setFill()
+          rect.fill()
+          NSColor.black.setFill()
+          for (y, row) in rows.reversed().enumerated() {
+            for (x, bit) in row.enumerated() where bit == "1" {
+              NSRect(x: CGFloat(x + 4) * 5, y: CGFloat(y + 4) * 5, width: 5, height: 5).fill()
+            }
+          }
+          return true
+        }
+        let stack = NSStackView(views: [NSImageView(image: image), field])
+        stack.orientation = .vertical
+        stack.frame = NSRect(x: 0, y: 0, width: 420, height: size + 56)
+        alert.accessoryView = stack
+      } else {
+        alert.accessoryView = field
+      }
       alert.addButton(withTitle: "Continue")
       alert.addButton(withTitle: "Cancel")
       if alert.runModal() != .alertFirstButtonReturn, process.isRunning { process.terminate() }
     case "confirm":
       alert.messageText = "Pair with " + (details["name"] ?? "this device") + "?"
       alert.informativeText = "Both devices must show " + (details["code"] ?? "") + "."
-      alert.addButton(withTitle: "Pair")
+      let home = details["home"] == "yes"
+      if home { alert.addButton(withTitle: "Pair and allow tasks") }
+      alert.addButton(withTitle: home ? "Share memory only" : "Pair")
       alert.addButton(withTitle: "Cancel")
-      let response = alert.runModal() == .alertFirstButtonReturn ? "yes\n" : "no\n"
+      let choice = alert.runModal()
+      let response = choice == .alertFirstButtonReturn ? (home ? "tasks\n" : "yes\n")
+        : (home && choice == .alertSecondButtonReturn ? "yes\n" : "no\n")
       try? input.fileHandleForWriting.write(contentsOf: Data(response.utf8))
     default: show(event["data"] as? String ?? "Linked memory is unavailable.")
     }
@@ -1239,5 +1293,102 @@ extension Composer {
     setupDefaults.set(enable, forKey: ShortcutAgent.microphone)
     if enable && !listening { setupDefaults.removeObject(forKey: "openfall.listening") }
     if !enable { endShortcutListening() }
+  }
+}
+
+extension Composer {
+  private func phoneReply(_ id: String, _ fields: [String: Any]) {
+    var message = fields
+    message["id"] = id
+    guard let pipe = linkedListener?.standardInput as? Pipe,
+          let data = try? JSONSerialization.data(withJSONObject: message), data.count < 8190 else { return }
+    try? pipe.fileHandleForWriting.write(contentsOf: data + Data([10]))
+  }
+
+  func endPhone(_ text: String) {
+    guard let id = phoneWork?.phoneID else { return }
+    phoneReply(id, ["done": String(text.prefix(950))])
+    phonePanel?.orderOut(nil)
+    phonePanel = nil
+    phoneWork = nil
+  }
+
+  @objc func stopPhone() {
+    guard let job = phoneWork else { return }
+    stop(job)
+    endPhone("Stopped.")
+  }
+
+  func phoneStatus(_ line: String) -> Bool {
+    guard let id = work.phoneID else { return false }
+    if line.hasPrefix("\u{1}confirm ") {
+      if let q = (try? JSONSerialization.jsonObject(with: Data(line.dropFirst(9).utf8))) as? [String: Any] {
+        work.phoneQuestion = q["n"] as? Int
+        phoneReply(id, ["confirm": q])
+      }
+      return true
+    }
+    if line.hasPrefix("\u{1}settled ") {
+      let n = Int(line.dropFirst(9)) ?? 0
+      if n == work.phoneQuestion { work.phoneQuestion = nil }
+      phoneReply(id, ["settled": n])
+      return true
+    }
+    if !line.hasPrefix("\u{1}") { phoneReply(id, ["step": String(line.prefix(160))]) }
+    return line == "\u{1}linked-devices"
+  }
+
+  private func phoneEvent(_ data: Data) {
+    guard let event = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let msg = event["data"] as? [String: Any], let id = msg["id"] as? String else { return }
+    if away || !Self.attended() {
+      stopPhone()
+      phoneReply(id, ["done":"The computer is locked or asleep."])
+      return
+    }
+    if let request = msg["start"] as? String, let name = msg["name"] as? String {
+      guard running.isEmpty, backlog.isEmpty, phoneWork == nil, live == nil, !typing, !fed,
+            !pairing, !settingUp, selection == nil, browserTarget == nil, recovering == nil, !laterStarts else {
+        phoneReply(id, ["done":"The computer is busy."])
+        return
+      }
+      guard !agents.contains(where: { $0.id == agent && $0.route == "mcp" }) else {
+        phoneReply(id, ["done":"Choose an agent that supports phone approvals on the computer."])
+        return
+      }
+      let job = Work()
+      job.phoneID = id
+      phoneWork = job
+      let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 44),
+                          styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView], backing: .buffered, defer: true)
+      panel.titleVisibility = .hidden
+      panel.titlebarAppearsTransparent = true
+      panel.isFloatingPanel = true
+      panel.hidesOnDeactivate = false
+      panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+      let label = NSTextField(labelWithString: name + " is working")
+      label.lineBreakMode = .byTruncatingTail
+      label.frame = NSRect(x: 12, y: 12, width: 200, height: 20)
+      let stop = NSButton(title: "Stop", target: self, action: #selector(stopPhone))
+      stop.frame = NSRect(x: 214, y: 6, width: 80, height: 32)
+      panel.contentView?.addSubview(label)
+      panel.contentView?.addSubview(stop)
+      guard let frame = NSScreen.main?.visibleFrame else { endPhone("The computer is asleep."); return }
+      panel.setFrameTopLeftPoint(NSPoint(x: frame.maxX - 312, y: frame.maxY - 12))
+      panel.orderFrontRegardless()
+      phonePanel = panel
+      startTask(job, request, false)
+      if job.run == nil { endPhone("Could not start the task.") }
+      return
+    }
+    guard let job = phoneWork, job.phoneID == id, !job.cancelled, let input = job.pipe else { return }
+    if msg["stop"] as? Bool == true { stopPhone() }
+    else if let more = msg["more"] as? String {
+      job.phoneQuestion = nil
+      Self.write((msg["ambient"] as? Bool == true ? "\u{1}perhaps " : "\u{1}more ") + more, to: input)
+    } else if let answer = msg["answer"] as? String, let n = msg["n"] as? Int, n == job.phoneQuestion {
+      job.phoneQuestion = nil
+      Self.write(answer, to: input)
+    }
   }
 }

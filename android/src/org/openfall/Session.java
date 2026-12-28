@@ -27,14 +27,16 @@ final class Session {
     Job job;
     String step = "", reply = "", question = "";
     boolean spoken, typing;
-    boolean active, listening, expanded, direct;
+    boolean active, listening, expanded, direct, computer;
     String action = "", retry = "", words = "";
     String preview = "", draft = "";
+    android.graphics.Bitmap picture;
     final Runnable hide = () -> { dismiss(); draw(); };
 
     void dismiss() {
         ui.removeCallbacks(hide);
         reply = action = retry = "";
+        picture = null;
         expanded = false;
     }
 
@@ -163,7 +165,7 @@ final class Session {
         if (locked()) return;
         if (Turn.stop(text)) { stop(); return; }
         if (turn.pending != 0) {
-            answer(turn.pending,text);
+            if (!answer(turn.pending,text) && job != null && job.remote && Turn.valid(text)) submit(text,true);
         } else if (Turn.valid(text)) submit(text,true);
 
         else draw();
@@ -173,8 +175,24 @@ final class Session {
         if (locked()) return;
         if (Turn.stop(text)) { stop(); return; }
         if (!Turn.valid(text) || !active || work == null) return;
+        if (job != null && job.remote && Turn.picture(text)) {
+            job.write("picture");
+            typing = false;
+            draw();
+            return;
+        }
         if (turn.pending != 0) {
-            if (!answer(turn.pending,text)) { step = "Say yes or no, or tap below"; draw(); }
+            if (!answer(turn.pending,text)) {
+                if (job != null && job.remote && Turn.valid(text)) {
+                    turn.ask(0);
+                    question = "";
+                    voice.quiet();
+                    job.write(Turn.more(text,false));
+                    step = "Working…";
+                    voice.listen();
+                } else step = "Say yes or no, or tap below";
+                draw();
+            }
             return;
         }
         typing = false;
@@ -217,6 +235,14 @@ final class Session {
         if (job != from) return;
         try {
             if (output) { from.output.append(line).append('\n'); return; }
+            else if (from.remote && line.startsWith("\001picture ")) {
+                if (locked()) return;
+                byte[] bytes = android.util.Base64.decode(line.substring(9),android.util.Base64.NO_WRAP);
+                picture = android.graphics.BitmapFactory.decodeByteArray(bytes,0,bytes.length);
+                reply = picture == null ? "Cannot show this window safely." : "On the computer";
+                ui.removeCallbacks(hide);
+                ui.postDelayed(hide,8000);
+            }
             else if (line.equals("\001linked-devices")) {
                 if (!locked() && screen != null) screen.openLinks();
                 else if (!locked()) {
@@ -233,6 +259,7 @@ final class Session {
             }
             else if (line.startsWith("\001confirm ")) {
                 JSONObject q = new JSONObject(line.substring(9));
+                typing = false;
                 turn.ask(q.getInt("n"));
                 question = q.getString("question") + "\n" + q.getString("about");
                 step = "Allow this step?";
@@ -284,11 +311,15 @@ final class Session {
         final StringBuilder output = new StringBuilder();
         String action = "", problem = "";
         final String request;
+        final boolean remote;
         final boolean ambient = spoken && !direct;
         boolean nothing;
 
         Job(String text) {
-            request = text;
+            String directed = Turn.computer(text);
+            remote = computer || directed != null;
+            request = directed == null ? text : directed;
+            if (remote) { write(request); return; }
             if (ambient) write("\001heard");
             if (spoken) write("\001also ");
             write(text);
@@ -296,6 +327,12 @@ final class Session {
 
         void write(String line) { lines.offer(line); }
         void cancel() {
+            if (remote && !cancelled) {
+                lines.clear();
+                lines.offer("stop");
+                lines.offer("");
+                return;
+            }
             cancelled = true;
             lines.offer("");
             java.lang.Process p = child;
@@ -326,7 +363,37 @@ final class Session {
             } catch (IOException lost) { cancel(); }
         }
 
+        private void runPhone() throws Exception {
+            File home = app.getFilesDir();
+            ProcessBuilder builder = new ProcessBuilder(app.getApplicationInfo().nativeLibraryDir + "/libopenfall.so",
+                "link","phone").directory(home);
+            builder.environment().put("OPENFALL_PARENT",Integer.toString(android.os.Process.myPid()));
+            builder.environment().put("HOME",home.getPath());
+            builder.environment().put("OPENFALL_HOME",home.getPath());
+            builder.environment().put("TMPDIR",app.getCacheDir().getPath());
+            child = builder.start();
+            new Thread(this::input).start();
+            Thread events = new Thread(() -> read(child.getErrorStream(),false));
+            events.start();
+            read(child.getInputStream(),true);
+            child.waitFor();
+            events.join();
+        }
+
         @Override public void run() {
+            if (remote) {
+                try { runPhone(); } catch (Exception unavailable) { }
+                finally {
+                    cancelled = true;
+                    cancel();
+                    ui.post(() -> {
+                        if (job != this) return;
+                        String result = output.toString().trim();
+                        finish(result.isEmpty() ? "The computer is asleep, off or out of reach." : result);
+                    });
+                }
+                return;
+            }
             boolean ok = false;
             try (Bridge link = new Bridge(Session.this)) {
                 bridge = link;

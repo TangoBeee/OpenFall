@@ -1,3 +1,4 @@
+mod tasks;
 use openfall_link::{
     hex, key,
     local::Local,
@@ -92,8 +93,22 @@ fn event(kind: &str, data: serde_json::Value) {
     let _ = io::stdout().flush();
 }
 
+fn check_words(code: &str) -> String {
+    let colors = ["red","blue","gold","green","pink","white","black","grey","lime","plum","tan","teal","navy","mint","rose","peach"];
+    let things = ["bell","boat","cat","dog","fish","gate","hat","kite","leaf","moon","pear","rock","star","tree","van","wheel"];
+    let digits = b"0123456789abcdef";
+    let index = |b| digits.iter().position(|&d| d == b).unwrap();
+    code.as_bytes().chunks_exact(2).map(|p| format!("{} {}", colors[index(p[0])], things[index(p[1])]))
+        .collect::<Vec<_>>().join(", ")
+}
+
+fn home_code(code: &str) -> Result<[u8; 32]> {
+    let compact = code.replace('-', "").to_ascii_lowercase();
+    if compact.len() == 16 { key(&format!("{compact:0<64}")) } else { key(&compact) }
+}
+
 fn confirm_ui(peer: &Member, code: &str) -> bool {
-    event("confirm", serde_json::json!({"name": peer.name, "code": code}));
+    event("confirm", serde_json::json!({"name": peer.name, "code": check_words(code)}));
     line().is_ok_and(|s| s == "yes")
 }
 
@@ -121,8 +136,13 @@ fn pair_ui(path: &Path, joining: bool) -> Result<()> {
     if joining && path.exists() { return Err("This device is already linked."); }
     let mut bound = None;
     let (me, endpoint, existing) = if path.exists() {
-        let local = Local::load(path)?;
+        let mut local = Local::load(path)?;
         if !local.is_admin() { return Err("Add devices on the computer that started the link."); }
+        if local.is_host() {
+            let listener = TcpListener::bind(local.endpoint.address).or_else(|_| lan_listener())?;
+            local.move_host(listener.local_addr().map_err(|_| "Cannot find the local network address.")?)?;
+            bound = Some(listener);
+        }
         (local.identity().clone(), local.endpoint.clone(), true)
     } else {
         let endpoint = if !joining && setup.address.is_empty() {
@@ -135,20 +155,31 @@ fn pair_ui(path: &Path, joining: bool) -> Result<()> {
     };
     let prepare = || std::fs::create_dir_all(path.parent().ok_or(USAGE)?).map_err(|_| "Cannot create private settings folder.");
     if joining {
-        let mut ch = endpoint.channel(&me, key(&setup.room)?, false, None, confirm_ui)?;
+        let mut ch = endpoint.channel(&me, if endpoint.direct { home_code(&setup.room)? } else { key(&setup.room)? }, false, None, confirm_ui)?;
         prepare()?;
         Local::join_with_sharing(path, me, endpoint, &mut ch, Some(setup.share))?;
     } else {
-        let room = relay::room()?;
+        let mut room = relay::room()?;
+        if endpoint.direct { room[8..].fill(0); }
         let listener = match bound {
             Some(listener) => Some(listener),
             None if endpoint.direct => Some(TcpListener::bind(endpoint.address).map_err(|_| "Cannot listen at that address.")?),
             None => None,
         };
         let address = endpoint.url.clone().unwrap_or_else(|| endpoint.address.to_string());
-        event("invite", serde_json::json!({"address": address, "room": hex(&room), "invitation": format!("{address} {}", hex(&room))}));
+        let code = if endpoint.direct { hex(&room[..8]) } else { hex(&room) };
+        let qr = if endpoint.direct && endpoint.address.is_ipv4() {
+            relay::invitation_qr(&format!("openfall://pair/{address}/{code}"))?
+        } else { String::new() };
+        event("invite", serde_json::json!({"address": address, "room": code, "invitation": format!("{address} {code}"), "qr":qr}));
+        let mut tasks = false;
         let mut ch = if let Some(listener) = &listener {
-            endpoint.accept_invite(listener, &me, room, confirm_ui)?
+            endpoint.accept_invite(listener, &me, room, |peer, code| {
+                event("confirm", serde_json::json!({"name":peer.name,"code":check_words(code),"home":"yes"}));
+                let reply = line().unwrap_or_default();
+                tasks = reply == "tasks";
+                tasks || reply == "yes"
+            })?
         } else {
             endpoint.channel(&me, room, true, None, confirm_ui)?
         };
@@ -162,6 +193,7 @@ fn pair_ui(path: &Path, joining: bool) -> Result<()> {
         };
         if local.identity().member() != me.member() { return Err("Device changed during pairing."); }
         local.invite(&mut ch)?;
+        if tasks { local.allow_tasks(ch.peer.sign, true)?; }
     }
     event("done", serde_json::json!("Device linked."));
     Ok(())
@@ -185,24 +217,44 @@ pub fn command(args: &[String]) -> Result<()> {
                 let local = Local::load(&path)?;
                 let me = local.identity().member();
                 let peers: Vec<_> = local.replica.vault().members().iter().filter(|m| m.sign != me.sign)
-                    .map(|m| serde_json::json!({"name":m.name,"id":hex(&m.sign)})).collect();
-                serde_json::json!({"linked":true,"admin":local.is_admin(),"host":local.is_host(),"peers":peers})
+                    .map(|m| serde_json::json!({"name":m.name,"id":hex(&m.sign),"tasks":local.permits(m).to_string()})).collect();
+                serde_json::json!({"linked":true,"admin":local.is_admin(),"host":local.is_host(),"direct":local.endpoint.direct,"computer":local.computer().map(|m| &m.name),"peers":peers})
             };
             println!("{data}");
         }
-        ["listen"] if path.exists() => {
-            let local = Local::load(&path)?;
+        ["phone"] => {
+            if let Err(message) = tasks::phone(&path) { println!("{message}"); }
+        }
+        ["allow-ui" | "deny-ui"] => {
+            Local::load(&path)?.allow_tasks(key(&line()?)?,args[0] == "allow-ui")?;
+            println!("Device settings saved.");
+        }
+        ["listen" | "host"] if path.exists() => {
+            let mut local = Local::load(&path)?;
             if !local.is_host() || local.replica.vault().members().len() < 2 { return Ok(()); }
-            let bind = local.endpoint.address;
+            let mut bind = local.endpoint.address;
+            // A listening socket follows IPv4 lease changes. Only accept LAN connections.
+            if bind.is_ipv4() && !bind.ip().is_loopback() {
+                bind.set_ip(std::net::Ipv4Addr::UNSPECIFIED.into());
+            }
+            let listener = TcpListener::bind(bind).or_else(|_| {
+                bind.set_port(0);
+                TcpListener::bind(bind)
+            }).map_err(|_| "Cannot listen at the linked address.")?;
+            let mut advertised = local.endpoint.address;
+            advertised.set_port(listener.local_addr().map_err(|_| USAGE)?.port());
+            local.move_host(advertised)?;
             drop(local);
-            let listener = TcpListener::bind(bind).map_err(|_| "Cannot listen at the linked address.")?;
+            if args[0] == "host" {
+                return relay::serve_home(listener, &path, Some(tasks::host(path.clone())));
+            }
             std::thread::spawn(|| {
                 let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
                 std::process::exit(0)
             });
             relay::serve_direct(listener, &path)?;
         }
-        ["listen" | "sync"] if !path.exists() => {}
+        ["listen" | "host" | "sync"] if !path.exists() => {}
         ["remove-ui"] => {
             let id = key(&line()?)?;
             let mut local = Local::load(&path)?;
@@ -276,4 +328,16 @@ pub fn command(args: &[String]) -> Result<()> {
         _ => return Err(USAGE),
     }
     Ok(())
+}
+
+#[test]
+fn link_home_invitation_round_trip() {
+    let mut room = relay::room().unwrap();
+    room[8..].fill(0);
+    let code = hex(&room[..8]);
+    assert_eq!(home_code(&code.to_uppercase()).unwrap(), room);
+    assert!(home_code("123").is_err());
+    let qr = relay::invitation_qr(&format!("openfall://pair/127.0.0.1:12345/{code}")).unwrap();
+    assert!(qr.lines().all(|row| row.len() == qr.lines().count()));
+    assert_ne!(check_words("1234567890"), check_words("1234567891"));
 }

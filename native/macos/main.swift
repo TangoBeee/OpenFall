@@ -257,6 +257,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var spokenRun: Bool { get { work.spokenRun } set { work.spokenRun = newValue } }
   var cancelled: Bool { get { work.cancelled } set { work.cancelled = newValue } }
   var linkedListener: Process?
+  var phoneWork: Work?
+  var phonePanel: NSPanel?
   var linkedNetwork: NWPathMonitor?
   var pairing = false
   var lastTranscript = ""
@@ -508,6 +510,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
           if let job = self.running.first(where: { $0.run === process }) { self.work = job }
           defer { if previous.run != nil { self.work = previous } }
           guard !self.checkEvent(status, from: process, edit: { collected.takeEdit() }), self.run === process, !self.cancelled else { return }
+          if self.work.phoneID != nil && self.phoneStatus(status) { return }
           if status.hasPrefix("\u{1}took ") {
             self.added.removeFirst(min(self.added.count, Int(status.dropFirst(6)) ?? 0))
             return
@@ -597,6 +600,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
   /// The task is over, by itself or because it was stopped. Listening goes on as before.
   func ended(_ result: String, _ code: Int32, untouched: Bool = false) {
     let finished = work
+    if finished === phoneWork {
+      endPhone(finished.cancelled ? "Stopped." : code == 0 ? (result.isEmpty ? "Done." : result) : "The task stopped. Check the computer.")
+    }
     if listening, code == 0, result.hasPrefix("Saved shortcut:") || result.hasPrefix("Forgotten") {
       refreshVoiceShortcuts()
     }
@@ -611,7 +617,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       }
     }
     let checkpoint = run?.environment?["OPENFALL_PROGRESS"]
-    let restart = (code == 78 || code == 101) && !untouched && !cancelled && !leaving && added.isEmpty && !work.automatic
+    let restart = finished.phoneID == nil && (code == 78 || code == 101) && !untouched && !cancelled && !leaving && added.isEmpty && !work.automatic
     if cancelled && !leaving, let checkpoint { engine(["checkpoint", "cancel", checkpoint]) }
     let retry = repeatRequest
     repeatRequest = nil
@@ -660,7 +666,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     // The engine says when it ends with a question. Friendly words may well have a "?" in them.
     if !nothing {
       if doubted { task = lastText }
-      asked = !cancelled && status == 0 && (asks || Bubble.asks(message))
+      asked = finished.phoneID == nil && !cancelled && status == 0 && (asks || Bubble.asks(message))
     }
     if status == 0, !cancelled { tried?.done() }
     tried = nil
@@ -956,7 +962,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     self.recovered = recovered
     let key = agent + "|" + model
     work.automatic = laterStarts
-    let canRepeat = recovering == nil && !laterStarts && snapshot == nil && browserTarget == nil && laterPlace.isEmpty && warmable.contains(agent)
+    let canRepeat = work.phoneID == nil && recovering == nil && !laterStarts && snapshot == nil && browserTarget == nil && laterPlace.isEmpty && warmable.contains(agent)
     repeatRequest = canRepeat ? { [weak self, job = work] reason in
       guard let self, job.run == nil else { return }
       guard self.running.count < 3 else { self.backlog.append(job); return }

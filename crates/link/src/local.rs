@@ -13,6 +13,8 @@ struct Settings {
     endpoint: Endpoint,
     #[serde(default)]
     share: Option<bool>,
+    #[serde(default)]
+    tasks: Vec<Member>,
 }
 pub struct Local {
     db: Connection,
@@ -21,6 +23,7 @@ pub struct Local {
     last: Option<String>,
     dirty: bool,
     share: Option<bool>,
+    tasks: Vec<Member>,
 }
 impl Local {
     pub fn create(path: &Path, r: Replica, endpoint: Endpoint) -> Result<Self> {
@@ -36,7 +39,7 @@ impl Local {
         opts.open(path).map_err(|_| LOCAL)?;
         let db = Connection::open(path).map_err(|_| LOCAL)?;
         db.execute_batch("CREATE TABLE memory(id INTEGER PRIMARY KEY, settings BLOB, record BLOB, last TEXT, dirty INTEGER); BEGIN IMMEDIATE").map_err(|_|LOCAL)?;
-        let mut local = Self { db, replica: r, endpoint, last: None, dirty: true, share };
+        let mut local = Self { db, replica: r, endpoint, last: None, dirty: true, share, tasks: vec![] };
         local.save_snapshot(&data)?;
         Ok(local)
     }
@@ -47,10 +50,10 @@ impl Local {
         let (settings,data,last,dirty):(Vec<u8>,Vec<u8>,Option<String>,bool)=db.query_row(
             "SELECT settings,record,last,dirty FROM memory WHERE id=1 AND length(record)<=262144 AND length(settings)<32768",
             [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(|_|LOCAL)?;
-        let Settings { me, vault, endpoint, share } = serde_json::from_slice(&settings).map_err(|_| LOCAL)?;
+        let Settings { me, vault, endpoint, share, tasks } = serde_json::from_slice(&settings).map_err(|_| LOCAL)?;
         let mut replica = Replica::new(me, vault)?;
         replica.apply(&data)?;
-        Ok(Self { db, replica, endpoint, last, dirty, share })
+        Ok(Self { db, replica, endpoint, last, dirty, share, tasks })
     }
     /// The shared facts and the number of devices, only to read: waits for nobody and holds nothing.
     pub fn peek(path: &Path) -> Result<(Vec<Vec<String>>, usize, Option<bool>)> {
@@ -119,15 +122,21 @@ impl Local {
         self.db.execute_batch("COMMIT").map_err(|_| LOCAL)?;
         let mut copy = Replica::new(self.replica.me.clone(), self.replica.vault.clone())?;
         relay::carry(&mut copy, &self.replica)?;
-        let result = if pulling { self.endpoint.pull(&mut copy) } else { self.endpoint.sync(&mut copy, self.dirty) };
+        let result = if self.endpoint.direct {
+            relay::sync_home(&self.endpoint, &mut copy)
+        } else {
+            let sync = if pulling { self.endpoint.pull(&mut copy) } else { self.endpoint.sync(&mut copy, self.dirty) };
+            sync.map(|_| self.endpoint.address)
+        };
         self.db.execute_batch("BEGIN IMMEDIATE").map_err(|_| LOCAL)?;
         if self.version()? != before {
             return Err(CHANGED);
         }
-        result?;
-        if self.dirty && !pulling || copy.vault.generation != self.replica.vault.generation
+        let address = result?;
+        if self.endpoint.address != address || self.dirty && !pulling || copy.vault.generation != self.replica.vault.generation
             || copy.doc.transact().snapshot() != self.replica.doc.transact().snapshot()
         {
+            self.endpoint.address = address;
             self.replica = copy;
             if !pulling { self.dirty = false; }
             self.save()?;
@@ -150,6 +159,7 @@ impl Local {
             vault: self.replica.vault.clone(),
             endpoint: self.endpoint.clone(),
             share: self.share,
+            tasks: self.tasks.clone(),
         })
         .map_err(|_| LOCAL)?;
         self.db
@@ -172,6 +182,7 @@ impl Local {
             if e == CHANGED || e == LOCAL { return Err(e); }
         }
         self.replica.remove(sign)?;
+        self.tasks.retain(|m| m.sign != sign);
         self.dirty = true;
         self.save()?;
         Ok(())
@@ -228,6 +239,41 @@ impl Local {
     }
     pub fn is_admin(&self) -> bool {
         self.identity().member.sign == self.replica.vault.admin
+    }
+    pub fn computer(&self) -> Option<&Member> {
+        self.replica.vault.members.iter().find(|m| m.sign == self.replica.vault.admin)
+    }
+    pub fn may_run(path: &Path, peer: &Member) -> bool {
+        let read = || -> Option<Settings> {
+            let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+            db.busy_timeout(std::time::Duration::from_millis(100)).ok()?;
+            let data: Vec<u8> = db.query_row("SELECT settings FROM memory WHERE id=1 AND length(settings)<32768", [], |r| r.get(0)).ok()?;
+            serde_json::from_slice(&data).ok()
+        };
+        read().is_some_and(|s| s.endpoint.direct && s.vault.admin == s.me.member.sign
+            && s.tasks.contains(peer) && s.vault.members.contains(peer))
+    }
+    pub fn permits(&self, peer: &Member) -> bool {
+        self.is_host() && self.tasks.contains(peer) && self.replica.vault.members.contains(peer)
+    }
+    pub fn allow_tasks(&mut self, sign: Key, on: bool) -> Result<()> {
+        if !self.is_host() || sign == self.replica.me.member.sign { return Err(BAD); }
+        let peer = self.replica.vault.members.iter().find(|m| m.sign == sign).ok_or(BAD)?;
+        self.tasks.retain(|m| m.sign != sign);
+        if on { self.tasks.push(peer.clone()); }
+        self.save()
+    }
+    pub fn move_host(&mut self, address: std::net::SocketAddr) -> Result<()> {
+        if !self.is_host() { return Err(BAD); }
+        self.remember_home(address)
+    }
+    pub(crate) fn remember_home(&mut self, address: std::net::SocketAddr) -> Result<()> {
+        if !self.endpoint.direct { return Err(BAD); }
+        if self.endpoint.address != address {
+            self.endpoint = Endpoint::direct(address)?;
+            self.save()?;
+        }
+        Ok(())
     }
     pub fn is_host(&self) -> bool {
         self.endpoint.direct && self.is_admin()

@@ -34,6 +34,7 @@ public final class Main extends Activity {
     private JSONObject devices = new JSONObject();
     private String linkMessage = "";
     private int linkForm;
+    private String invitation = "";
 
     static Intent listen(Context c) {
         return new Intent().setClassName(c,c.getPackageName()+".Listen").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -56,6 +57,15 @@ public final class Main extends Activity {
     }
 
     private void route(Intent intent) {
+        String url = intent.getDataString();
+        if (Intent.ACTION_VIEW.equals(intent.getAction()) && !linking && url != null && url.length() < 96
+                && url.matches("openfall://pair/[0-9]{1,3}(?:[.][0-9]{1,3}){3}:[0-9]{1,5}/[0-9a-f]{16}")) {
+            invitation = url.substring("openfall://pair/".length()).replace('/', ' ');
+            intent.setData(null);
+            linkForm = 2;
+            show(7);
+            return;
+        }
         if (Endpoint.preview() && intent.hasExtra("page")) page = intent.getIntExtra("page",0);
         else if ("org.openfall.KEY".equals(intent.getAction()) && prefs.getBoolean("ready",false)) page = 3;
         else if ("org.openfall.LINKED".equals(intent.getAction())) { openLinks(); return; }
@@ -511,6 +521,13 @@ public final class Main extends Activity {
         LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(-1,-2,1);
         column.addView(stage,at);
         LinearLayout card = group();
+        if (devices.optBoolean("direct") && !devices.optBoolean("admin")) {
+            row(card,"Run on",session.computer ? devices.optString("computer","Computer") : "This phone",() -> {
+                if (session.running()) return;
+                session.computer = !session.computer;
+                show(4);
+            });
+        }
         String[] tries = has ? new String[]{"Find a cafe near me","Turn on dark mode","Set an alarm for 7:30"}
             : new String[]{"Set an alarm for 7:30","Open Settings","Scroll down"};
         for (String words : tries) row(card,"“"+words+"”","→",() -> start(words));
@@ -567,6 +584,7 @@ public final class Main extends Activity {
     private void linkedReady() {
         if (linking || isDestroyed() || !new File(getFilesDir(),"linked.db").isFile()) return;
         if (linkNetwork == null) {
+            loadLinks();
             ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
                 @Override public void onAvailable(Network network) { runOnUiThread(() -> syncLinks()); }
             };
@@ -614,6 +632,7 @@ public final class Main extends Activity {
             JSONObject found = status;
             runOnUiThread(() -> {
                 devices = found;
+                if (page == 4 && !linking) show(4);
                 if (page == 7 && !linking && linkForm == 0) show(7);
             });
         }).start();
@@ -637,12 +656,16 @@ public final class Main extends Activity {
         boolean linked = devices.optBoolean("linked"), admin = devices.optBoolean("admin");
         if (linkForm != 0 && !linked) {
             boolean joining = linkForm == 2;
-            label(joining ? "Paste the invitation from the computer." : "Leave the address blank to link on this network, or enter a wss:// relay address.");
+            label(joining ? "Check the address and code on the computer." : "Leave the address blank to link on this network, or enter a wss:// relay address.");
             LinearLayout card = group();
             EditText name = linkField(card,"Name for this device",false);
             EditText address = linkField(card,"Local address:port or wss:// relay",false);
             EditText access = linkField(card,"Relay access key",true);
             EditText room = joining ? linkField(card,"Invitation from the computer",false) : null;
+            if (joining && !invitation.isEmpty()) {
+                room.setText(invitation);
+                invitation = "";
+            }
             CheckBox share = new CheckBox(this);
             share.setText("Usually share what I ask Openfall to remember");
             share.setTextColor(ink);

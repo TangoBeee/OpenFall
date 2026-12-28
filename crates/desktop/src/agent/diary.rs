@@ -27,7 +27,7 @@ struct Task {
 fn dir() -> Option<PathBuf> { Some(crate::providers::config_dir()?.join("log")) }
 
 /// No keys, no numbers of people or cards, no addresses, and nothing that follows on a password.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     const SECRET: &[&str] = &["password", "passwort", "passcode", "passphrase", "otp", "pin", "cvv", "cvc", "secret", "verification code", "security code", "one-time code"];
     let text = Disclosure::default().mask(&scrub(text));
     let low = text.to_ascii_lowercase();

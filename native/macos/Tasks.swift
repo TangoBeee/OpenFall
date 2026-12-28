@@ -13,6 +13,8 @@ struct TaskPower {
 }
 
 final class Work {
+  var phoneID: String?
+  var phoneQuestion: Int?
   let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
   var edit: String?
   private var editTimer: Timer?
@@ -193,7 +195,7 @@ extension Composer {
 
   func deskAway(_ away: Bool) {
     guard away || Self.attended() else { return }
-    if away { dropWarm() }
+    if away { stopPhone(); dropWarm() }
     else if listening { tend() }
     for job in running where !job.cancelled {
       if let input = job.pipe { Self.write(away ? "\u{1}desk away" : "\u{1}desk back", to: input) }
@@ -235,6 +237,7 @@ extension Composer {
   }
 
   func route(_ text: String, spoken: Bool) {
+    if phoneWork != nil { stopPhone() }
     if !unsure && checkpointReply(text) { return }
     checkpointOffer = nil
     if (!running.isEmpty || watchRecorder != nil) && Ear.isStop(Ear.bare(text)) { stopRun(); return }

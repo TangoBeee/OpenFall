@@ -22,7 +22,7 @@ final class Island {
     private final ImageView bird, stop, send;
     private final Wave wave;
     private int width, height, top, goal, side;
-    private boolean dot, aside, working, live, editing, full;
+    private boolean dot, aside, working, live, editing;
     boolean hidden;
     private String shown = "";
     private Session.Job asked;
@@ -336,13 +336,11 @@ final class Island {
         }
         WindowMetrics metrics = windows.getCurrentWindowMetrics();
         width = metrics.getBounds().width();
-        // The display tells whether an app hides the status bar, our own small window does not.
-        full = !metrics.getWindowInsets().isVisible(WindowInsets.Type.statusBars());
         Insets safe = metrics.getWindowInsets().getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
         height = metrics.getBounds().height()-safe.bottom;
         top = safe.top+dp(8);
-        boolean focus = s.typing && s.turn.pending == 0;
-        dot = demo ? "dot".equals(s.preview) : !s.active || full && !focus && !s.running() && s.reply.isEmpty();
+        boolean focus = s.typing && (s.turn.pending == 0 || s.job != null && s.job.remote);
+        dot = demo ? "dot".equals(s.preview) : !s.active;
         boolean tick = !live && s.listening;
         live = s.listening && !focus && (demo || s.voice.live());
         working = s.running() || "working".equals(s.preview);
@@ -386,7 +384,7 @@ final class Island {
     private void showBubble(String message,int max) {
         int n = s.turn.pending;
         Session.Job job = s.job;
-        String key = message.isEmpty() ? "" : message+s.expanded+s.action;
+        String key = message.isEmpty() ? "" : message+s.expanded+s.action+System.identityHashCode(s.picture);
         if (shown.equals(key) && asked == job && number == n) return;
         shown = key;
         asked = job;
@@ -400,6 +398,13 @@ final class Island {
         tick();
         bubble.removeAllViews();
         boolean question = n != 0 || "question".equals(s.preview);
+        if (s.picture != null) {
+            ImageView picture = new ImageView(service);
+            picture.setImageBitmap(s.picture);
+            picture.setAdjustViewBounds(true);
+            picture.setMaxHeight(dp(210));
+            bubble.addView(picture,MATCH_PARENT,WRAP_CONTENT);
+        }
         TextView body = text(message);
         body.setGravity(Gravity.START);
         body.setLineSpacing(dp(3),1);

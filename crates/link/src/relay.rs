@@ -1,5 +1,6 @@
 //! Opaque relay storage and authenticated links.
 use super::*;
+mod discovery;
 use rusqlite::{params, Connection};
 use std::{
     collections::HashMap,
@@ -96,7 +97,8 @@ impl Endpoint {
         }
         Ok(Self { address, access: [0; 32], url: None, direct: true })
     }
-    fn websocket(&self) -> Result<Socket> {
+    fn websocket(&self) -> Result<Socket> { self.open_socket("") }
+    fn open_socket(&self, route: &str) -> Result<Socket> {
         if let Some(url) = &self.url {
             let req = url.as_str().into_client_request().map_err(|_| DOWN)?;
             if req.uri().scheme_str() != Some("wss") { return Err(DOWN); }
@@ -110,7 +112,7 @@ impl Endpoint {
         if !self.direct && !self.address.ip().is_loopback() { return Err(DOWN); }
         let tcp = socket(TcpStream::connect_timeout(&self.address, TIME).map_err(|_| DOWN)?)?;
         tungstenite::client::client_with_config(
-            format!("ws://{}/", self.address), MaybeTlsStream::Plain(tcp), Some(config()),
+            format!("ws://{}/{route}", self.address), MaybeTlsStream::Plain(tcp), Some(config()),
         ).map(|(ws, _)| ws).map_err(|_| DOWN)
     }
     fn connect(&self, kind: u8) -> Result<Socket> {
@@ -126,7 +128,7 @@ impl Endpoint {
         self.exchange(r, false, false)
     }
     fn exchange(&self, r: &mut Replica, publish: bool, repair: bool) -> Result<()> {
-        if self.direct { return direct_sync(self, r); }
+        if self.direct { return sync_home(self, r).map(|_| ()); }
         let mut ws = self.connect(1)?;
         let roster = read(&mut ws)?;
         let mut records = Vec::new();
@@ -602,7 +604,7 @@ fn handshake(mut ws: Socket, me: &Identity, initiator: bool, prologue: &[u8], co
         {
             return Err(BAD);
         }
-        if !prologue.is_empty() {
+        if !prologue.is_empty() && prologue != TASK {
             tcp_mut(&mut ws).set_read_timeout(Some(Duration::from_secs(90))).map_err(|_| DOWN)?;
         }
         if !confirm(&peer, &hex(&hs.get_handshake_hash()[..5])) { return Err(BAD); }
@@ -612,6 +614,18 @@ fn handshake(mut ws: Socket, me: &Identity, initiator: bool, prologue: &[u8], co
             return Err(BAD);
         }
         Ok(ch)
+}
+
+pub(crate) fn sync_home(ep: &Endpoint, r: &mut Replica) -> Result<SocketAddr> {
+    match direct_sync(ep, r) {
+        Ok(()) => Ok(ep.address),
+        Err(e) if ep.address.is_ipv4() => {
+            let found = discovery::find(r).map_err(|_| e)?;
+            direct_sync(&found, r)?;
+            Ok(found.address)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn direct_sync(ep: &Endpoint, r: &mut Replica) -> Result<()> {
@@ -631,17 +645,72 @@ fn direct_sync(ep: &Endpoint, r: &mut Replica) -> Result<()> {
     Ok(())
 }
 
+const TASK: &[u8] = b"openfall-task-1";
+pub type Handler = Arc<dyn Fn(Channel) -> Result<()> + Send + Sync>;
+
+pub fn task_channel(path: &Path) -> Result<Channel> {
+    let (ep, r) = {
+        let local = local::Local::load(path)?;
+        if !local.endpoint.direct || local.is_admin() { return Err("Choose a linked home computer."); }
+        (local.endpoint,local.replica)
+    };
+    let admin = r.vault.members.iter().find(|m| m.sign == r.vault.admin).ok_or(BAD)?;
+    let connect = |addr: &Endpoint| handshake(addr.open_socket("task")?, &r.me, false, TASK, |peer, _| peer == admin);
+    let mut ch = match connect(&ep) {
+        Ok(ch) => ch,
+        Err(_) => {
+            let found = discovery::find(&r)?;
+            let ch = connect(&found)?;
+            let mut current = local::Local::load(path)?;
+            if current.identity().member != r.me.member || current.computer() != Some(admin) { return Err(BAD); }
+            if current.endpoint.address == ep.address { current.remember_home(found.address)?; }
+            ch
+        }
+    };
+    tcp_mut(&mut ch.ws).set_read_timeout(Some(TIME)).map_err(|_| DOWN)?;
+    Ok(ch)
+}
+
+#[cfg(test)]
 fn direct_client(stream: TcpStream, path: &Path) -> Result<()> {
-    let ws = accept_direct(stream)?;
+    home_client(stream, path, None)
+}
+
+fn home_client(stream: TcpStream, path: &Path, handler: Option<Handler>) -> Result<()> {
+    let here = Endpoint::direct(stream.local_addr().map_err(|_| DOWN)?)?;
+    Endpoint::direct(stream.peer_addr().map_err(|_| DOWN)?)?;
+    let mut task = false;
+    let ws = tungstenite::accept_hdr_with_config(MaybeTlsStream::Plain(socket(stream)?),
+        |request: &tungstenite::handshake::server::Request, response| {
+            task = request.uri().path() == "/task";
+            Ok(response)
+        }, Some(config())).map_err(|_| DOWN)?;
     let (me, vault) = {
         let local = local::Local::load(path)?;
         (local.replica.me.clone(), local.replica.vault.clone())
     };
     if me.member.sign != vault.admin { return Err(BAD); }
+    if task {
+        let mut ch = handshake(ws, &me, true, TASK, |m, _| m.sign != vault.admin && vault.members.contains(m))?;
+        tcp_mut(&mut ch.ws).set_read_timeout(Some(TIME)).map_err(|_| DOWN)?;
+        let Some(handle) = handler else {
+            return ch.send(br#"{"done":"This device cannot run phone tasks."}"#);
+        };
+        if !local::Local::load(path)?.permits(&ch.peer) {
+            return ch.send(br#"{"done":"Turn on tasks for this device on the computer."}"#);
+        }
+        {
+            let mut local = local::Local::load(path)?;
+            if local.identity().member != me.member || !local.permits(&ch.peer) { return Err(BAD); }
+            local.move_host(here.address)?;
+        }
+        return handle(ch);
+    }
     let mut ch = handshake(ws, &me, true, &[], |m, _| m.sign != vault.admin && vault.members.contains(m))?;
     let mut copy = {
-        let local = local::Local::load(path)?;
+        let mut local = local::Local::load(path)?;
         if !local.replica.vault.members.contains(&ch.peer) || local.replica.me.member != me.member { return Err(BAD); }
+        local.move_host(here.address)?;
         local.replica
     };
     ch.send(&serde_json::to_vec(&copy.vault).map_err(|_| BAD)?)?;
@@ -654,12 +723,18 @@ fn direct_client(stream: TcpStream, path: &Path) -> Result<()> {
 }
 
 pub fn serve_direct(listener: TcpListener, path: &Path) -> Result<()> {
+    serve_home(listener, path, None)
+}
+
+pub fn serve_home(listener: TcpListener, path: &Path, handler: Option<Handler>) -> Result<()> {
+    discovery::listen(path, listener.local_addr().map_err(|_| DOWN)?);
     let path = Arc::new(path.to_path_buf());
     let mut rate = Rate::new();
     for stream in listener.incoming().flatten() {
         if Arc::strong_count(&path) > 8 || rate.take(12).is_err() { continue; }
         let path = path.clone();
-        let _ = std::thread::Builder::new().spawn(move || { let _ = direct_client(stream, &path); });
+        let handle = handler.clone();
+        let _ = std::thread::Builder::new().spawn(move || { let _ = home_client(stream, &path, handle); });
     }
     Err(DOWN)
 }
@@ -766,4 +841,86 @@ fn link_relay_isolates_and_removes_vaults() {
     worker.join().unwrap();
     let db = Connection::open(path).unwrap();
     assert_eq!(db.query_row("SELECT count(*) FROM snapshots", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn link_move_keeps_the_verified_address() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let dir = tempfile::tempdir_in(root).unwrap();
+    let path = dir.path().join("host.db");
+    let other = dir.path().join("phone.db");
+    let old = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stale = Endpoint::direct(old.local_addr().unwrap()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let present = Endpoint::direct(listener.local_addr().unwrap()).unwrap();
+    drop(old);
+    let host = Identity::new("Desk").unwrap();
+    let phone = Identity::new("Pocket").unwrap();
+    let mut vault = Vault::new(&host).unwrap();
+    vault.add(&host, phone.member()).unwrap();
+    let mut client = local::Local::create(&other, Replica::new(phone, vault.clone()).unwrap(), stale).unwrap();
+    drop(local::Local::create(&path, Replica::new(host, vault).unwrap(), present.clone()).unwrap());
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let destination = udp.local_addr().unwrap();
+    let job = std::thread::spawn(move || {
+        let me = local::Local::load(&path).unwrap().identity().clone();
+        discovery::answer(&udp, &path, listener.local_addr().unwrap().port(), &me, &mut Rate::new()).unwrap();
+        direct_client(listener.accept().unwrap().0, &path).unwrap();
+    });
+    discovery::TEST_DESTINATION.set(Some(destination));
+    client.sync().unwrap();
+    drop(client);
+    job.join().unwrap();
+    assert_eq!(local::Local::load(&other).unwrap().endpoint.address, present.address);
+}
+
+pub fn invitation_qr(link: &str) -> Result<String> {
+    let qr = qrcode::QrCode::new(link).map_err(|_| BAD)?;
+    Ok(qr.to_colors().chunks(qr.width()).map(|row| row.iter().map(|c|
+        if *c == qrcode::Color::Dark { '1' } else { '0' }).collect::<String>()).collect::<Vec<_>>().join("\n"))
+}
+
+#[cfg(test)]
+#[test]
+fn link_task_requires_a_separate_grant_and_removal_revokes_it() {
+    let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")).unwrap();
+    let path = dir.path().join("host.db");
+    let other = dir.path().join("phone.db");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ep = Endpoint::direct(listener.local_addr().unwrap()).unwrap();
+    let host = Identity::new("Desk").unwrap();
+    let phone = Identity::new("Pocket").unwrap();
+    let peer = phone.member();
+    let mut vault = Vault::new(&host).unwrap();
+    vault.add(&host, peer.clone()).unwrap();
+    drop(local::Local::create(&other, Replica::new(phone, vault.clone()).unwrap(), ep.clone()).unwrap());
+    drop(local::Local::create(&path, Replica::new(host, vault).unwrap(), ep).unwrap());
+    let host_path = path.clone();
+    let job = std::thread::spawn(move || {
+        let handle: Handler = Arc::new(|mut ch| ch.send(b"ready"));
+        for _ in 0..3 {
+            home_client(listener.accept().unwrap().0, &host_path, Some(handle.clone())).unwrap();
+        }
+    });
+    assert_ne!(task_channel(&other).unwrap().receive().unwrap(), b"ready");
+    local::Local::load(&path).unwrap().allow_tasks(peer.sign,true).unwrap();
+    assert!(local::Local::may_run(&path,&peer));
+    assert_eq!(task_channel(&other).unwrap().receive().unwrap(), b"ready");
+    local::Local::load(&path).unwrap().allow_tasks(peer.sign,false).unwrap();
+    assert_ne!(task_channel(&other).unwrap().receive().unwrap(), b"ready");
+    job.join().unwrap();
+    let mut host = local::Local::load(&path).unwrap();
+    host.allow_tasks(peer.sign,true).unwrap();
+    host.remove(peer.sign).unwrap();
+    assert!(!host.permits(&peer));
+    assert!(!local::Local::may_run(&path,&peer));
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = local::Local::load(&other).unwrap();
+    let request = discovery::request(&client.replica, &[1;32]).unwrap();
+    let me = host.identity().clone();
+    drop(host);
+    sender.send_to(&request, udp.local_addr().unwrap()).unwrap();
+    assert!(discovery::answer(&udp,&path,12345,&me,&mut Rate::new()).is_err());
 }

@@ -15,6 +15,14 @@ public class PersonTest {
         return false;
     }
     public static void main(String[] args) throws Exception {
+        assert Turn.picture("show me the window") && !Turn.picture("show me the window tomorrow");
+        assert source("Island").contains("dot = demo ? \"dot\".equals(s.preview) : !s.active;");
+        assert source("Island").contains("input.post(this::keyboard)") && source("Island").contains("input.requestFocus()");
+        assert Turn.computer("On my Mac open notes").equals("open notes");
+        assert Turn.computer("open notes on my computer.").equals("open notes");
+        assert Turn.computer("open notes on my machine") == null;
+        assert Turn.computer("on my macbook shelf") == null;
+        assert Turn.computer("on my computer") == null;
         String main = source("Main"), bridge = source("Bridge"), session = source("Session");
         java.util.List<String> failures = new java.util.ArrayList<>();
         if (!read("android/AndroidManifest.xml").contains("android:name=\".Launch\" android:exported=\"false\"") || !has("activity-alias",".Assist") || !read("android/AndroidManifest.xml").contains("android.permission.BIND_VOICE_INTERACTION") || !read("android/AndroidManifest.xml").contains("android:name=\".Listen\" android:exported=\"false\""))

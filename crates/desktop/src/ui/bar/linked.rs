@@ -10,7 +10,9 @@ enum Event {
 #[derive(Default)]
 pub(super) struct Linked {
     pub(super) open: bool,
-    listener: Option<(mpsc::Sender<()>, thread::JoinHandle<()>)>,
+    listener: Option<(mpsc::Sender<Value>, thread::JoinHandle<()>)>,
+    events: Option<mpsc::Receiver<Value>>,
+    phone: Option<(String, String, String)>,
     updates: Option<mpsc::Receiver<Event>>,
     input: Option<ChildStdin>,
     info: Value,
@@ -37,17 +39,34 @@ fn command(action: &str) -> io::Result<Command> {
 }
 
 impl Linked {
-    pub(super) fn ready(&mut self) {
+    pub(super) fn ready(&mut self, ctx: &egui::Context) {
         crate::link::sync_soon();
         if self.listener.is_some() || !crate::providers::config_dir().is_some_and(|p| p.join("linked.db").is_file()) {
             return;
         }
         let (stop, gone) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        self.events = Some(rx);
+        let ctx = ctx.clone();
         let worker = thread::spawn(move || {
-            let Ok(mut cmd) = command("listen") else { return };
-            if let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn() {
-                let _ = gone.recv();
-                drop(child.stdin.take());
+            let Ok(mut cmd) = command("host") else { return };
+            if let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
+                let Some(mut input) = child.stdin.take() else { return };
+                let Some(output) = child.stdout.take() else { return };
+                thread::spawn(move || {
+                    for line in BufReader::new(output).lines().map_while(Result::ok) {
+                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                            if tx.send(v["data"].clone()).is_err() { return; }
+                            ctx.request_repaint();
+                        }
+                    }
+                    let _ = tx.send(Value::Null);
+                    ctx.request_repaint();
+                });
+                for message in gone {
+                    if writeln!(input, "{message}").is_err() { break; }
+                }
+                drop(input);
                 let _ = child.wait();
             }
         });
@@ -115,7 +134,7 @@ impl Linked {
             self.invite = Value::Null;
             self.confirm = Value::Null;
             if self.form.take().is_some() || self.listener.is_none() && (refresh || self.info["linked"] == true) {
-                self.ready();
+                self.ready(ctx);
             }
             if refresh {
                 let message = self.message.clone();
@@ -131,6 +150,17 @@ impl Linked {
                 ui.monospace(self.invite["address"].as_str().unwrap_or_default());
                 let room = self.invite["room"].as_str().unwrap_or_default();
                 ui.monospace(room);
+                if let Some(qr) = self.invite["qr"].as_str().filter(|s| !s.is_empty()) {
+                    let width = (qr.lines().count() + 8) as f32 * 4.;
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(width,width), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 0., Color32::WHITE);
+                    for (y,row) in qr.lines().enumerate() {
+                        for (x,_) in row.bytes().enumerate().filter(|(_,b)| *b == b'1') {
+                            let origin = rect.min + egui::vec2((x+4) as f32*4.,(y+4) as f32*4.);
+                            ui.painter().rect_filled(egui::Rect::from_min_size(origin,egui::vec2(4.,4.)),0.,Color32::BLACK);
+                        }
+                    }
+                }
                 if ui.button("Copy invitation").clicked() { ctx.copy_text(self.invite["invitation"].as_str().unwrap_or_default().to_owned()); }
             }
             if !self.confirm.is_null() {
@@ -138,9 +168,11 @@ impl Linked {
                 let code = self.confirm["code"].as_str().unwrap_or_default();
                 ui.label(format!("Pair with {name}? Both devices must show {code}."));
                 ui.horizontal(|ui| {
-                    let yes = ui.button("Pair").clicked();
+                    let home = self.confirm["home"] == "yes";
+                    let tasks = home && ui.button("Pair and allow tasks").clicked();
+                    let yes = tasks || ui.button(if home { "Share memory only" } else { "Pair" }).clicked();
                     if yes || ui.button("Cancel").clicked() {
-                        if let Some(mut input) = self.input.take() { let _ = writeln!(input, "{}", if yes { "yes" } else { "no" }); }
+                        if let Some(mut input) = self.input.take() { let _ = writeln!(input, "{}", if tasks { "tasks" } else if yes { "yes" } else { "no" }); }
                         self.confirm = Value::Null;
                     }
                 });
@@ -171,13 +203,19 @@ impl Linked {
             let linked = self.info["linked"] == true;
             let admin = self.info["admin"] == true;
             if linked && !admin { ui.label("Add or remove devices on the computer that started the link."); }
+            let mut grant = None;
             let mut remove = None;
             for peer in self.info["peers"].as_array().into_iter().flatten() {
                 ui.horizontal(|ui| {
                     ui.label(peer["name"].as_str().unwrap_or_default());
+                    let allowed = peer["tasks"] == "true";
+                    if self.info["host"] == true && ui.button(if allowed { "Stop tasks" } else { "Allow tasks" }).clicked() {
+                        grant = Some((if allowed { "deny-ui" } else { "allow-ui" },peer["id"].as_str().unwrap_or_default().to_owned()));
+                    }
                     if admin && ui.button("Remove device").clicked() { remove = peer["id"].as_str().map(str::to_owned); }
                 });
             }
+            if let Some((action,id)) = grant { self.run(ctx, action, id); }
             if let Some(id) = remove { self.run(ctx, "remove-ui", id); }
             if (!linked || admin) && ui.button("Link a device").clicked() {
                 if linked { self.run(ctx, "pair-ui", "{}".into()); }
@@ -190,5 +228,82 @@ impl Linked {
             self.info = Value::Null;
         }
         self.open = open;
+    }
+}
+
+impl Linked {
+    pub(super) fn name(&self, id: &str) -> Option<&str> {
+        self.phone.as_ref().filter(|(job,..)| job == id).map(|(_,_,name)| name.as_str())
+    }
+
+    fn reply(&self, id: &str, mut value: Value) {
+        value["id"] = json!(id);
+        if let Some((tx,_)) = &self.listener { let _ = tx.send(value); }
+    }
+
+    pub(super) fn progress(&mut self, id: &str, event: &TaskEvent) -> bool {
+        let Some((_,phone,_)) = self.phone.as_ref().filter(|(job,..)| job == id) else { return false };
+        match event {
+            TaskEvent::Confirm(c) => {
+                self.reply(phone,json!({"confirm":{"n":c.n,"question":c.question,"about":c.about}}));
+                return true;
+            }
+            TaskEvent::Settled(n) => self.reply(phone,json!({"settled":n})),
+            TaskEvent::Status(step) => self.reply(phone,json!({"step":step.chars().take(160).collect::<String>()})),
+            _ => {}
+        }
+        false
+    }
+
+    pub(super) fn finish(&mut self, id: &str, done: &End) {
+        if self.name(id).is_none() { return; }
+        let (_,phone,_) = self.phone.take().unwrap();
+        let text = match done { End::Words(s) => s.as_str(), End::Tick => "Done.", End::Nothing => "Stopped." };
+        self.reply(&phone,json!({"done":text.chars().take(950).collect::<String>()}));
+    }
+}
+
+impl Bar {
+    pub(super) fn stop_phone(&mut self) {
+        if let Some((job,..)) = self.linked.phone.clone() {
+            self.linked.finish(&job,&End::Nothing);
+            let cmds = self.tasks.stop_one(&job);
+            self.apply_cmds(cmds);
+        }
+    }
+
+    pub(super) fn poll_phone(&mut self, ctx: &egui::Context) {
+        if self.linked.listener.is_none() { self.stop_phone(); return; }
+        while let Some(msg) = self.linked.events.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            let Some(id) = msg["id"].as_str() else { self.stop_phone(); self.linked.listener = None; break };
+            if let Some(text) = msg["start"].as_str() {
+                if !self.inside() {
+                    self.linked.reply(id,json!({"done":"Choose an agent that supports phone approvals on the computer."}));
+                    continue;
+                }
+                if !self.tasks.running.is_empty() || !self.tasks.backlog.is_empty() || self.request.is_some()
+                    || self.live.is_some() || !self.draft.is_empty() || self.listening.is_some() {
+                    self.linked.reply(id,json!({"done":"The computer is busy."}));
+                    continue;
+                }
+                self.drop_check();
+                let commands = self.tasks.start_task(text,false);
+                let job = self.tasks.running.last().unwrap().id.clone();
+                self.linked.phone = Some((job.clone(),id.into(),msg["name"].as_str().unwrap_or("Phone").into()));
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350.,160.)));
+                self.apply_cmds(commands);
+                if !self.procs.contains_key(&job) { self.linked.finish(&job,&End::Nothing); }
+            } else if let Some((job,..)) = self.linked.phone.as_ref().filter(|(_,phone,_)| phone == id) {
+                if msg["stop"] == true { self.stop_phone(); }
+                else if let Some(proc) = self.procs.get(job) {
+                    if let Some(line) = msg["answer"].as_str() { let _ = proc.tx.send(Tell::Wire(line.into())); }
+                    if let Some(text) = msg["more"].as_str() {
+                        let input = if msg["ambient"] == true { Tell::Wire(format!("\x01perhaps {text}")) } else { Tell::More(text.into()) };
+                        let _ = proc.tx.send(input);
+                    }
+                }
+            }
+        }
     }
 }

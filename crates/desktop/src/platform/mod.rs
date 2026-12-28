@@ -368,3 +368,8 @@ pub(crate) fn layout_requested(_said: &str) -> bool {
     #[cfg(not(target_os = "macos"))]
     false
 }
+
+#[cfg(any(test, target_os = "android"))]
+mod android;
+#[cfg(target_os = "android")]
+pub use android::*;

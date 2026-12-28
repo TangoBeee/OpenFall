@@ -1,5 +1,5 @@
 use crate::{cli::desktop, voice::realtime, ui::show, mcp, engine::session::Session};
-#[cfg(all(feature = "mic", not(target_os = "macos")))]
+#[cfg(all(feature = "mic", not(any(target_os = "macos", target_os = "android"))))]
 use crate::voice::mic;
 use std::{io::{self, BufRead}, sync::{atomic::Ordering::SeqCst, Arc}, thread};
 
@@ -13,9 +13,9 @@ pub(crate) fn live(model: String, demo: bool, events: bool, mic: bool) -> Result
     let mut rt = realtime::Realtime::start_voice(&model, gate.as_ref())?;
     let sink = rt.sink();
     // Kept alive for the whole session; dropping it stops the microphone.
-    #[cfg(all(feature = "mic", not(target_os = "macos")))]
+    #[cfg(all(feature = "mic", not(any(target_os = "macos", target_os = "android"))))]
     let _mic = if mic { Some(mic::start(rt.sink())?) } else { None };
-    #[cfg(not(all(feature = "mic", not(target_os = "macos"))))]
+    #[cfg(not(all(feature = "mic", not(any(target_os = "macos", target_os = "android")))))]
     if mic {
         return Err(if cfg!(target_os = "macos") {
             "On macOS the menu bar app captures the microphone: click its mic button.".into()

@@ -264,7 +264,7 @@ fn trash(path: &Path,_home: &Path) -> io::Result<()> {
     if status.success() { Ok(()) } else { denied() }
 }
 
-#[cfg(all(not(test),windows))]
+#[cfg(all(not(test),any(windows, target_os = "android")))]
 fn trash(_path: &Path,_home: &Path) -> io::Result<()> { denied() }
 
 pub(crate) fn has_recent(home: &Path) -> bool {

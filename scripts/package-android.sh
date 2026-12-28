@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+: "${ANDROID_HOME:?Set ANDROID_HOME to the installed SDK}"
+latest() {
+    for dir in "$1"/$2; do
+        [ -d "$dir" ] && printf '%s\n' "$dir"
+    done | sort -V | tail -1
+}
+ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-$(latest "$ANDROID_HOME/ndk" '27.*')}}
+tools=$(latest "$ANDROID_HOME/build-tools" '[0-9]*')
+platform=$(latest "$ANDROID_HOME/platforms" 'android-[0-9]*')
+jar=$platform/android.jar
+# SDK platform names can include a minor version.
+api=${platform##*/android-}
+api=${api%%.*}
+case $api in ''|*[!0-9]*) api=0 ;; esac
+[ -f "$jar" ] && [ "$api" -ge 35 ] || { echo "Install platform 35 or newer." >&2; exit 1; }
+[ -x "$tools/aapt2" ] || { echo "Android build tools missing." >&2; exit 1; }
+case $(uname -s) in
+    Darwin) host=darwin-x86_64 ;;
+    Linux) host=linux-x86_64 ;;
+    *) echo "Build on macOS or Linux." >&2; exit 1 ;;
+esac
+bin=$ndk/toolchains/llvm/prebuilt/$host/bin
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android30-clang
+[ -x "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER" ] || { echo "NDK 27 missing." >&2; exit 1; }
+umask 077
+mkdir -p build
+work=$(mktemp -d "$PWD/build/android.XXXXXXXX")
+mkdir -p "$work/classes" "$work/lib/arm64-v8a"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+cargo build --offline --locked --release --no-default-features -p openfall --target aarch64-linux-android
+"$bin/llvm-strip" -o "$work/lib/arm64-v8a/libopenfall.so" "${CARGO_TARGET_DIR:-target}/aarch64-linux-android/release/openfall"
+"$tools/aapt2" compile --dir android/res -o "$work/res.zip"
+"$tools/aapt2" link -I "$jar" --manifest android/AndroidManifest.xml -o "$work/raw.apk" "$work/res.zip"
+javac --release 11 -encoding UTF-8 -classpath "$jar" -d "$work/classes" android/src/org/openfall/*.java
+"$tools/d8" --lib "$jar" --min-api 30 --output "$work" "$work"/classes/org/openfall/*.class
+(cd "$work" && zip -q -0 raw.apk classes.dex lib/arm64-v8a/libopenfall.so)
+"$tools/zipalign" -f 4 "$work/raw.apk" "$work/aligned.apk"
+keytool -genkeypair -keystore "$work/debug.p12" -alias debug -storepass android -keypass android \
+    -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Openfall Debug"
+"$tools/apksigner" sign --ks "$work/debug.p12" --ks-pass pass:android --out build/openfall.apk "$work/aligned.apk"
+"$tools/apksigner" verify build/openfall.apk
+echo "build/openfall.apk"

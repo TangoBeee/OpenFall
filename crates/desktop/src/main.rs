@@ -16,7 +16,7 @@ use cli::dictate::dictate_command;
 use engine::session;
 use providers::usage;
 use std::env;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use ui::overlay;
 
 const USAGE: &str = concat!("Openfall ", env!("CARGO_PKG_VERSION"), " — let your own agent use your desktop, visibly and safely.
@@ -99,15 +99,15 @@ fn run() -> Result<(), String> {
         Some("setup") => cli::setup::setup(&args)?,
         #[cfg(target_os = "macos")]
         Some("--release-apps") => if let Some(bar) = args.get(1).and_then(|p| p.parse().ok()) { platform::release_apps(bar) },
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         Some("--review") => ui::run(true)?,
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         Some("--summoned") => ui::run_summoned()?,
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         Some("--shortcut-agent") => ui::shortcut::run_agent()?,
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         Some("--overlay") => overlay::run()?,
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         None => ui::run(false)?,
         Some("--version" | "-V") => println!("openfall {}", env!("CARGO_PKG_VERSION")),
         _ => println!("{USAGE}"),

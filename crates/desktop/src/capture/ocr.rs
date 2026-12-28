@@ -206,3 +206,6 @@ fn requires_one_complete_label() {
     assert!(unique_label(&[b], "Save").is_none());
     assert!(unique_label(&[a.clone(), a], "Save").is_none());
 }
+
+#[cfg(target_os = "android")]
+fn recognize(_: &Shot, _: bool) -> Option<Vec<Label>> { None }

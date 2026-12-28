@@ -183,6 +183,8 @@ fn exclusive(from: &Path,to: &Path) -> io::Result<()> {
     let (a,b) = (CString::new(from.as_os_str().as_bytes())?,CString::new(to.as_os_str().as_bytes())?);
     #[cfg(target_os="macos")]
     let rc = unsafe { libc::renamex_np(a.as_ptr(),b.as_ptr(),libc::RENAME_EXCL) };
+    #[cfg(target_os = "android")]
+    let rc = unsafe { libc::syscall(libc::SYS_renameat2, -100, a.as_ptr(), -100, b.as_ptr(), 1) };
     #[cfg(target_os="linux")]
     let rc = {
         extern "C" { fn renameat2(fd: i32,a: *const std::ffi::c_char, other: i32,b: *const std::ffi::c_char, flags: u32) -> i32; }

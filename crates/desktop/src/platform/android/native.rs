@@ -1,0 +1,148 @@
+use super::*;
+use crate::{agent, engine::session::{Desktop, Op, Session}, keep_out, platform::{self, Identity, Pick}};
+use std::{io::BufReader, os::unix::net::UnixStream, sync::{Mutex, OnceLock}, time::Duration};
+
+type Link = BufReader<UnixStream>;
+
+fn connect() -> Result<Link> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let name = std::env::var("OPENFALL_SOCKET").map_err(|_| LOST)?;
+    let word = std::env::var("OPENFALL_WORD").map_err(|_| LOST)?;
+    if name.len() > 100 || name.is_empty() || word.len() < 32 { return Err(LOST.into()); }
+    // Abstract addresses have a leading zero and no trailing terminator.
+    let socket = unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 { return Err(LOST.into()); }
+        let socket = UnixStream::from_raw_fd(fd);
+        let mut addr: libc::sockaddr_un = std::mem::zeroed();
+        addr.sun_family = libc::AF_UNIX as _;
+        for (to,from) in addr.sun_path[1..].iter_mut().zip(name.bytes()) { *to = from as _; }
+        let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + name.len();
+        if libc::connect(socket.as_raw_fd(), (&addr as *const libc::sockaddr_un).cast(), len as _) != 0 {
+            return Err(LOST.into());
+        }
+        let mut peer: libc::ucred = std::mem::zeroed();
+        let mut size = std::mem::size_of_val(&peer) as libc::socklen_t;
+        if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(), &mut size) != 0 || peer.uid != libc::geteuid() {
+            return Err(LOST.into());
+        }
+        socket
+    };
+    let timeout = Some(Duration::from_secs(5));
+    socket.set_read_timeout(timeout).map_err(|_| LOST)?;
+    socket.set_write_timeout(timeout).map_err(|_| LOST)?;
+    let mut io = BufReader::new(socket);
+    exchange(&mut io,json!({"word":word}))?;
+    Ok(io)
+}
+
+fn call(request: Value) -> Result<Value> {
+    static LINK: OnceLock<Mutex<Result<Link>>> = OnceLock::new();
+    let mut link = LINK.get_or_init(|| Mutex::new(connect())).lock().map_err(|_| LOST)?;
+    let result = exchange(link.as_mut().map_err(|_| LOST)?,request);
+    if result.as_ref().err().map(String::as_str) == Some(LOST) { *link = Err(LOST.into()); }
+    result
+}
+
+#[derive(Deserialize,Clone)]
+struct App { label:String, package:String }
+
+fn checked(app: &App) -> Result<()> {
+    keep_out::rules().app(&app.package)?;
+    keep_out::rules().app(&app.label)
+}
+
+fn launcher(name: &str) -> Result<App> {
+    static APPS: OnceLock<Vec<App>> = OnceLock::new();
+    if APPS.get().is_none() {
+        let _ = APPS.set(serde_json::from_value(call(json!({"op":"apps"}))?).map_err(|_| LOST)?);
+    }
+    let apps = APPS.get().ok_or(LOST)?;
+    let labels: Vec<_> = apps.iter().map(|a| a.label.clone()).collect();
+    let pick = platform::exactly(name,&labels);
+    let Pick::One(label) = pick else { return Err(platform::pick_error(name,pick,&labels)) };
+    let mut found = apps.iter().filter(|a| a.label == label);
+    let app = found.next().ok_or(LOST)?;
+    if found.next().is_some() { return Err("More than one app has that name.".into()); }
+    checked(app)?;
+    Ok(app.clone())
+}
+
+pub fn resolve_name(name:&str) -> Result<String> { Ok(launcher(name)?.label) }
+pub fn has_app(name:&str) -> bool { launcher(name).is_ok() }
+pub fn default_browser_os() -> Option<String> { None }
+pub fn open_folder_os(_: &str) -> Result<()> { Err("Desktop folders are unavailable on Android.".into()) }
+pub fn open_url_os(url:&str, app:Option<&str>) -> Result<()> {
+    let target = crate::net::navigation::normalize_url(url)?;
+    keep_out::rules().url(&target.url)?;
+    if !url.starts_with("https://") { return Err("Only HTTPS pages can be opened.".into()); }
+    if keep_out::rules().active() && app.is_none() { return Err(keep_out::BLOCKED.into()); }
+    let package = app.map(launcher).transpose()?.map(|a| a.package);
+    call(json!({"op":"page","url":target.url,"package":package})).map(drop)
+}
+pub fn doctor() -> Result<String> { call(json!({"op":"front"})).map(|_| "Accessibility connected".into()) }
+pub(crate) fn front_app() -> Option<String> { Some(front().ok()?.0.label) }
+pub(in crate::platform) fn running(_:u32) -> Option<(u32,u64,std::path::PathBuf)> { None }
+
+fn front() -> Result<(App,i32)> {
+    let v = call(json!({"op":"front"}))?;
+    let window = v["window"].as_i64().and_then(|n| i32::try_from(n).ok()).filter(|n| *n>=0).ok_or(BLOCK)?;
+    let app:App = serde_json::from_value(v).map_err(|_| LOST)?;
+    checked(&app)?;
+    Ok((app,window))
+}
+
+#[derive(Default)]
+pub struct Native {
+    pub(in crate::platform) bound: Option<Identity>,
+    label:String,
+}
+
+impl Native {
+    pub fn identity(&self) -> Result<Identity> {
+        let (app,window) = front()?;
+        Ok(Identity::new(0,0,app.package.into(),window.to_string()))
+    }
+}
+impl Desktop for Native {
+    fn attach(&mut self, app:Option<&str>) -> Result<()> {
+        self.bound = None;
+        let (now,window) = front()?;
+        if let Some(name) = app {
+            if launcher(name)?.package != now.package { return Err("Bring that app to the front.".into()); }
+        }
+        self.label = now.label;
+        self.bound = Some(Identity::new(0,0,now.package.into(),window.to_string()));
+        Ok(())
+    }
+    fn app(&self) -> String { self.label.clone() }
+    fn read(&mut self) -> Result<Vec<Node>> {
+        let bound = self.bound.as_ref().ok_or(BLOCK)?;
+        let package = bound.executable.to_str().ok_or(BLOCK)?;
+        let window:i32 = bound.window.parse().map_err(|_| BLOCK)?;
+        let tree = call(json!({"op":"tree","package":package,"window":window}))?;
+        convert(serde_json::from_value(tree).map_err(|_| BLOCK)?,package,window)
+    }
+    fn perform(&mut self,_:Option<usize>,_:&Op) -> Result<()> { Err(BLOCK.into()) }
+    fn open(&mut self,name:&str) -> Result<()> {
+        let app = launcher(name)?;
+        call(json!({"op":"open","package":app.package}))?;
+        self.attach(Some(name))
+    }
+    fn home(&self) -> Option<std::path::PathBuf> { None }
+}
+
+pub(crate) fn direct(session:&mut Session, gate:&dyn Gate, text:&str) -> Result<Option<agent::Outcome>> {
+    let request = if let Some(command) = shortcut(text) {
+        if keep_out::rules().active() { return Err(keep_out::BLOCKED.into()); }
+        command
+    } else if let Some(name) = agent::early::app(text,&has_app) {
+        let app = launcher(&name)?;
+        json!({"op":"open","package":app.package})
+    } else { return Ok(None) };
+    session.begin_acting()?;
+    let message = dispatch(request, text, session.approve, gate, call)?;
+    session.finish(message);
+    Ok(Some(agent::Outcome {message:message.into(),ok:true}))
+}

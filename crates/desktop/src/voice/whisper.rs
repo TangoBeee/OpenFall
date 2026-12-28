@@ -1,17 +1,17 @@
 //! Local dictation. Only the WAV path and model path go to the local executable.
 
 use crate::engine::session::Result;
-#[cfg(feature = "mic")]
+#[cfg(all(feature = "mic", not(target_os = "android")))]
 use std::{env, fs, io::Write, path::PathBuf, process::Command, sync::mpsc, time::{Duration, Instant}};
 
-#[cfg(not(feature = "mic"))]
+#[cfg(not(all(feature = "mic", not(target_os = "android"))))]
 #[allow(dead_code)] // CLI and bar entry points are wired separately.
 pub fn dictate() -> Result<String> {
     Err("This build has no microphone support. Enable the mic feature.".into())
 }
 
 /// Blocking, for the CLI or a worker thread in the bar.
-#[cfg(feature = "mic")]
+#[cfg(all(feature = "mic", not(target_os = "android")))]
 #[allow(dead_code)] // CLI and bar entry points are wired separately.
 pub fn dictate() -> Result<String> {
     let cli = env::split_paths(&env::var_os("PATH").unwrap_or_default())
@@ -37,7 +37,7 @@ pub fn dictate() -> Result<String> {
     Ok(text)
 }
 
-#[cfg(feature = "mic")]
+#[cfg(all(feature = "mic", not(target_os = "android")))]
 fn record() -> Result<Vec<i16>> {
     let (tx, rx) = mpsc::channel();
     #[cfg(not(target_os = "macos"))]
@@ -57,10 +57,10 @@ fn record() -> Result<Vec<i16>> {
     Err("No complete utterance in 60 seconds. Speak and pause to finish.".into())
 }
 
-#[cfg(feature = "mic")]
+#[cfg(all(feature = "mic", not(target_os = "android")))]
 struct Wav(PathBuf);
 
-#[cfg(feature = "mic")]
+#[cfg(all(feature = "mic", not(target_os = "android")))]
 impl Wav {
     fn create(samples: &[i16]) -> Result<Self> {
         let id = getrandom::u64().map_err(|_| "Cannot generate a temporary filename.")?;
@@ -92,14 +92,14 @@ impl Wav {
     }
 }
 
-#[cfg(feature = "mic")]
+#[cfg(all(feature = "mic", not(target_os = "android")))]
 impl Drop for Wav {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
 }
 
-#[cfg(all(test, feature = "mic"))]
+#[cfg(all(test, feature = "mic", not(target_os = "android")))]
 mod tests {
     use super::*;
 

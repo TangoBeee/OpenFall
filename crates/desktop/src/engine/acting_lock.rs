@@ -12,9 +12,9 @@ fn directory() -> io::Result<PathBuf> {
         fn geteuid() -> u32;
     }
     let uid = unsafe { geteuid() };
-    #[cfg(not(test))]
+    #[cfg(not(any(test, target_os = "android")))]
     let dir = PathBuf::from(format!("/tmp/openfall-{uid}"));
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "android"))]
     let dir = std::env::temp_dir().join(format!("openfall-{uid}"));
     match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),

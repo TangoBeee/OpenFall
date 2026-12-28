@@ -252,6 +252,8 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     session.show.status("Thinking");
     if !loaded && !session.starts.fired() { session.history = agent::Conversation::load(demo); }
     if !demo { session.memory = agent::memory::Memory::load(); }
+    #[cfg(target_os = "android")]
+    { session.memory.off = true; }
     session.spoken = also.is_some();
     if !demo && !session.starts.fired() && (session.starts.on() || session.spoken) { session.later = agent::later::Later::unopened(); }
     session.hearings = also.unwrap_or_default();
@@ -295,6 +297,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     };
     let disabled = outcome.as_ref().is_ok_and(|o| o.message == agent::later::OFF);
     agent::diary::end(&outcome, disabled || session.overheard || session.private_answer);
+    #[cfg(not(target_os = "android"))]
     if !disabled && !session.starts.fired() && session.history.save(demo).is_err() { eprintln!("Could not update conversation history."); }
     match outcome {
         Ok(o) => {
@@ -426,6 +429,10 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     let text = chosen.as_deref().unwrap_or(text);
     let plainly = !session.unconfirmed && !showing && !conflict;
     let localized = plainly.then(|| agent::words::normalize(text)).flatten();
+    #[cfg(target_os = "android")]
+    if native && plainly && !session.placed() && !session.needs_access {
+        if let Some(done) = platform::direct(session, gate, text)? { return Ok(done); }
+    }
     let watch = plain && !conflict && !session.demo && early.is_empty();
     if watch && !session.starts.on() && agent::later::disabled_watch(text) {
         session.finish(agent::later::OFF);
@@ -836,6 +843,9 @@ pub(crate) fn website_in(session: &mut Session, gate: &mcp::Control, site: &navi
         c.arg("url.dll,FileProtocolHandler");
         c
     };
+    #[cfg(target_os = "android")]
+    let ok = platform::open_url_os(&url, browser).is_ok();
+    #[cfg(not(target_os = "android"))]
     let ok = open.arg(&url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

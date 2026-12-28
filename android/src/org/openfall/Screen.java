@@ -2,8 +2,6 @@ package org.openfall;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
-import android.app.KeyguardManager;
-import android.content.pm.ApplicationInfo;
 import android.graphics.Bitmap;
 import android.graphics.Path;
 import android.graphics.Rect;
@@ -29,7 +27,7 @@ final class Screen {
     final Hands service;
     final String owner;
     final int window;
-    final String activity;
+    volatile String activity;
     private String verdict;
     private long ticket;
     private List<Item> seen;
@@ -39,96 +37,156 @@ final class Screen {
     private int count;
     private int size;
 
+    private static final String[] SECRET_WORDS = {
+        "pin", "otp", "2fa", "cvv", "cvc", "ssn", "mfa", "tan", "bic"
+    };
+    private static final String[] SECRET_PHRASES = {
+        "passphrase", "pass word", "password", "passcode", "passwd",
+        "credit card", "debit card", "card number", "card expiry", "card expiration",
+        "exp date", "expiration date", "pin code", "security code", "verification code",
+        "auth code", "sms code", "confirmation code", "access code", "sort code",
+        "bank code", "swift code", "routing number", "bank account", "account number",
+        "iban", "one time", "one-time", "totp", "smsotp", "2faappotp",
+        "secret", "api key", "apikey", "token", "seed phrase", "recovery phrase",
+        "private key", "social security"
+    };
+
     Screen(Hands s, String pkg, int id, String name) {
         service = s; owner = pkg; window = id; activity = name;
     }
 
     private static void require(boolean ok) {
-        if (!ok) throw new SecurityException();
+        if (!ok) throw new IllegalStateException();
     }
 
-    private Rect current() throws Exception {
-        require(service.front == this && window >= 0 && Turn.external(service.getPackageName(),owner)
-            && !service.getSystemService(KeyguardManager.class).isKeyguardLocked());
-        ApplicationInfo app = service.getPackageManager().getApplicationInfo(owner,0);
-        require((app.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) == 0);
-        for (AccessibilityWindowInfo w : service.getWindows()) {
-            if (!w.isActive()) continue;
-            require(w.isFocused() && w.getId() == window && w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION);
-            Rect bounds = new Rect();
-            w.getBoundsInScreen(bounds);
-            require(!bounds.isEmpty());
-            return bounds;
-        }
-        throw new SecurityException();
+    private AccessibilityWindowInfo activeWindow() {
+        require(service.front == this && window >= 0);
+        if (!service.allowed(owner, activity, null)) throw new SecurityException();
+        AccessibilityWindowInfo w = service.activeWindow();
+        require(w != null && w.getId() == window && owner.equals(Hands.windowPackage(w)));
+        if (!service.allowed(owner, activity, w)) throw new SecurityException();
+        Rect bounds = new Rect();
+        w.getBoundsInScreen(bounds);
+        require(!bounds.isEmpty());
+        return w;
     }
 
-    private void check() throws Exception { require(current().equals(area)); }
+    private Rect current() {
+        Rect bounds = new Rect();
+        activeWindow().getBoundsInScreen(bounds);
+        return bounds;
+    }
 
-    private void picture(CompletableFuture<Object> answer, boolean model, boolean retry) {
+    private void check() { require(current().equals(area)); }
+
+    private void picture(CompletableFuture<Object> answer, boolean model, int retries) {
         if (answer.isDone()) return;
         try {
             check();
             AccessibilityService.TakeScreenshotCallback callback = new AccessibilityService.TakeScreenshotCallback() {
                 @Override public void onFailure(int code) {
-                    if (retry && code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
-                        new Handler(service.getMainLooper()).postDelayed(() -> picture(answer,model,false), 1100);
-                    } else answer.complete(code == AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW ? "secure" : "unknown");
+                    if (code == AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
+                        answer.complete("secure");
+                    } else if (retries > 0 && code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                        new Handler(service.getMainLooper()).postDelayed(() -> picture(answer, model, retries - 1), 1100);
+                    } else if (retries > 0 && (code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR
+                            || code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_WINDOW)) {
+                        new Handler(service.getMainLooper()).postDelayed(() -> picture(answer, model, retries - 1), 250);
+                    } else {
+                        answer.complete("unknown");
+                    }
                 }
                 @Override public void onSuccess(AccessibilityService.ScreenshotResult result) {
                     try (HardwareBuffer buffer = result.getHardwareBuffer()) {
                         if (answer.isDone()) return;
                         if (!model && Build.VERSION.SDK_INT >= 34) { answer.complete("public"); return; }
-                        Bitmap hardware = Bitmap.wrapHardwareBuffer(buffer,result.getColorSpace());
+                        Bitmap hardware = Bitmap.wrapHardwareBuffer(buffer, result.getColorSpace());
                         require(hardware != null);
                         Bitmap pixels;
-                        try { pixels = hardware.copy(Bitmap.Config.ARGB_8888,false); }
+                        try { pixels = hardware.copy(Bitmap.Config.ARGB_8888, false); }
                         finally { hardware.recycle(); }
                         try { answer.complete(model ? encode(pixels) : probe(pixels)); }
                         finally { pixels.recycle(); }
                     } catch (Exception failed) { answer.complete("unknown"); }
                 }
             };
-            if (Build.VERSION.SDK_INT >= 34) service.takeScreenshotOfWindow(window,Runnable::run,callback);
-            else service.takeScreenshot(Display.DEFAULT_DISPLAY,Runnable::run,callback);
+            if (Build.VERSION.SDK_INT >= 34) service.takeScreenshotOfWindow(window, Runnable::run, callback);
+            else service.takeScreenshot(Display.DEFAULT_DISPLAY, Runnable::run, callback);
+        } catch (IllegalStateException settling) {
+            if (retries > 0) new Handler(service.getMainLooper()).postDelayed(() -> picture(answer, model, retries - 1), 200);
+            else answer.complete("unknown");
         } catch (Exception failed) { answer.complete("unknown"); }
     }
 
     private Object picture(boolean model) throws Exception {
         CompletableFuture<Object> answer = new CompletableFuture<>();
-        picture(answer,model,true);
-        try { return answer.get(3,TimeUnit.SECONDS); }
+        picture(answer, model, 3);
+        try { return answer.get(4, TimeUnit.SECONDS); }
         catch (java.util.concurrent.TimeoutException timeout) { answer.cancel(false); return "unknown"; }
     }
 
     private String probe(Bitmap pixels) {
         Rect region = new Rect(area);
-        require(new Rect(0,0,pixels.getWidth(),pixels.getHeight()).contains(region));
+        require(new Rect(0, 0, pixels.getWidth(), pixels.getHeight()).contains(region));
         // Exclude bars, keyboards and overlays from evidence of non-black pixels.
         for (AccessibilityWindowInfo w : service.getWindows()) {
             if (w.getId() == window) break;
             Rect cover = new Rect();
             w.getBoundsInScreen(cover);
-            if (!Rect.intersects(region,cover)) continue;
+            if (!Rect.intersects(region, cover)) continue;
             if (cover.top <= region.top) region.top = cover.bottom;
             else region.bottom = cover.top;
         }
         require(!region.isEmpty());
         int[] row = new int[region.width()];
         for (int y = region.top; y < region.bottom; ++y) {
-            pixels.getPixels(row,0,row.length,region.left,y,row.length,1);
+            pixels.getPixels(row, 0, row.length, region.left, y, row.length, 1);
             for (int pixel : row) if ((pixel & 0xffffff) != 0) return "public";
         }
         return "secure";
     }
 
     private static String text(CharSequence value) { return value == null ? "" : value.toString(); }
+
+    private static String normalize(String s) {
+        StringBuilder out = new StringBuilder(s.length() + 8);
+        boolean prevLowerOrDigit = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isUpperCase(c) && prevLowerOrDigit) out.append(' ');
+            if (c == '-' || c == '_' || c == '/' || c == ':') out.append(' ');
+            else out.append(Character.toLowerCase(c));
+            prevLowerOrDigit = Character.isLowerCase(c) || Character.isDigit(c);
+        }
+        return out.toString();
+    }
+
+    static boolean secretText(String text) {
+        if (text == null || text.isEmpty()) return false;
+        String norm = normalize(text);
+        for (String phrase : SECRET_PHRASES) {
+            if (norm.contains(phrase)) return true;
+        }
+        for (String tok : norm.split("[^\\p{Alnum}]+")) {
+            for (String w : SECRET_WORDS) {
+                if (tok.startsWith(w)) {
+                    boolean restDigits = true;
+                    for (int j = w.length(); j < tok.length(); j++) {
+                        if (!Character.isDigit(tok.charAt(j))) { restDigits = false; break; }
+                    }
+                    if (restDigits) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean hidden(AccessibilityNodeInfo n) {
         if (n.isPassword() || (Build.VERSION.SDK_INT >= 34 && n.isAccessibilityDataSensitive())) return true;
         int input = n.getInputType();
         int kind = input & InputType.TYPE_MASK_CLASS;
         int variant = input & InputType.TYPE_MASK_VARIATION;
-        if (kind == InputType.TYPE_CLASS_NUMBER) return true;
+        if (kind == InputType.TYPE_CLASS_NUMBER && variant == InputType.TYPE_NUMBER_VARIATION_PASSWORD) return true;
         return kind == InputType.TYPE_CLASS_TEXT && (variant == InputType.TYPE_TEXT_VARIATION_PASSWORD
             || variant == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD || variant == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD);
     }
@@ -165,61 +223,119 @@ final class Screen {
                     if (!lt.isEmpty()) name = (name + " " + lt).trim();
                 }
                 if (!hint.isEmpty()) name = (name + " " + hint).trim();
-                if (name.isEmpty()) name = label.substring(label.lastIndexOf('/')+1);
-                if (name.isEmpty()) { clean = false; return; }
+                String shortLabel = label.substring(label.lastIndexOf('/') + 1);
+                if (name.isEmpty()) name = shortLabel;
+                if (name.isEmpty() || secretText(name) || secretText(shortLabel)) { clean = false; return; }
             } else if (name.isEmpty()) name = text(n.getText());
             String value = n.isCheckable() ? (n.isChecked() ? "on" : "off") : text(n.getStateDescription());
-            String role = edit ? "textfield" : n.isCheckable() ? "checkbox" : n.isClickable() ? "button"
-                : n.isScrollable() ? "scroll" : n.isHeading() ? "heading" : "text";
+            String cls = text(n.getClassName());
+            String role = edit ? "textfield" : n.isCheckable() ? (cls.endsWith("Switch") ? "switch" : "checkbox")
+                : n.isClickable() ? "button" : n.isScrollable() ? "scroll" : n.isHeading() ? "heading" : "text";
             if (edit || !name.isEmpty() || n.isClickable() || n.isLongClickable() || n.isScrollable() || n.isCheckable()) {
-                JSONObject d = new JSONObject().put("id",id).put("role",role).put("name",name).put("value",value)
-                    .put("label",label).put("bounds",new JSONArray(new int[]{r.left,r.top,r.right,r.bottom}))
-                    .put("enabled",n.isEnabled()).put("focused",n.isFocused()).put("selected",n.isSelected())
-                    .put("click",n.isClickable()).put("long",n.isLongClickable()).put("edit",edit)
-                    .put("scroll",n.isScrollable()).put("sensitive",false);
+                JSONObject d = new JSONObject().put("id", id).put("role", role).put("name", name).put("value", value)
+                    .put("label", label).put("bounds", new JSONArray(new int[]{r.left, r.top, r.right, r.bottom}))
+                    .put("enabled", n.isEnabled()).put("focused", n.isFocused()).put("selected", n.isSelected())
+                    .put("click", n.isClickable()).put("long", n.isLongClickable()).put("edit", edit)
+                    .put("scroll", n.isScrollable()).put("sensitive", false);
                 require((size += d.toString().length()) < 250000);
-                items.add(new Item(n,r,d));
+                items.add(new Item(n, r, d));
             }
         }
         int children = n.getChildCount();
         for (int i = 0; i < children; ++i) {
             AccessibilityNodeInfo child = n.getChild(i);
             if (child == null) continue;
-            visit(child,id+"."+i,depth+1,items);
+            visit(child, id + "." + i, depth + 1, items);
         }
     }
 
     private List<Item> scan() throws Exception {
-        check();
+        AccessibilityWindowInfo w = activeWindow();
+        Rect bounds = new Rect();
+        w.getBoundsInScreen(bounds);
+        require(bounds.equals(area));
         count = size = 0;
-        deadline = SystemClock.uptimeMillis()+450;
+        deadline = SystemClock.uptimeMillis() + 450;
         List<Item> items = new ArrayList<>();
-        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        AccessibilityNodeInfo root = w.getRoot();
         require(root != null && root.refresh());
-        visit(root,"0",0,items);
+        visit(root, "0", 0, items);
         check();
         return items;
     }
 
-    private JSONObject error(String reason) throws Exception { return new JSONObject().put("error",reason); }
-    private JSONObject ok(Object value) throws Exception { return new JSONObject().put("ok",true).put("data",value); }
+    private JSONObject error(String reason) throws Exception { return new JSONObject().put("error", reason); }
+    private JSONObject ok(Object value) throws Exception { return new JSONObject().put("ok", true).put("data", value); }
+
+    private static boolean sameItems(List<Item> aList, List<Item> bList) throws Exception {
+        if (aList == null || bList == null || aList.size() != bList.size()) return false;
+        for (int i = 0; i < aList.size(); i++) {
+            Item a = aList.get(i), b = bList.get(i);
+            if (!a.node.equals(b.node) || a.start != b.start || a.end != b.end) return false;
+            if (a.data.toString().equals(b.data.toString())) continue;
+            boolean interactive = a.data.getBoolean("click") || a.data.getBoolean("long")
+                || a.data.getBoolean("edit") || a.data.getBoolean("scroll")
+                || !"text".equals(a.data.getString("role"));
+            if (interactive || !a.box.equals(b.box)) return false;
+        }
+        return true;
+    }
 
     synchronized JSONObject request(JSONObject q, BooleanSupplier stopped) throws Exception {
         require(owner.equals(q.getString("package")) && window == q.getInt("window") && !stopped.getAsBoolean());
         String op = q.getString("op");
         if (op.equals("tree")) {
             seen = null;
-            area = current();
-            if (verdict == null) verdict = (String)picture(false);
-            if (!"public".equals(verdict)) return error(verdict);
-            clean = true;
-            List<Item> items = scan();
+            long end = SystemClock.uptimeMillis() + 1000;
+            boolean settlingWindow = verdict == null || SystemClock.uptimeMillis() - service.lastWindowChangeMs < 150;
+            List<Item> items = null;
+            List<Item> prev = null;
+            Rect prevArea = null;
+            IllegalStateException last = null;
+            while (!stopped.getAsBoolean()) {
+                try {
+                    if (settlingWindow && prev == null) {
+                        long since = SystemClock.uptimeMillis() - service.lastWindowChangeMs;
+                        if (since < 120) {
+                            long left = end - SystemClock.uptimeMillis();
+                            if (left > 0) service.settle(80, Math.min(250, left), stopped);
+                        }
+                    }
+                    area = current();
+                    if (verdict == null) {
+                        String v = (String) picture(false);
+                        if ("public".equals(v) || "secure".equals(v)) verdict = v;
+                        else return error(v);
+                    }
+                    if (!"public".equals(verdict)) return error(verdict);
+                    clean = true;
+                    long wc = service.windowChanges;
+                    items = scan();
+                    if (!items.isEmpty()) {
+                        boolean stable = wc == service.windowChanges
+                            && (!settlingWindow || (prev != null && area.equals(prevArea) && sameItems(prev, items)));
+                        if (stable || SystemClock.uptimeMillis() >= end) break;
+                        prev = items;
+                        prevArea = new Rect(area);
+                    }
+                } catch (IllegalStateException settling) {
+                    last = settling;
+                    prev = null;
+                    prevArea = null;
+                    if (SystemClock.uptimeMillis() >= end) throw settling;
+                }
+                long left = end - SystemClock.uptimeMillis();
+                if (left <= 0) break;
+                service.settle(settlingWindow && prev != null ? 60 : 120, Math.min(300, left), stopped);
+            }
+            require(!stopped.getAsBoolean());
+            if (items == null) throw last != null ? last : new IllegalStateException();
             JSONArray nodes = new JSONArray();
             for (Item item : items) nodes.put(item.data);
             ticket = Hands.serial.incrementAndGet();
             seen = items;
-            return ok(new JSONObject().put("public",true).put("package",owner).put("window",window)
-                .put("ticket",ticket).put("nodes",nodes));
+            return ok(new JSONObject().put("public", true).put("clean", clean).put("package", owner).put("window", window)
+                .put("ticket", ticket).put("nodes", nodes));
         }
         require(seen != null && ticket == q.getLong("ticket"));
         check();
@@ -228,16 +344,16 @@ final class Screen {
             for (Item item : seen) if (item.data.getBoolean("edit")) {
                 String value = item.value();
                 require((size += value.length()) < 250000);
-                item.data.put("value",value);
-                values.put(item.data.getString("id"),value);
+                item.data.put("value", value);
+                values.put(item.data.getString("id"), value);
             }
             check();
             return ok(values);
         }
-        return act(q,stopped);
+        return act(q, stopped);
     }
 
-    private List<Item> fresh() throws Exception {
+    private List<Item> fresh(String targetId) throws Exception {
         List<Item> live = scan();
         require(live.size() == seen.size());
         for (int i = 0; i < live.size(); i++) {
@@ -245,40 +361,46 @@ final class Screen {
             require(a.node.equals(b.node) && a.start == b.start && a.end == b.end);
             if (a.data.getBoolean("edit")) {
                 String value = a.data.getString("value");
-                a.data.put("value",b.data.getString("value"));
+                a.data.put("value", b.data.getString("value"));
                 require(a.data.toString().equals(b.data.toString()));
-                a.data.put("value",value);
-                b.data.put("value",b.value());
+                a.data.put("value", value);
+                b.data.put("value", b.value());
             }
-            require(a.data.toString().equals(b.data.toString()));
+            if (a.data.toString().equals(b.data.toString())) continue;
+            // Live text updates (such as a ticking clock) on a non-interactive node do not make controls stale.
+            boolean interactive = a.data.getBoolean("click") || a.data.getBoolean("long")
+                || a.data.getBoolean("edit") || a.data.getBoolean("scroll")
+                || !"text".equals(a.data.getString("role"));
+            require(!interactive && !a.data.getString("id").equals(targetId) && a.box.equals(b.box));
         }
         return live;
     }
 
     private JSONObject act(JSONObject q, BooleanSupplier stopped) throws Exception {
         String action = q.getString("op");
-        List<Item> live = fresh();
+        String targetId = q.optString("id");
+        List<Item> live = fresh(targetId);
         if (action.equals("picture")) {
             require(clean && Build.VERSION.SDK_INT >= 34 && !stopped.getAsBoolean());
             Object image = picture(true);
-            if (image instanceof String) return error((String)image);
-            fresh();
+            if (image instanceof String) return error((String) image);
+            fresh("");
             require(clean && !stopped.getAsBoolean());
             return ok(image);
         }
         seen = null;
         long before = service.changes;
         Item target = null;
-        for (Item item : live) if (item.data.getString("id").equals(q.optString("id"))) target = item;
+        for (Item item : live) if (item.data.getString("id").equals(targetId)) target = item;
         check();
         require(!stopped.getAsBoolean());
         boolean sent;
         if (action.equals("drag") || action.equals("tap") || action.equals("long")) {
             int x = q.getInt("x"), y = q.getInt("y");
             if (action.equals("long") && target != null && target.node.isLongClickable()) {
-                require(target.node.isEnabled() && target.box.contains(x,y));
+                require(target.node.isEnabled() && target.box.contains(x, y));
                 sent = target.node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
-            } else sent = gesture(x,y,q.optInt("tx",x),q.optInt("ty",y),action,stopped);
+            } else sent = gesture(x, y, q.optInt("tx", x), q.optInt("ty", y), action, stopped);
         } else {
             require(target != null && target.node.isEnabled());
             AccessibilityNodeInfo n = target.node;
@@ -288,16 +410,16 @@ final class Screen {
                 case "click":
                     sent = n.getActionList().contains(AccessibilityAction.ACTION_CLICK)
                         ? n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                        : gesture(r.centerX(),r.centerY(),r.centerX(),r.centerY(),"tap",stopped);
+                        : gesture(r.centerX(), r.centerY(), r.centerX(), r.centerY(), "tap", stopped);
                     break;
                 case "scroll":
                     boolean down = q.getBoolean("down");
                     AccessibilityAction scroll = down ? AccessibilityAction.ACTION_SCROLL_FORWARD : AccessibilityAction.ACTION_SCROLL_BACKWARD;
                     AccessibilityAction vertical = down ? AccessibilityAction.ACTION_SCROLL_DOWN : AccessibilityAction.ACTION_SCROLL_UP;
-                    int dy = (down ? 1 : -1)*r.height()/3;
+                    int dy = (down ? 1 : -1) * r.height() / 3;
                     if (n.getActionList().contains(vertical)) sent = n.performAction(vertical.getId());
                     else if (n.getActionList().contains(scroll)) sent = n.performAction(scroll.getId());
-                    else sent = gesture(r.centerX(),r.centerY()+dy,r.centerX(),r.centerY()-dy,"swipe",stopped);
+                    else sent = gesture(r.centerX(), r.centerY() + dy, r.centerX(), r.centerY() - dy, "swipe", stopped);
                     break;
                 case "enter":
                     require(n.isFocused() && target.data.getBoolean("edit"));
@@ -311,62 +433,65 @@ final class Screen {
                     if (action.equals("type")) {
                         int a = target.start, b = target.end;
                         String old = target.data.getString("value");
+                        if (a < 0 && b < 0) { a = old.length(); b = old.length(); }
                         require(n.isFocused() && a >= 0 && b >= a && b <= old.length());
-                        insert = old.substring(0,a)+insert+old.substring(b);
+                        insert = old.substring(0, a) + insert + old.substring(b);
                     }
-                    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,insert);
-                    sent = n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,args);
+                    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, insert);
+                    sent = n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
                     break;
                 default: return error("protected");
             }
         }
         if (!sent) return error("failed");
-        return ok(service.changed(before,stopped));
+        return ok(service.changed(before, stopped));
     }
 
     private boolean gesture(int x, int y, int tx, int ty, String kind, BooleanSupplier stopped) throws Exception {
-        require(clean && area.contains(x,y) && area.contains(tx,ty));
-        Rect path = new Rect(Math.min(x,tx),Math.min(y,ty),Math.max(x,tx)+1,Math.max(y,ty)+1);
+        require(clean && area.contains(x, y) && area.contains(tx, ty));
+        Rect path = new Rect(Math.min(x, tx), Math.min(y, ty), Math.max(x, tx) + 1, Math.max(y, ty) + 1);
         for (AccessibilityWindowInfo w : service.getWindows()) {
             if (w.getId() == window) break;
+            if (w.getType() == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+                && service.getPackageName().equals(Hands.windowPackage(w))) continue;
             Rect r = new Rect();
             w.getBoundsInScreen(r);
-            require(!Rect.intersects(path,r));
+            require(!Rect.intersects(path, r));
         }
         Path p = new Path();
-        p.moveTo(x,y);
-        if (x != tx || y != ty) p.lineTo(tx,ty);
+        p.moveTo(x, y);
+        if (x != tx || y != ty) p.lineTo(tx, ty);
         long duration = kind.equals("tap") ? 60 : kind.equals("swipe") ? 270 : 700;
         GestureDescription g = new GestureDescription.Builder()
-            .addStroke(new GestureDescription.StrokeDescription(p,0,duration)).build();
+            .addStroke(new GestureDescription.StrokeDescription(p, 0, duration)).build();
         CompletableFuture<Boolean> done = new CompletableFuture<>();
         check();
         require(!stopped.getAsBoolean());
-        if (!service.dispatchGesture(g,new AccessibilityService.GestureResultCallback() {
+        if (!service.dispatchGesture(g, new AccessibilityService.GestureResultCallback() {
             @Override public void onCompleted(GestureDescription g) { done.complete(true); }
             @Override public void onCancelled(GestureDescription g) { done.complete(false); }
-        },null)) return false;
-        return done.get(1500,TimeUnit.MILLISECONDS);
+        }, null)) return false;
+        return done.get(1500, TimeUnit.MILLISECONDS);
     }
 
     private JSONObject encode(Bitmap source) throws Exception {
-        float scale = Math.min(1f, 960f / Math.max(source.getWidth(),source.getHeight()));
-        int w = Math.round(source.getWidth()*scale), h = Math.round(source.getHeight()*scale);
-        Bitmap b = Bitmap.createScaledBitmap(source,w,h,true);
+        float scale = Math.min(1f, 960f / Math.max(source.getWidth(), source.getHeight()));
+        int w = Math.round(source.getWidth() * scale), h = Math.round(source.getHeight() * scale);
+        Bitmap b = Bitmap.createScaledBitmap(source, w, h, true);
         try {
             java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
-            require(b.compress(Bitmap.CompressFormat.JPEG,82,bytes) && bytes.size() < 700000);
-            int tw = Math.max(1,w/8), th = Math.max(1,h/8);
-            Bitmap small = Bitmap.createScaledBitmap(b,tw,th,true);
-            byte[] thumb = new byte[tw*th];
+            require(b.compress(Bitmap.CompressFormat.JPEG, 82, bytes) && bytes.size() < 700000);
+            int tw = Math.max(1, w / 8), th = Math.max(1, h / 8);
+            Bitmap small = Bitmap.createScaledBitmap(b, tw, th, true);
+            byte[] thumb = new byte[tw * th];
             for (int i = 0; i < thumb.length; ++i) {
-                int c = small.getPixel(i%tw,i/tw);
-                thumb[i] = (byte)(((c>>16 & 255)+2*(c>>8 & 255)+(c & 255))/4);
+                int c = small.getPixel(i % tw, i / tw);
+                thumb[i] = (byte) (((c >> 16 & 255) + 2 * (c >> 8 & 255) + (c & 255)) / 4);
             }
             if (small != b) small.recycle();
-            return new JSONObject().put("thumb",android.util.Base64.encodeToString(thumb,android.util.Base64.NO_WRAP))
-                .put("jpeg",android.util.Base64.encodeToString(bytes.toByteArray(),android.util.Base64.NO_WRAP))
-                .put("rect",new JSONArray(new int[]{area.left,area.top,area.width(),area.height()}));
+            return new JSONObject().put("thumb", android.util.Base64.encodeToString(thumb, android.util.Base64.NO_WRAP))
+                .put("jpeg", android.util.Base64.encodeToString(bytes.toByteArray(), android.util.Base64.NO_WRAP))
+                .put("rect", new JSONArray(new int[]{area.left, area.top, area.width(), area.height()}));
         } finally { if (b != source) b.recycle(); }
     }
 }

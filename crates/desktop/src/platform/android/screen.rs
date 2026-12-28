@@ -5,6 +5,7 @@ pub(super) struct Screen {
     request: Value,
     nodes: Vec<Node>,
     scroll: Vec<bool>,
+    clean: bool,
 }
 
 impl Screen {
@@ -13,8 +14,7 @@ impl Screen {
         let data = call(request.clone())?;
         request["ticket"] = json!(data["ticket"].as_u64().ok_or(BLOCK)?);
         let tree:Tree = serde_json::from_value(data).map_err(|_| BLOCK)?;
-        let scroll = tree.nodes.iter().map(|n| n.scroll).collect();
-        let mut nodes = convert(tree,package,window)?;
+        let (mut nodes, scroll, clean) = convert(tree, package, window)?;
         if nodes.iter().any(|n| n.edit) {
             request["op"] = json!("values");
             let values = call(request.clone())?;
@@ -22,7 +22,7 @@ impl Screen {
                 n.value = values[id(n)?].as_str().ok_or(BLOCK)?.into();
             }
         }
-        Ok(Self { request,nodes,scroll })
+        Ok(Self { request, nodes, scroll, clean })
     }
 
     pub fn nodes(&self) -> Vec<Node> { self.nodes.clone() }
@@ -62,6 +62,7 @@ impl Screen {
     }
 
     pub fn gesture(&self,kind:Option<Gesture>,from:(f64,f64),to:Option<(f64,f64)>) -> Result<Value> {
+        if !self.clean { return Err(BLOCK.into()); }
         let mut q = self.request.clone();
         q["x"] = json!(from.0); q["y"] = json!(from.1);
         if let Some(n) = self.hit(from) { q["id"] = json!(id(n)?); }
@@ -75,6 +76,7 @@ impl Screen {
     }
 
     pub fn picture(&self,call:impl FnOnce(Value)->Result<Value>,full:bool) -> Result<Shot> {
+        if !self.clean { return Err(BLOCK.into()); }
         let mut q = self.request.clone();
         q["op"] = json!("picture");
         let data = call(q)?;
@@ -143,6 +145,38 @@ mod tests {
             assert_eq!(s.action(None,&Op::Key(nav.into())).unwrap()["op"],nav);
         }
         assert!(s.action(None,&Op::Key("ctrl+a".into())).is_err());
+    }
+
+    #[test]
+    fn number_fields_and_page_around_hidden() {
+        // Normal number fields are allowed; card/bank/code/PIN and unlabelled edit fields are hidden.
+        for ok in ["Quantity", "Date", "Height", "Verify sum"] {
+            let s = Screen::read("ink", 7, |q| {
+                Ok(if q["op"] == "tree" { tree(ok, true) } else { json!({"0.0": "12"}) })
+            }).unwrap();
+            assert_eq!(s.nodes()[0].name, ok);
+            assert_eq!(s.nodes()[0].value, "12");
+        }
+        for bad in ["IBAN", "Routing number", "Bank account", "Sort code", "SMS code", "Card expiry", ""] {
+            assert!(Screen::read("ink", 7, |q| {
+                assert_eq!(q["op"], "tree", "values must not be read for {bad}");
+                Ok(tree(bad, true))
+            }).is_err(), "{bad} must be hidden");
+        }
+        // A page with one hidden field is still read and used around it, with picture refused.
+        let mixed = json!({"package":"ink","window":7,"public":true,"ticket":51,"nodes":[
+            {"id":"0.0","name":"Quantity","role":"textfield","value":"","focused":false,"selected":false,"enabled":true,"edit":true,"sensitive":false,"click":true,"bounds":[0,0,100,40]},
+            {"id":"0.1","name":"Card number","role":"textfield","value":"","focused":false,"selected":false,"enabled":true,"edit":true,"sensitive":false,"click":true,"bounds":[0,50,100,90]},
+            {"id":"0.2","name":"Public","role":"button","value":"","focused":false,"selected":false,"enabled":true,"edit":false,"sensitive":false,"click":true,"bounds":[0,100,100,140]}
+        ]});
+        let s = Screen::read("ink", 7, |q| {
+            Ok(if q["op"] == "tree" { mixed.clone() } else { json!({"0.0": "3"}) })
+        }).unwrap();
+        let names: Vec<_> = s.nodes().into_iter().map(|n| n.name).collect();
+        assert_eq!(names, vec!["Quantity", "Public"]);
+        assert_eq!(s.action(Some(0), &Op::Fill("5".into())).unwrap()["id"], "0.0");
+        assert_eq!(s.action(Some(1), &Op::Click).unwrap()["id"], "0.2");
+        assert!(s.picture(|_| panic!("picture must be refused when a hidden field is present"), true).is_err());
     }
 
     #[test]
@@ -297,5 +331,226 @@ mod tests {
         let out = crate::agent::run(&mut s, &gate, "save notes across Ink, Pebble and Fern", &mut model).unwrap();
         assert!(out.ok, "{}", out.message);
         assert_eq!((s.app_name(), stars.get(), model.calls), ("Fern".into(), 4, 4));
+    }
+
+    #[test]
+    fn engine_two_page_flow() {
+        struct Script { history: Vec<String>, calls: usize }
+        impl crate::providers::Model for Script {
+            fn label(&self) -> String { "mock".into() }
+            fn turn(&mut self, prompt: &str, _: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
+                self.history.push(prompt.into());
+                let find = |name: &str| -> Option<String> {
+                    let needle = format!("\"{name}\"");
+                    for msg in self.history.iter().rev() {
+                        for line in msg.lines() {
+                            if line.starts_with("Removed:") { continue; }
+                            let items: Vec<&str> = if let Some(rest) = line.strip_prefix("Added: ").or_else(|| line.strip_prefix("Changed: ")) {
+                                rest.split(" | ").collect()
+                            } else {
+                                vec![line]
+                            };
+                            for item in items {
+                                if let Some(rest) = item.strip_prefix('#') {
+                                    let mut parts = rest.splitn(3, ' ');
+                                    let id = parts.next()?;
+                                    let _role = parts.next()?;
+                                    let tail = parts.next()?;
+                                    if tail.starts_with(&needle) { return Some(id.into()); }
+                                }
+                            }
+                        }
+                        if msg.contains("Elements now (") || msg.contains("Elements now:") || msg.contains("Elements (") {
+                            return None;
+                        }
+                    }
+                    None
+                };
+                let latest = self.history.last().unwrap();
+                let s = self.calls;
+                self.calls += 1;
+                let r = match s {
+                    0 => format!("fill {} \"Sky\"", find("Topic").expect(&format!("step 0 Topic in:\n{latest}"))),
+                    1 => format!("fill {} \"4\"", find("Quantity").expect(&format!("step 1 Quantity in:\n{latest}"))),
+                    2 => format!("click {}", find("Star").expect(&format!("step 2 Star in:\n{latest}"))),
+                    3 => format!("click {}", find("More").expect(&format!("step 3 More in:\n{latest}"))),
+                    4 => format!("fill {} \"Blue\"", find("Note").expect(&format!("step 4 Note in:\n{latest}"))),
+                    5 => format!("click {}", find("Urgent").expect(&format!("step 5 Urgent in:\n{latest}"))),
+                    6 => format!("click {}", find("Apply").expect(&format!("step 6 Apply in:\n{latest}"))),
+                    7 => format!("click {}", find("Back").expect(&format!("step 7 Back in:\n{latest}"))),
+                    8 => format!("fill {} \"Sky 2\"", find("Topic").expect(&format!("step 8 Topic in:\n{latest}"))),
+                    9 => format!("click {}", find("Send").expect(&format!("step 9 Send in:\n{latest}"))),
+                    _ => "done \"Stopped\"".into(),
+                };
+                on_text(&r);
+                Ok(r)
+            }
+        }
+        struct TwoPage {
+            page: usize,
+            topic: String,
+            qty: String,
+            star: bool,
+            note: String,
+            urgent: bool,
+            applied: bool,
+            sends: Rc<Cell<usize>>,
+            screen: Option<Screen>,
+        }
+        impl Desktop for TwoPage {
+            fn app(&self) -> String { "Pebble Fixture".into() }
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn resolve(&self, name: &str) -> Result<String> { Ok(name.into()) }
+            fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+            fn instance(&self) -> Result<Option<crate::platform::Identity>> {
+                Ok(Some(crate::platform::Identity::new(0, 0, "org.openfall.fixture".into(), (10 + self.page).to_string())))
+            }
+            fn rebind(&mut self) -> Result<()> { self.screen = None; Ok(()) }
+            fn read(&mut self) -> Result<Vec<Node>> {
+                let win = (10 + self.page) as i32;
+                let s = Screen::read("org.openfall.fixture", win, |q| {
+                    if q["op"] == "values" {
+                        return Ok(if self.page == 0 {
+                            json!({"0.1": self.topic, "0.2": self.qty})
+                        } else {
+                            json!({"0.1": self.note})
+                        });
+                    }
+                    let nodes = if self.page == 0 {
+                        json!([
+                            {"id":"0.0","name":format!("Sent {}", self.sends.get()),"role":"text","value":"","focused":false,"selected":false,"enabled":true,"edit":false,"sensitive":false,"click":false,"bounds":[0,0,200,30]},
+                            {"id":"0.1","name":"Topic","role":"textfield","value":"","focused":false,"selected":false,"enabled":true,"edit":true,"sensitive":false,"click":true,"bounds":[0,40,200,80]},
+                            {"id":"0.2","name":"Quantity","role":"textfield","value":"","focused":false,"selected":false,"enabled":true,"edit":true,"sensitive":false,"click":true,"bounds":[0,90,200,130]},
+                            {"id":"0.3","name":"Star","role":"switch","value":if self.star {"on"} else {"off"},"focused":false,"selected":false,"enabled":true,"edit":false,"sensitive":false,"click":true,"bounds":[0,140,200,180]},
+                            {"id":"0.4","name":"More","role":"button","value":"","focused":false,"selected":false,"enabled":true,"edit":false,"sensitive":false,"click":true,"bounds":[0,190,200,230]},
+                            {"id":"0.5","name":if self.sends.get() == 0 {"Send".into()} else {format!("Count {}", self.sends.get())},"role":"button","value":"","focused":false,"selected":false,"enabled":true,"edit":false,"sensitive":false,"click":true,"bounds":[0,240,200,280]}
+                        ])
+                    } else {
+                        json!([
+                            {"id":"0.0","name":"Details page","role":"text","value":"","focused":false,"selected":false,"enabled":true,"edit":false,"sensitive":false,"click":false,"bounds":[0,0,200,30]},
+                            {"id":"0.1","name":"Note","role":"textfield","value":"","focused":false,"selected":false,"enabled":true,"edit":true,"sensitive":false,"click":true,"bounds":[0,40,200,80]},
+                            {"id":"0.2","name":"Urgent","role":"switch","value":if self.urgent {"on"} else {"off"},"focused":false,"selected":false,"enabled":true,"edit":false,"sensitive":false,"click":true,"bounds":[0,90,200,130]},
+                            {"id":"0.3","name":if self.applied {"Applied"} else {"Apply"},"role":"button","value":"","focused":false,"selected":false,"enabled":true,"edit":false,"sensitive":false,"click":true,"bounds":[0,140,200,180]},
+                            {"id":"0.4","name":"Back","role":"button","value":"","focused":false,"selected":false,"enabled":true,"edit":false,"sensitive":false,"click":true,"bounds":[0,190,200,230]}
+                        ])
+                    };
+                    Ok(json!({"package":"org.openfall.fixture","window":win,"public":true,"ticket":51,"nodes":nodes}))
+                })?;
+                let n = s.nodes();
+                self.screen = Some(s);
+                Ok(n)
+            }
+            fn perform(&mut self, i: Option<usize>, op: &Op) -> Result<()> {
+                let q = self.screen.take().ok_or(BLOCK)?.action(i, op)?;
+                match (self.page, q["op"].as_str(), q["id"].as_str()) {
+                    (0, Some("fill"), Some("0.1")) => self.topic = q["text"].as_str().unwrap().into(),
+                    (0, Some("fill"), Some("0.2")) => self.qty = q["text"].as_str().unwrap().into(),
+                    (0, Some("click"), Some("0.3")) => self.star = !self.star,
+                    (0, Some("click"), Some("0.4")) => self.page = 1,
+                    (0, Some("click"), Some("0.5")) => self.sends.set(self.sends.get() + 1),
+                    (1, Some("fill"), Some("0.1")) => self.note = q["text"].as_str().unwrap().into(),
+                    (1, Some("click"), Some("0.2")) => self.urgent = !self.urgent,
+                    (1, Some("click"), Some("0.3")) => self.applied = true,
+                    (1, Some("click"), Some("0.4")) => self.page = 0,
+                    _ => return Err(BLOCK.into()),
+                }
+                Ok(())
+            }
+        }
+        let gate = Stop::default();
+        let sends = Rc::new(Cell::new(0));
+        let desk = TwoPage { page: 0, topic: String::new(), qty: String::new(), star: false, note: String::new(), urgent: false, applied: false, sends: sends.clone(), screen: None };
+        let req1 = "Fill the form, update the details page, and send, ask me first";
+        let mut s = Session::new(Box::new(desk), true);
+        s.user_request = req1.into();
+        let mut model = Script { history: vec![], calls: 0 };
+        let out = crate::agent::run(&mut s, &gate, req1, &mut model);
+        assert!(out.is_err(), "Send should be denied");
+        assert_eq!(gate.asks.get(), 1);
+        assert_eq!(sends.get(), 0);
+        assert!(model.calls >= 10, "calls={}", model.calls);
+
+        // Run 2: click Send and allow -> count becomes 1.
+        #[derive(Default)]
+        struct Allow { asks: Cell<usize> }
+        impl Gate for Allow {
+            fn check(&self) -> Result<()> { Ok(()) }
+            fn ask(&self, _: &str, _: &str) -> Result<()> { self.asks.set(self.asks.get() + 1); Ok(()) }
+        }
+        let allow = Allow::default();
+        let desk2 = TwoPage { page: 0, topic: "Sky 2".into(), qty: "4".into(), star: true, note: "Blue".into(), urgent: true, applied: true, sends: sends.clone(), screen: None };
+        let req2 = "Send the form, ask me first";
+        let mut s2 = Session::new(Box::new(desk2), true);
+        s2.user_request = req2.into();
+        let mut model2 = Script { history: vec![], calls: 9 };
+        let out2 = crate::agent::run(&mut s2, &allow, req2, &mut model2).unwrap();
+        assert!(out2.ok, "{}", out2.message);
+        assert_eq!(allow.asks.get(), 1);
+        assert_eq!(sends.get(), 1);
+    }
+
+    #[test]
+    fn stale_action_and_window_move_clear_fresh() {
+        let gate = Stop::default();
+        let clicks2 = Rc::new(Cell::new(0));
+        let win_cell = Rc::new(Cell::new(7i32));
+        let fail_cell = Rc::new(Cell::new(false));
+        struct SharedPhone {
+            win: Rc<Cell<i32>>,
+            fail_once: Rc<Cell<bool>>,
+            clicks: Rc<Cell<usize>>,
+            screen: Option<Screen>,
+        }
+        impl Desktop for SharedPhone {
+            fn app(&self) -> String { "Ink".into() }
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn resolve(&self, name: &str) -> Result<String> { Ok(name.into()) }
+            fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+            fn instance(&self) -> Result<Option<crate::platform::Identity>> {
+                Ok(Some(crate::platform::Identity::new(0, 0, "ink".into(), self.win.get().to_string())))
+            }
+            fn rebind(&mut self) -> Result<()> { self.screen = None; Ok(()) }
+            fn read(&mut self) -> Result<Vec<Node>> {
+                let win = self.win.get();
+                let label = if win == 7 { "Star" } else { "Apply" };
+                let s = Screen::read("ink", win, |_| {
+                    Ok(json!({"package":"ink","window":win,"public":true,"ticket":51,"nodes":[
+                        {"id":"0.0","name":label,"role":"button","value":"","focused":false,"selected":false,"enabled":true,"edit":false,"sensitive":false,"click":true,"bounds":[0,0,100,40]},
+                        {"id":"0.1","name":format!("Count {}", self.clicks.get()),"role":"text","value":"","focused":false,"selected":false,"enabled":true,"edit":false,"sensitive":false,"click":false,"bounds":[0,50,100,80]}
+                    ]}))
+                })?;
+                let n = s.nodes();
+                self.screen = Some(s);
+                Ok(n)
+            }
+            fn perform(&mut self, i: Option<usize>, op: &Op) -> Result<()> {
+                let _q = self.screen.take().ok_or(BLOCK)?.action(i, op)?;
+                if self.fail_once.replace(false) {
+                    return Err("The Android window or control changed. Observe again.".into());
+                }
+                self.clicks.set(self.clicks.get() + 1);
+                Ok(())
+            }
+        }
+        // Case 1: perform consumes self.screen and fails with stale within 60ms of prior step.
+        // catch_up must re-read so the next step gets a fresh screen instead of failing with BLOCK.
+        let desk = SharedPhone { win: win_cell.clone(), fail_once: fail_cell.clone(), clicks: clicks2.clone(), screen: None };
+        let mut s = Session::new(Box::new(desk), true);
+        s.observe(None, &gate).unwrap();
+        s.run(&TAP, &gate).unwrap();
+        fail_cell.set(true);
+        assert!(s.run(&TAP, &gate).is_err());
+        s.catch_up(false, &gate).unwrap();
+        s.run(&TAP, &gate).unwrap();
+        assert_eq!(clicks2.get(), 2);
+
+        // Case 2: window moves within 60ms of prior step -> sync_instance clears nodes ->
+        // catch_up must re-read the new window so listed() has "Apply" (not empty).
+        win_cell.set(8);
+        let err = s.run(&TAP, &gate).unwrap_err();
+        assert!(err.contains("is no longer on screen"), "{err}");
+        s.catch_up(false, &gate).unwrap();
+        let rows = s.listed(20).join("\n");
+        assert!(rows.contains("\"Apply\""), "expected Apply after catch_up, got: {rows:?}");
     }
 }

@@ -3,82 +3,531 @@ package org.openfall;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
 import android.os.Build;
+import android.os.SystemClock;
+import android.util.Log;
+import java.io.BufferedInputStream;
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 // Compiled only into the emulator package. No caller-supplied targets or text.
 public final class Check extends BroadcastReceiver {
+    private static final String TAG = "OpenfallCheck";
     private static final String FIXTURE = "org.openfall.fixture";
     private JSONObject tree;
+    private String pkg = FIXTURE;
     private int window;
 
     @Override public void onReceive(Context context, Intent intent) {
         PendingResult result = goAsync();
+        String screen = intent.getStringExtra("screen");
         new Thread(() -> {
+            long start = SystemClock.uptimeMillis();
             try {
-                run(intent.getStringExtra("screen"));
+                run(context.getApplicationContext(), screen);
+                Log.i(TAG, "CASE " + screen + " PASS " + (SystemClock.uptimeMillis() - start) + " ms");
                 result.setResultCode(71);
-            } catch (Exception failed) { result.setResultCode(72); }
-            finally { result.finish(); }
+            } catch (Exception failed) {
+                Log.e(TAG, "CASE " + screen + " FAIL " + (SystemClock.uptimeMillis() - start) + " ms: " + failed.getMessage(), failed);
+                result.setResultCode(72);
+            } finally { result.finish(); }
         }).start();
     }
 
-    private static void need(boolean yes) { if (!yes) throw new IllegalStateException(); }
-    private static JSONObject call(JSONObject q) throws Exception { return Hands.handle(q,() -> false); }
-    private JSONObject request(String op) throws Exception {
-        JSONObject q = new JSONObject().put("op",op).put("package",FIXTURE).put("window",window);
-        return tree == null ? q : q.put("ticket",tree.getLong("ticket"));
+    private static void need(boolean yes, String reason) {
+        if (!yes) throw new IllegalStateException(reason);
     }
-    private void read() throws Exception { tree = call(request("tree")).getJSONObject("data"); }
-    private JSONObject find(String name) throws Exception {
+
+    private static JSONObject call(JSONObject q) throws Exception {
+        long t = System.nanoTime();
+        JSONObject a = Hands.handle(q, () -> false);
+        Log.i(TAG, q.getString("op") + " " + (System.nanoTime() - t) / 1000000 + " ms " + (a.optBoolean("ok") ? "ok" : a.toString()));
+        return a;
+    }
+
+    private JSONObject request(String op) throws Exception {
+        JSONObject q = new JSONObject().put("op", op).put("package", pkg).put("window", window);
+        return tree == null ? q : q.put("ticket", tree.getLong("ticket"));
+    }
+
+    private void attach(String expectedPkg) throws Exception {
+        JSONObject reply = call(new JSONObject().put("op", "front"));
+        need(reply.optBoolean("ok"), "front failed: " + reply);
+        JSONObject front = reply.getJSONObject("data");
+        pkg = front.getString("package");
+        window = front.getInt("window");
+        if (expectedPkg != null) need(expectedPkg.equals(pkg), "expected package " + expectedPkg + ", got " + pkg);
+        tree = null;
+    }
+
+    private void waitFront(String expectedPkg, int avoidWindow) throws Exception {
+        long end = SystemClock.uptimeMillis() + 3000;
+        JSONObject last = null;
+        while (SystemClock.uptimeMillis() < end) {
+            last = call(new JSONObject().put("op", "front"));
+            if (last.optBoolean("ok")) {
+                JSONObject data = last.getJSONObject("data");
+                String p = data.getString("package");
+                int w = data.getInt("window");
+                boolean pkgOk = expectedPkg == null ? !FIXTURE.equals(p) : expectedPkg.equals(p);
+                if (pkgOk && (avoidWindow < 0 || w != avoidWindow)) {
+                    pkg = p;
+                    window = w;
+                    tree = null;
+                    return;
+                }
+            }
+            SystemClock.sleep(100);
+        }
+        throw new IllegalStateException("front did not settle (expected=" + expectedPkg + ", avoid=" + avoidWindow + ", last=" + last + ")");
+    }
+
+    private void read() throws Exception {
+        JSONObject reply = call(request("tree"));
+        need(reply.optBoolean("ok"), "tree failed: " + reply);
+        tree = reply.getJSONObject("data");
+    }
+
+    private JSONObject findOrNull(String name) throws Exception {
         JSONArray nodes = tree.getJSONArray("nodes");
         for (int i = 0; i < nodes.length(); ++i) {
             JSONObject n = nodes.getJSONObject(i);
             if (name.equals(n.getString("name")) || name.equals("scroll") && n.getBoolean("scroll")) return n;
         }
-        throw new IllegalStateException();
+        return null;
     }
-    private JSONObject action(String op,String name) throws Exception {
-        return request(op).put("id",find(name).getString("id"));
+
+    private JSONObject find(String name) throws Exception {
+        JSONObject n = findOrNull(name);
+        if (n != null) return n;
+        List<String> names = new ArrayList<>();
+        JSONArray nodes = tree.getJSONArray("nodes");
+        for (int i = 0; i < Math.min(nodes.length(), 20); ++i) names.add(nodes.getJSONObject(i).optString("name"));
+        throw new IllegalStateException("missing node \"" + name + "\" in " + names);
     }
-    private void run(String screen) throws Exception {
-        JSONObject front = call(new JSONObject().put("op","front")).getJSONObject("data");
-        need(FIXTURE.equals(front.getString("package")));
-        window = front.getInt("window");
+
+    private JSONObject action(String op, String name) throws Exception {
+        return request(op).put("id", find(name).getString("id"));
+    }
+
+    private void run(Context app, String screen) throws Exception {
+        if ("settings".equals(screen)) {
+            JSONObject open = call(new JSONObject().put("op", "settings"));
+            need(open.optBoolean("ok"), "open settings failed: " + open);
+            waitFront(null, -1);
+            read();
+            int count = tree.getJSONArray("nodes").length();
+            need(count > 3, "Settings list too small: " + count + " in " + pkg);
+            Log.i(TAG, "settings read-only ok: pkg=" + pkg + " nodes=" + count);
+            return;
+        }
+        attach(FIXTURE);
         if ("secure".equals(screen)) {
-            need("secure".equals(call(request("tree")).optString("error")));
+            JSONObject reply = call(request("tree"));
+            need("secure".equals(reply.optString("error")), "expected secure error, got " + reply);
+            return;
+        }
+        if ("engine".equals(screen)) {
+            runEngineFlow(app);
             return;
         }
         read();
         switch (screen) {
-            case "password":
+            case "password": {
                 find("Public");
-                need(!tree.toString().contains("Hidden") && !tree.toString().contains("Dummy"));
-                need(!call(request("picture")).optBoolean("ok"));
+                need(!tree.toString().contains("Hidden") && !tree.toString().contains("Dummy"), "password leaked in tree");
+                JSONObject pic = call(request("picture"));
+                need(!pic.optBoolean("ok"), "picture must be refused on password page");
+                JSONObject click = call(action("click", "Public"));
+                need(click.optBoolean("ok"), "click Public failed around hidden field: " + click);
+                read();
+                find("Public ok");
                 break;
-            case "form":
+            }
+            case "form": {
                 call(request("values")).getJSONObject("data");
-                need(call(action("fill","Topic").put("text","Sky")).getBoolean("ok"));
+                JSONObject fill = call(action("fill", "Topic").put("text", "Sky"));
+                need(fill.optBoolean("ok"), "fill Topic failed: " + fill);
                 read();
-                need("Sky".equals(call(request("values")).getJSONObject("data").getString(find("Topic").getString("id"))));
-                JSONObject old = action("click","Send");
-                need(call(action("click","Star")).getBoolean("ok"));
+                JSONObject vals = call(request("values")).getJSONObject("data");
+                need("Sky".equals(vals.getString(find("Topic").getString("id"))), "Topic value mismatch after fill");
+                // Type with soft keyboard open, then read again.
+                if (!find("Topic").optBoolean("focused")) {
+                    JSONObject focus = call(action("focus", "Topic"));
+                    need(focus.optBoolean("ok"), "focus Topic failed: " + focus);
+                    read();
+                    call(request("values")).getJSONObject("data");
+                }
+                JSONObject type = call(action("type", "Topic").put("text", "!"));
+                need(type.optBoolean("ok"), "type with keyboard open failed: " + type);
                 read();
-                need("on".equals(find("Star").getString("value")));
-                need(!call(old).optBoolean("ok"));
+                JSONObject vals2 = call(request("values")).getJSONObject("data");
+                String afterType = vals2.getString(find("Topic").getString("id"));
+                need("Sky!".equals(afterType) || "!Sky".equals(afterType), "Topic value mismatch after type: " + afterType);
+                JSONObject old = action("click", "Send");
+                JSONObject star = call(action("click", "Star"));
+                need(star.optBoolean("ok"), "click Star failed: " + star);
+                read();
+                need("on".equals(find("Star").getString("value")), "Star not on");
+                need(!call(old).optBoolean("ok"), "stale ticket was accepted");
                 find("Send");
                 break;
-            case "list":
-                if (Build.VERSION.SDK_INT >= 34)
-                    need(call(request("picture")).getJSONObject("data").getString("jpeg").length() > 0);
+            }
+            case "list": {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    JSONObject pic = call(request("picture"));
+                    need(pic.optBoolean("ok") && pic.getJSONObject("data").getString("jpeg").length() > 0, "picture failed on list: " + pic);
+                }
                 JSONArray r = find("Hold").getJSONArray("bounds");
-                need(call(action("long","Hold").put("x",r.getInt(0)+1).put("y",r.getInt(1)+1)).getBoolean("ok"));
+                JSONObject lng = call(action("long", "Hold").put("x", r.getInt(0) + 1).put("y", r.getInt(1) + 1));
+                need(lng.optBoolean("ok"), "long click Hold failed: " + lng);
                 read();
                 find("Held");
-                need(call(action("scroll","scroll").put("down",true)).getBoolean("data"));
+                // Scroll long page to the end.
+                boolean reached = false;
+                for (int i = 0; i < 25; i++) {
+                    if (findOrNull("End") != null) { reached = true; break; }
+                    JSONObject sc = call(action("scroll", "scroll").put("down", true));
+                    need(sc.optBoolean("ok"), "scroll failed at step " + i + ": " + sc);
+                    read();
+                    if (!sc.optBoolean("data")) {
+                        reached = findOrNull("End") != null;
+                        break;
+                    }
+                }
+                need(reached, "did not reach End after scrolling long list");
                 break;
-            default: throw new IllegalStateException();
+            }
+            case "dialog": {
+                int mainWin = window;
+                find("Dialog idle");
+                JSONObject open = call(action("click", "Open dialog"));
+                need(open.optBoolean("ok"), "click Open dialog failed: " + open);
+                waitFront(FIXTURE, mainWin);
+                read();
+                find("App Dialog");
+                JSONObject accept = call(action("click", "Accept"));
+                need(accept.optBoolean("ok"), "click Accept in dialog failed: " + accept);
+                waitFront(FIXTURE, window);
+                read();
+                find("Accepted");
+                break;
+            }
+            case "toast": {
+                JSONObject show = call(action("click", "Show toast"));
+                need(show.optBoolean("ok"), "click Show toast failed: " + show);
+                attach(FIXTURE);
+                read();
+                JSONObject ready = call(action("click", "Ready"));
+                need(ready.optBoolean("ok"), "click Ready during toast failed: " + ready);
+                read();
+                find("Toast ok");
+                break;
+            }
+            case "clock": {
+                find("Ping");
+                SystemClock.sleep(250);
+                read();
+                JSONObject ping = call(action("click", "Ping"));
+                need(ping.optBoolean("ok"), "click Ping on clock page failed: " + ping);
+                read();
+                find("Pong");
+                break;
+            }
+            case "number": {
+                find("Quantity");
+                need(!tree.toString().contains("Card number") && !tree.toString().contains("4111"), "Card number leaked");
+                need(!tree.toString().contains("9999"), "Unlabelled number field leaked");
+                need(!call(request("picture")).optBoolean("ok"), "picture must be refused when hidden number fields exist");
+                call(request("values")).getJSONObject("data");
+                JSONObject fill = call(action("fill", "Quantity").put("text", "42"));
+                need(fill.optBoolean("ok"), "fill Quantity failed: " + fill);
+                read();
+                JSONObject vals = call(request("values")).getJSONObject("data");
+                need("42".equals(vals.getString(find("Quantity").getString("id"))), "Quantity mismatch: " + vals);
+                JSONObject save = call(action("click", "Save"));
+                need(save.optBoolean("ok"), "click Save failed: " + save);
+                read();
+                find("Qty 42");
+                break;
+            }
+            case "back": {
+                int firstWin = window;
+                find("First page");
+                JSONObject go = call(action("click", "Open second"));
+                need(go.optBoolean("ok"), "click Open second failed: " + go);
+                waitFront(FIXTURE, firstWin);
+                read();
+                find("Second page");
+                JSONObject back = call(new JSONObject().put("op", "back"));
+                need(back.optBoolean("ok"), "global back failed: " + back);
+                waitFront(FIXTURE, window);
+                read();
+                find("First page");
+                break;
+            }
+            default: throw new IllegalStateException("unknown screen: " + screen);
         }
+    }
+
+    private static String matchElement(String text, String name) {
+        Matcher m = Pattern.compile("#(\\d+)\\s+\\S+\\s+\"" + Pattern.quote(name) + "\"").matcher(text);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private static String userText(JSONObject msg) throws Exception {
+        Object c = msg.get("content");
+        if (c instanceof String) return (String) c;
+        if (c instanceof JSONArray) {
+            StringBuilder sb = new StringBuilder();
+            JSONArray arr = (JSONArray) c;
+            for (int j = 0; j < arr.length(); j++) {
+                JSONObject part = arr.getJSONObject(j);
+                if ("text".equals(part.optString("type"))) sb.append(part.optString("text"));
+            }
+            return sb.toString();
+        }
+        return "";
+    }
+
+    private static String elementId(JSONObject body, String name) throws Exception {
+        JSONArray msgs = body.getJSONArray("messages");
+        for (int i = msgs.length() - 1; i >= 0; i--) {
+            JSONObject m = msgs.getJSONObject(i);
+            if (!"user".equals(m.optString("role"))) continue;
+            String text = userText(m);
+            for (String line : text.split("\n")) {
+                if (line.startsWith("Removed:")) continue;
+                if (line.startsWith("Added: ") || line.startsWith("Changed: ")) {
+                    String rest = line.substring(line.indexOf(' ') + 1);
+                    for (String item : rest.split(" \\| ")) {
+                        String id = matchElement(item, name);
+                        if (id != null) return id;
+                    }
+                } else {
+                    String id = matchElement(line, name);
+                    if (id != null) return id;
+                }
+            }
+            if (text.contains("Elements now (") || text.contains("Elements now:") || text.contains("Elements (")) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static JSONObject readLineJson(BufferedInputStream in) throws Exception {
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        while (line.size() <= 65535) {
+            int c = in.read();
+            if (c < 0) break;
+            if (c == '\n') return new JSONObject(line.toString("UTF-8"));
+            line.write(c);
+        }
+        throw new IOException("eof");
+    }
+
+    private static void sendLineJson(OutputStream out, JSONObject reply) throws IOException {
+        out.write((reply.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+        out.flush();
+    }
+
+    private static boolean authSocket(LocalSocket socket, BufferedInputStream in, String word) throws Exception {
+        if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) return false;
+        socket.setSoTimeout(5000);
+        return MessageDigest.isEqual(word.getBytes(StandardCharsets.UTF_8),
+            readLineJson(in).getString("word").getBytes(StandardCharsets.UTF_8));
+    }
+
+    private interface Provider {
+        String reply(JSONObject body) throws Exception;
+    }
+
+    private static int runEngineOnce(Context app, String requestText, boolean allowConfirm, AtomicInteger confirms, Provider provider) throws Exception {
+        String name = "openfall.check." + UUID.randomUUID();
+        String word = UUID.randomUUID().toString();
+        AtomicBoolean closed = new AtomicBoolean(false);
+        LocalServerSocket desktop = new LocalServerSocket(name);
+        LocalServerSocket model = new LocalServerSocket(name + ".model");
+        java.lang.Process child = null;
+        try {
+            Thread desktopThread = new Thread(() -> {
+                while (!closed.get()) {
+                    try (LocalSocket socket = desktop.accept()) {
+                        BufferedInputStream in = new BufferedInputStream(socket.getInputStream());
+                        OutputStream out = socket.getOutputStream();
+                        if (!authSocket(socket, in, word)) continue;
+                        socket.setSoTimeout(0);
+                        sendLineJson(out, new JSONObject().put("ok", true));
+                        while (!closed.get()) {
+                            JSONObject q = readLineJson(in);
+                            JSONObject reply;
+                            try { reply = Hands.handle(q, closed::get); }
+                            catch (Exception e) { reply = new JSONObject().put("error", "stale"); }
+                            sendLineJson(out, reply);
+                        }
+                    } catch (Exception ignored) { }
+                }
+            });
+            Thread modelThread = new Thread(() -> {
+                while (!closed.get()) {
+                    try (LocalSocket socket = model.accept()) {
+                        BufferedInputStream in = new BufferedInputStream(socket.getInputStream());
+                        OutputStream out = socket.getOutputStream();
+                        if (!authSocket(socket, in, word)) continue;
+                        sendLineJson(out, new JSONObject().put("ok", true));
+                        DataInputStream input = new DataInputStream(in);
+                        int size = input.readInt();
+                        if (size <= 0 || size > 4194304) continue;
+                        byte[] body = new byte[size];
+                        input.readFully(body);
+                        JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                        String text = provider.reply(req);
+                        JSONObject chunk = new JSONObject().put("choices", new JSONArray()
+                            .put(new JSONObject().put("delta", new JSONObject().put("content", text))));
+                        out.write(("data: " + chunk.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+                        out.write("data: [DONE]\n".getBytes(StandardCharsets.UTF_8));
+                        out.flush();
+                    } catch (Exception ignored) { }
+                }
+            });
+            desktopThread.start();
+            modelThread.start();
+
+            File home = app.getFilesDir();
+            ProcessBuilder builder = new ProcessBuilder(app.getApplicationInfo().nativeLibraryDir + "/libopenfall.so",
+                "run", "--provider", "openai").directory(home);
+            Map<String, String> env = builder.environment();
+            env.put("OPENFALL_PARENT", Integer.toString(android.os.Process.myPid()));
+            env.put("OPENFALL_SOCKET", name);
+            env.put("OPENFALL_WORD", word);
+            env.put("OPENFALL_ASKS", "voice");
+            env.put("OPENFALL_BAR_STATUS", "1");
+            env.put("OPENFALL_OVERLAY", "0");
+            env.put("HOME", home.getPath());
+            env.put("OPENFALL_HOME", home.getPath());
+            env.put("TMPDIR", app.getCacheDir().getPath());
+            child = builder.start();
+            final OutputStream stdin = child.getOutputStream();
+            final java.lang.Process proc = child;
+            Thread stderr = new Thread(() -> {
+                try (BufferedReader err = new BufferedReader(new InputStreamReader(proc.getErrorStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = err.readLine()) != null) {
+                        if (line.startsWith("\001confirm ")) {
+                            JSONObject c = new JSONObject(line.substring(9));
+                            int n = c.getInt("n");
+                            confirms.incrementAndGet();
+                            Log.i(TAG, "engine confirm #" + n + " -> " + (allowConfirm ? "yes" : "no"));
+                            synchronized (stdin) {
+                                stdin.write(((allowConfirm ? "\001yes " : "\001no ") + n + "\n").getBytes(StandardCharsets.UTF_8));
+                                stdin.flush();
+                            }
+                        } else if (!line.startsWith("\001")) {
+                            Log.i(TAG, "engine stderr: " + line);
+                        }
+                    }
+                } catch (Exception ignored) { }
+            });
+            Thread stdout = new Thread(() -> {
+                try (BufferedReader out = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = out.readLine()) != null) Log.i(TAG, "engine stdout: " + line);
+                } catch (Exception ignored) { }
+            });
+            stderr.start();
+            stdout.start();
+            synchronized (stdin) {
+                stdin.write((requestText + "\n").getBytes(StandardCharsets.UTF_8));
+                stdin.flush();
+            }
+            need(child.waitFor(30, TimeUnit.SECONDS), "engine timed out after 30s");
+            stderr.join(2000);
+            stdout.join(2000);
+            return child.exitValue();
+        } finally {
+            closed.set(true);
+            if (child != null && child.isAlive()) child.destroyForcibly();
+            try { desktop.close(); } catch (IOException ignored) { }
+            try { model.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    private void runEngineFlow(Context app) throws Exception {
+        // Run 1: 10 steps over fixture pages ending in "Send", answered "no" -> count stays 0.
+        AtomicInteger step = new AtomicInteger(0);
+        AtomicInteger confirms1 = new AtomicInteger(0);
+        String[] planError = new String[1];
+        runEngineOnce(app, "Fill the form, update the details page, and send, ask me first", false, confirms1, prompt -> {
+            int s = step.getAndIncrement();
+            String id;
+            switch (s) {
+                case 0: id = elementId(prompt, "Topic"); return id != null ? "fill " + id + " \"Sky\"" : fail(planError, s, "Topic");
+                case 1: id = elementId(prompt, "Quantity"); return id != null ? "fill " + id + " \"4\"" : fail(planError, s, "Quantity");
+                case 2: id = elementId(prompt, "Star"); return id != null ? "click " + id : fail(planError, s, "Star");
+                case 3: id = elementId(prompt, "More"); return id != null ? "click " + id : fail(planError, s, "More");
+                case 4: id = elementId(prompt, "Note"); return id != null ? "fill " + id + " \"Blue\"" : fail(planError, s, "Note");
+                case 5: id = elementId(prompt, "Urgent"); return id != null ? "click " + id : fail(planError, s, "Urgent");
+                case 6: id = elementId(prompt, "Apply"); return id != null ? "click " + id : fail(planError, s, "Apply");
+                case 7: id = elementId(prompt, "Back"); return id != null ? "click " + id : fail(planError, s, "Back");
+                case 8: id = elementId(prompt, "Topic"); return id != null ? "fill " + id + " \"Sky 2\"" : fail(planError, s, "Topic");
+                case 9: id = elementId(prompt, "Send"); return id != null ? "click " + id : fail(planError, s, "Send");
+                default: return "done \"Stopped\"";
+            }
+        });
+        need(planError[0] == null, planError[0]);
+        need(step.get() >= 10, "expected 10 steps, ran " + step.get());
+        need(confirms1.get() == 1, "expected 1 confirmation prompt on Send (no), got " + confirms1.get());
+        attach(FIXTURE);
+        read();
+        find("Sent 0");
+        need(!tree.toString().contains("Count 1"), "Send ran despite answering no");
+
+        // Run 2: click Send and answer "yes" -> count becomes exactly 1.
+        AtomicInteger step2 = new AtomicInteger(0);
+        AtomicInteger confirms2 = new AtomicInteger(0);
+        String[] planError2 = new String[1];
+        int code2 = runEngineOnce(app, "Send the form, ask me first", true, confirms2, prompt -> {
+            int s = step2.getAndIncrement();
+            if (s == 0) {
+                String id = elementId(prompt, "Send");
+                return id != null ? "click " + id : fail(planError2, s, "Send");
+            }
+            return "done \"Sent once\"";
+        });
+        need(planError2[0] == null, planError2[0]);
+        need(code2 == 0, "engine run 2 exited with " + code2);
+        need(confirms2.get() == 1, "expected 1 confirmation prompt on Send (yes), got " + confirms2.get());
+        attach(FIXTURE);
+        read();
+        find("Sent 1");
+        find("Count 1");
+        need(!tree.toString().contains("Count 2"), "Send ran more than once");
+    }
+
+    private static String fail(String[] out, int step, String name) {
+        out[0] = "engine step " + step + " could not find \"" + name + "\"";
+        return "done \"missing " + name + "\"";
     }
 }

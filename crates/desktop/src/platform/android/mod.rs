@@ -28,8 +28,10 @@ fn exchange(io: &mut std::io::BufReader<impl std::io::Read + Write>, request: Va
     Ok(reply["data"].take())
 }
 
+fn yes() -> bool { true }
+
 #[derive(Deserialize)]
-struct Tree { window: i32, package: String, public: bool, nodes: Vec<Element> }
+struct Tree { window: i32, package: String, public: bool, #[serde(default = "yes")] clean: bool, nodes: Vec<Element> }
 
 #[derive(Deserialize)]
 struct Element {
@@ -39,24 +41,34 @@ struct Element {
     enabled: bool, focused: bool, selected: bool, click: bool, edit: bool, sensitive: bool,
 }
 
-fn convert(tree: Tree, package: &str, window: i32) -> Result<Vec<Node>> {
+fn convert(tree: Tree, package: &str, window: i32) -> Result<(Vec<Node>, Vec<bool>, bool)> {
     if !tree.public || tree.package != package || tree.window != window || tree.nodes.len() > 2048 {
         return Err(BLOCK.into());
     }
     let mut keys = std::collections::HashSet::new();
-    tree.nodes.into_iter().map(|e| {
-        let [x,y,r,b] = e.bounds.map(f64::from);
-        if e.sensitive || e.id.is_empty() || !keys.insert(e.id.clone()) || r <= x || b <= y {
+    let (mut nodes, mut scroll, mut clean) = (vec![], vec![], tree.clean);
+    for e in tree.nodes {
+        let [x, y, r, b] = e.bounds.map(f64::from);
+        if e.id.is_empty() || !keys.insert(e.id.clone()) || r <= x || b <= y {
             return Err(BLOCK.into());
         }
-        let node = Node { key: format!("{window}/{}",e.id), role:e.role, name:e.name, value:e.value,
-            rect:Some([x,y,r-x,b-y]), enabled:e.enabled, selected:e.selected, focused:e.focused,
-            click:e.click, edit:e.edit, ..Node::default() };
-        if node.edit && (crate::engine::risk::secret(&node) || crate::engine::risk::secret(&Node::new("", "textfield", &split_words(&e.label), ""))) {
-            return Err(BLOCK.into());
+        let node = Node { key: format!("{window}/{}", e.id), role: e.role, name: e.name, value: e.value,
+            rect: Some([x, y, r - x, b - y]), enabled: e.enabled, selected: e.selected, focused: e.focused,
+            click: e.click, edit: e.edit, ..Node::default() };
+        let hidden = e.sensitive || (node.edit && (node.name.trim().is_empty()
+            || crate::engine::risk::secret(&node)
+            || crate::engine::risk::secret(&Node::new("", "textfield", &split_words(&e.label), ""))));
+        if hidden {
+            clean = false;
+            continue;
         }
-        Ok(node)
-    }).collect()
+        scroll.push(e.scroll);
+        nodes.push(node);
+    }
+    if !clean && nodes.is_empty() {
+        return Err(BLOCK.into());
+    }
+    Ok((nodes, scroll, clean))
 }
 
 fn split_words(s: &str) -> String {
@@ -85,7 +97,7 @@ mod tests {
             "bounds":[8,20,60,44],"enabled":true,"focused":true,"selected":false,
             "click":true,"edit":true,"sensitive":false});
         let mut tree = json!({"public":true,"window":7,"package":"ink","nodes":[item]});
-        let read = |v: &Value| convert(serde_json::from_value(v.clone()).unwrap(),"ink",7);
+        let read = |v: &Value| convert(serde_json::from_value(v.clone()).unwrap(), "ink", 7).map(|t| t.0);
         let n = read(&tree).unwrap().remove(0);
         assert_eq!(n.rect,Some([8.,20.,52.,24.]));
         assert!(n.focused && n.edit && n.enabled && n.click && !n.selected);

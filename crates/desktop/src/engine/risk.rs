@@ -15,8 +15,11 @@ const BACKS_OUT: &[&str] = &["cancel", "close", "no", "not now", "dismiss", "bac
 /// Acts that make a question risky, whoever answers it: "Do you want to delete this?".
 const ACTS: &[&str] = &["delete", "remove", "erase", "discard", "overwrite", "replace", "reset", "uninstall", "permanently", "install", "send", "pay", "transfer", "publish", "post", "submit", "order", "buy", "purchase", "grant access", "unsubscribe", "cancel", "sign out", "log out"];
 const SECRET: &[&str] = &[
-    "passphrase", "pass word", "credit card", "apikey", "one time",
+    "passphrase", "pass word", "credit card", "debit card", "apikey", "one time",
     "password", "passcode", "passwd", "pin code", "cvv", "cvc", "security code", "card number",
+    "card expiry", "card expiration", "exp date", "expiration date",
+    "iban", "routing number", "bank account", "account number", "sort code", "bank code", "swift code",
+    "auth code", "sms code", "confirmation code", "access code", "mfa", "totp", "bic",
     "one-time", "otp", "2fa", "verification code", "secret", "api key", "token", "seed phrase",
     "recovery phrase", "private key", "ssn", "social security",
 ];

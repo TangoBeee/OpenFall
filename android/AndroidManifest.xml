@@ -14,6 +14,19 @@
             <action android:name="android.intent.action.MAIN"/>
             <category android:name="android.intent.category.LAUNCHER"/>
         </intent>
+        <intent><action android:name="android.content.pm.action.REQUEST_PERMISSIONS"/></intent>
+        <intent><action android:name="android.intent.action.MANAGE_APP_PERMISSIONS"/></intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:mimeType="application/vnd.android.package-archive"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.DELETE"/>
+            <data android:scheme="package"/>
+        </intent>
+        <intent><action android:name="android.settings.ACCESSIBILITY_SETTINGS"/></intent>
+        <intent><action android:name="android.app.action.ADD_DEVICE_ADMIN"/></intent>
+        <intent><action android:name="android.settings.SETTINGS"/></intent>
     </queries>
     <application android:label="Openfall" android:allowBackup="false" android:extractNativeLibs="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">

@@ -1270,6 +1270,7 @@ impl Session {
                 self.rebound.set(true);
                 self.nodes.clear();
                 self.node_ids.clear();
+                self.fresh = None;
             }
         }
         self.check_instance()

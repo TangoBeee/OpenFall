@@ -173,6 +173,7 @@ impl Session {
                 .map(|n| Some(stamp(&n.key))),
             _ => None,
         });
+        self.fresh = None;
         self.desk.perform(index, op)?;
         if let Some(target) = switch { self.follow_tab(target)?; }
         Ok(())
@@ -206,11 +207,13 @@ impl Session {
     pub(super) fn guarded_gesture(&mut self, kind: Gesture, from: Point, to: Option<Point>, gate: &dyn Gate) -> Result<()> {
         self.input_target(None)?;
         gate.check()?;
+        self.fresh = None;
         self.desk.gesture(kind, from, to, gate)
     }
 
     pub(super) fn press_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> {
         self.input_target(None)?;
+        self.fresh = None;
         self.desk.click_at(x, y, borrow)
     }
 

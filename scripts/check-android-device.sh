@@ -15,6 +15,7 @@ verify() {
     [ "$(device shell am get-current-user)" = 0 ] || refuse
 }
 verify
+t0=$(date +%s)
 OPENFALL_DEVICE_TEST=1 sh scripts/package-android.sh
 verify
 packages=$(device shell pm list packages)
@@ -30,6 +31,7 @@ restore() {
 }
 cleanup() {
     verify
+    device shell input keyevent KEYCODE_HOME >/dev/null || :
     restore enabled_accessibility_services "$old"
     restore accessibility_enabled "$enabled"
     device uninstall org.openfall.fixture >/dev/null || :
@@ -41,13 +43,22 @@ device install build/fixture.apk
 setting put enabled_accessibility_services org.openfall/org.openfall.Hands
 setting put accessibility_enabled 1
 sleep 1
-for page in list form password secure; do
-    activity=org.openfall.fixture/.Page
-    if [ "$page" = secure ]; then activity='org.openfall.fixture/.Page\$Locked'; fi
-    device shell am start -W -S -n "$activity" --es screen "$page" >/dev/null
+device logcat -c
+failed=0
+for page in list form password secure dialog toast clock number back settings engine; do
+    p0=$(date +%s)
+    if [ "$page" != settings ]; then
+        activity=org.openfall.fixture/.Page
+        if [ "$page" = secure ]; then activity='org.openfall.fixture/.Page\$Locked'; fi
+        device shell am start -W -S -n "$activity" --es screen "$page" >/dev/null
+    fi
     result=$(device shell am broadcast -n org.openfall/.Check --es screen "$page")
+    dt=$(( $(date +%s) - p0 ))
     case "$result" in
-        *'result=71'*) echo "$page passed" ;;
-        *) echo "$page failed" >&2; exit 1 ;;
+        *'result=71'*) echo "$page passed (${dt}s)" ;;
+        *) echo "$page failed (${dt}s)" >&2; failed=1 ;;
     esac
 done
+echo "total $(( $(date +%s) - t0 ))s"
+device logcat -d -s OpenfallCheck:* AndroidRuntime:E | tail -200
+exit $failed

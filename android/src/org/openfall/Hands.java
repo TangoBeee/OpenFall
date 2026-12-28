@@ -1,7 +1,6 @@
 package org.openfall;
 
 import android.accessibilityservice.AccessibilityService;
-import android.accessibilityservice.AccessibilityButtonController;
 import android.app.KeyguardManager;
 import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
@@ -68,19 +67,78 @@ public final class Hands extends AccessibilityService {
     }
 
     private Island island;
-    private final AccessibilityButtonController.AccessibilityButtonCallback button =
-        new AccessibilityButtonController.AccessibilityButtonCallback() {
-            @Override public void onClicked(AccessibilityButtonController controller) {
-                try { startActivity(Main.listen(Hands.this)); }
-                catch (RuntimeException denied) { }
+    private int secure = -1;
+    static boolean connected() { return current != null; }
+    static boolean enabled(android.content.Context c) {
+        String list = Settings.Secure.getString(c.getContentResolver(),Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        ComponentName us = new ComponentName(c,Hands.class);
+        if (list != null) for (String item : list.split(":")) if (us.equals(ComponentName.unflattenFromString(item))) return true;
+        return false;
+    }
+
+    private final android.content.BroadcastReceiver locks = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(android.content.Context c, Intent intent) {
+            Session s = Session.get(c);
+            boolean off = Intent.ACTION_SCREEN_OFF.equals(intent.getAction()) || s.locked();
+            if (s.running() && s.job.bridge != null) s.job.bridge.changed();
+            if (off) {
+                s.voice.quiet();
+                s.dismiss();
+                s.typing = false;
+                island.clear();
+            } else {
+                if (s.turn.pending != 0) s.ask();
+                else s.voice.listen();
+                s.draw();
             }
-        };
+        }
+    };
+
+    void protectedWindow(int id) {
+        getMainExecutor().execute(() -> {
+            if (current != this) return;
+            secure = id;
+            refresh();
+        });
+    }
+
+    private void refresh() {
+        if (current != this) return;
+        Session s = Session.get(this);
+        boolean hidden = false;
+        try {
+            AccessibilityWindowInfo w = activeWindow();
+            if (w != null) {
+                int id = w.getId();
+                String pkg = windowPackage(w);
+                hidden = id == secure || pkg != null && !pkg.equals(getPackageName())
+                    && !allowed(pkg,activities.get(id),w);
+            }
+        } catch (RuntimeException unavailable) { hidden = true; }
+        island.hidden = hidden;
+        show(s);
+    }
+
+    void avoid(Rect area) throws Exception {
+        Island i = island;
+        if (i == null || !i.overlaps(area)) return;
+        java.util.concurrent.CompletableFuture<Boolean> moved = new java.util.concurrent.CompletableFuture<>();
+        getMainExecutor().execute(() -> {
+            i.aside();
+            moved.complete(true);
+        });
+        moved.get(1,java.util.concurrent.TimeUnit.SECONDS);
+    }
 
     @Override protected void onServiceConnected() {
         current = this;
         island = new Island(this);
-        getAccessibilityButtonController().registerAccessibilityButtonCallback(button);
+        android.content.IntentFilter filter = new android.content.IntentFilter(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_USER_PRESENT);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        registerReceiver(locks,filter);
         Session.get(this).draw();
+        refresh();
     }
 
     private volatile boolean watching;
@@ -106,18 +164,32 @@ public final class Hands extends AccessibilityService {
         }
     }
 
-    static void show(String step, String reply) {
-        Hands service = current;
-        if (service != null) service.island.show(step, reply);
+    static void show(Session s) {
+        Hands h = current;
+        if (h != null && h.island != null) h.island.show(s);
     }
+
+    static void level(float value) {
+        Hands h = current;
+        if (h != null && h.island != null) h.island.level(value);
+    }
+
+    @Override public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        if (island != null) {
+            island.clear();
+            island = new Island(this);
+            refresh();
+        }
+    }
+
     @Override public void onInterrupt() { front = null; }
     @Override public void onDestroy() {
-        getAccessibilityButtonController().unregisterAccessibilityButtonCallback(button);
-        if (island != null) island.show("", "");
+        if (island != null) { unregisterReceiver(locks); island.clear(); }
         if (current == this) {
             current = null;
             Session session = Session.get(this);
-            if (session.running()) session.stop();
+            session.end();
         }
         front = null;
         super.onDestroy();
@@ -125,6 +197,8 @@ public final class Hands extends AccessibilityService {
 
     @Override public synchronized void onAccessibilityEvent(AccessibilityEvent event) {
         int type = event.getEventType();
+        if (island != null && island.owns(event.getWindowId())) return;
+        if (getPackageName().contentEquals(event.getPackageName() == null ? "" : event.getPackageName())) return;
         if (type == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
             Screen screen = front;
             if (screen != null && screen.window == event.getWindowId()) screen.scrollChanges++;
@@ -150,11 +224,14 @@ public final class Hands extends AccessibilityService {
             if ((event.getWindowChanges() & AccessibilityEvent.WINDOWS_CHANGE_REMOVED) != 0) {
                 int id = event.getWindowId();
                 activities.remove(id);
+                if (secure == id) secure = -1;
                 if (front != null && front.window == id) front = null;
             }
             windowChanges++;
             lastWindowChangeMs = android.os.SystemClock.uptimeMillis();
         }
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || type == AccessibilityEvent.TYPE_WINDOWS_CHANGED)
+            refresh();
         changes++;
         notifyAll();
     }

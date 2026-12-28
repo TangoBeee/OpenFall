@@ -39,7 +39,19 @@ public final class Check extends BroadcastReceiver {
     private String pkg = FIXTURE;
     private int window;
 
+    static boolean fixture() {
+        try {
+            JSONObject front = Hands.handle(new JSONObject().put("op","front"),() -> false);
+            return FIXTURE.equals(front.getJSONObject("data").getString("package"));
+        } catch (Exception missing) { return false; }
+    }
+
     @Override public void onReceive(Context context, Intent intent) {
+        if (intent.hasExtra("island")) {
+            try { setResultCode(Endpoint.run(context,intent.getStringExtra("island")) ? 71 : 72); }
+            catch (Exception failed) { setResultCode(72); }
+            return;
+        }
         PendingResult result = goAsync();
         String screen = intent.getStringExtra("screen");
         String label = screen != null && screen.matches("list|form|password|secure|dialog|toast|clock|number|back|settings|engine") ? screen : "unknown";
@@ -151,6 +163,11 @@ public final class Check extends BroadcastReceiver {
             return;
         }
         attach(FIXTURE);
+        if ("pressed".equals(screen)) {
+            read();
+            find("Star enabled");
+            return;
+        }
         if ("secure".equals(screen)) {
             JSONObject reply = call(request("tree"));
             need("secure".equals(reply.optString("error")), "expected secure error, got " + reply);
@@ -176,6 +193,12 @@ public final class Check extends BroadcastReceiver {
             case "form": {
                 call(request("values")).getJSONObject("data");
                 JSONObject fill = call(action("fill", "Topic").put("text", "Sky"));
+                // The keyboard may still be opening: look again once, as the engine does.
+                if ("stale".equals(fill.optString("error"))) {
+                    read();
+                    call(request("values"));
+                    fill = call(action("fill", "Topic").put("text", "Sky"));
+                }
                 need(fill.optBoolean("ok"), "fill Topic failed: " + fill);
                 read();
                 JSONObject vals = call(request("values")).getJSONObject("data");
@@ -205,6 +228,10 @@ public final class Check extends BroadcastReceiver {
             case "list": {
                 if (Build.VERSION.SDK_INT >= 34) {
                     JSONObject pic = call(request("picture"));
+                    if ("stale".equals(pic.optString("error"))) {
+                        read();
+                        pic = call(request("picture"));
+                    }
                     need(pic.optBoolean("ok") && pic.getJSONObject("data").getString("jpeg").length() > 0, "picture failed on list: " + pic);
                 }
                 JSONArray r = find("Hold").getJSONArray("bounds");
@@ -319,7 +346,7 @@ public final class Check extends BroadcastReceiver {
         return "";
     }
 
-    private static String elementId(JSONObject body, String name) throws Exception {
+    static String elementId(JSONObject body, String name) throws Exception {
         JSONArray msgs = body.getJSONArray("messages");
         for (int i = msgs.length() - 1; i >= 0; i--) {
             JSONObject m = msgs.getJSONObject(i);
@@ -414,6 +441,7 @@ public final class Check extends BroadcastReceiver {
                         String text = provider.reply(req);
                         JSONObject chunk = new JSONObject().put("choices", new JSONArray()
                             .put(new JSONObject().put("delta", new JSONObject().put("content", text))));
+                        out.write("200 ok 0\n".getBytes(StandardCharsets.US_ASCII));
                         out.write(("data: " + chunk.toString() + "\n").getBytes(StandardCharsets.UTF_8));
                         out.write("data: [DONE]\n".getBytes(StandardCharsets.UTF_8));
                         out.flush();

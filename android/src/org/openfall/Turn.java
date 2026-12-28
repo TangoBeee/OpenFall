@@ -13,6 +13,8 @@ final class Turn {
     static boolean external(String self, String owner) { return owner != null && !self.equals(owner); }
     static boolean stop(String s) { return s.trim().matches("(?i)stop[.!?]?"); }
 
+    static boolean send(String s, boolean down) { return down && valid(s); }
+
     static boolean valid(String s) {
         return !s.trim().isEmpty() && s.chars().noneMatch(Character::isISOControl)
             && s.getBytes(StandardCharsets.UTF_8).length < 8180;

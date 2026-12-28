@@ -4,9 +4,11 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.role.RoleManager;
 import android.content.*;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
 import android.os.*;
 import android.provider.Settings;
-import android.text.*;
+import android.text.InputType;
 import android.view.*;
 import android.view.inputmethod.EditorInfo;
 import android.widget.*;
@@ -15,35 +17,35 @@ public final class Main extends Activity {
     private Session session;
     private SharedPreferences prefs;
     private LinearLayout column;
-    private EditText input;
-    private TextView status, reply, question;
-    private Button yes, no;
-    private int page;
-    private boolean listen, clearing;
-    private String draft = "";
+    private int page, ink, paper, soft, quiet;
+    private boolean away, connected;
 
     static Intent listen(Context c) {
-        return new Intent().setClassName(c, c.getPackageName() + ".Listen").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-    }
-
-    private boolean fromButton(Intent intent) {
-        return new ComponentName(this,getPackageName() + ".Listen").equals(intent.getComponent());
+        return new Intent().setClassName(c,c.getPackageName()+".Listen").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
     }
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        getWindow().setDecorFitsSystemWindows(false);
+        if (!Endpoint.preview()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         session = Session.get(this);
         prefs = getSharedPreferences("setup",MODE_PRIVATE);
-        listen = state == null && fromButton(getIntent());
         page = prefs.getBoolean("ready",false) ? 4 : 0;
-        if (getLastNonConfigurationInstance() instanceof String retained) draft = retained;
-        else if (session.screen == null && !session.running()) session.typing = false;
         if (state != null) page = state.getInt("page",page);
+        route(getIntent());
+    }
+
+    private void route(Intent intent) {
+        if (Endpoint.preview() && intent.hasExtra("page")) page = intent.getIntExtra("page",0);
+        else if ("org.openfall.KEY".equals(intent.getAction()) && prefs.getBoolean("ready",false)) page = 3;
         show(session.saving || session.saved != null ? 3 : page);
     }
 
-    @Override public Object onRetainNonConfigurationInstance() { return draft; }
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        route(intent);
+    }
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
         if ((event.getFlags() & MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0) {
@@ -61,150 +63,453 @@ public final class Main extends Activity {
         super.onSaveInstanceState(out);
     }
 
-    @Override protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        listen = fromButton(intent);
-        if (page == 4 && hasWindowFocus()) begin();
-    }
-
     @Override protected void onResume() {
         super.onResume();
         session.screen = this;
         saved();
+        if (away && (page == 1 || page >= 4)) show(page);
+        away = false;
         session.draw();
-    }
-
-    @Override public void onWindowFocusChanged(boolean focus) {
-        super.onWindowFocusChanged(focus);
-        if (focus) begin();
-    }
-
-    private void begin() {
-        if (page != 4 || !listen || session.screen != this || session.locked()) return;
-        listen = false;
-        if (session.turn.pending != 0) return;
-        if (input.length() == 0 && session.mic()) {
-            session.typing = false;
-            session.voice.listen();
-        }
     }
 
     @Override protected void onPause() {
         if (session.screen == this) session.screen = null;
-        if (!session.running() || !session.spoken && session.turn.pending == 0) session.voice.quiet();
         session.draw();
         super.onPause();
     }
 
-    private TextView label(String words, int size) {
-        TextView view = new TextView(this);
-        view.setTextSize(size);
-        view.setText(words);
-        view.setSaveEnabled(false);
-        column.addView(view);
-        return view;
+    private int dp(int n) { return Math.round(n*getResources().getDisplayMetrics().density); }
+
+    private void add(View v,int gap) {
+        LinearLayout.LayoutParams row = new LinearLayout.LayoutParams(-1,-2);
+        row.topMargin = dp(gap);
+        column.addView(v,row);
     }
 
-    private Button button(String words, Runnable action) {
+    private TextView text(String words,int size,int color) {
+        TextView t = new TextView(this);
+        t.setTextSize(size);
+        t.setText(words);
+        t.setTextColor(color);
+        t.setLineSpacing(dp(3),1);
+        if (size > 16) t.setTypeface(Typeface.create("sans-serif-medium",0));
+        return t;
+    }
+
+    private TextView label(String words) {
+        TextView t = text(words,16,quiet);
+        add(t,8);
+        return t;
+    }
+
+    private GradientDrawable shape(int color,int radius) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(dp(radius));
+        return bg;
+    }
+
+    private android.graphics.drawable.Drawable press(GradientDrawable bg) {
+        return new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x33888888),bg,shape(-1,16));
+    }
+
+    private void tap(View v,Runnable action) {
+        v.setFilterTouchesWhenObscured(true);
+        v.setOnClickListener(x -> action.run());
+    }
+
+    private void button(String words,boolean primary,Runnable action) {
         Button b = new Button(this);
         b.setText(words);
+        b.setTextSize(16);
+        b.setTypeface(Typeface.create("sans-serif-medium",0));
+        b.setTextColor(primary ? paper : ink);
         b.setAllCaps(false);
-        b.setFilterTouchesWhenObscured(true);
-        b.setOnClickListener(v -> action.run());
-        column.addView(b);
-        return b;
+        b.setStateListAnimator(null);
+        GradientDrawable bg = shape(primary ? ink : 0,64);
+        b.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x44888888),bg,shape(-1,64)));
+        b.setMinHeight(dp(52));
+        b.setPadding(dp(16),dp(12),dp(16),dp(12));
+        tap(b,action);
+        add(b,8);
     }
 
-    private EditText field(String hint) {
-        EditText e = new EditText(this);
-        e.setSingleLine(true);
-        e.setHint(hint);
-        e.setSaveEnabled(false);
-        e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        e.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING | EditorInfo.IME_ACTION_GO);
-        column.addView(e);
-        return e;
+    private ImageView icon(int image,String name,Runnable action) {
+        ImageView v = new ImageView(this);
+        v.setImageResource(image);
+        v.setColorFilter(ink);
+        v.setScaleType(ImageView.ScaleType.CENTER);
+        v.setContentDescription(name);
+        v.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x33888888),null,shape(-1,24)));
+        tap(v,action);
+        return v;
     }
+
+    // Everything added after this stands at the bottom, in reach of the thumb.
+    private void space() { column.addView(new View(this),new LinearLayout.LayoutParams(-1,dp(24),1)); }
+
+    private void settings(String action) {
+        try { startActivity(new Intent(action)); }
+        catch (ActivityNotFoundException | SecurityException unavailable) {
+            Toast.makeText(this,"Open this switch in Android settings.",Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void app() {
+        startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.parse("package:"+getPackageName())));
+    }
+
+    private void access() {
+        boolean tried = prefs.getBoolean("accessTried",false), on = Hands.enabled(this);
+        boolean blocked = tried && !on && Build.VERSION.SDK_INT >= 33;
+        label(on ? "Openfall lost its connection to the screen. Switch it off and on again."
+            : getString(R.string.service_description));
+        if (blocked) label("Is the switch grey? Open App info, tap ⋮ and allow restricted settings.");
+        space();
+        button("Open Accessibility",true,() -> {
+            prefs.edit().putBoolean("accessTried",true).apply();
+            away = true;
+            settings(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+        });
+        if (blocked) button("App info",false,() -> { away = true; app(); });
+    }
+
+    // The first line stands at the same place on every page: how far, or back, or settings.
+    private void header() {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        if (page < 4 && !prefs.getBoolean("ready",false)) {
+            for (int i=0;i<4;i++) {
+                View bar = new View(this);
+                bar.setBackground(shape(i<=page ? ink : soft,2));
+                LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(dp(24),dp(4));
+                at.rightMargin = dp(8);
+                row.addView(bar,at);
+            }
+            row.setContentDescription("Step "+(page+1)+" of 4");
+        } else if (page != 4) {
+            ImageView back = icon(R.drawable.back,"Back",() -> show(page == 5 ? 4 : 5));
+            back.setTranslationX(-dp(12));
+            row.addView(back,dp(48),dp(48));
+        } else {
+            row.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+            ImageView gear = icon(R.drawable.sliders,"Settings",() -> show(5));
+            gear.setTranslationX(dp(12));
+            row.addView(gear,dp(48),dp(48));
+        }
+        column.addView(row,-1,dp(48));
+    }
+
+    private LinearLayout group() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(shape(soft,16));
+        card.setClipToOutline(true);
+        add(card,16);
+        return card;
+    }
+
+    private void row(LinearLayout card,String name,Object value,Runnable action) {
+        if (card.getChildCount() > 0) {
+            View line = new View(this);
+            line.setBackgroundColor((ink & 0xffffff) | 0x14000000);
+            LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(-1,1);
+            at.leftMargin = dp(16);
+            card.addView(line,at);
+        }
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(56));
+        row.setPadding(dp(16),dp(8),dp(16),dp(8));
+        row.setBackground(press(shape(0,16)));
+        row.addView(text(name,16,ink),new LinearLayout.LayoutParams(0,-2,1));
+        if (value instanceof Boolean on) {
+            Switch s = new Switch(this);
+            s.setChecked(on);
+            s.setClickable(false);
+            s.setFocusable(false);
+            GradientDrawable track = shape(on ? ink : 0xff8a8a8a,64), thumb = shape(on ? paper : 0xffffffff,64);
+            track.setSize(dp(48),dp(28));
+            thumb.setSize(dp(20),dp(20));
+            s.setTrackDrawable(track);
+            s.setThumbDrawable(new android.graphics.drawable.InsetDrawable(thumb,dp(4)));
+            s.setSwitchMinWidth(dp(48));
+            row.addView(s);
+        } else {
+            TextView v = text((String)value,16,quiet);
+            v.setPadding(dp(16),0,0,0);
+            row.addView(v);
+        }
+        tap(row,action);
+        card.addView(row,-1,-2);
+    }
+
+    private static String on(boolean yes) { return yes ? "On" : "Off"; }
 
     private void show(int next) {
+        boolean changed = page != next && column != null;
+        boolean back = next < page;
         page = next;
+        connected = Hands.connected();
+        boolean dark = (getResources().getConfiguration().uiMode & 48) == 32;
+        ink = dark ? 0xfffafafa : 0xff101010;
+        paper = dark ? 0xff101010 : 0xfffafafa;
+        soft = dark ? 0xff242424 : 0xffededeb;
+        quiet = dark ? 0xffa8a8a8 : 0xff5c5c5c;
+        int flags = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
         ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(paper);
+        scroll.setFillViewport(true);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setOnApplyWindowInsetsListener((v,insets) -> {
+            Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+            v.setPadding(safe.left,safe.top,safe.right,safe.bottom);
+            return insets;
+        });
         column = new LinearLayout(this);
         column.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
         column.setOrientation(LinearLayout.VERTICAL);
-        int p = (int)(22 * getResources().getDisplayMetrics().density);
-        column.setPadding(p,p*2,p,p*2);
+        column.setPadding(dp(24),dp(8),dp(24),dp(16));
         scroll.addView(column);
         setContentView(scroll);
-        label("Openfall",26);
+        // The controller exists only once the window has its content.
+        getWindow().getInsetsController().setSystemBarsAppearance(dark ? 0 : flags,flags);
+        header();
+        if (page != 5) {
+            ImageView mark = new ImageView(this);
+            mark.setImageResource(R.drawable.mark);
+            mark.setColorFilter(ink);
+            LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(dp(40),dp(40));
+            at.topMargin = dp(16);
+            column.addView(mark,at);
+        }
+        TextView title = text(new String[]{"Openfall","Let it use the screen","Talk to it","Choose your AI","Openfall","Settings"}[page],28,ink);
+        title.setAccessibilityHeading(true);
+        add(title,page == 5 ? 8 : 16);
         switch (page) {
             case 0:
-                label("Ask to open an app or page, set an alarm, or bring up the dialer. You stay in control.",18);
-                button("Get started", () -> show(1));
+                label("Say what you want done and watch it happen in your apps.");
+                demo();
+                button("Get started",true,() -> { show(1); render(); });
                 break;
             case 1:
-                label(getString(R.string.service_description),18);
-                button("Open Android Accessibility", () -> {
-                    try { startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
-                    catch (ActivityNotFoundException | SecurityException unavailable) { label("Open Accessibility in Settings.",16); }
-                });
-                button("Continue", () -> show(2));
+                access();
                 break;
             case 2:
-                label("Use your voice or type. We use on-device speech when available. Otherwise Android’s speech service may send audio online. Say stop to cancel.",18);
-                button("Use microphone", () -> requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},2));
-                button("Type instead", () -> show(3));
+                label("Talk to Openfall from any app. The microphone is on only while the island is awake.");
+                space();
+                button("Allow microphone",true,() -> requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},2));
+                button("I’ll type instead",false,() -> show(3));
                 break;
             case 3:
-                if (session.saving) { label("Saving…",18); break; }
-                label("Use simple commands offline, or send requests and task context to OpenAI with your own API key. Usage may cost money.",18);
-                EditText key = field("OpenAI API key");
-                key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-                button("Save key", () -> {
-                    if (key.length() == 0) { key.setError("Enter your key"); return; }
-                    String value = key.getText().toString();
-                    key.getText().clear();
-                    save(value);
-                });
-                button("Offline only · remove saved key", () -> save(""));
-                if (prefs.getBoolean("ready",false)) button("Keep current choice", () -> show(4));
+                ai();
+                break;
+            case 4:
+                home();
                 break;
             default:
-                status = label("",16);
-                question = label("",18);
-                yes = button("Allow once", () -> {});
-                no = button("Deny", () -> {});
-                input = field("Ask or add a detail");
-                input.setText(draft);
-                input.setSelection(input.length());
-                input.setShowSoftInputOnFocus(false);
-                input.requestFocus();
-                input.setShowSoftInputOnFocus(true);
-                input.addTextChangedListener(new TextWatcher() {
-                    public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
-                    public void onTextChanged(CharSequence s,int start,int before,int count) {
-                        if (!clearing && count > 0) session.type();
-                    }
-                    public void afterTextChanged(Editable e) { draft = e.toString(); }
-                });
-                input.setOnEditorActionListener((v,id,event) -> { send(); return true; });
-                button("Run",this::send);
-                button("Listen", () -> {
-                    session.typing = false;
-                    if (session.mic()) session.voice.listen();
-                    else requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},4);
-                });
-                button("Stop",session::stop);
-                reply = label("",18);
-                button("Setup", () -> {
-                    if (!session.running()) { session.voice.quiet(); show(1); }
-                });
-                RoleManager roles = getSystemService(RoleManager.class);
-                if (roles.isRoleAvailable(RoleManager.ROLE_ASSISTANT) && !roles.isRoleHeld(RoleManager.ROLE_ASSISTANT))
-                    button("Choose as assistant", () -> startActivityForResult(roles.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT),5));
-                render();
-                begin();
+                options();
         }
+        if (changed && android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            column.setAlpha(0);
+            column.setTranslationX(dp(back ? -16 : 16));
+            column.animate().alpha(1).translationX(0).setDuration(220)
+                .setInterpolator(new android.view.animation.PathInterpolator(.23f,1,.32f,1)).start();
+        }
+    }
+
+    // What it is, shown rather than told.
+    private void demo() {
+        LinearLayout stage = new LinearLayout(this);
+        stage.setOrientation(LinearLayout.VERTICAL);
+        stage.setGravity(Gravity.CENTER);
+        stage.setPadding(0,dp(32),0,dp(32));
+        stage.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        LinearLayout pill = new LinearLayout(this);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setPadding(dp(16),dp(8),dp(16),dp(8));
+        pill.setMinimumHeight(dp(48));
+        GradientDrawable black = shape(0xff000000,24);
+        black.setStroke(1,0x1fffffff);
+        pill.setBackground(black);
+        ImageView bird = new ImageView(this);
+        bird.setImageResource(R.drawable.mark);
+        pill.addView(bird,dp(24),dp(24));
+        TextView words = text("",16,0xffffffff);
+        words.setPadding(dp(12),0,dp(12),0);
+        pill.addView(words,new LinearLayout.LayoutParams(-2,-2,1));
+        ImageView sound = new ImageView(this);
+        sound.setImageResource(R.drawable.sound);
+        pill.addView(sound,dp(24),dp(24));
+        stage.addView(pill,-2,-2);
+        TextView done = text("",16,0xffffffff);
+        done.setBackground(shape(0xff000000,20));
+        done.setPadding(dp(16),dp(12),dp(16),dp(12));
+        LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(-2,-2);
+        at.topMargin = dp(8);
+        stage.addView(done,at);
+        column.addView(stage,new LinearLayout.LayoutParams(-1,-2,1));
+        boolean moves = android.animation.ValueAnimator.areAnimatorsEnabled() && !Endpoint.preview();
+        String[] said = {"Set an alarm for 7:30","Find a cafe near me","Turn on dark mode"},
+            result = {"Your alarm is set ⏰","Three are open now ☕","It’s dark now 🌙"};
+        new Runnable() {
+            int beat;
+            public void run() {
+                if (page != 0 || !moves && beat > 0 || beat > 0 && !stage.isAttachedToWindow()) return;
+                int n = beat/2%said.length;
+                boolean answer = beat++%2 == 1;
+                if (!moves) { words.setText(said[0]); done.setText(result[0]); return; }
+                if (!answer) {
+                    done.animate().alpha(0).translationY(-dp(12)).setDuration(160).start();
+                    words.animate().alpha(0).setDuration(120).withEndAction(() -> {
+                        words.setText(said[n]);
+                        words.animate().alpha(1).setDuration(200).start();
+                    }).start();
+                } else {
+                    done.setText(result[n]);
+                    done.animate().alpha(1).translationY(0).setDuration(300)
+                        .setInterpolator(new android.view.animation.PathInterpolator(.23f,1,.32f,1)).start();
+                }
+                stage.postDelayed(this,answer ? 2600 : 1400);
+            }
+        }.run();
+    }
+
+    private void ai() {
+        if (session.saving) { label("Saving…"); return; }
+        boolean has = new Vault(this).enabled();
+        label("Paste your OpenAI key. Your requests and what is on the screen go to OpenAI, which charges you for use.");
+        LinearLayout field = new LinearLayout(this);
+        field.setGravity(Gravity.CENTER_VERTICAL);
+        field.setBackground(shape(soft,16));
+        EditText key = new EditText(this);
+        key.setSingleLine(true);
+        key.setHint("OpenAI key");
+        key.setTextSize(16);
+        key.setTextColor(ink);
+        key.setHintTextColor(quiet);
+        key.setBackground(null);
+        key.setPadding(dp(16),dp(16),dp(8),dp(16));
+        key.setSaveEnabled(false);
+        key.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        key.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING | EditorInfo.IME_ACTION_DONE);
+        key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        key.setTypeface(Typeface.DEFAULT);
+        field.addView(key,new LinearLayout.LayoutParams(0,-2,1));
+        TextView paste = text("Paste",16,ink);
+        paste.setTypeface(Typeface.create("sans-serif-medium",0));
+        paste.setGravity(Gravity.CENTER);
+        paste.setPadding(dp(16),0,dp(16),0);
+        paste.setMinHeight(dp(48));
+        tap(paste,() -> {
+            ClipData clip = getSystemService(ClipboardManager.class).getPrimaryClip();
+            CharSequence words = clip == null || clip.getItemCount() == 0 ? null : clip.getItemAt(0).getText();
+            if (words != null) { key.setText(words.toString().trim()); key.setSelection(key.length()); }
+        });
+        field.addView(paste);
+        add(field,24);
+        TextView wrong = label("");
+        wrong.setTextColor(ink);
+        wrong.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        space();
+        button("Save key",true,() -> {
+            String value = key.getText().toString().trim();
+            if (!value.matches("[!-~]{1,1024}")) {
+                wrong.setText(value.isEmpty() ? "Paste your key first." : "Paste the whole key, without spaces inside.");
+                return;
+            }
+            key.getText().clear();
+            save(value);
+        });
+        button(has ? "Remove key" : "Go on without AI",false,() -> save(""));
+    }
+
+    private void home() {
+        boolean has = new Vault(this).enabled();
+        if (!connected && !Endpoint.preview()) { access(); return; }
+        LinearLayout stage = new LinearLayout(this);
+        stage.setOrientation(LinearLayout.VERTICAL);
+        stage.setGravity(Gravity.CENTER);
+        stage.setPadding(0,dp(32),0,dp(32));
+        LinearLayout pill = new LinearLayout(this);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setPadding(dp(24),0,dp(24),0);
+        GradientDrawable black = shape(0xff000000,64);
+        black.setStroke(1,0x1fffffff);
+        pill.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x44ffffff),black,null));
+        pill.setElevation(dp(8));
+        ImageView bird = new ImageView(this);
+        bird.setImageResource(R.drawable.mark);
+        pill.addView(bird,dp(32),dp(32));
+        TextView go = text(session.active ? "Go on" : "Start",20,0xffffffff);
+        go.setGravity(Gravity.CENTER);
+        pill.addView(go,new LinearLayout.LayoutParams(0,-2,1));
+        ImageView sound = new ImageView(this);
+        sound.setImageResource(R.drawable.sound);
+        pill.addView(sound,dp(32),dp(32));
+        pill.setContentDescription("Start Openfall");
+        pill.setOnTouchListener((v,e) -> {
+            int kind = e.getActionMasked();
+            if (kind == MotionEvent.ACTION_DOWN) v.animate().scaleX(.97f).scaleY(.97f).setDuration(120).start();
+            else if (kind == MotionEvent.ACTION_UP || kind == MotionEvent.ACTION_CANCEL) v.animate().scaleX(1).scaleY(1).setDuration(160).start();
+            return false;
+        });
+        tap(pill,() -> start(""));
+        stage.addView(pill,dp(240),dp(72));
+        TextView hint = text("It stays with you in every app. Just speak.",16,quiet);
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(0,dp(16),0,0);
+        stage.addView(hint);
+        LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(-1,-2,1);
+        column.addView(stage,at);
+        LinearLayout card = group();
+        String[] tries = has ? new String[]{"Find a cafe near me","Turn on dark mode","Set an alarm for 7:30"}
+            : new String[]{"Set an alarm for 7:30","Open Settings","Scroll down"};
+        for (String words : tries) row(card,"“"+words+"”","→",() -> start(words));
+    }
+
+    private void options() {
+        LinearLayout first = group();
+        row(first,"AI",new Vault(this).enabled() ? "OpenAI" : "None",() -> show(3));
+        LinearLayout island = group();
+        boolean dot = prefs.getBoolean("dot",true);
+        row(island,"Dot at the edge",dot,() -> {
+            prefs.edit().putBoolean("dot",!dot).apply();
+            show(5);
+        });
+        RoleManager roles = getSystemService(RoleManager.class);
+        if (roles.isRoleAvailable(RoleManager.ROLE_ASSISTANT)) {
+            boolean held = roles.isRoleHeld(RoleManager.ROLE_ASSISTANT);
+            row(island,"Assistant gesture",on(held),() -> {
+                away = true;
+                if (held) settings(Settings.ACTION_VOICE_INPUT_SETTINGS);
+                else startActivityForResult(roles.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT),5);
+            });
+        }
+        LinearLayout phone = group();
+        row(phone,"Accessibility",on(Hands.connected()),() -> { away = true; settings(Settings.ACTION_ACCESSIBILITY_SETTINGS); });
+        row(phone,"Microphone",on(session.mic()),() -> {
+            away = true;
+            if (session.mic()) app();
+            else requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},4);
+        });
+        boolean free = getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
+        row(phone,"Battery",free ? "Always ready" : "Limited",() -> { away = true; settings(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS); });
+        if (!free) add(text("Some phones stop apps to save battery. Allow Openfall there if the dot goes away.",14,quiet),16);
+    }
+
+    @Override public void onBackPressed() {
+        if (page == 5) show(4);
+        else if (page == 3 && prefs.getBoolean("ready",false)) show(5);
+        else if (page > 0 && page < 4) show(page-1);
+        else super.onBackPressed();
+    }
+
+    private void start(String example) {
+        if (!Hands.connected()) { show(4); return; }
+        if (!example.isEmpty()) session.draft = example;
+        if (!session.active || !example.isEmpty()) startActivity(listen(this).putExtra("type",!example.isEmpty()));
+        moveTaskToBack(true);
     }
 
     private void save(String value) {
@@ -217,41 +522,30 @@ public final class Main extends Activity {
         if (session.saved == null) return;
         boolean ok = session.saved;
         session.saved = null;
-        if (!ok) { show(3); label("Couldn’t save that choice.",16); return; }
+        if (!ok) {
+            show(3);
+            Toast.makeText(this,"Android couldn’t save the key, unlock your phone and try again.",Toast.LENGTH_LONG).show();
+            return;
+        }
+        boolean first = !prefs.getBoolean("ready",false);
         prefs.edit().putBoolean("ready",true).apply();
-        listen = false;
-        if (Build.VERSION.SDK_INT >= 33 && !getSystemService(android.app.NotificationManager.class).areNotificationsEnabled())
+        show(4);
+        if (first && Build.VERSION.SDK_INT >= 33 && !getSystemService(android.app.NotificationManager.class).areNotificationsEnabled())
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},3);
-        else show(4);
     }
 
     @Override public void onRequestPermissionsResult(int code,String[] names,int[] results) {
         super.onRequestPermissionsResult(code,names,results);
         if (code == 2) show(3);
-        else if (code == 3) show(4);
-        else if (code == 4 && session.mic()) { listen = true; begin(); }
-    }
-
-    private void send() {
-        session.voice.quiet();
-        String words = input.getText().toString();
-        clearing = true;
-        input.getText().clear();
-        clearing = false;
-        session.submit(words,false);
+        else if (code == 4) {
+            if (!session.mic() && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) app();
+            show(5);
+        }
     }
 
     void render() {
-        if (page != 4 || reply == null) return;
-        boolean locked = session.locked();
-        int n = session.turn.pending;
-        Session.Job job = session.job;
-        status.setText(locked ? "Unlock to continue" : (session.step + "  " + session.voice.state).trim());
-        reply.setText(locked ? "" : session.reply);
-        question.setText(locked ? "" : session.question);
-        yes.setVisibility(!locked && n != 0 ? View.VISIBLE : View.GONE);
-        no.setVisibility(yes.getVisibility());
-        yes.setOnClickListener(v -> { if (session.job == job) session.answer(n,"yes"); });
-        no.setOnClickListener(v -> { if (session.job == job) session.answer(n,"no"); });
+        if (Endpoint.preview()) return;
+        if (page == 1 && Hands.connected()) show(session.mic() ? 3 : 2);
+        else if (page == 4 && connected != Hands.connected()) show(4);
     }
 }

@@ -137,8 +137,29 @@ mod tests {
     }
 }
 
+/// "7:30", "07:30", "7 am", "7.30 p.m.". A bare "7" may be morning or evening, a model decides that.
+fn clock(time: &str) -> Option<(u8,u8)> {
+    let time = time.replace("a.m","am").replace("p.m","pm");
+    let time = time.trim().trim_end_matches('.');
+    let (digits,half) = match (time.strip_suffix("am"),time.strip_suffix("pm")) {
+        (Some(t),_) => (t.trim(),Some(0)),
+        (_,Some(t)) => (t.trim(),Some(12)),
+        _ => (time,None),
+    };
+    let (h,m) = match digits.split_once([':','.']) {
+        Some((h,m)) if m.len() == 2 => (h,m),
+        None if half.is_some() => (digits,"00"),
+        _ => return None,
+    };
+    if h.is_empty() || h.len() > 2 || !h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit()) { return None; }
+    let (hour,minute) = (h.parse::<u8>().ok()?,m.parse::<u8>().ok()?);
+    let hour = match half { Some(add) if (1..=12).contains(&hour) => hour%12+add, Some(_) => return None, None => hour };
+    (hour < 24 && minute < 60).then_some((hour,minute))
+}
+
 fn shortcut(text: &str) -> Option<Value> {
-    let text = text.trim();
+    // Speech ends a sentence with a point.
+    let text = text.trim().trim_end_matches(['.','!']);
     match text.to_ascii_lowercase().as_str() {
         "go home" => return Some(json!({"op":"home"})),
         "go back" => return Some(json!({"op":"back"})),
@@ -148,13 +169,10 @@ fn shortcut(text: &str) -> Option<Value> {
         "open alarms" => return Some(json!({"op":"alarms"})),
         _ => {}
     }
-    if let Some(time) = text.to_ascii_lowercase().strip_prefix("set alarm for ") {
-        let (h,m) = time.split_once(':')?;
-        if h.len() == 2 && m.len() == 2 && time.bytes().all(|b| b.is_ascii_digit() || b == b':') {
-            let (hour,minute) = (h.parse::<u8>().ok()?,m.parse::<u8>().ok()?);
-            if hour < 24 && minute < 60 { return Some(json!({"op":"alarm","hour":hour,"minute":minute})); }
-        }
-        return None;
+    let low = text.to_ascii_lowercase();
+    if let Some(time) = ["set alarm for ","set an alarm for ","wake me up at ","wake me at "].iter().find_map(|p| low.strip_prefix(p)) {
+        let (hour,minute) = clock(time)?;
+        return Some(json!({"op":"alarm","hour":hour,"minute":minute}));
     }
     let (verb, arg) = text.split_once(' ')?;
     match verb.to_ascii_lowercase().as_str() {
@@ -172,18 +190,24 @@ fn exact_intents_only() {
     assert_eq!(shortcut("call +1234567").unwrap()["op"], "dial");
     assert_eq!(shortcut("share \"hello\"").unwrap()["text"], "hello");
     assert_eq!(shortcut("set alarm for 06:45").unwrap()["minute"],45);
-    for s in ["set alarm for 24:00", "set alarm for 10:70", "call **21#", "call 123 then delete", "go back twice", "share this with Sam", "share \"it\" and \"that\""] {
+    for (words,hour,minute) in [("Set an alarm for 7:30.",7,30),("wake me up at 7 am",7,0),("set alarm for 12:05 am",0,5),
+        ("set an alarm for 7.30 p.m.",19,30),("set alarm for 12 pm",12,0)] {
+        let alarm = shortcut(words).unwrap();
+        assert_eq!((alarm["hour"].clone(),alarm["minute"].clone()),(json!(hour),json!(minute)),"{words}");
+    }
+    assert_eq!(shortcut("Open Settings.").unwrap()["op"],"settings");
+    for s in ["set an alarm for 7","set alarm for 13 pm","set alarm for 7:3","set an alarm for tomorrow at 7:30","set alarm for 24:00", "set alarm for 10:70", "call **21#", "call 123 then delete", "go back twice", "share this with Sam", "share \"it\" and \"that\""] {
         assert!(shortcut(s).is_none());
     }
 }
 
 fn dispatch(request:Value, text:&str, approve:Approve, gate:&dyn Gate, send:impl FnOnce(Value)->Result<Value>) -> Result<&'static str> {
     let (message,ask) = match request["op"].as_str() {
-        Some("alarm") => ("Requested the alarm.",false),
-        Some("dial") => ("Requested the dialer. No call placed.",true),
-        Some("share") => ("Requested the share sheet.",true),
-        Some("open") => ("Requested the app.",false),
-        Some("home" | "back" | "recents" | "notifications" | "settings" | "alarms") => ("Requested Android navigation.",false),
+        Some("alarm") => ("Setting your alarm ⏰",false),
+        Some("dial") => ("The number is ready, tap call when you want 📞",true),
+        Some("share") => ("Choose where to share it 👇",true),
+        Some("open") => ("Opening it 👍",false),
+        Some("home" | "back" | "recents" | "notifications" | "settings" | "alarms") => ("There you go 👍",false),
         _ => return Err(BLOCK.into()),
     };
     if ask || approve == Approve::All { gate.ask("Allow this Android action?",text)?; }
@@ -211,11 +235,30 @@ fn approval_precedes_dispatch() {
 
 fn events(mut io: impl BufRead, gate: &dyn Gate, line: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
     use std::io::Read;
+    use crate::providers::failure::{self, Failure};
+    let lost = || Failure { network:true, ..Default::default() };
+    let mut header = String::new();
+    if io.by_ref().take(80).read_line(&mut header).is_err() || !header.ends_with('\n') {
+        return Err(failure::phone(lost(),"cut"));
+    }
+    let mut fields = header.split_whitespace();
+    let code = fields.next().and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
+    let kind = fields.next().unwrap_or("");
+    let delay = fields.next().and_then(|v| v.parse().ok()).filter(|v| *v > 0);
+    if code != 200 {
+        let f = match (code,kind) {
+            (0,"vault") => Failure::default(),
+            (0,_) => lost(),
+            _ => failure::of("",code,if kind == "quota" { "quota" } else { "" },"",delay),
+        };
+        return Err(failure::phone(f,kind));
+    }
     loop {
         gate.check()?;
         let mut event = String::new();
-        io.by_ref().take(1024 * 1024).read_line(&mut event).map_err(|_| LOST)?;
-        if !event.ends_with('\n') { return Err("Check your connection and agent key.".into()); }
+        if io.by_ref().take(1024 * 1024).read_line(&mut event).is_err() || !event.ends_with('\n') {
+            return Err(failure::phone(lost(),"cut"));
+        }
         if event.trim_end() == "data: [DONE]" { return Ok(()); }
         line(event.trim_end())?;
     }
@@ -229,7 +272,21 @@ fn model_stream_requires_a_complete_reply() {
         fn ask(&self, _: &str, _: &str) -> Result<()> { panic!("unexpected question") }
     }
     let mut got = String::new();
-    events(&b"data: first\r\ndata: [DONE]\n"[..],&Ready,&mut |s| { got += s; Ok(()) }).unwrap();
+    events(&b"200 ok 0\ndata: first\r\ndata: [DONE]\n"[..],&Ready,&mut |s| { got += s; Ok(()) }).unwrap();
     assert_eq!(got,"data: first");
-    assert!(events(&b"data: partial\n"[..],&Ready,&mut |_| Ok(())).is_err());
+    for (header, hint, retry) in [
+        ("401 refused 0","key",false), ("403 refused 0","key",false),
+        ("404 model 0","model",false), ("429 quota 0","credit",false),
+        ("429 busy 12","limit",true), ("500 busy 0","busy",true),
+        ("0 network 0","internet",true), ("0 timeout 0","time",true), ("0 vault 0","read",false)
+    ] {
+        let data = format!("{header}\ndata: private\n");
+        let err = events(data.as_bytes(),&Ready,&mut |_| panic!("body leaked")).unwrap_err();
+        assert!(err.contains(hint) && !err.contains("private"),"{err}");
+        assert_eq!(crate::providers::failure::phone_error(&err).1,err);
+        let f = crate::providers::failure::take().unwrap();
+        assert_eq!(f.transient(),retry);
+        if header.ends_with("12") { assert_eq!(f.wait(),12); }
+    }
+    assert!(events(&b"200 ok 0\ndata: partial\n"[..],&Ready,&mut |_| Ok(())).is_err());
 }

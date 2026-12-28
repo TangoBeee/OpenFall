@@ -62,6 +62,12 @@ fn main() {
     #[cfg(target_os = "macos")]
     if !matches!(env::args().nth(1).as_deref(),Some("relay" | "link")) { platform::load_layout(); }
     if let Err(e) = run() {
+        #[cfg(target_os = "android")]
+        {
+            let (action,words) = providers::failure::phone_error(&e);
+            eprintln!("\u{1}problem {action} {words}");
+        }
+        #[cfg(not(target_os = "android"))]
         eprintln!("{e}");
         std::process::exit(1)
     }

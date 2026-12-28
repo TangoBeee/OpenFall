@@ -43,10 +43,13 @@ case "$variant" in normal|--device-test) ;; *) exit 2 ;; esac
 set -- android/src/org/openfall/*.java
 if [ "$variant" = --device-test ]; then
     manifest=$work/AndroidManifest.xml
-    sed '/<\/application>/i\
+    sed -e 's/<application /<application android:usesCleartextTraffic="true" /' -e '/<\/application>/i\
         <receiver android:name=".Check" android:exported="true" android:permission="android.permission.DUMP"/>
 ' android/AndroidManifest.xml > "$manifest"
-    set -- "$@" android/tests/Check.java
+    set -- android/tests/Check.java android/tests/Endpoint.java
+    for src in android/src/org/openfall/*.java; do
+        case $src in */Endpoint.java) ;; *) set -- "$@" "$src" ;; esac
+    done
     out=build/openfall-check.apk
 fi
 "$tools/aapt2" link -I "$jar" --java "$work" --manifest "$manifest" -o "$work/raw.apk" "$work/res.zip"

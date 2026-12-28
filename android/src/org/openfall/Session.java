@@ -27,17 +27,85 @@ final class Session {
     Job job;
     String step = "", reply = "", question = "";
     boolean spoken, typing;
-    private boolean bubble;
-    private final Runnable hide = () -> { dismiss(); draw(); };
-    private final BroadcastReceiver screenOff = new BroadcastReceiver() {
-        @Override public void onReceive(Context c, Intent intent) { hide.run(); }
-    };
+    boolean active, listening, expanded, direct;
+    String action = "", retry = "", words = "";
+    String preview = "", draft = "";
+    final Runnable hide = () -> { dismiss(); draw(); };
 
-    private void dismiss() {
-        if (!bubble) return;
-        bubble = false;
+    void dismiss() {
         ui.removeCallbacks(hide);
-        app.unregisterReceiver(screenOff);
+        reply = action = retry = "";
+        expanded = false;
+    }
+
+    void expand() {
+        expanded = !expanded;
+        ui.removeCallbacks(hide);
+        if (!expanded) ui.postDelayed(hide,5500);
+        draw();
+    }
+
+    void recover() {
+        if ("retry".equals(action)) submit(retry,false);
+        else if ("key".equals(action)) {
+            dismiss();
+            pause();
+            app.startActivity(new Intent(app,Main.class).setAction("org.openfall.KEY").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        }
+    }
+
+    void start(boolean text) {
+        if (locked()) return;
+        active = true;
+        typing = text || !mic();
+        listening = !typing;
+        direct = listening;
+        if (!running()) dismiss();
+        try { app.startForegroundService(new Intent(app,Work.class)); }
+        catch (RuntimeException denied) { end(); }
+        draw();
+    }
+
+    void ready() {
+        if (running() && !job.started) {
+            job.started = true;
+            new Thread(job).start();
+        }
+        if (turn.pending != 0) ask();
+        else voice.listen();
+        draw();
+    }
+
+    void pause() {
+        listening = typing = false;
+        voice.quiet();
+        draw();
+    }
+
+    void toggle() {
+        if (typing) {
+            typing = false;
+            voice.listen();
+            draw();
+        } else if (listening) pause();
+        else {
+            try { app.startActivity(Main.listen(app)); }
+            catch (RuntimeException denied) { type(); }
+        }
+    }
+
+    void speak() {
+        typing = false;
+        if (listening) { voice.listen(); draw(); }
+        else toggle();
+    }
+
+    void end() {
+        boolean was = active;
+        active = listening = typing = false;
+        finish("");
+        if (work != null) work.end();
+        if (was && !locked()) android.widget.Toast.makeText(app,"Session ended",android.widget.Toast.LENGTH_SHORT).show();
     }
 
     private Session(Context c) { app = c; voice = new Voice(this,c); }
@@ -67,17 +135,20 @@ final class Session {
     boolean mic() {
         return app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
     }
-    boolean canListen() { return mic() && !locked() && !typing && (screen != null || running() && spoken); }
+    boolean canListen() { return active && listening && work != null && mic() && !locked() && !typing && preview.isEmpty(); }
 
     void draw() {
-        boolean hidden = locked();
         if (screen != null) screen.render();
-        Hands.show(hidden || screen != null || !running() ? "" : step,
-            hidden || screen != null ? "" : turn.pending != 0 ? question : bubble ? reply : "");
-        if (work != null && running()) work.update();
+        Hands.show(this);
+        if (work != null) work.update();
     }
 
     void type() {
+        if (!active || work == null) {
+            try { app.startActivity(Main.listen(app).putExtra("type",true)); }
+            catch (RuntimeException denied) { }
+            return;
+        }
         typing = true;
         voice.quiet();
         draw();
@@ -87,16 +158,16 @@ final class Session {
         if (locked()) return;
         if (Turn.stop(text)) { stop(); return; }
         if (turn.pending != 0) {
-            if (!answer(turn.pending,text)) voice.listen();
+            answer(turn.pending,text);
         } else if (Turn.valid(text)) submit(text,true);
-        else if (running()) voice.listen();
+
         else draw();
     }
 
     void submit(String text, boolean speech) {
         if (locked()) return;
         if (Turn.stop(text)) { stop(); return; }
-        if (!Turn.valid(text)) { reply = "Enter one short request."; draw(); return; }
+        if (!Turn.valid(text) || !active || work == null) return;
         if (turn.pending != 0) {
             if (!answer(turn.pending,text)) { step = "Say yes or no, or tap below"; draw(); }
             return;
@@ -104,15 +175,16 @@ final class Session {
         typing = false;
         if (running()) {
             job.write(Turn.more(text,speech));
-            if (spoken) voice.listen();
+            voice.listen();
         } else {
             spoken = speech;
             step = "Starting…";
-            reply = "";
             dismiss();
             job = new Job(text.trim());
-            try { app.startForegroundService(new Intent(app,Work.class)); }
-            catch (RuntimeException denied) { finish("Couldn’t start. Try again."); return; }
+            direct = false;
+            job.started = true;
+            new Thread(job).start();
+            voice.listen();
         }
         draw();
     }
@@ -126,20 +198,26 @@ final class Session {
         step = "Working…";
         job.write(line);
         draw();
-        if (spoken) voice.listen();
+        voice.listen();
         return true;
     }
 
     void ask() {
         voice.quiet();
-        if (spoken && !locked() && !typing && turn.pending != 0) voice.ask(question);
+        if (canListen() && turn.pending != 0) voice.ask(question);
         draw();
     }
 
     void event(Job from, String line, boolean output) {
         if (job != from) return;
         try {
-            if (output) reply += (reply.isEmpty() ? "" : "\n") + line;
+            if (output) { from.output.append(line).append('\n'); return; }
+            else if (line.equals("\001nothing")) { from.nothing = true; return; }
+            else if (line.startsWith("\001problem ")) {
+                String[] parts = line.split(" ",3);
+                if (parts.length == 3) { from.action = parts[1]; from.problem = parts[2]; }
+                return;
+            }
             else if (line.startsWith("\001confirm ")) {
                 JSONObject q = new JSONObject(line.substring(9));
                 turn.ask(q.getInt("n"));
@@ -151,7 +229,7 @@ final class Session {
                 turn.ask(0);
                 question = "";
                 voice.quiet();
-                if (spoken) voice.listen();
+                voice.listen();
             } else if (line.startsWith("\001status ") && turn.pending == 0) step = line.substring(8);
             else return;
             draw();
@@ -168,15 +246,18 @@ final class Session {
         turn.ask(0);
         question = step = "";
         spoken = false;
-        reply = message;
         dismiss();
         Hands.idle();
-        if (old != null && screen == null && !locked()) {
-            app.registerReceiver(screenOff,new IntentFilter(Intent.ACTION_SCREEN_OFF));
-            bubble = true;
-            ui.postDelayed(hide,5500);
+        if (!locked() && active && !message.isEmpty()) {
+            reply = message;
+            if (old != null && message.equals(old.problem)) {
+                action = old.action;
+                if ("retry".equals(action) && !old.ambient) retry = old.request;
+                else if ("retry".equals(action)) action = "";
+            }
+            ui.postDelayed(hide,Math.min(30000,4000+reply.length()*55L));
         }
-        if (work != null) work.end();
+        voice.listen();
         draw();
     }
 
@@ -187,7 +268,15 @@ final class Session {
         private volatile boolean cancelled;
         boolean started;
 
+        final StringBuilder output = new StringBuilder();
+        String action = "", problem = "";
+        final String request;
+        final boolean ambient = spoken && !direct;
+        boolean nothing;
+
         Job(String text) {
+            request = text;
+            if (ambient) write("\001heard");
             if (spoken) write("\001also ");
             write(text);
         }
@@ -255,8 +344,13 @@ final class Session {
                 // Never log requests or process errors.
             } finally {
                 cancel();
-                String fallback = ok ? "Done." : "Couldn’t finish. Check Accessibility and your agent settings.";
-                ui.post(() -> { if (job == this) finish(reply.isEmpty() ? fallback : reply); });
+                boolean success = ok;
+                ui.post(() -> {
+                    if (job != this) return;
+                    String answer = output.toString().trim();
+                    finish(nothing ? "" : !problem.isEmpty() ? problem :
+                        !answer.isEmpty() ? answer : success ? "Done." : "The task stopped, check the screen before trying again.");
+                });
             }
         }
     }

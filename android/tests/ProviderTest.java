@@ -1,0 +1,54 @@
+package org.openfall;
+
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.FutureTask;
+
+public final class ProviderTest {
+    private static final byte[] REQUEST = "{\"stream\":true}".getBytes(StandardCharsets.US_ASCII);
+    private static String ask(int port) throws Exception {
+        HttpURLConnection c = (HttpURLConnection)new URL("http://127.0.0.1:"+port+"/").openConnection(Proxy.NO_PROXY);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        Provider.stream(c,REQUEST,"pretend".getBytes(StandardCharsets.US_ASCII),out);
+        return out.toString("UTF-8");
+    }
+
+    private static void check(int code,String response,String expected) throws Exception {
+        try (ServerSocket server = new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))) {
+            FutureTask<Boolean> reply = new FutureTask<>(() -> {
+                try (Socket socket = server.accept()) {
+                    socket.setSoTimeout(3000);
+                    BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(),StandardCharsets.US_ASCII));
+                    String line;
+                    boolean auth = false;
+                    while (!(line = in.readLine()).isEmpty()) auth |= line.equals("Authorization: Bearer pretend");
+                    assert auth;
+                    for (byte b : REQUEST) assert in.read() == b;
+                    PrintWriter out = new PrintWriter(socket.getOutputStream(),true,StandardCharsets.US_ASCII);
+                    out.print("HTTP/1.1 "+code+" Test\r\nConnection: close\r\nRetry-After: 3\r\n\r\n"+response);
+                    out.flush();
+                    return true;
+                }
+            });
+            new Thread(reply).start();
+            String result = ask(server.getLocalPort());
+            assert reply.get();
+            assert expected.equals(result) : code+" "+result;
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        for (int code : new int[]{401,403,404,429,500}) check(code,"private body",code+" refused 3\n");
+        check(429,"{\"code\":\"insufficient_quota\",\"message\":\"private\"}","429 quota 3\n");
+        check(400,"bad reasoning_effort","400 effort 3\n");
+        for (String tail : new String[]{"","data: [DONE]\n"}) {
+            String chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"click 7\"}}]}\n"+tail;
+            check(200,chunk,"200 ok 0\n"+chunk);
+        }
+        int port;
+        try (ServerSocket free = new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))) { port = free.getLocalPort(); }
+        assert ask(port).equals("0 network 0\n");
+        System.out.println("provider");
+    }
+}

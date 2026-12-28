@@ -87,12 +87,14 @@ final class Screen {
                 answer.complete("stale");
                 return;
             }
+            java.util.concurrent.atomic.AtomicBoolean heard = new java.util.concurrent.atomic.AtomicBoolean();
             AccessibilityService.TakeScreenshotCallback callback = new AccessibilityService.TakeScreenshotCallback() {
                 @Override public void onFailure(int code) {
+                    heard.set(true);
                     if (code == AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
                         answer.complete("secure");
                     } else if (retries > 0 && code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
-                        new Handler(service.getMainLooper()).postDelayed(() -> picture(answer, model, retries - 1), 1100);
+                        new Handler(service.getMainLooper()).postDelayed(() -> picture(answer, model, retries - 1), 350);
                     } else if (retries > 0 && (code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR
                             || code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_WINDOW)) {
                         new Handler(service.getMainLooper()).postDelayed(() -> picture(answer, model, retries - 1), 250);
@@ -101,6 +103,7 @@ final class Screen {
                     }
                 }
                 @Override public void onSuccess(AccessibilityService.ScreenshotResult result) {
+                    heard.set(true);
                     try (HardwareBuffer buffer = result.getHardwareBuffer()) {
                         if (answer.isDone()) return;
                         if (!model && Build.VERSION.SDK_INT >= 34) { answer.complete("public"); return; }
@@ -116,15 +119,21 @@ final class Screen {
             };
             if (Build.VERSION.SDK_INT >= 34) service.takeScreenshotOfWindow(window, Runnable::run, callback);
             else service.takeScreenshot(Display.DEFAULT_DISPLAY, Runnable::run, callback);
+            // Android sometimes loses its own listener to the garbage collector and never answers.
+            if (retries > 0) new Handler(service.getMainLooper()).postDelayed(() -> {
+                if (!heard.get()) picture(answer, model, retries - 1);
+            }, 700);
         } catch (IllegalStateException settling) {
-            if (retries > 0) new Handler(service.getMainLooper()).postDelayed(() -> picture(answer, model, retries - 1), 200);
+            // A window that has moved for good is read again, waiting does not bring it back.
+            if (model && retries < 7) answer.complete("stale");
+            else if (retries > 0) new Handler(service.getMainLooper()).postDelayed(() -> picture(answer, model, retries - 1), 200);
             else answer.complete("unknown");
         } catch (Exception | OutOfMemoryError failed) { answer.complete("unknown"); }
     }
 
     private Object picture(boolean model) throws Exception {
         CompletableFuture<Object> answer = new CompletableFuture<>();
-        picture(answer, model, 3);
+        picture(answer, model, 8);
         try { return answer.get(4, TimeUnit.SECONDS); }
         catch (java.util.concurrent.TimeoutException timeout) { answer.cancel(false); return "unknown"; }
     }
@@ -329,7 +338,7 @@ final class Screen {
                             return error(v);
                         }
                     }
-                    if (!"public".equals(verdict)) return error(verdict);
+                    if (!"public".equals(verdict)) { service.protectedWindow(window); return error(verdict); }
                     clean = true;
                     long revision = service.windowChanges + scrollChanges;
                     items = scan(null);
@@ -419,6 +428,7 @@ final class Screen {
         Item target = Control.find(seen, live, id);
         require(complete && target != null && target.node.isEnabled());
         boolean direct = target.node.getActionList().contains(AccessibilityAction.ACTION_CLICK);
+        service.avoid(target.box);
         if (direct) activeWindow();
         else {
             // A coordinate fallback still needs the entire original layout.
@@ -461,6 +471,7 @@ final class Screen {
         boolean sent;
         if (action.equals("drag") || action.equals("tap") || action.equals("long")) {
             int x = q.getInt("x"), y = q.getInt("y");
+            service.avoid(new Rect(x,y,x+1,y+1));
             if (action.equals("long") && target != null && target.node.isLongClickable()) {
                 require(target.node.isEnabled() && target.box.contains(x, y));
                 sent = target.node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
@@ -510,6 +521,7 @@ final class Screen {
     private boolean gesture(int x, int y, int tx, int ty, String kind, BooleanSupplier stopped) throws Exception {
         require(clean && area.contains(x, y) && area.contains(tx, ty));
         Rect path = new Rect(Math.min(x, tx), Math.min(y, ty), Math.max(x, tx) + 1, Math.max(y, ty) + 1);
+        service.avoid(path);
         for (AccessibilityWindowInfo w : service.getWindows()) {
             if (w.getId() == window) break;
             if (w.getType() == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY

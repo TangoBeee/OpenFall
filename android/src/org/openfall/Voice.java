@@ -14,11 +14,45 @@ final class Voice {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private SpeechRecognizer mic;
     private TextToSpeech speaker;
-    String state = "";
+    private Audio audio;
+    private ParcelFileDescriptor source;
+    private int failures;
+    private boolean fallback;
+
+    boolean live() { return audio != null ? audio.capturing : mic != null; }
+    void capture(Audio from) {
+        ui.post(() -> {
+            if (audio != from) return;
+            if (!from.capturing) reset(0);
+            owner.draw();
+        });
+    }
+    void level(Audio from, float value) {
+        ui.post(() -> { if (from == audio) Hands.level(value); });
+    }
+    void lost(Audio from) {
+        ui.post(() -> { if (audio == from) unavailable(); });
+    }
+    void begin(Audio from) {
+        ui.post(() -> { if (audio == from && from.capturing && owner.canListen()) recognize(); });
+    }
 
     Voice(Session owner, Context context) { this.owner = owner; this.context = context; }
 
     void quiet() {
+        if (audio != null) {
+            audio.closed = true;
+            audio.reset(0);
+            audio = null;
+        }
+        reset(0);
+    }
+
+    private void reset(long delay) {
+        owner.words = "";
+        if (source != null) try { source.close(); } catch (java.io.IOException ignored) {}
+        source = null;
+        if (audio != null) audio.reset(delay);
         owner.turn.typing();
         ui.removeCallbacksAndMessages(null);
         if (mic != null) {
@@ -32,23 +66,32 @@ final class Voice {
             try { speaker.shutdown(); } catch (RuntimeException disconnected) {}
             speaker = null;
         }
-        state = "";
+        Hands.level(0);
     }
 
     void listen() {
-        quiet();
-        if (!owner.canListen()) return;
+        if (!owner.canListen() || mic != null || speaker != null || audio != null) return;
+        if (Build.VERSION.SDK_INT < 31 || !SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
+            owner.listening = false;
+            owner.reply = "On-device speech is unavailable, hold the island to type.";
+            owner.draw();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33 && !fallback) {
+            audio = new Audio(this);
+            new Thread(audio).start();
+        } else recognize();
+    }
+
+    private void recognize() {
+        if (!owner.canListen() || mic != null) return;
         int id = owner.turn.listen();
         try {
-            boolean local = Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context);
-            if (!local && !SpeechRecognizer.isRecognitionAvailable(context)) { unavailable(); return; }
-            state = local ? "Listening on device" : "Android speech · may use network";
-            mic = local ? SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
-                        : SpeechRecognizer.createSpeechRecognizer(context);
+            mic = SpeechRecognizer.createOnDeviceSpeechRecognizer(context);
             mic.setRecognitionListener(new RecognitionListener() {
                 public void onReadyForSpeech(Bundle b) {}
                 public void onBeginningOfSpeech() {}
-                public void onRmsChanged(float v) {}
+                public void onRmsChanged(float v) { if (audio == null && owner.turn.accept(id)) Hands.level(Math.max(0,Math.min(1,v/10))); }
                 public void onBufferReceived(byte[] b) {}
                 public void onEndOfSpeech() {}
                 public void onEvent(int type, Bundle b) {}
@@ -57,33 +100,54 @@ final class Voice {
                     return list == null || list.isEmpty() || list.get(0) == null ? "" : list.get(0);
                 }
                 public void onPartialResults(Bundle b) {
-                    if (owner.turn.accept(id) && Turn.stop(first(b))) owner.stop();
+                    if (!owner.turn.accept(id)) return;
+                    owner.words = first(b);
+                    if (Turn.stop(owner.words)) owner.stop();
+                    else owner.draw();
                 }
                 public void onResults(Bundle b) {
                     if (!owner.turn.accept(id)) return;
                     String words = first(b);
-                    quiet();
+                    failures = 0;
+                    reset(100);
                     owner.heard(words);
+                    listen();
+                    owner.draw();
                 }
                 public void onError(int error) {
                     if (!owner.turn.accept(id)) return;
-                    quiet();
-                    if (owner.running() && (error == SpeechRecognizer.ERROR_NO_MATCH ||
-                            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) ui.postDelayed(Voice.this::listen, 400);
-                    else unavailable();
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                        failures = 0;
+                        reset(120);
+                        if (audio == null) ui.postDelayed(Voice.this::listen,120);
+                        owner.draw();
+                    } else {
+                        if (audio != null && error == SpeechRecognizer.ERROR_CLIENT) fallback = true;
+                        unavailable();
+                    }
                 }
             });
-            mic.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS,true));
+                .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS,true)
+                .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE,true);
+            if (audio != null && Build.VERSION.SDK_INT >= 33) {
+                source = audio.source();
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE,source)
+                    .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE,16000)
+                    .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT,1)
+                    .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING,android.media.AudioFormat.ENCODING_PCM_16BIT);
+            }
+            mic.startListening(intent);
+            ui.postDelayed(() -> { if (owner.turn.accept(id)) unavailable(); },30000);
             owner.draw();
-        } catch (RuntimeException failed) { unavailable(); }
+        } catch (Exception failed) { unavailable(); }
     }
 
     private void unavailable() {
         quiet();
-        state = "Mic unavailable · type instead";
         owner.draw();
+        if (owner.canListen()) ui.postDelayed(this::listen,400L << Math.min(failures++,5));
     }
 
     // Never feed the question back to the recognizer as an answer.

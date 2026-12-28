@@ -77,7 +77,7 @@ final class Bridge implements Closeable {
 
     final class Completion implements Runnable {
         final LocalSocket socket;
-        volatile javax.net.ssl.HttpsURLConnection connection;
+        volatile java.net.HttpURLConnection connection;
         Completion(LocalSocket socket) { this.socket = socket; }
         boolean closed() { return Bridge.this.closed; }
 
@@ -156,7 +156,7 @@ final class Bridge implements Closeable {
         synchronized (this) { active = calls.toArray(new Completion[0]); }
         for (Completion call : active) {
             try { call.socket.close(); } catch (IOException ignored) {}
-            javax.net.ssl.HttpsURLConnection c = call.connection;
+            java.net.HttpURLConnection c = call.connection;
             if (c != null) new Thread(c::disconnect).start();
         }
         try { server.close(); } catch (IOException ignored) {}

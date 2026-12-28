@@ -1,0 +1,92 @@
+package org.openfall;
+
+import android.media.*;
+import android.os.ParcelFileDescriptor;
+import java.io.*;
+import java.util.ArrayDeque;
+
+// Keep a short lead-in in RAM so the first consonant reaches the recognizer.
+final class Audio implements Runnable {
+    private final Voice voice;
+    volatile boolean closed, capturing;
+    volatile long resume;
+    private volatile OutputStream pipe;
+    private volatile boolean pending;
+
+    Audio(Voice voice) { this.voice = voice; }
+
+    void reset(long delay) {
+        resume = android.os.SystemClock.elapsedRealtime()+delay;
+        OutputStream old = pipe;
+        pipe = null;
+        pending = false;
+        if (old != null) try { old.close(); } catch (IOException ignored) {}
+    }
+
+    ParcelFileDescriptor source() throws IOException {
+        ParcelFileDescriptor[] pair = ParcelFileDescriptor.createPipe();
+        pipe = new ParcelFileDescriptor.AutoCloseOutputStream(pair[1]);
+        return pair[0];
+    }
+
+    public void run() {
+        AudioRecord record = null;
+        try {
+            record = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,16000,
+                AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT,
+                Math.max(8192,AudioRecord.getMinBufferSize(16000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT)));
+            record.startRecording();
+            ArrayDeque<byte[]> recent = new ArrayDeque<>();
+            int loud = 0, quiet = 0, frames = 0;
+            double floor = 80;
+            while (!closed) {
+                byte[] data = new byte[640];
+                int n = record.read(data,0,data.length);
+                if (n <= 0) break;
+                if (closed) return;
+                if (frames++ % 10 == 0) {
+                    AudioRecordingConfiguration config = record.getActiveRecordingConfiguration();
+                    boolean enabled = config == null || !config.isClientSilenced();
+                    if (enabled != capturing) {
+                        capturing = enabled;
+                        voice.capture(this);
+                    }
+                }
+                if (!capturing || android.os.SystemClock.elapsedRealtime() < resume) {
+                    recent.clear();
+                    loud = quiet = 0;
+                    continue;
+                }
+                double sum = 0;
+                for (int i=1;i<n;i+=2) {
+                    int sample = (data[i]<<8) | (data[i-1]&255);
+                    sum += sample*sample;
+                }
+                double rms = Math.sqrt(sum*2/n);
+                if (frames%4 == 0) voice.level(this,(float)Math.min(1,rms/2500));
+                boolean speech = rms > Math.max(180,3*floor);
+                if (!speech) floor += (rms-floor)*0.04;
+                loud = speech ? loud+1 : 0;
+                quiet = speech ? 0 : quiet+1;
+                recent.add(data);
+                if (recent.size() > (pending ? 60 : 16)) recent.remove();
+                if (loud >= 3 && !pending) {
+                    pending = true;
+                    voice.begin(this);
+                }
+                OutputStream out = pipe;
+                if (out != null) {
+                    try {
+                        while (!recent.isEmpty() && out == pipe) out.write(recent.remove());
+                        if (quiet > 45 && out == pipe) { out.close(); pipe = null; }
+                    } catch (IOException ended) { if (pipe == out) pipe = null; }
+                }
+            }
+        } catch (RuntimeException unavailable) {
+            // Another recorder can own the microphone during a call.
+        } finally {
+            if (record != null) record.release();
+            if (!closed) voice.lost(this);
+        }
+    }
+}

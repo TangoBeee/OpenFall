@@ -48,6 +48,56 @@ impl Failure {
     }
 }
 
+#[cfg(any(test,target_os = "android"))]
+const PHONE: &[&str] = &[
+    "Can’t read your key, unlock the phone and save it again.",
+    "The provider took too much time, try again.",
+    "The answer was interrupted, check your connection and try again.",
+    "The model refused the reasoning effort.",
+    "Check your internet connection and try again.",
+    "Your AI account has no credit left or reached its limit.",
+    "The provider refused your key, change it in settings.",
+    "This model isn’t available, check your provider access.",
+    "The provider’s rate limit was reached, try again shortly.",
+    "The provider is busy, try again shortly.",
+    "The provider refused this request, try a shorter one.",
+];
+
+#[cfg(any(test,target_os = "android"))]
+pub(crate) fn phone_error(error: &str) -> (&'static str,&'static str) {
+    for &words in PHONE {
+        if error.contains(words) {
+            let action = if words.contains("key") { "key" }
+                else if words.contains("try again") { "retry" } else { "none" };
+            return (action,words);
+        }
+    }
+    if error.contains("needs an AI") { ("key","This needs AI, add a key in settings.") }
+    else if error.contains("time limit") || error.contains("timed out") { ("retry","Time ran out, try a smaller task.") }
+    else if error.contains("safe to read") { ("none","Leave the protected screen and try again.") }
+    else if error.contains("window or control changed") { ("retry","The screen changed, try again.") }
+    else { ("none","I couldn’t finish that, check the screen before trying again.") }
+}
+
+#[cfg(any(test,target_os = "android"))]
+pub(crate) fn phone(f: Failure, kind: &str) -> String {
+    let words = match (kind,f.status) {
+        ("vault",_) => PHONE[0],
+        ("timeout",_) => PHONE[1],
+        ("cut",_) => PHONE[2],
+        ("effort",Some(400)) => PHONE[3],
+        _ if f.network => PHONE[4],
+        _ if f.quota => PHONE[5],
+        (_,Some(401 | 403)) => PHONE[6],
+        (_,Some(404)) => PHONE[7],
+        (_,Some(429)) => PHONE[8],
+        (_,Some(500..=599)) => PHONE[9],
+        _ => PHONE[10],
+    };
+    record(Some(f));
+    words.into()
+}
+
 pub fn provider_of(url: &str) -> Option<&'static str> {
     [("api.openai.com", "openai"), ("api.anthropic.com", "anthropic"), ("googleapis.com", "gemini"), ("openrouter.ai", "openrouter")]
         .into_iter().find(|(h, _)| url.contains(h)).map(|(_, p)| p)

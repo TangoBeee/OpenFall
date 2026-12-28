@@ -56,6 +56,8 @@ public class Page extends Activity {
         });
         page.addView(column);
         setContentView(page);
+        if (getIntent().getBooleanExtra("full",false))
+            getWindow().getInsetsController().hide(WindowInsets.Type.systemBars());
         String screen = getIntent().getStringExtra("screen");
         if ("form".equals(screen)) {
             getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
@@ -126,6 +128,8 @@ public class Page extends Activity {
             field("Quantity", InputType.TYPE_CLASS_NUMBER);
             Switch star = new Switch(this);
             star.setText("Star");
+            if (getIntent().getBooleanExtra("verify",false))
+                star.setOnCheckedChangeListener((v,on) -> sent.setText(on ? "Star enabled" : "Star disabled"));
             column.addView(star);
             Button more = button("More");
             more.setOnClickListener(v -> startActivity(new Intent(this, Page.class).putExtra("screen", "engine2")));

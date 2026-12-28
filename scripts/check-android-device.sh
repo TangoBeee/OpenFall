@@ -60,6 +60,43 @@ for page in list form password secure dialog toast clock number back settings en
         *) echo "$page failed (${dt}s)" >&2; failed=1; failures="$failures $page" ;;
     esac
 done
+island() { device shell am broadcast -n org.openfall/.Check --es island "$1" | grep -q 'result=71'; }
+keypath() {
+    for right in POST_NOTIFICATIONS RECORD_AUDIO; do device shell pm grant org.openfall android.permission.$right; done
+    device shell am start -W -n org.openfall/.Main --ei page 3 >/dev/null
+    island save || return 1
+    sleep 1
+    island start || return 1
+    sleep 1
+    device shell input keyevent KEYCODE_HOME
+    device shell am start -W -S -n org.openfall.fixture/.Page --es screen engine --ez verify true >/dev/null
+    for test in good 401 403 404 quota 429 500 cut network offline; do
+        n=0
+        # A window that has just opened needs a moment.
+        until island "$test"; do
+            n=$((n+1))
+            if [ "$n" -ge 5 ]; then echo "$test did not start" >&2; return 1; fi
+            sleep 1
+        done
+        if [ "$test" = good ]; then
+            sleep 1
+            device shell input text Please%sfind%sthe%sstar%scontrol%son%sthis%sscreen%sand%sswitch%sit%son%sfor%sme
+            device shell input keyevent KEYCODE_ENTER
+        fi
+        n=0
+        until island check; do
+            n=$((n+1))
+            if [ "$n" -ge 35 ]; then echo "$test timed out" >&2; return 1; fi
+            sleep 1
+        done
+        if [ "$test" = good ]; then
+            device shell am broadcast -n org.openfall/.Check --es screen pressed | grep -q 'result=71' || return 1
+        fi
+        echo "key path $test passed"
+    done
+    island end
+}
+if ! keypath; then failed=1; failures="$failures keypath"; fi
 echo "total $(( $(date +%s) - t0 ))s"
 device logcat -d -s 'OpenfallCheck:*' AndroidRuntime:E | awk '
     /OpenfallCheck: CASE [a-z]+ FAIL [0-9]+ ms at Check[.]java:-?[0-9]+$/ { failures[++count] = $0; next }

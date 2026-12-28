@@ -28,21 +28,26 @@
         <intent><action android:name="android.app.action.ADD_DEVICE_ADMIN"/></intent>
         <intent><action android:name="android.settings.SETTINGS"/></intent>
     </queries>
-    <application android:label="Openfall" android:allowBackup="false" android:dataExtractionRules="@xml/extraction" android:extractNativeLibs="true"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <application android:label="Openfall" android:icon="@drawable/icon" android:allowBackup="false" android:dataExtractionRules="@xml/extraction" android:extractNativeLibs="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".Main" android:launchMode="singleTask" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
+        </activity>
+        <activity android:name=".Launch" android:exported="false" android:taskAffinity="org.openfall.launch"
+            android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <activity-alias android:name=".Listen" android:exported="false" android:targetActivity=".Launch"/>
+        <activity-alias android:name=".Assist" android:exported="true" android:targetActivity=".Launch"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
             <intent-filter>
                 <action android:name="android.intent.action.ASSIST"/>
                 <category android:name="android.intent.category.DEFAULT"/>
             </intent-filter>
-            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
-        </activity>
-        <activity-alias android:name=".Listen" android:exported="false" android:targetActivity=".Main"/>
-        <service android:name=".Tile" android:exported="true" android:icon="@android:drawable/ic_btn_speak_now"
+        </activity-alias>
+        <service android:name=".Tile" android:exported="true" android:icon="@drawable/sound"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE"/></intent-filter>
         </service>

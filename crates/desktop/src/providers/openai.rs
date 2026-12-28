@@ -42,10 +42,11 @@ pub struct OpenAi {
     socket: Option<super::socket::Socket>,
 }
 impl OpenAi {
+    const DEFAULT: &'static str = "gpt-6-luna";
     pub(super) fn new(provider: &str, model: &str, system: &str) -> Result<Self> {
         #[cfg(target_os = "android")]
         if provider == "openai" {
-            let model = if model.is_empty() { "gpt-4.1-mini" } else { model };
+            let model = if model.is_empty() { Self::DEFAULT } else { model };
             return Ok(Self::build(provider, "https://api.openai.com/v1", model, vec![], system));
         }
         let (base, key, default_model) = match provider {
@@ -57,7 +58,7 @@ impl OpenAi {
             _ => (
                 env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into()),
                 env::var("OPENAI_API_KEY").ok().or_else(|| stored_key("openai")),
-                "gpt-6-luna",
+                Self::DEFAULT,
             ),
         };
         if base.starts_with("https://") && key.is_none() {
@@ -118,8 +119,6 @@ impl OpenAi {
     /// OPENFALL_EFFORT overrides.
     fn effort(&self) -> Option<String> { self.effort_from(super::requested_effort()) }
     fn effort_from(&self, set: Option<String>) -> Option<String> {
-        #[cfg(target_os = "android")]
-        if self.model == "gpt-4.1-mini" { return None; }
         // Not every server knows the field: elsewhere it is sent only when the person asks for it.
         if set.is_none() && !self.hosted() && !self.router() { return None; }
         let effort = set.unwrap_or_else(|| if self.ponder { "medium" } else if self.careful { "low" } else { "none" }.into());
@@ -282,6 +281,10 @@ impl Model for OpenAi {
                 if let Ok(ev) = serde_json::from_str::<Value>(data) {
                     usage.observe(&ev);
                     if let Some(e) = ev["error"]["message"].as_str() {
+                        #[cfg(target_os = "android")]
+                        if self.hosted() && self.headers.is_empty() {
+                            return Err(failure::phone(failure::midway(&ev["error"]), ""));
+                        }
                         failure::record(Some(failure::midway(&ev["error"])));
                         return Err(crate::providers::redact::scrub(format!("Provider error: {e}")));
                     }

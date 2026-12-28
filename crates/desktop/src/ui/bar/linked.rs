@@ -321,7 +321,7 @@ impl Bar {
                     continue;
                 }
                 if !self.tasks.running.is_empty() || !self.tasks.backlog.is_empty() || self.request.is_some()
-                    || self.live.is_some() || !self.draft.is_empty() || self.listening.is_some() {
+                    || self.live.is_some() || !self.draft.is_empty() || self.is_listening() {
                     self.linked.reply(id,json!({"done":"The computer is busy."}));
                     continue;
                 }

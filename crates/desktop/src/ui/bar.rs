@@ -67,7 +67,7 @@ fn preference(name: &str, set: bool) -> io::Result<()> {
 }
 
 /// What the bar has to say to a task that is under way.
-enum Tell { Stop, Auto(bool), More(String), Wire(String), Takeover(String), Giveback }
+enum Tell { Stop, Auto(bool), More(String), Perhaps(String), Hold, Go, Wire(String), Takeover(String), Giveback }
 
 enum TaskEvent {
     Status(String),
@@ -145,7 +145,11 @@ struct Bar {
     warm: Option<Warm>,
     edit: Option<(Instant,String)>,
     live: Option<Live>,
-    listening: Option<mpsc::Receiver<Result<String, String>>>,
+    ear: crate::voice::ear::Listener,
+    #[cfg(feature = "mic")]
+    ear_worker: Option<crate::voice::ear::Worker>,
+    voice_consent: bool,
+    voice_download: Option<mpsc::Receiver<Result<(), String>>>,
     place_bar: bool,
 }
 /// A live voice session: `openfall live --mic --events` with its events read here.
@@ -228,6 +232,13 @@ struct Warm {
     input: ChildStdin,
     dir: PathBuf,
     born: Instant,
+}
+impl Warm {
+    fn send_early(&mut self, line: &str, begin: bool) {
+        let tag = if begin { "\u{1}begin " } else { "\u{1}early " };
+        let _ = writeln!(self.input, "{tag}{}", line.replace(['\r', '\n'], " "));
+        let _ = self.input.flush();
+    }
 }
 fn make_task_dir(id: &str, shared: bool) -> io::Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("openfall-task-{}-{id}", std::process::id()));
@@ -491,7 +502,7 @@ impl Bar {
         }
         let idle = self.procs.is_empty()
             && self.live.is_none()
-            && self.listening.is_none()
+            && !self.is_listening()
             && self.tasks.asking.is_none()
             && self.late_question.is_none()
             && self.draft.is_empty()
@@ -549,7 +560,7 @@ impl Bar {
     fn start_due(&mut self, text: String, place: Option<String>, file_event: Option<String>) -> bool {
         if !self.inside() || self.live.is_some() || !self.procs.is_empty() { return false; }
         let Some(id) = self.tasks.start_due(&text) else { return false };
-        self.spawn_task_with(id, text, false, true, place, file_event);
+        self.spawn_task_with(id, text, false, true, place, file_event, None);
         true
     }
     /// One question before it is on, and none before it is off.
@@ -709,8 +720,17 @@ impl Bar {
     fn key(&self) -> (String, String) {
         (self.provider.clone(), self.model.clone())
     }
+    fn is_listening(&self) -> bool {
+        self.ear.active
+    }
     fn prewarm(&mut self) {
         if !self.procs.is_empty() || self.draft.trim().is_empty() {
+            return;
+        }
+        self.prewarm_now();
+    }
+    fn prewarm_now(&mut self) {
+        if !self.procs.is_empty() {
             return;
         }
         let key = self.key();
@@ -724,6 +744,181 @@ impl Bar {
             .ok()
             .map(|(child, input)| Warm { key, child, input, dir, born: Instant::now() });
     }
+    fn voice_context(&self) -> crate::voice::ear::BarVoiceContext {
+        let active: Vec<&super::tasks::Work> = self.tasks.running.iter().filter(|w| !w.cancelled).collect();
+        let single_running_id = (active.len() == 1).then(|| active[0].id.clone());
+        let about = active.first().map(|w| w.last_text.clone()).unwrap_or_default();
+        let stands = !active.is_empty() && active.iter().all(|w| w.watches);
+        crate::voice::ear::BarVoiceContext {
+            running_count: active.len(),
+            single_running_id,
+            stands,
+            asking: self.tasks.asking.as_ref().map(|a| (a.owner.clone(), a.confirm.n, a.confirm.question.clone())),
+            typing: !self.draft.is_empty(),
+            in_call: super::shortcut::in_call(),
+            inside: self.inside(),
+            about,
+        }
+    }
+    fn start_listening(&mut self, ctx: &egui::Context) {
+        if self.ear.active {
+            return;
+        }
+        #[cfg(not(feature = "mic"))]
+        {
+            let _ = ctx;
+            self.result = "Voice is not enabled in this build. Type your request.".into();
+            return;
+        }
+        #[cfg(feature = "mic")]
+        match crate::voice::whisper::model_status() {
+            crate::voice::whisper::ModelStatus::MissingCli => {
+                self.result = "Install whisper.cpp (whisper-cli) for local voice, or type your request.".into();
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+            }
+            crate::voice::whisper::ModelStatus::NeedsConsent => {
+                self.voice_consent = true;
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+            }
+            crate::voice::whisper::ModelStatus::Ready => {
+                let (Some(cli), Some(model)) = (crate::voice::whisper::find_cli(), crate::voice::whisper::find_model()) else {
+                    self.voice_consent = true;
+                    return;
+                };
+                let silero = crate::voice::whisper::find_silero_model();
+                let wake_ctx = ctx.clone();
+                self.ear_worker = Some(crate::voice::ear::Worker::start(cli, model, silero, move || {
+                    wake_ctx.request_repaint();
+                }));
+                let actions = self.ear.turn_on(self.started.elapsed().as_secs_f64());
+                self.apply_voice_actions(actions, ctx);
+            }
+        }
+    }
+    fn stop_listening(&mut self) {
+        #[cfg(feature = "mic")]
+        {
+            self.ear_worker = None;
+        }
+        let actions = self.ear.turn_off();
+        for action in actions {
+            match action {
+                crate::voice::ear::BarVoiceAction::DropWarm => self.drop_warm(),
+                crate::voice::ear::BarVoiceAction::Go => {
+                    for proc in self.procs.values() {
+                        let _ = proc.tx.send(Tell::Go);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn begin_model_download(&mut self, ctx: &egui::Context) {
+        self.voice_consent = false;
+        let Some(dir) = crate::providers::config_dir() else {
+            self.result = "No settings directory for the local speech model.".into();
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.voice_download = Some(rx);
+        let wake_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = crate::voice::whisper::download_model_with_consent(&dir, true).map(|_| ());
+            let _ = tx.send(res);
+            wake_ctx.request_repaint();
+        });
+    }
+    fn poll_ear(&mut self, ctx: &egui::Context) {
+        if let Some(Ok(res)) = self.voice_download.as_ref().map(|rx| rx.try_recv()) {
+            self.voice_download = None;
+            match res {
+                Ok(()) => self.start_listening(ctx),
+                Err(e) => {
+                    self.result = e;
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                }
+            }
+        }
+        #[cfg(feature = "mic")]
+        {
+            let mut events = Vec::new();
+            if let Some(worker) = &self.ear_worker {
+                while let Ok(ev) = worker.events.try_recv() {
+                    events.push(ev);
+                }
+            }
+            for ev in events {
+                let vctx = self.voice_context();
+                let now = self.started.elapsed().as_secs_f64();
+                let actions = self.ear.on_event(ev, now, &vctx);
+                self.apply_voice_actions(actions, ctx);
+            }
+        }
+    }
+    fn apply_voice_actions(&mut self, actions: Vec<crate::voice::ear::BarVoiceAction>, ctx: &egui::Context) {
+        use crate::voice::ear::BarVoiceAction;
+        for action in actions {
+            match action {
+                BarVoiceAction::Ignore => {}
+                BarVoiceAction::Prewarm => self.prewarm_now(),
+                BarVoiceAction::Early { line, begin } => {
+                    if self.warm.is_none() {
+                        self.prewarm_now();
+                    }
+                    if let Some(w) = self.warm.as_mut() {
+                        w.send_early(&line, begin);
+                    }
+                }
+                BarVoiceAction::DropWarm => self.drop_warm(),
+                BarVoiceAction::Hold => {
+                    if self.procs.len() == 1 {
+                        if let Some(proc) = self.procs.values().next() {
+                            let _ = proc.tx.send(Tell::Hold);
+                        }
+                    }
+                }
+                BarVoiceAction::Go => {
+                    for proc in self.procs.values() {
+                        let _ = proc.tx.send(Tell::Go);
+                    }
+                }
+                BarVoiceAction::Submit { text, spoken, doubtful, doubtful_ago } => {
+                    let doubt = doubtful.then_some(doubtful_ago);
+                    self.submit_text_with(text, spoken, doubt);
+                    let tall = self.expanded || self.offers || !self.result.is_empty()
+                        || !self.tasks.running.is_empty() || self.tasks.asking.is_some();
+                    if tall {
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., if self.expanded { 260. } else { 160. })));
+                    }
+                }
+                BarVoiceAction::Steer { id, line, perhaps } => {
+                    if let Some(proc) = self.procs.get(&id) {
+                        let msg = if perhaps { Tell::Perhaps(line) } else { Tell::More(line) };
+                        let _ = proc.tx.send(msg);
+                    }
+                }
+                BarVoiceAction::StopAll => {
+                    let cmds = self.tasks.stop_all();
+                    self.apply_cmds(cmds);
+                }
+                BarVoiceAction::Answer { id, n, answer } => {
+                    if let (Some(proc), Some(wire)) = (self.procs.get(&id), answer.wire(n)) {
+                        let _ = proc.tx.send(Tell::Wire(wire));
+                        self.tasks.on_settled(&id, n);
+                    }
+                }
+                BarVoiceAction::AskAgain(msg) => {
+                    self.result = msg;
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                }
+                BarVoiceAction::Status(_) => {}
+                BarVoiceAction::Sleep => {
+                    self.stop_listening();
+                    self.result = "Stopped listening.".into();
+                }
+            }
+        }
+    }
     fn drop_check(&mut self) {
         if let Some((_, tx)) = self.checking.take() {
             let _ = tx.send(Tell::Stop);
@@ -734,6 +929,9 @@ impl Bar {
         self.submit_text(text, false);
     }
     fn submit_text(&mut self, text: String, spoken: bool) {
+        self.submit_text_with(text, spoken, None);
+    }
+    fn submit_text_with(&mut self, text: String, spoken: bool, doubtful: Option<Option<u64>>) {
         if text.trim().is_empty() {
             return;
         }
@@ -752,9 +950,12 @@ impl Bar {
         }
         let cmds = self.tasks.route(&text, spoken);
         self.cards.sync_waiting(&self.tasks);
-        self.apply_cmds(cmds);
+        self.apply_cmds_with(cmds, doubtful);
     }
     fn apply_cmds(&mut self, cmds: Vec<TaskCmd>) {
+        self.apply_cmds_with(cmds, None);
+    }
+    fn apply_cmds_with(&mut self, cmds: Vec<TaskCmd>, doubtful: Option<Option<u64>>) {
         for cmd in cmds {
             match cmd {
                 TaskCmd::Share(id) => {
@@ -781,15 +982,21 @@ impl Bar {
                     self.result = msg;
                 }
                 TaskCmd::Start { id, line, spoken: _, shared } => {
-                    self.spawn_task(id, line, shared);
+                    self.spawn_task_with(id, line, shared, false, None, None, doubtful);
                 }
             }
         }
     }
-    fn spawn_task(&mut self, id: String, text: String, shared: bool) {
-        self.spawn_task_with(id, text, shared, false, None, None);
-    }
-    fn spawn_task_with(&mut self, id: String, text: String, shared: bool, fired: bool, place: Option<String>, file_event: Option<String>) {
+    fn spawn_task_with(
+        &mut self,
+        id: String,
+        text: String,
+        shared: bool,
+        fired: bool,
+        place: Option<String>,
+        file_event: Option<String>,
+        doubtful: Option<Option<u64>>,
+    ) {
         let (tx, rx) = mpsc::channel();
         let (cancel, stop) = mpsc::channel();
         let key = self.key();
@@ -832,6 +1039,12 @@ impl Bar {
                 }
                 if let Some((_, data)) = edit.filter(|(until, _)| *until > Instant::now()) {
                     writeln!(input, "\u{1}edit {data}")?;
+                }
+                if let Some(ago) = doubtful {
+                    match ago {
+                        Some(secs) => writeln!(input, "\u{1}heard {secs}")?,
+                        None => writeln!(input, "\u{1}heard")?,
+                    }
                 }
                 writeln!(input, "{}", text.replace(['\r', '\n'], " "))?;
                 input.flush()?;
@@ -889,6 +1102,9 @@ impl Bar {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Ok(Tell::Auto(on)) => if inside { let _ = writeln!(input, "\u{1}auto {}", if on { "on" } else { "off" }); let _ = input.flush(); },
                         Ok(Tell::More(more)) => { let _ = writeln!(input, "\u{1}more {}", more.replace(['\r', '\n'], " ")); let _ = input.flush(); }
+                        Ok(Tell::Perhaps(more)) => { let _ = writeln!(input, "\u{1}perhaps {}", more.replace(['\r', '\n'], " ")); let _ = input.flush(); }
+                        Ok(Tell::Hold) => { let _ = writeln!(input, "\u{1}hold"); let _ = input.flush(); }
+                        Ok(Tell::Go) => { let _ = writeln!(input, "\u{1}go"); let _ = input.flush(); }
                         Ok(Tell::Wire(wire)) => { let _ = writeln!(input, "{wire}"); let _ = input.flush(); }
                         Ok(Tell::Takeover(url)) => { let _ = writeln!(input, "\u{1}takeover {}", url.replace(['\r', '\n'], " ")); let _ = input.flush(); }
                         Ok(Tell::Giveback) => { let _ = writeln!(input, "\u{1}giveback"); let _ = input.flush(); }
@@ -986,6 +1202,9 @@ impl Bar {
             }
             let resume = self.tasks.on_finished(&id);
             self.apply_cmds(resume);
+            if self.ear.active {
+                self.ear.note_exchange(self.started.elapsed().as_secs_f64());
+            }
             self.ticked = (done == End::Tick && self.procs.is_empty()).then(Instant::now);
             if let End::Words(text) = done {
                 self.result = text;
@@ -1013,6 +1232,17 @@ impl Bar {
         self.linked.ready(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        if self.ear.active {
+            self.stop_listening();
+            return;
+        }
+        if !(cfg!(feature = "mic") && self.provider == "realtime")
+            && crate::voice::whisper::model_status() == crate::voice::whisper::ModelStatus::NeedsConsent
+        {
+            self.voice_consent = true;
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+            return;
+        }
         let voice_ready = (cfg!(feature = "mic") && self.provider == "realtime") || super::shortcut::whisper_ready();
         match super::shortcut::summon_mode(
             cfg!(feature = "mic"),
@@ -1036,11 +1266,8 @@ impl Bar {
                             }
                         }
                     }
-                } else if self.listening.is_none() {
-                    let (tx, rx) = mpsc::channel();
-                    self.listening = Some(rx);
-                    self.result.clear();
-                    std::thread::spawn(move || { let _ = tx.send(crate::voice::whisper::dictate()); });
+                } else {
+                    self.start_listening(ctx);
                 }
             }
             super::shortcut::SummonMode::Type { reason } => {
@@ -1053,6 +1280,7 @@ impl Bar {
 }
 impl Drop for Bar {
     fn drop(&mut self) {
+        self.stop_listening();
         self.drop_warm();
         self.minis.close_all();
         for proc in self.procs.values() {
@@ -1192,7 +1420,11 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 warm: None,
                 edit: Default::default(),
                 live: None,
-                listening: None,
+                ear: crate::voice::ear::Listener::default(),
+                #[cfg(feature = "mic")]
+                ear_worker: None,
+                voice_consent: false,
+                voice_download: None,
                 place_bar: !review,
             }))
         }),

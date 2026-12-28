@@ -4,6 +4,7 @@ impl eframe::App for Bar {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll(ctx);
         self.poll_phone(ctx);
+        self.poll_ear(ctx);
         if self.edit.as_ref().is_some_and(|(until,_)| *until <= Instant::now()) { self.edit = None; }
         let signal = crate::providers::config_dir()
             .is_some_and(|d| crate::ui::shortcut::take_summon_signal(&d, &mut self.summon_seen));
@@ -21,36 +22,7 @@ impl eframe::App for Bar {
         ) {
             ctx.request_repaint_after(wait);
         }
-        // First typed key while listening ends listening immediately and is kept in the draft.
-        if self.listening.is_some() {
-            let typed: String = ctx.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|e| match e {
-                        egui::Event::Text(t) | egui::Event::Paste(t) => Some(t.as_str()),
-                        _ => None,
-                    })
-                    .collect()
-            });
-            let mut active = true;
-            if crate::ui::shortcut::interrupt_listening_with_typed(&mut active, &mut self.draft, &typed) {
-                self.listening = None;
-                self.focus_input = true;
-            }
-        }
         if std::mem::take(&mut self.place_bar) { self.monitor(ctx, None); }
-        if let Some(Ok(result)) = self.listening.as_ref().map(|rx| rx.try_recv()) {
-            self.listening = None;
-            match result {
-                Ok(text) => {
-                    self.submit_text(text, true);
-                }
-                Err(e) => {
-                    self.result = format!("{e} Use whisper.cpp or Realtime for voice.");
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
-                }
-            }
-        }
         ctx.set_visuals(egui::Visuals::dark());
         let close = || ctx.send_viewport_cmd(ViewportCommand::Close);
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -107,7 +79,7 @@ impl eframe::App for Bar {
                 }
                 if self.checking.is_some() {
                     ctx.request_repaint_after(Duration::from_millis(50));
-                    if self.listening.is_some() || self.live.is_some() || !self.draft.is_empty() { self.drop_check(); }
+                    if self.is_listening() || self.live.is_some() || !self.draft.is_empty() { self.drop_check(); }
                 }
                 let tasks_changed = self.poll_tasks(ctx);
                 if !self.procs.is_empty() {
@@ -141,19 +113,20 @@ impl eframe::App for Bar {
                             if self.expanded { 260. } else { 46. },
                         )));
                     }
-                    if self.listening.is_some() {
-                        ui.label("Listening…");
-                        if ui.button("Cancel").clicked() { self.listening = None; }
-                        ctx.request_repaint_after(Duration::from_millis(100));
+                    if self.voice_download.is_some() {
+                        ui.label("Downloading local speech model…");
+                        ctx.request_repaint_after(Duration::from_millis(200));
                     } else if self.practice.is_some() || self.preview.is_some() {
                         ui.label("Local only · Nothing sent");
                     } else if self.pulling {
                         ui.label(&self.setup);
                     } else {
                         let hint = if self.tasks.asking.is_some() {
-                            "Type yes or no…"
+                            if self.is_listening() { "Say yes or no, or type…" } else { "Type yes or no…" }
                         } else if !self.procs.is_empty() {
-                            "Ask another task, or stop…"
+                            if self.is_listening() { "Speak to steer, say stop, or type…" } else { "Ask another task, or stop…" }
+                        } else if self.is_listening() {
+                            self.ear.trouble.as_deref().unwrap_or(if self.ear.status.is_empty() { "Listening…" } else { &self.ear.status })
                         } else {
                             "Ask Openfall…"
                         };
@@ -175,7 +148,7 @@ impl eframe::App for Bar {
                                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., if self.expanded { 260. } else { 160. })));
                             }
                         }
-                        // Live voice needs the realtime agent and a build with the microphone.
+                        // Realtime agent uses Live; every other agent uses continuous local listening.
                         if cfg!(feature = "mic") && self.provider == "realtime" {
                             let label = if self.live.is_some() { "■" } else { "🎤" };
                             let hint = if self.live.is_some() { "Stop listening" } else { "Talk to Openfall" };
@@ -197,11 +170,20 @@ impl eframe::App for Bar {
                                     },
                                 }
                             }
-                        } else if ui.button("🎤").on_hover_text("Dictate locally and send").clicked() {
-                            let (tx, rx) = mpsc::channel();
-                            self.listening = Some(rx);
-                            self.result.clear();
-                            std::thread::spawn(move || { let _ = tx.send(crate::voice::whisper::dictate()); });
+                        } else {
+                            let label = if self.is_listening() { "■" } else { "🎤" };
+                            let tip = if self.is_listening() { "Stop listening" } else { "Listen continuously" };
+                            if ui.button(label).on_hover_text(tip).clicked() {
+                                if self.is_listening() {
+                                    self.stop_listening();
+                                    if self.procs.is_empty() && self.result.is_empty() && !self.expanded {
+                                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 46.)));
+                                    }
+                                } else {
+                                    self.result.clear();
+                                    self.start_listening(ctx);
+                                }
+                            }
                         }
                     }
                     if ui.button("×").clicked() {
@@ -213,7 +195,7 @@ impl eframe::App for Bar {
                         .max_height(180.)
                         .show(ui, |ui| {
                             // Also during a task: who has second thoughts need not wait for its end.
-                            if self.live.is_none() && self.listening.is_none() {
+                            if self.live.is_none() {
                                 self.auto_mode(ui);
                                 if self.offers { return; }
                                 self.automatic_mode(ui);
@@ -238,7 +220,7 @@ impl eframe::App for Bar {
                                     self.refresh_waiting();
                                 }
                             }
-                            if self.procs.is_empty() && self.live.is_none() && self.listening.is_none() {
+                            if self.procs.is_empty() && self.live.is_none() && !self.is_listening() {
                                 self.tools(ui);
                                 if self.practice.is_some() || self.preview.is_some() || self.pulling { return; }
                             }
@@ -317,6 +299,25 @@ impl eframe::App for Bar {
                             }
                         });
                 } else {
+                    if self.voice_consent {
+                        ui.separator();
+                        ui.label(format!(
+                            "Download local speech model ({}, {})? Its SHA-256 hash will be checked before use.",
+                            crate::voice::whisper::MODEL_NAME,
+                            crate::voice::whisper::MODEL_SIZE_LABEL
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button("Download").clicked() {
+                                self.begin_model_download(ctx);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.voice_consent = false;
+                                if self.procs.is_empty() && self.result.is_empty() {
+                                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 46.)));
+                                }
+                            }
+                        });
+                    }
                     if let Some((text, question)) = self.late_question.clone() {
                         ui.separator();
                         ui.label(drawable(ctx, &question));

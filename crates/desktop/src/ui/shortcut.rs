@@ -87,6 +87,7 @@ pub fn summon_mode(mic_compiled: bool, has_mic: bool, in_call: bool, voice_ready
 }
 
 /// First typed key while listening cancels listening immediately and keeps the typed characters.
+#[allow(dead_code)]
 pub fn interrupt_listening_with_typed(listening: &mut bool, draft: &mut String, typed: &str) -> bool {
     if !*listening || typed.is_empty() || !typed.chars().any(|c| !c.is_control()) {
         return false;
@@ -215,15 +216,7 @@ pub fn in_call() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub fn whisper_ready() -> bool {
-    let has_cli = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|dir| dir.is_absolute())
-        .flat_map(|dir| ["whisper-cli", "whisper-cpp"].map(|name| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))))
-        .any(|path| path.is_file());
-    let has_model = std::env::var_os("OPENFALL_WHISPER_MODEL")
-        .map(PathBuf::from)
-        .or_else(|| crate::providers::config_dir().map(|dir| dir.join("ggml-base.bin")))
-        .is_some_and(|path| path.is_file());
-    has_cli && has_model
+    crate::voice::whisper::model_status() == crate::voice::whisper::ModelStatus::Ready
 }
 
 #[cfg(not(target_os = "macos"))]

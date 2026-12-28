@@ -3,14 +3,19 @@ package org.openfall;
 import android.accessibilityservice.AccessibilityService;
 import android.app.KeyguardManager;
 import android.app.admin.DevicePolicyManager;
+import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
+import android.content.ContentUris;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Rect;
 import android.net.Uri;
+import android.os.Build;
 import android.os.PowerManager;
 import android.provider.AlarmClock;
+import android.provider.CalendarContract;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.accessibility.AccessibilityEvent;
@@ -176,6 +181,7 @@ public final class Hands extends AccessibilityService {
 
     @Override public void onConfigurationChanged(android.content.res.Configuration config) {
         super.onConfigurationChanged(config);
+        front = null;
         if (island != null) {
             island.clear();
             island = new Island(this);
@@ -420,18 +426,24 @@ public final class Hands extends AccessibilityService {
         return service.dispatch(q,stopped);
     }
 
+    private boolean locked() {
+        return !getSystemService(PowerManager.class).isInteractive()
+            || getSystemService(KeyguardManager.class).isKeyguardLocked();
+    }
+
     private boolean blocked(BooleanSupplier stopped) {
-        return current != this || !getSystemService(PowerManager.class).isInteractive()
-            || getSystemService(KeyguardManager.class).isKeyguardLocked() || stopped.getAsBoolean();
+        return current != this || locked() || stopped.getAsBoolean();
     }
 
     private JSONObject dispatch(JSONObject q, BooleanSupplier stopped) throws Exception {
         JSONObject ok = new JSONObject().put("ok", true);
+        if (locked()) return new JSONObject().put("error","locked");
         if (blocked(stopped))
             return new JSONObject().put("error","protected");
         long before = changes;
+        String op = q.getString("op");
         Intent intent;
-        switch (q.getString("op")) {
+        switch (op) {
             case "front": {
                 Screen f = resolveFront(stopped);
                 if (f == null || !allowed(f.owner, f.activity, null)) return new JSONObject().put("error", "protected");
@@ -468,15 +480,41 @@ public final class Hands extends AccessibilityService {
                         .putExtra(AlarmClock.EXTRA_SKIP_UI, false);
                 break;
             case "alarms": intent = new Intent(AlarmClock.ACTION_SHOW_ALARMS); break;
+            case "timer":
+                int seconds = q.getInt("seconds");
+                if (seconds < 1 || seconds > 86400) return new JSONObject().put("error","failed");
+                intent = new Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+                    .putExtra(AlarmClock.EXTRA_SKIP_UI, false);
+                break;
             case "dial": intent = new Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", q.getString("number"), null)); break;
+            case "dialer": intent = new Intent(Intent.ACTION_DIAL); break;
+            case "messages": intent = new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:")); break;
+            case "drafttext":
+                String number = q.getString("number");
+                if (!number.matches("[+]?[0-9]{3,15}")) return new JSONObject().put("error","failed");
+                intent = new Intent(Intent.ACTION_SENDTO, Uri.fromParts("smsto", number, null))
+                    .putExtra("sms_body", q.getString("text"));
+                break;
+            case "calendar":
+                intent = new Intent(Intent.ACTION_VIEW, ContentUris.withAppendedId(
+                    CalendarContract.CONTENT_URI.buildUpon().appendPath("time").build(), System.currentTimeMillis()));
+                break;
+            case "event": intent = new Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI); break;
+            case "camera": intent = new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA); break;
+            case "photos": intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_GALLERY); break;
+            case "files": intent = picker("*/*"); break;
+            case "internet": intent = new Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY); break;
+            case "volume": intent = new Intent(Settings.Panel.ACTION_VOLUME); break;
             case "share":
                 intent = Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
                         .putExtra(Intent.EXTRA_TEXT, q.getString("text")), null);
                 break;
-            case "home": return global(GLOBAL_ACTION_HOME, before, stopped);
-            case "back": return global(GLOBAL_ACTION_BACK, before, stopped);
-            case "recents": return global(GLOBAL_ACTION_RECENTS, before, stopped);
-            case "notifications": return global(GLOBAL_ACTION_NOTIFICATIONS, before, stopped);
+            case "home": return global(q, GLOBAL_ACTION_HOME, before, stopped);
+            case "back": return global(q, GLOBAL_ACTION_BACK, before, stopped);
+            case "recents": return global(q, GLOBAL_ACTION_RECENTS, before, stopped);
+            case "notifications": return global(q, GLOBAL_ACTION_NOTIFICATIONS, before, stopped);
+            case "quicksettings": return global(q, GLOBAL_ACTION_QUICK_SETTINGS, before, stopped);
+            case "splitscreen": return global(q, GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN, before, stopped);
             default: {
                 BooleanSupplier stop = () -> blocked(stopped);
                 try {
@@ -491,15 +529,47 @@ public final class Hands extends AccessibilityService {
                 catch (Exception stale) { return new JSONObject().put("error", "stale"); }
             }
         }
-        if (blocked(stopped)) return new JSONObject().put("error","protected");
-        startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        if (q.getString("op").equals("open") || q.getString("op").equals("settings")) changed(before, stopped);
+        try { systemWindowType(q, stopped); }
+        catch (SecurityException denied) { return new JSONObject().put("error","protected"); }
+        catch (IllegalStateException changed) { return new JSONObject().put("error","stale"); }
+        try {
+            try { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+            catch (ActivityNotFoundException missing) {
+                if (!"photos".equals(op)) throw missing;
+                if (blocked(stopped)) return new JSONObject().put("error","protected");
+                startActivity(picker("image/*").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            }
+        }
+        catch (ActivityNotFoundException missing) { return new JSONObject().put("error","unavailable"); }
+        catch (SecurityException denied) { return new JSONObject().put("error","protected"); }
+        changed(before, stopped);
         return ok;
     }
 
-    private JSONObject global(int action, long before, BooleanSupplier stopped) throws Exception {
-        if (blocked(stopped)) return new JSONObject().put("error","protected");
-        if (!performGlobalAction(action)) return new JSONObject().put("error","failed");
+    private static Intent picker(String type) {
+        return new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type);
+    }
+
+    private int systemWindowType(JSONObject q, BooleanSupplier stopped) throws Exception {
+        if (blocked(stopped)) throw new SecurityException();
+        if (!q.has("ticket")) return -1;
+        Screen screen = front;
+        if (screen == null) throw new IllegalStateException();
+        int type = screen.useTicket(q);
+        if (blocked(stopped)) throw new SecurityException();
+        return type;
+    }
+
+    private JSONObject global(JSONObject q, int action, long before, BooleanSupplier stopped) throws Exception {
+        int type;
+        try { type = systemWindowType(q, stopped); }
+        catch (SecurityException denied) { return new JSONObject().put("error","protected"); }
+        catch (IllegalStateException changed) { return new JSONObject().put("error","stale"); }
+        // Dismiss the verified shade directly, without injecting Back into the app underneath.
+        if (action == GLOBAL_ACTION_BACK && type == AccessibilityWindowInfo.TYPE_SYSTEM && Build.VERSION.SDK_INT >= 31)
+            action = GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE;
+        if (!performGlobalAction(action))
+            return new JSONObject().put("error",action == GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN ? "split" : "failed");
         return new JSONObject().put("ok",true).put("data",changed(before,stopped));
     }
 }

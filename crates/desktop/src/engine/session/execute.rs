@@ -58,6 +58,8 @@ impl Session {
             let target = match step {
                 Step::Fill { id, .. } => Some(Some(*id)),
                 Step::Type { id, .. } => Some(*id),
+                #[cfg(target_os = "android")]
+                Step::Key { keys } if crate::platform::pastes(keys) => Some(None),
                 _ => None,
             };
             if let Some(id) = target {
@@ -448,7 +450,7 @@ impl Session {
                 Op::Type(text.clone())
             }
             Step::Key { keys } => {
-                crate::platform::keys::parse(keys)?;
+                crate::platform::keys::valid_action(keys)?;
                 Op::Key(keys.clone())
             }
             Step::Scroll { down, pages, .. } => { let n = if *pages == 0 { HALF } else { i32::from(*pages) }; Op::Scroll(if *down { n } else { -n }) }

@@ -24,6 +24,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 final class Screen {
+    private static final int COPY_LIMIT = 5000;
     final Hands service;
     final String owner;
     final int window;
@@ -66,19 +67,31 @@ final class Screen {
         AccessibilityWindowInfo w = service.activeWindow();
         require(w != null && w.getId() == window && owner.equals(Hands.windowPackage(w)));
         if (!service.allowed(owner, activity, w)) throw new SecurityException();
-        Rect bounds = new Rect();
-        w.getBoundsInScreen(bounds);
-        require(!bounds.isEmpty());
+        require(!bounds(w).isEmpty());
         return w;
     }
 
-    private Rect current() {
+    private static Rect bounds(AccessibilityWindowInfo w) {
         Rect bounds = new Rect();
-        activeWindow().getBoundsInScreen(bounds);
+        w.getBoundsInScreen(bounds);
         return bounds;
     }
 
-    private void check() { require(current().equals(area)); }
+    private Rect current() { return bounds(activeWindow()); }
+
+    private AccessibilityWindowInfo check() {
+        AccessibilityWindowInfo w = activeWindow();
+        require(bounds(w).equals(area));
+        return w;
+    }
+
+    synchronized int useTicket(JSONObject q) throws Exception {
+        require(seen != null && ticket == q.getLong("ticket")
+            && window == q.getInt("window") && owner.equals(q.getString("package")));
+        int type = check().getType();
+        seen = null;
+        return type;
+    }
 
     private void picture(CompletableFuture<Object> answer, boolean model, int retries) {
         if (answer.isDone()) return;
@@ -342,7 +355,7 @@ final class Screen {
                     clean = true;
                     long revision = service.windowChanges + scrollChanges;
                     items = scan(null);
-                    if (!items.isEmpty()) {
+                    if (complete || !items.isEmpty()) {
                         boolean matches = settlingWindow && prev != null && area.equals(prevArea) && sameItems(prev, items);
                         boolean stable = WindowRead.stableScan(revision, service.windowChanges + scrollChanges,
                             settlingWindow, previous, matches);
@@ -469,11 +482,15 @@ final class Screen {
         check();
         require(!stopped.getAsBoolean());
         boolean sent;
-        if (action.equals("drag") || action.equals("tap") || action.equals("long")) {
+        if (action.startsWith("swipe") || action.startsWith("pinch")) {
+            sent = touch(action, stopped);
+        } else if (action.equals("drag") || action.equals("tap") || action.equals("long")) {
             int x = q.getInt("x"), y = q.getInt("y");
             service.avoid(new Rect(x,y,x+1,y+1));
             if (action.equals("long") && target != null && target.node.isLongClickable()) {
                 require(target.node.isEnabled() && target.box.contains(x, y));
+                check();
+                require(!stopped.getAsBoolean());
                 sent = target.node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
             } else sent = gesture(x, y, q.optInt("tx", x), q.optInt("ty", y), action, stopped);
         } else {
@@ -495,6 +512,22 @@ final class Screen {
                     require(n.isFocused() && target.data.getBoolean("edit"));
                     sent = n.performAction(AccessibilityAction.ACTION_IME_ENTER.getId());
                     break;
+                case "selectall":
+                case "copy":
+                    require(n.isFocused() && target.data.getBoolean("edit"));
+                    String value = target.value();
+                    if (action.equals("copy")) {
+                        if (target.start < 0 || target.end <= target.start || target.end > value.length()
+                            || target.end - target.start > COPY_LIMIT) return error("clipboard");
+                        String copied = value.substring(target.start, target.end);
+                        if (copied.chars().anyMatch(Character::isISOControl)) return error("clipboard");
+                        return ok(copied);
+                    }
+                    Bundle selection = new Bundle();
+                    selection.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0);
+                    selection.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, value.length());
+                    sent = n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selection);
+                    break;
                 case "type":
                 case "fill":
                     require(target.data.getBoolean("edit"));
@@ -508,19 +541,59 @@ final class Screen {
                         insert = old.substring(0, a) + insert + old.substring(b);
                     }
                     args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, insert);
-                    sent = n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-                    break;
+                    try {
+                        if (!n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return error("failed");
+                        afterScroll = false;
+                        return ok(service.changed(before, stopped));
+                    } catch (Exception uncertain) {
+                        // The edit may already have happened.
+                        return error("failed");
+                    }
                 default: return error("protected");
             }
         }
         if (!sent) return error("failed");
-        afterScroll = action.equals("scroll");
+        afterScroll = action.equals("scroll") || action.startsWith("swipe") || action.startsWith("pinch");
         return ok(service.changed(before, stopped));
     }
 
+    private boolean touch(String action, BooleanSupplier stopped) throws Exception {
+        int x = area.centerX(), y = area.centerY();
+        int dx = area.width() / 4, dy = area.height() / 4;
+        require(dx > 2 && dy > 2);
+        switch (action) {
+            case "swipeleft": return gesture(x+dx, y, x-dx, y, "swipe", stopped);
+            case "swiperight": return gesture(x-dx, y, x+dx, y, "swipe", stopped);
+            case "swipeup": return gesture(x, y+dy, x, y-dy, "swipe", stopped);
+            case "swipedown": return gesture(x, y-dy, x, y+dy, "swipe", stopped);
+            case "pinchin":
+            case "pinchout":
+                int far = Math.min(dx, dy), near = Math.max(2, far / 3);
+                int from = action.equals("pinchin") ? far : near;
+                int to = action.equals("pinchin") ? near : far;
+                return strokes(stopped, 320, new int[]{x-from,y,x-to,y}, new int[]{x+from,y,x+to,y});
+            default: return false;
+        }
+    }
+
     private boolean gesture(int x, int y, int tx, int ty, String kind, BooleanSupplier stopped) throws Exception {
-        require(clean && area.contains(x, y) && area.contains(tx, ty));
-        Rect path = new Rect(Math.min(x, tx), Math.min(y, ty), Math.max(x, tx) + 1, Math.max(y, ty) + 1);
+        long duration = kind.equals("tap") ? 60 : kind.equals("swipe") ? 270 : 700;
+        return strokes(stopped, duration, new int[]{x,y,tx,ty});
+    }
+
+    private boolean strokes(BooleanSupplier stopped, long duration, int[]... paths) throws Exception {
+        require(clean);
+        Rect path = new Rect();
+        GestureDescription.Builder gesture = new GestureDescription.Builder();
+        for (int[] points : paths) {
+            int x = points[0], y = points[1], tx = points[2], ty = points[3];
+            require(area.contains(x, y) && area.contains(tx, ty));
+            path.union(Math.min(x, tx), Math.min(y, ty), Math.max(x, tx) + 1, Math.max(y, ty) + 1);
+            Path p = new Path();
+            p.moveTo(x, y);
+            if (x != tx || y != ty) p.lineTo(tx, ty);
+            gesture.addStroke(new GestureDescription.StrokeDescription(p, 0, duration));
+        }
         service.avoid(path);
         for (AccessibilityWindowInfo w : service.getWindows()) {
             if (w.getId() == window) break;
@@ -530,16 +603,10 @@ final class Screen {
             w.getBoundsInScreen(r);
             require(!Rect.intersects(path, r));
         }
-        Path p = new Path();
-        p.moveTo(x, y);
-        if (x != tx || y != ty) p.lineTo(tx, ty);
-        long duration = kind.equals("tap") ? 60 : kind.equals("swipe") ? 270 : 700;
-        GestureDescription g = new GestureDescription.Builder()
-            .addStroke(new GestureDescription.StrokeDescription(p, 0, duration)).build();
         CompletableFuture<Boolean> done = new CompletableFuture<>();
         check();
         require(!stopped.getAsBoolean());
-        if (!service.dispatchGesture(g, new AccessibilityService.GestureResultCallback() {
+        if (!service.dispatchGesture(gesture.build(), new AccessibilityService.GestureResultCallback() {
             @Override public void onCompleted(GestureDescription g) { done.complete(true); }
             @Override public void onCancelled(GestureDescription g) { done.complete(false); }
         }, null)) return false;

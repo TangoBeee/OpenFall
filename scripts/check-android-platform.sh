@@ -24,8 +24,9 @@ sdk35=$sdk/35
 ndk=$fixture/ndk
 case $(uname -s) in Darwin) host=darwin-x86_64 ;; Linux) host=linux-x86_64 ;; esac
 bin=$ndk/toolchains/llvm/prebuilt/$host/bin
-mkdir -p "$fixture/scripts" "$fixture/bin" "$sdk35/build-tools/35" "$bin"
+mkdir -p "$fixture/scripts" "$fixture/bin" "$fixture/crates/desktop" "$sdk35/build-tools/35" "$bin"
 cp scripts/package-android.sh "$fixture/scripts/"
+cp crates/desktop/Cargo.toml "$fixture/crates/desktop/"
 printf '#!/bin/sh\necho "test cargo failure" >&2\nexit 42\n' > "$fixture/bin/cargo"
 for tool in "$sdk35/build-tools/35/aapt2" "$bin/aarch64-linux-android30-clang"; do
     printf '#!/bin/sh\nexit 1\n' > "$tool"

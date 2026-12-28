@@ -41,6 +41,13 @@ public class PersonTest {
         if (!source("Vault").contains("if (enabled()) throw")) failures.add("silent key removal failure");
         if (!source("Voice").contains("list.get(0) == null")) failures.add("null recognition result");
         String hands = source("Hands"), screen = source("Screen"), work = source("Work");
+        String deviceCheck = read("android/tests/Check.java");
+        if (!hands.contains("GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE")
+                || !deviceCheck.contains("waitFront(settings, settingsWindow, -1);"))
+            failures.add("back from quick settings must dismiss the shade and return to the original Settings window");
+        if (!deviceCheck.contains("if (\"engine\".equals(screen)) {\n            waitFront(FIXTURE, -1);"))
+            failures.add("engine case must wait for the fixture before starting");
+        if (!deviceCheck.contains("|engine|pressed\")")) failures.add("pressed case is reported as unknown");
         if (!main.contains("R.string.service_description") || !read("android/res/values/strings.xml").contains("screenshot"))
             failures.add("setup does not disclose screen access");
         if (!screen.contains("final String activity") || !hands.contains("!front.activity.equals(act)"))

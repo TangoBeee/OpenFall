@@ -8,6 +8,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.view.MotionEvent;
+import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.*;
@@ -62,12 +64,33 @@ public class Page extends Activity {
         if ("form".equals(screen)) {
             getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
             EditText topic = field("Topic", 0);
+            field("Destination", 0);
             topic.requestFocus();
             Switch star = new Switch(this);
             star.setText("Star");
             column.addView(star);
             Button send = button("Send");
             send.setOnClickListener(v -> send.setText("Count " + ++sends));
+        } else if ("touch".equals(screen)) {
+            TextView status = label("Ready for touch");
+            View pad = new View(this);
+            pad.setMinimumHeight(getResources().getDisplayMetrics().heightPixels);
+            column.addView(pad);
+            pad.setOnTouchListener(new View.OnTouchListener() {
+                float startX;
+                boolean two;
+                @Override public boolean onTouch(View v, MotionEvent e) {
+                    switch (e.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN: startX = e.getX(); two = false; break;
+                        case MotionEvent.ACTION_POINTER_DOWN: two = true; break;
+                        case MotionEvent.ACTION_UP:
+                            if (two) status.setText("Two fingers");
+                            else if (e.getX() < startX - 30) status.setText("Swiped left");
+                            break;
+                    }
+                    return true;
+                }
+            });
         } else if ("password".equals(screen)) {
             Button pub = button("Public");
             pub.setOnClickListener(v -> pub.setText("Public ok"));

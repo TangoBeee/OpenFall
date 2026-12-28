@@ -46,7 +46,7 @@ sleep 1
 device logcat -c
 failed=0
 failures=
-for page in list form password secure dialog toast clock number back settings engine; do
+for page in list form touch password secure dialog toast clock number back settings engine; do
     p0=$(date +%s)
     if [ "$page" != settings ]; then
         activity=org.openfall.fixture/.Page

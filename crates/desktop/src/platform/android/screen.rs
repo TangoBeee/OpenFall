@@ -28,13 +28,14 @@ impl Screen {
     pub fn nodes(&self) -> Vec<Node> { self.nodes.clone() }
 
     pub fn action(&self, index:Option<usize>, op:&Op) -> Result<Value> {
+        let mut q = self.request.clone();
         if let Op::Key(k) = op {
             let k = k.to_ascii_lowercase();
-            if matches!(k.as_str(), "back" | "home" | "recents" | "notifications") {
-                return Ok(json!({"op": k}));
+            if system_key(&k).is_some() || touch_key(&k) {
+                q["op"] = json!(k);
+                return Ok(q);
             }
         }
-        let mut q = self.request.clone();
         let i = match index {
             Some(i) => i,
             None if matches!(op,Op::Scroll(_)) => self.scroll.iter().rposition(|s| *s).ok_or(BLOCK)?,
@@ -52,6 +53,11 @@ impl Screen {
                 if matches!(op,Op::Fill(_)) { "fill" } else { "type" }
             }
             Op::Key(k) if n.edit && n.focused && matches!(k.to_ascii_lowercase().as_str(),"enter"|"return") => "enter",
+            Op::Key(k) if n.edit && n.focused => match clipboard_key(k) {
+                Some('a') => "selectall",
+                Some('c') => "copy",
+                _ => return Err(BLOCK.into()),
+            },
             _ => return Err(BLOCK.into()),
         });
         Ok(q)
@@ -95,6 +101,15 @@ impl Screen {
         if thumb.w*thumb.h != thumb.px.len() { return Err(BLOCK.into()); }
         Ok(Shot { jpeg:if full {jpeg} else {vec![]},size,rect,thumb,taken:Some(std::time::Instant::now()),whole:None })
     }
+}
+
+pub(super) fn clipboard_key(k:&str) -> Option<char> {
+    use crate::platform::keys::{parse, Key};
+    let chord = parse(k).ok()?;
+    if !chord.mods.shift && !chord.mods.alt && (chord.mods.cmd || chord.mods.ctrl) {
+        if let Key::Char(c @ ('a' | 'c' | 'v')) = chord.key { return Some(c); }
+    }
+    None
 }
 
 fn id(n:&Node) -> Result<&str> { n.key.split_once('/').map(|p| p.1).ok_or_else(|| BLOCK.into()) }
@@ -179,10 +194,16 @@ mod tests {
         assert_eq!(s.nodes()[0].value,"Sky");
         assert_eq!(s.action(None,&Op::Type("!".into())).unwrap()["id"],"0.0");
         assert_eq!(s.action(None,&Op::Key("Enter".into())).unwrap()["op"],"enter");
-        for nav in ["back","home","recents","notifications"] {
-            assert_eq!(s.action(None,&Op::Key(nav.into())).unwrap()["op"],nav);
+        for nav in ["back","home","recents","notifications","quicksettings","splitscreen","camera","files","event","swiperight","pinchin"] {
+            let request = s.action(None,&Op::Key(nav.into())).unwrap();
+            assert_eq!(request["op"],nav);
+            assert_eq!(request["ticket"],tree("Topic",true)["ticket"]);
+            assert_eq!(request["window"],7);
         }
-        assert!(s.action(None,&Op::Key("ctrl+a".into())).is_err());
+        assert_eq!(s.action(None,&Op::Key("ctrl+a".into())).unwrap()["op"],"selectall");
+        assert_eq!(s.action(None,&Op::Key("cmd+c".into())).unwrap()["op"],"copy");
+        assert!(s.action(None,&Op::Key("ctrl+shift+c".into())).is_err());
+        assert_eq!(clipboard_key("ctrl+v"),Some('v'));
     }
 
     #[test]

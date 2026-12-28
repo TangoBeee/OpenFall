@@ -1399,6 +1399,18 @@ impl Session {
         self.check_instance()
     }
 
+    #[cfg(target_os = "android")]
+    fn follow_phone(&mut self, gate: &dyn Gate) -> Result<bool> {
+        if self.placed() || crate::engine::acting_lock::shared() { return Ok(false); }
+        let live = self.desk.instance().ok().flatten();
+        if !self.instance.as_ref().zip(live.as_ref()).is_some_and(|(was, now)| !was.same_process(now)) {
+            return Ok(false);
+        }
+        self.attach(None, gate)?;
+        self.rebound.set(true);
+        Ok(true)
+    }
+
     fn numbered(&self) -> Vec<(usize, Node)> {
         self.node_ids.iter().copied().zip(self.nodes.iter().cloned())
             .filter(|(_,n)| n.click && n.rect.is_some_and(|r| r.iter().all(|v| v.is_finite()) && r[2]>0. && r[3]>0.))
@@ -1849,7 +1861,13 @@ impl Session {
             self.attach(app, gate)?;
         }
         let fresh = app.is_some() && was.is_none_or(|w| w != self.app_name());
-        self.sync_instance()?;
+        if let Err(err) = self.sync_instance() {
+            #[cfg(target_os = "android")]
+            let followed = app.is_none() && self.follow_phone(gate)?;
+            #[cfg(not(target_os = "android"))]
+            let followed = false;
+            if !followed { return Err(err); }
+        }
         let mut nodes = self.peek(gate)?;
         if self.out_of_reach(&nodes) {
             // Asked to start in a browser that is on another desktop: show it, as opening it

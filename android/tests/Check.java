@@ -1,12 +1,14 @@
 package org.openfall;
 
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
@@ -54,7 +56,7 @@ public final class Check extends BroadcastReceiver {
         }
         PendingResult result = goAsync();
         String screen = intent.getStringExtra("screen");
-        String label = screen != null && screen.matches("list|form|password|secure|dialog|toast|clock|number|back|settings|engine") ? screen : "unknown";
+        String label = screen != null && screen.matches("list|form|touch|password|secure|dialog|toast|clock|number|back|settings|engine|pressed") ? screen : "unknown";
         new Thread(() -> {
             long start = SystemClock.uptimeMillis();
             try {
@@ -82,7 +84,15 @@ public final class Check extends BroadcastReceiver {
     private static JSONObject call(JSONObject q) throws Exception {
         long t = System.nanoTime();
         JSONObject a = Hands.handle(q, () -> false);
-        Log.i(TAG, q.getString("op") + " " + (System.nanoTime() - t) / 1000000 + " ms " + (a.optBoolean("ok") ? "ok" : "failed"));
+        String status = a.optBoolean("ok") ? "ok" : "failed";
+        if (!a.optBoolean("ok")) {
+            switch (a.optString("error")) {
+                case "stale": status = "stale"; break;
+                case "protected": status = "protected"; break;
+                case "secure": status = "secure"; break;
+            }
+        }
+        Log.i(TAG, q.getString("op") + " " + (System.nanoTime() - t) / 1000000 + " ms " + status);
         return a;
     }
 
@@ -102,6 +112,10 @@ public final class Check extends BroadcastReceiver {
     }
 
     private void waitFront(String expectedPkg, int avoidWindow) throws Exception {
+        waitFront(expectedPkg, -1, avoidWindow);
+    }
+
+    private void waitFront(String expectedPkg, int expectedWindow, int avoidWindow) throws Exception {
         long end = SystemClock.uptimeMillis() + 3000;
         JSONObject last = null;
         while (SystemClock.uptimeMillis() < end) {
@@ -111,7 +125,7 @@ public final class Check extends BroadcastReceiver {
                 String p = data.getString("package");
                 int w = data.getInt("window");
                 boolean pkgOk = expectedPkg == null ? !FIXTURE.equals(p) : expectedPkg.equals(p);
-                if (pkgOk && (avoidWindow < 0 || w != avoidWindow)) {
+                if (pkgOk && (expectedWindow < 0 || w == expectedWindow) && w != avoidWindow) {
                     pkg = p;
                     window = w;
                     tree = null;
@@ -151,15 +165,44 @@ public final class Check extends BroadcastReceiver {
         return request(op).put("id", find(name).getString("id"));
     }
 
+    private JSONObject fillFixtureField(String name, String text) throws Exception {
+        call(request("values")).getJSONObject("data");
+        JSONObject fill = call(action("fill", name).put("text", text));
+        if ("stale".equals(fill.optString("error"))) {
+            // Reacquire the labelled control if the keyboard or window was still settling.
+            read();
+            call(request("values")).getJSONObject("data");
+            fill = call(action("fill", name).put("text", text));
+        }
+        return fill;
+    }
+
     private void run(Context app, String screen) throws Exception {
         if ("settings".equals(screen)) {
+            ComponentName target = new Intent(Settings.ACTION_SETTINGS).resolveActivity(app.getPackageManager());
+            need(target != null, "no system Settings activity");
+            String settings = target.getPackageName();
             JSONObject open = call(new JSONObject().put("op", "settings"));
             need(open.optBoolean("ok"), "open settings failed: " + open);
-            waitFront(null, -1);
+            waitFront(settings, -1);
+            int settingsWindow = window;
             read();
             int count = tree.getJSONArray("nodes").length();
             need(count > 3, "Settings list too small: " + count + " in " + pkg);
             Log.i(TAG, "settings read-only ok: nodes=" + count);
+            JSONObject quick = call(request("quicksettings"));
+            need(quick.optBoolean("ok"), "quick settings failed: " + quick);
+            waitFront(null, window);
+            need(!settings.equals(pkg), "quick settings did not open a system window");
+            read();
+            need(tree.getJSONArray("nodes").length() > 0, "quick settings controls were unreadable");
+            need(call(request("back")).optBoolean("ok"), "back from quick settings failed");
+            waitFront(settings, settingsWindow, -1);
+            return;
+        }
+        if ("engine".equals(screen)) {
+            waitFront(FIXTURE, -1);
+            runEngineFlow(app);
             return;
         }
         attach(FIXTURE);
@@ -171,10 +214,6 @@ public final class Check extends BroadcastReceiver {
         if ("secure".equals(screen)) {
             JSONObject reply = call(request("tree"));
             need("secure".equals(reply.optString("error")), "expected secure error, got " + reply);
-            return;
-        }
-        if ("engine".equals(screen)) {
-            runEngineFlow(app);
             return;
         }
         read();
@@ -191,14 +230,7 @@ public final class Check extends BroadcastReceiver {
                 break;
             }
             case "form": {
-                call(request("values")).getJSONObject("data");
-                JSONObject fill = call(action("fill", "Topic").put("text", "Sky"));
-                // The keyboard may still be opening: look again once, as the engine does.
-                if ("stale".equals(fill.optString("error"))) {
-                    read();
-                    call(request("values"));
-                    fill = call(action("fill", "Topic").put("text", "Sky"));
-                }
+                JSONObject fill = fillFixtureField("Topic", "Sky");
                 need(fill.optBoolean("ok"), "fill Topic failed: " + fill);
                 read();
                 JSONObject vals = call(request("values")).getJSONObject("data");
@@ -223,6 +255,37 @@ public final class Check extends BroadcastReceiver {
                 need("on".equals(find("Star").getString("value")), "Star not on");
                 need(!call(old).optBoolean("ok"), "stale ticket was accepted");
                 find("Send");
+                need(call(request("values")).optBoolean("ok"), "read copy field failed");
+                if (!find("Topic").getBoolean("focused")) {
+                    need(call(action("focus", "Topic")).optBoolean("ok"), "focus before copy failed");
+                    read();
+                    need(call(request("values")).optBoolean("ok"), "read selection field failed");
+                }
+                need(call(action("selectall", "Topic")).optBoolean("ok"), "select all failed");
+                read();
+                need(call(request("values")).optBoolean("ok"), "read selection failed");
+                JSONObject copy = call(action("copy", "Topic"));
+                need(copy.optBoolean("ok") && afterType.equals(copy.getString("data")), "copy failed");
+                read();
+                need(call(request("values")).optBoolean("ok"), "read destination failed");
+                need(call(action("focus", "Destination")).optBoolean("ok"), "focus before paste failed");
+                read();
+                need(call(request("values")).optBoolean("ok"), "read paste field failed");
+                need(call(action("type", "Destination").put("text", copy.getString("data"))).optBoolean("ok"), "paste failed");
+                read();
+                String pasted = call(request("values")).getJSONObject("data").getString(find("Destination").getString("id"));
+                need(afterType.equals(pasted), "paste field mismatch");
+                break;
+            }
+            case "touch": {
+                JSONObject stale = request("home").put("ticket", 0);
+                need("stale".equals(call(stale).optString("error")), "global navigation accepted a stale ticket");
+                need(call(request("swipeleft")).optBoolean("ok"), "swipe failed");
+                read();
+                find("Swiped left");
+                need(call(request("pinchout")).optBoolean("ok"), "pinch failed");
+                read();
+                find("Two fingers");
                 break;
             }
             case "list": {
@@ -295,8 +358,7 @@ public final class Check extends BroadcastReceiver {
                 need(!tree.toString().contains("Card number") && !tree.toString().contains("4111"), "Card number leaked");
                 need(!tree.toString().contains("9999"), "Unlabelled number field leaked");
                 need(!call(request("picture")).optBoolean("ok"), "picture must be refused when hidden number fields exist");
-                call(request("values")).getJSONObject("data");
-                JSONObject fill = call(action("fill", "Quantity").put("text", "42"));
+                JSONObject fill = fillFixtureField("Quantity", "42");
                 need(fill.optBoolean("ok"), "fill Quantity failed: " + fill);
                 read();
                 JSONObject vals = call(request("values")).getJSONObject("data");

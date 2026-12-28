@@ -86,7 +86,10 @@ drag <id> to <id>
 focus <id>
 fill <id> "replacement"
 type "text"
-key enter | back | home | recents | notifications
+key enter | back | home | recents | notifications | quicksettings | splitscreen
+key settings | internet | volume | alarms | calendar | event | dialer | messages | camera | photos | files
+key ctrl+a | ctrl+c | ctrl+v (select, copy and paste in readable fields during this session)
+key swipeleft | swiperight | swipeup | swipedown | pinchin | pinchout (at the window center)
 scroll down or scroll <id> up
 find "text"
 wait "text"
@@ -94,6 +97,8 @@ look (only if the controls are insufficient)
 click_at <x> <y> "label" (last picture pixels)
 drag_at <x> <y> to <x> <y> "source and destination"
 done "brief result in the user's language"
+For calls use the dialer and verify the number or contact before pressing Call. For messages or notification replies, verify the recipient and draft before pressing Send. Use visible controls and let the existing approval ask before sending. Opening the dialer, a draft, or a picker does not finish the task.
+Observe again after a switch, layout change, scroll or gesture. For games that draw their own content, use a fresh picture for each tap or drag. Use the system file picker for files the phone exposes. On a protected screen or permission prompt, tell the user to finish that step themselves. For files hidden by Android, ask them to open or share the file with the system picker.
 "#;
 #[cfg(target_os = "android")]
 pub const SYSTEM: &str = PHONE;

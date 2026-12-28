@@ -87,6 +87,17 @@ pub fn parse(text: &str) -> Result<Chord> {
     Ok(Chord { mods, key })
 }
 
+pub(crate) fn valid_action(text: &str) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        let key = text.to_ascii_lowercase();
+        if super::android::system_key(&key).is_some() || super::android::touch_key(&key) {
+            return Ok(());
+        }
+    }
+    parse(text).map(drop)
+}
+
 #[cfg(test)]
 #[test]
 fn chords() {

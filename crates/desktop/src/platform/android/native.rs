@@ -114,6 +114,7 @@ pub struct Native {
     pub(in crate::platform) bound: Option<Identity>,
     label:String,
     screen:Option<screen::Screen>,
+    copied:Option<String>,
 }
 
 impl Native {
@@ -155,7 +156,32 @@ impl Desktop for Native {
         Ok(())
     }
     fn perform(&mut self,index:Option<usize>,op:&Op) -> Result<()> {
-        self.screen.take().ok_or(BLOCK)?.perform(index,op,call)
+        let screen = self.screen.take().ok_or(BLOCK)?;
+        if let Op::Key(key) = op {
+            if system_key(&key.to_ascii_lowercase()).is_some() && keep_out::rules().active() {
+                return Err(keep_out::BLOCKED.into());
+            }
+            match screen::clipboard_key(key) {
+                Some('c') => {
+                    self.copied = None;
+                    let copied = call(screen.action(index,op)?)?;
+                    let text = copied.as_str().filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                        .ok_or("Select text in a readable field and copy it first.")?;
+                    if crate::providers::redact::scrub(text) != text {
+                        return Err("That selection appears to contain a password or key. Copy it yourself.".into());
+                    }
+                    self.copied = Some(text.to_owned());
+                    return Ok(());
+                }
+                Some('v') => {
+                    let text = self.copied.as_ref().ok_or("Select text in a readable field and copy it first.")?;
+                    if let Ok(site) = crate::net::navigation::normalize_url(text) { keep_out::rules().url(&site.url)?; }
+                    return screen.perform(index,&Op::Type(text.clone()),call);
+                }
+                _ => {}
+            }
+        }
+        screen.perform(index,op,call)
     }
     fn capture(&mut self,full:bool) -> Result<crate::capture::shot::Shot> {
         self.screen.as_ref().ok_or(BLOCK)?.picture(call,full)

@@ -6,7 +6,7 @@ use std::io::{BufRead, Write};
 
 const STALE: &str = "The Android window or control changed. Observe again.";
 const LOST: &str = "Android service disconnected.";
-const BLOCK: &str = "Cannot verify that this Android window is safe to read or control.";
+const BLOCK: &str = "Android blocked this window or action. Handle protected screens and permission prompts yourself.";
 
 fn exchange(io: &mut std::io::BufReader<impl std::io::Read + Write>, request: Value) -> Result<Value> {
     use std::io::Read;
@@ -20,9 +20,13 @@ fn exchange(io: &mut std::io::BufReader<impl std::io::Read + Write>, request: Va
     let mut reply: Value = serde_json::from_slice(&data).map_err(|_| LOST)?;
     if reply["ok"] != true { return Err(match reply["error"].as_str() {
         Some("protected") => BLOCK,
+        Some("locked") => "Unlock your phone to continue.",
         Some("unknown") => "Android could not verify window protection. Access blocked.",
         Some("secure") => "Android protects this secure window. Access blocked.",
         Some("stale") => STALE,
+        Some("unavailable") => "No app can open that Android action. Try opening the app yourself.",
+        Some("split") => "Android did not start split screen. Open Recent apps and use the app’s menu.",
+        Some("clipboard") => "Select text in a readable field and copy it first.",
         Some("service") => "Enable Openfall in Accessibility settings.",
         _ => "Android could not do that.",
     }.into()); }
@@ -84,6 +88,8 @@ fn split_words(s: &str) -> String {
 }
 
 mod screen;
+#[cfg(target_os = "android")]
+pub(crate) fn pastes(key: &str) -> bool { screen::clipboard_key(key) == Some('v') }
 #[cfg(target_os = "android")]
 mod native;
 #[cfg(target_os = "android")]
@@ -157,28 +163,77 @@ fn clock(time: &str) -> Option<(u8,u8)> {
     (hour < 24 && minute < 60).then_some((hour,minute))
 }
 
+pub(crate) fn system_key(key: &str) -> Option<&str> {
+    match key {
+        "home" | "back" | "recents" | "notifications" | "quicksettings" | "splitscreen"
+        | "settings" | "internet" | "volume" | "alarms" | "calendar" | "event"
+        | "dialer" | "messages" | "camera" | "photos" | "files" => Some(key),
+        _ => None,
+    }
+}
+
+pub(crate) fn touch_key(key: &str) -> bool {
+    matches!(key, "swipeleft" | "swiperight" | "swipeup" | "swipedown" | "pinchin" | "pinchout")
+}
+
+fn timer(text: &str) -> Option<u32> {
+    let mut words = text.split_whitespace();
+    let amount = words.next()?.parse::<u32>().ok()?;
+    let unit = match words.next()? {
+        "second" | "seconds" => 1,
+        "minute" | "minutes" => 60,
+        "hour" | "hours" => 3600,
+        _ => return None,
+    };
+    if words.next().is_some() { return None; }
+    amount.checked_mul(unit).filter(|n| (1..=86400).contains(n))
+}
+
+fn phone_number(text: &str) -> bool {
+    let digits = text.strip_prefix('+').unwrap_or(text);
+    (3..=15).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn shortcut(text: &str) -> Option<Value> {
+    let raw = text.trim();
+    let draft = raw.to_ascii_lowercase();
+    if let Some((number, _)) = draft.strip_prefix("draft a text to ").and_then(|s| s.split_once(" saying ")) {
+        let body = &raw["draft a text to ".len() + number.len() + " saying ".len()..];
+        if phone_number(number) && !body.trim().is_empty() && body.len() <= 2000 && !body.chars().any(char::is_control) {
+            return Some(json!({"op":"drafttext","number":number,"text":body}));
+        }
+        return None;
+    }
     // Speech ends a sentence with a point.
-    let text = text.trim().trim_end_matches(['.','!']);
-    match text.to_ascii_lowercase().as_str() {
+    let text = raw.trim_end_matches(['.','!']);
+    let low = draft.trim_end_matches(['.','!']);
+    match low {
         "go home" => return Some(json!({"op":"home"})),
         "go back" => return Some(json!({"op":"back"})),
         "show recent apps" => return Some(json!({"op":"recents"})),
         "show notifications" => return Some(json!({"op":"notifications"})),
+        "show quick settings" | "open quick settings" => return Some(json!({"op":"quicksettings"})),
+        "open internet settings" => return Some(json!({"op":"internet"})),
+        "open volume controls" => return Some(json!({"op":"volume"})),
         "open settings" => return Some(json!({"op":"settings"})),
         "open alarms" => return Some(json!({"op":"alarms"})),
+        "open calendar" => return Some(json!({"op":"calendar"})),
+        "open camera" => return Some(json!({"op":"camera"})),
+        "open photos" => return Some(json!({"op":"photos"})),
+        "browse files" => return Some(json!({"op":"files"})),
         _ => {}
     }
-    let low = text.to_ascii_lowercase();
+    if let Some(length) = ["set a timer for ", "set timer for "].iter().find_map(|p| low.strip_prefix(p))
+        .or_else(|| low.strip_prefix("set a ")?.strip_suffix(" timer")) {
+        return Some(json!({"op":"timer", "seconds":timer(length)?}));
+    }
     if let Some(time) = ["set alarm for ","set an alarm for ","wake me up at ","wake me at "].iter().find_map(|p| low.strip_prefix(p)) {
         let (hour,minute) = clock(time)?;
         return Some(json!({"op":"alarm","hour":hour,"minute":minute}));
     }
     let (verb, arg) = text.split_once(' ')?;
     match verb.to_ascii_lowercase().as_str() {
-        "dial" | "call" if (3..=15).contains(&arg.trim_start_matches('+').len())
-            && arg.strip_prefix('+').unwrap_or(arg).bytes().all(|b| b.is_ascii_digit()) =>
-            Some(json!({"op":"dial","number":arg})),
+        "dial" if phone_number(arg) => Some(json!({"op":"dial","number":arg})),
         "share" if text.chars().count() <= 300 && arg.starts_with('"') && arg.ends_with('"') && arg.len()>2
             && !arg[1..arg.len()-1].contains('"') => Some(json!({"op":"share","text":&arg[1..arg.len()-1]})),
         _ => None,
@@ -187,7 +242,8 @@ fn shortcut(text: &str) -> Option<Value> {
 
 #[test]
 fn exact_intents_only() {
-    assert_eq!(shortcut("call +1234567").unwrap()["op"], "dial");
+    assert_eq!(shortcut("dial +1234567").unwrap()["op"], "dial");
+    assert!(shortcut("call +1234567").is_none());
     assert_eq!(shortcut("share \"hello\"").unwrap()["text"], "hello");
     assert_eq!(shortcut("set alarm for 06:45").unwrap()["minute"],45);
     for (words,hour,minute) in [("Set an alarm for 7:30.",7,30),("wake me up at 7 am",7,0),("set alarm for 12:05 am",0,5),
@@ -196,6 +252,15 @@ fn exact_intents_only() {
         assert_eq!((alarm["hour"].clone(),alarm["minute"].clone()),(json!(hour),json!(minute)),"{words}");
     }
     assert_eq!(shortcut("Open Settings.").unwrap()["op"],"settings");
+    assert_eq!(shortcut("Set a timer for 9 minutes.").unwrap()["seconds"], 540);
+    assert_eq!(shortcut("Set a 9 minute timer").unwrap()["seconds"], 540);
+    assert_eq!(shortcut("Draft a text to +1234567 saying See you soon!").unwrap(),
+        json!({"op":"drafttext","number":"+1234567","text":"See you soon!"}));
+    assert!(shortcut("Send a text to +1234567 saying See you soon").is_none());
+    assert_eq!(shortcut("Show quick settings!").unwrap()["op"], "quicksettings");
+    for s in ["set a timer for 0 seconds", "set a timer for 25 hours", "set a timer for 3 minutes then call", "set a timer for 4294967295 hours"] {
+        assert!(shortcut(s).is_none());
+    }
     for s in ["set an alarm for 7","set alarm for 13 pm","set alarm for 7:3","set an alarm for tomorrow at 7:30","set alarm for 24:00", "set alarm for 10:70", "call **21#", "call 123 then delete", "go back twice", "share this with Sam", "share \"it\" and \"that\""] {
         assert!(shortcut(s).is_none());
     }
@@ -203,11 +268,13 @@ fn exact_intents_only() {
 
 fn dispatch(request:Value, text:&str, approve:Approve, gate:&dyn Gate, send:impl FnOnce(Value)->Result<Value>) -> Result<&'static str> {
     let (message,ask) = match request["op"].as_str() {
-        Some("alarm") => ("Setting your alarm ⏰",false),
+        Some("alarm") => ("Opened the alarm screen.",false),
+        Some("timer") => ("Opened the timer screen.",false),
+        Some("drafttext") => ("Opened the text draft.",false),
         Some("dial") => ("The number is ready, tap call when you want 📞",true),
         Some("share") => ("Choose where to share it 👇",true),
         Some("open") => ("Opening it 👍",false),
-        Some("home" | "back" | "recents" | "notifications" | "settings" | "alarms") => ("There you go 👍",false),
+        Some(key) if system_key(key).is_some() => ("Opened.",false),
         _ => return Err(BLOCK.into()),
     };
     if ask || approve == Approve::All { gate.ask("Allow this Android action?",text)?; }

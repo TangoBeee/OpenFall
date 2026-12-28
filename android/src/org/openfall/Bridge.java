@@ -138,7 +138,6 @@ final class Bridge implements Closeable {
                     while (!closed) {
                         JSONObject q = read(in);
                         JSONObject reply;
-                        unlocked();
                         try { reply = Hands.handle(q,() -> closed); }
                         catch (Exception unavailable) { reply = new JSONObject(); }
                         send(out, reply);

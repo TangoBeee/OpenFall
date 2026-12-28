@@ -300,7 +300,7 @@ impl Relay {
         }
         let result = match hello[0] {
             1 => self.records(&mut ws, &vault),
-            2 => self.live(&mut ws, &vault),
+            2..=4 => self.live(&mut ws, &vault, hello[0]),
             _ => Err(BAD),
         };
         let mut active = self.active.lock().map_err(|_| DOWN)?;
@@ -381,15 +381,18 @@ impl Relay {
             _ => Err(DOWN),
         }
     }
-    fn live(&self, ws: &mut Socket, vault: &Key) -> Result<()> {
+    // Kind 2: the first of two waits 90 seconds for the other. Kind 3: a computer that waits
+    // for calls without end; a newer one takes its place. Kind 4: calls it, and waits for nobody.
+    fn live(&self, ws: &mut Socket, vault: &Key, kind: u8) -> Result<()> {
         let room: Key = read(ws)?.try_into().map_err(|_| BAD)?;
         let room = (*vault, room);
         let (tx, rx) = mpsc::sync_channel(8);
         let (offer, answer) = mpsc::sync_channel(1);
         let other = {
             let mut rooms = self.waiting.lock().map_err(|_| DOWN)?;
-            let peer = rooms.remove(&room);
+            let peer = rooms.remove(&room).filter(|_| kind != 3);
             if peer.is_none() {
+                if kind == 4 { return Err(DOWN); }
                 rooms.insert(room, (tx.clone(), offer));
             }
             peer
@@ -397,6 +400,16 @@ impl Relay {
         let target = if let Some((target, peer)) = other {
             peer.send(tx.clone()).map_err(|_| DOWN)?;
             target
+        } else if kind == 3 {
+            match self.wait(ws, vault, &answer) {
+                Ok(p) => p,
+                Err(e) => {
+                    let mut rooms = self.waiting.lock().map_err(|_| DOWN)?;
+                    // Not when a newer one has taken the place.
+                    if matches!(answer.try_recv(), Err(mpsc::TryRecvError::Empty)) { rooms.remove(&room); }
+                    return Err(e);
+                }
+            }
         } else {
             match answer.recv_timeout(Duration::from_secs(90)) {
                 Ok(p) => p,
@@ -428,15 +441,37 @@ impl Relay {
                     rate.take(64)?;
                     target.try_send(b.to_vec()).map_err(|_| DOWN)?
                 }
-                Err(tungstenite::Error::Io(e))
-                    if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
-                {
-                    ()
-                }
+                Err(e) if quiet(&e) => {}
                 _ => return Err(DOWN),
             }
         }
     }
+}
+impl Relay {
+    fn wait(&self, ws: &mut Socket, vault: &Key, answer: &mpsc::Receiver<Pipe>) -> Result<Pipe> {
+        tcp_mut(ws).set_read_timeout(Some(Duration::from_millis(100))).map_err(|_| DOWN)?;
+        let (mut heard, mut checked) = (Instant::now(), Instant::now());
+        loop {
+            match answer.try_recv() {
+                Ok(p) => return Ok(p),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(_) => return Err(DOWN),
+            }
+            match ws.read() {
+                Ok(Message::Ping(_)) => heard = Instant::now(),
+                Err(e) if quiet(&e) => {}
+                _ => return Err(DOWN),
+            }
+            if heard.elapsed() > PING * 3 { return Err(DOWN); }
+            if checked.elapsed() >= Duration::from_secs(1) {
+                Self::roster(&*self.db.lock().map_err(|_| DOWN)?, vault)?;
+                checked = Instant::now();
+            }
+        }
+    }
+}
+fn quiet(e: &tungstenite::Error) -> bool {
+    matches!(e, tungstenite::Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
 }
 pub fn serve(listener: TcpListener, path: &Path, access: Option<Key>) -> Result<()> {
     if !listener.local_addr().map_err(|_| DOWN)?.ip().is_loopback() {
@@ -648,12 +683,39 @@ fn direct_sync(ep: &Endpoint, r: &mut Replica) -> Result<()> {
 const TASK: &[u8] = b"openfall-task-1";
 pub type Handler = Arc<dyn Fn(Channel) -> Result<()> + Send + Sync>;
 
+const KNOCK: &[u8] = b"openfall-knock-1";
+const PING: Duration = Duration::from_secs(30);
+// Through a relay a reply can take longer than in the same house.
+const FAR: Duration = Duration::from_secs(10);
+
+// Where the computer waits. A removed device does not know the new key, so it cannot find or take the place.
+fn task_room(ep: &Endpoint, vault: &Vault) -> Key {
+    Sha256::digest([TASK, &ep.access, &vault.key].concat()).into()
+}
+
+fn call(ep: &Endpoint, r: &Replica) -> Result<Channel> {
+    let mut ws = ep.connect(4)?;
+    tcp_mut(&mut ws).set_read_timeout(Some(FAR)).map_err(|_| DOWN)?;
+    send(&mut ws, task_room(ep, &r.vault).to_vec())?;
+    send(&mut ws, KNOCK.to_vec())?;
+    handshake(ws, &r.me, false, TASK, |peer, _| peer.sign == r.vault.admin && r.vault.members.contains(peer))
+}
+
 pub fn task_channel(path: &Path) -> Result<Channel> {
     let (ep, r) = {
         let local = local::Local::load(path)?;
-        if !local.endpoint.direct || local.is_admin() { return Err("Choose a linked home computer."); }
+        if local.is_admin() { return Err("Choose a linked home computer."); }
         (local.endpoint,local.replica)
     };
+    if !ep.direct {
+        if let Ok(ch) = call(&ep, &r) { return Ok(ch); }
+        // The computer may be answering another device just now, or the devices changed meanwhile.
+        std::thread::sleep(Duration::from_millis(400));
+        let mut local = local::Local::load(path)?;
+        let _ = local.sync();
+        let (ep, r) = (local.endpoint, local.replica);
+        return call(&ep, &r);
+    }
     let admin = r.vault.members.iter().find(|m| m.sign == r.vault.admin).ok_or(BAD)?;
     let connect = |addr: &Endpoint| handshake(addr.open_socket("task")?, &r.me, false, TASK, |peer, _| peer == admin);
     let mut ch = match connect(&ep) {
@@ -691,20 +753,7 @@ fn home_client(stream: TcpStream, path: &Path, handler: Option<Handler>) -> Resu
     };
     if me.member.sign != vault.admin { return Err(BAD); }
     if task {
-        let mut ch = handshake(ws, &me, true, TASK, |m, _| m.sign != vault.admin && vault.members.contains(m))?;
-        tcp_mut(&mut ch.ws).set_read_timeout(Some(TIME)).map_err(|_| DOWN)?;
-        let Some(handle) = handler else {
-            return ch.send(br#"{"done":"This device cannot run phone tasks."}"#);
-        };
-        if !local::Local::load(path)?.permits(&ch.peer) {
-            return ch.send(br#"{"done":"Turn on tasks for this device on the computer."}"#);
-        }
-        {
-            let mut local = local::Local::load(path)?;
-            if local.identity().member != me.member || !local.permits(&ch.peer) { return Err(BAD); }
-            local.move_host(here.address)?;
-        }
-        return handle(ch);
+        return run_tasks(ws, path, &me, &vault, handler, Some(here.address));
     }
     let mut ch = handshake(ws, &me, true, &[], |m, _| m.sign != vault.admin && vault.members.contains(m))?;
     let mut copy = {
@@ -720,6 +769,78 @@ fn home_client(stream: TcpStream, path: &Path, handler: Option<Handler>) -> Resu
     if local.replica.vault.generation != copy.vault.generation { return Err(BAD); }
     local.merge(&copy)?;
     ch.send(b"received")
+}
+
+fn run_tasks(ws: Socket, path: &Path, me: &Identity, vault: &Vault, handler: Option<Handler>, home: Option<SocketAddr>) -> Result<()> {
+    let mut ch = handshake(ws, me, true, TASK, |m, _| m.sign != vault.admin && vault.members.contains(m))?;
+    tcp_mut(&mut ch.ws).set_read_timeout(Some(if home.is_some() { TIME } else { FAR })).map_err(|_| DOWN)?;
+    let Some(handle) = handler else {
+        return ch.send(br#"{"done":"This device cannot run phone tasks."}"#);
+    };
+    if !local::Local::load(path)?.permits(&ch.peer) {
+        return ch.send(br#"{"done":"Turn on tasks for this device on the computer."}"#);
+    }
+    {
+        let mut local = local::Local::load(path)?;
+        if local.identity().member != me.member || !local.permits(&ch.peer) { return Err(BAD); }
+        if let Some(address) = home { local.move_host(address)?; }
+    }
+    handle(ch)
+}
+
+/// Waits at the relay for a linked device to call, wherever that is. Nothing here can be reached
+/// from outside: the computer itself holds the connection. None: the devices changed.
+fn next_call(path: &Path) -> Result<Option<(Socket, Identity, Vault)>> {
+    use std::time::SystemTime;
+    let (me, vault, ep) = local::Local::home(path).ok_or(BAD)?;
+    let room = task_room(&ep, &vault);
+    let mut ws = ep.connect(3)?;
+    send(&mut ws, room.to_vec())?;
+    tcp_mut(&mut ws).set_read_timeout(Some(Duration::from_secs(5))).map_err(|_| DOWN)?;
+    // The wall clock goes on while the computer sleeps, so a dead connection is noticed on waking.
+    let (mut heard, mut asked) = (SystemTime::now(), false);
+    loop {
+        match ws.read() {
+            Ok(Message::Binary(b)) if b.as_ref() == KNOCK => return Ok(Some((ws, me, vault))),
+            Ok(Message::Pong(_)) => (heard, asked) = (SystemTime::now(), false),
+            Ok(Message::Ping(_)) => {}
+            Err(e) if quiet(&e) => {}
+            _ => return Err(DOWN),
+        }
+        let silent = heard.elapsed().unwrap_or(PING * 2);
+        if silent > PING + FAR { return Err(DOWN); }
+        if silent > PING && !asked {
+            ws.send(Message::Ping(Vec::new().into())).map_err(|_| DOWN)?;
+            asked = true;
+        }
+        if local::Local::home(path).is_none_or(|(_, v, e)| task_room(&e, &v) != room) { return Ok(None); }
+    }
+}
+
+pub fn serve_relay(path: &Path, handler: Handler) -> Result<()> {
+    let path = Arc::new(path.to_path_buf());
+    let mut pause = 1;
+    while local::Local::home(&path).is_some() {
+        let began = Instant::now();
+        match next_call(&path) {
+            Ok(Some((mut ws, me, vault))) => {
+                pause = 1;
+                if Arc::strong_count(&path) > 4 { continue; }
+                let (path, handle) = (path.clone(), handler.clone());
+                let _ = std::thread::Builder::new().spawn(move || {
+                    let _ = tcp_mut(&mut ws).set_read_timeout(Some(FAR));
+                    let _ = run_tasks(ws, &path, &me, &vault, Some(handle), None);
+                });
+            }
+            Ok(None) => {}
+            Err(_) => {
+                if began.elapsed() > PING { pause = 1; }
+                std::thread::sleep(Duration::from_secs(pause));
+                pause = (pause * 2).min(60);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn serve_direct(listener: TcpListener, path: &Path) -> Result<()> {
@@ -923,4 +1044,60 @@ fn link_task_requires_a_separate_grant_and_removal_revokes_it() {
     drop(host);
     sender.send_to(&request, udp.local_addr().unwrap()).unwrap();
     assert!(discovery::answer(&udp,&path,12345,&me,&mut Rate::new()).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn link_task_reaches_the_computer_through_a_relay() {
+    let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")).unwrap();
+    let (path, other, third) = (dir.path().join("host.db"), dir.path().join("phone.db"), dir.path().join("slate.db"));
+    let store = dir.path().join("relay.db");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ep = Endpoint { address: listener.local_addr().unwrap(), access: random().unwrap(), url: None, direct: false };
+    let access = ep.access;
+    std::thread::spawn(move || serve(listener, &store, Some(access)));
+    let (host, phone, slate) = (Identity::new("Desk").unwrap(), Identity::new("Pocket").unwrap(), Identity::new("Slate").unwrap());
+    let (peer, gone) = (phone.member(), slate.member());
+    let mut vault = Vault::new(&host).unwrap();
+    vault.add(&host, peer.clone()).unwrap();
+    vault.add(&host, gone.clone()).unwrap();
+    drop(local::Local::create(&other, Replica::new(phone, vault.clone()).unwrap(), ep.clone()).unwrap());
+    drop(local::Local::create(&third, Replica::new(slate, vault.clone()).unwrap(), ep.clone()).unwrap());
+    let mut desk = local::Local::create(&path, Replica::new(host, vault).unwrap(), ep.clone()).unwrap();
+    desk.sync().unwrap();
+    drop(desk);
+    // Nobody waits there yet.
+    assert!(task_channel(&other).is_err());
+    let host_path = path.clone();
+    std::thread::spawn(move || serve_relay(&host_path, Arc::new(|mut ch| { ch.send(b"ready")?; let said = ch.receive()?; ch.send(&said) })));
+    let reach = |path: &Path| (0..40).find_map(|_| task_channel(path).ok().or_else(|| { std::thread::sleep(Duration::from_millis(100)); None }));
+    let hello = |path: &Path| reach(path).unwrap().receive().unwrap();
+    assert_ne!(hello(&other), b"ready");
+    for sign in [peer.sign, gone.sign] { local::Local::load(&path).unwrap().allow_tasks(sign, true).unwrap(); }
+    // Two at the same time, and each hears only its own words.
+    let (mut a, mut b) = (reach(&other).unwrap(), reach(&third).unwrap());
+    for (ch, text) in [(&mut a, "from the phone"), (&mut b, "from the tablet")] {
+        assert_eq!(ch.receive().unwrap(), b"ready");
+        ch.send(text.as_bytes()).unwrap();
+        assert_eq!(ch.receive().unwrap(), text.as_bytes());
+    }
+    // A newer wait of the same computer takes the place, and the older one comes back for the next call.
+    assert!(next_call_taken_over(&ep, &path));
+    // A removed device finds nobody any more; the one that stays does, after it has heard of the change.
+    local::Local::load(&path).unwrap().remove(gone.sign).unwrap();
+    local::Local::load(&path).unwrap().sync().unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(hello(&other), b"ready");
+    assert!(task_channel(&third).is_err());
+    assert!(!local::Local::may_run(&path, &gone));
+}
+
+#[cfg(test)]
+fn next_call_taken_over(ep: &Endpoint, path: &Path) -> bool {
+    let (_, vault, _) = local::Local::home(path).unwrap();
+    let mut ws = ep.connect(3).unwrap();
+    send(&mut ws, task_room(ep, &vault).to_vec()).unwrap();
+    tcp_mut(&mut ws).set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    // The real host lost its place, waits a second and takes it again: this one is let go.
+    matches!(ws.read(), Ok(Message::Close(_)) | Err(_))
 }

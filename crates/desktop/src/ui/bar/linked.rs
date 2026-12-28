@@ -209,7 +209,7 @@ impl Linked {
                 ui.horizontal(|ui| {
                     ui.label(peer["name"].as_str().unwrap_or_default());
                     let allowed = peer["tasks"] == "true";
-                    if self.info["host"] == true && ui.button(if allowed { "Stop tasks" } else { "Allow tasks" }).clicked() {
+                    if admin && ui.button(if allowed { "Stop tasks" } else { "Allow tasks" }).clicked() {
                         grant = Some((if allowed { "deny-ui" } else { "allow-ui" },peer["id"].as_str().unwrap_or_default().to_owned()));
                     }
                     if admin && ui.button("Remove device").clicked() { remove = peer["id"].as_str().map(str::to_owned); }

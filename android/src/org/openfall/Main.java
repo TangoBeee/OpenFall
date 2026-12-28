@@ -521,7 +521,7 @@ public final class Main extends Activity {
         LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(-1,-2,1);
         column.addView(stage,at);
         LinearLayout card = group();
-        if (devices.optBoolean("direct") && !devices.optBoolean("admin")) {
+        if (devices.optBoolean("linked") && !devices.optBoolean("admin")) {
             row(card,"Run on",session.computer ? devices.optString("computer","Computer") : "This phone",() -> {
                 if (session.running()) return;
                 session.computer = !session.computer;

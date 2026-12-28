@@ -173,15 +173,16 @@ fn pair_ui(path: &Path, joining: bool) -> Result<()> {
         } else { String::new() };
         event("invite", serde_json::json!({"address": address, "room": code, "invitation": format!("{address} {code}"), "qr":qr}));
         let mut tasks = false;
+        let mut agree = |peer: &Member, code: &str| {
+            event("confirm", serde_json::json!({"name":peer.name,"code":check_words(code),"home":"yes"}));
+            let reply = line().unwrap_or_default();
+            tasks = reply == "tasks";
+            tasks || reply == "yes"
+        };
         let mut ch = if let Some(listener) = &listener {
-            endpoint.accept_invite(listener, &me, room, |peer, code| {
-                event("confirm", serde_json::json!({"name":peer.name,"code":check_words(code),"home":"yes"}));
-                let reply = line().unwrap_or_default();
-                tasks = reply == "tasks";
-                tasks || reply == "yes"
-            })?
+            endpoint.accept_invite(listener, &me, room, &mut agree)?
         } else {
-            endpoint.channel(&me, room, true, None, confirm_ui)?
+            endpoint.channel(&me, room, true, None, &mut agree)?
         };
         prepare()?;
         let mut local = if existing {
@@ -218,7 +219,7 @@ pub fn command(args: &[String]) -> Result<()> {
                 let me = local.identity().member();
                 let peers: Vec<_> = local.replica.vault().members().iter().filter(|m| m.sign != me.sign)
                     .map(|m| serde_json::json!({"name":m.name,"id":hex(&m.sign),"tasks":local.permits(m).to_string()})).collect();
-                serde_json::json!({"linked":true,"admin":local.is_admin(),"host":local.is_host(),"direct":local.endpoint.direct,"computer":local.computer().map(|m| &m.name),"peers":peers})
+                serde_json::json!({"linked":true,"admin":local.is_admin(),"computer":local.computer().map(|m| &m.name),"peers":peers})
             };
             println!("{data}");
         }
@@ -231,7 +232,12 @@ pub fn command(args: &[String]) -> Result<()> {
         }
         ["listen" | "host"] if path.exists() => {
             let mut local = Local::load(&path)?;
-            if !local.is_host() || local.replica.vault().members().len() < 2 { return Ok(()); }
+            if !local.is_admin() || local.replica.vault().members().len() < 2 { return Ok(()); }
+            if !local.endpoint.direct {
+                drop(local);
+                if args[0] == "host" { relay::serve_relay(&path, tasks::host(path.clone()))?; }
+                return Ok(());
+            }
             let mut bind = local.endpoint.address;
             // A listening socket follows IPv4 lease changes. Only accept LAN connections.
             if bind.is_ipv4() && !bind.ip().is_loopback() {

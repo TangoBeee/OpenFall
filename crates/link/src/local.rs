@@ -243,21 +243,26 @@ impl Local {
     pub fn computer(&self) -> Option<&Member> {
         self.replica.vault.members.iter().find(|m| m.sign == self.replica.vault.admin)
     }
+    fn settings(path: &Path) -> Option<Settings> {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+        db.busy_timeout(std::time::Duration::from_millis(100)).ok()?;
+        let data: Vec<u8> = db.query_row("SELECT settings FROM memory WHERE id=1 AND length(settings)<32768", [], |r| r.get(0)).ok()?;
+        serde_json::from_slice(&data).ok()
+    }
+    /// On the computer that started the link: who it is and where it waits for the others.
+    pub(crate) fn home(path: &Path) -> Option<(Identity, Vault, Endpoint)> {
+        let s = Self::settings(path)?;
+        (s.vault.admin == s.me.member.sign).then_some((s.me, s.vault, s.endpoint))
+    }
     pub fn may_run(path: &Path, peer: &Member) -> bool {
-        let read = || -> Option<Settings> {
-            let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-            db.busy_timeout(std::time::Duration::from_millis(100)).ok()?;
-            let data: Vec<u8> = db.query_row("SELECT settings FROM memory WHERE id=1 AND length(settings)<32768", [], |r| r.get(0)).ok()?;
-            serde_json::from_slice(&data).ok()
-        };
-        read().is_some_and(|s| s.endpoint.direct && s.vault.admin == s.me.member.sign
+        Self::settings(path).is_some_and(|s| s.vault.admin == s.me.member.sign
             && s.tasks.contains(peer) && s.vault.members.contains(peer))
     }
     pub fn permits(&self, peer: &Member) -> bool {
-        self.is_host() && self.tasks.contains(peer) && self.replica.vault.members.contains(peer)
+        self.is_admin() && self.tasks.contains(peer) && self.replica.vault.members.contains(peer)
     }
     pub fn allow_tasks(&mut self, sign: Key, on: bool) -> Result<()> {
-        if !self.is_host() || sign == self.replica.me.member.sign { return Err(BAD); }
+        if !self.is_admin() || sign == self.replica.me.member.sign { return Err(BAD); }
         let peer = self.replica.vault.members.iter().find(|m| m.sign == sign).ok_or(BAD)?;
         self.tasks.retain(|m| m.sign != sign);
         if on { self.tasks.push(peer.clone()); }

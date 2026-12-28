@@ -265,7 +265,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     if admin {
       for peer in peers { alert.addButton(withTitle: "Remove " + (peer["name"] ?? "device")) }
     }
-    if data["host"] as? Bool == true {
+    if admin {
       for peer in peers {
         let action = peer["tasks"] == "true" ? "Stop tasks from " : "Allow tasks from "
         alert.addButton(withTitle: action + (peer["name"] ?? "device"))

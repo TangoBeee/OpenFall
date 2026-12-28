@@ -12,6 +12,10 @@ Openfall uses the local copy immediately and syncs in the background on requests
 
 Remove a device from **Linked devices** on the computer that started the link. It rotates the memory key and signs the new roster. The other devices get the roster on sync, including when they have an edit waiting. A removed device retains copies it already received. Removing a device and deleting a relay vault are separate operations.
 
+## Tasks from another device
+
+On the computer that started the link, allow tasks for a device when you pair it or later in **Linked devices**. That device can then start a task on the computer, follow it, answer its questions and stop it. On a local network link this works while both are on that network. With a relay it works from anywhere: the computer keeps one outgoing connection to the relay and opens no port. Openfall must be running there, with the computer awake and unlocked. The relay passes on encrypted messages between devices that already know each other and cannot read or start anything.
+
 ## Running a relay
 
 1. Run `openfall relay PORT DATABASE --multi` on the relay host. Put a TLS reverse proxy in front of the loopback listener with WebSocket upgrades enabled. Give users its `wss://` address, including any path the proxy requires.

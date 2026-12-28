@@ -70,6 +70,32 @@ impl Raw {
     }
 }
 
+/// The windows of a program that lie exactly there, whatever is in front: one, or several on top of each other.
+pub(super) fn watched(pid: i32, rect: [f64; 4], title: &str) -> Vec<Element> {
+    let Some(app) = Element::app(pid) else { return vec![] };
+    unsafe { AXUIElementSetMessagingTimeout(app.raw(), 0.3) };
+    let mut there: Vec<_> = app.elements("AXWindows").into_iter()
+        .filter(|e| e.rect().is_some_and(|r| r.iter().zip(rect).all(|(a, b)| (a - b).abs() < 3.))).collect();
+    if there.len() > 1 && there.iter().any(|e| e.string("AXTitle").as_deref() == Some(title)) {
+        there.retain(|e| e.string("AXTitle").as_deref() == Some(title));
+    }
+    there
+}
+/// Where the password fields of such a window are. None: it cannot be told, so no picture may go out.
+pub(super) fn secret_fields(pid: i32, rect: [f64; 4], title: &str) -> Option<Vec<[f64; 4]>> {
+    let mut stack = watched(pid, rect, title);
+    if stack.is_empty() { return None; }
+    let (_, most, time) = budget(true);
+    let (keys, until, mut seen, mut out) = (CFArray::from_CFTypes(&KEYS.map(CFString::new)), Instant::now() + time, 0, vec![]);
+    while let Some(el) = stack.pop() {
+        seen += 1;
+        if seen > most || Instant::now() > until { break; }
+        if Raw::parse(&el.many(&keys, KEYS.len())).is_some_and(|raw| raw.secure) { out.push(el.rect()?); continue; }
+        stack.extend(el.children());
+    }
+    Some(out)
+}
+
 pub(super) fn visible_names(window: Element, until: Instant, visible: &dyn Fn([f64;4]) -> bool, out: &mut Vec<Node>) {
     let keys = CFArray::from_CFTypes(&KEYS.map(CFString::new));
     let mut stack = vec![window];

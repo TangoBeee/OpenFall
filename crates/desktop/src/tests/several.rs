@@ -137,6 +137,7 @@ fn checkpoint_restart_uses_the_live_links() {
     crate::agent::checkpoint::resume_at(&mut s, &Allow, path.clone()).unwrap();
     assert_eq!(hub.0.borrow().opened, [31,14,7]);
     assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]
@@ -153,6 +154,7 @@ fn checkpoint_open_list_in_the_agent() {
     assert!(result.is_ok_and(|o| o.ok));
     assert_eq!(hub.0.borrow().opened, [12,9,31,14,7]);
     assert!(path.parent().unwrap().exists() && !path.exists());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 const REQUEST: &str = "open all the PRs from Ana's latest message and approve them";
 

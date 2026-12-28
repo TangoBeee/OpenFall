@@ -61,6 +61,25 @@ pub(crate) fn front_app() -> Option<String> {
     window(&connect().ok()?, |_, _, s| s & ACTIVE != 0).ok()?.map(|w| w.name)
 }
 
+/// All open windows as `(app_name, full_title)`.
+pub(super) fn all_windows(bus: &Connection) -> Vec<(String, String)> {
+    let Ok(all_apps) = apps(bus) else { return vec![] };
+    let mut out = vec![];
+    for (app, app_name) in all_apps {
+        let Ok(p) = proxy(bus, &app, ACCESS) else { continue };
+        for win in children(&p).into_iter().take(64) {
+            let Ok(w) = proxy(bus, &win, ACCESS) else { continue };
+            let title = name(&w);
+            if title.starts_with("Openfall") && !crate::platform::is_browser(&app_name) {
+                continue;
+            }
+            let full = if title.is_empty() || title == app_name { app_name.clone() } else { format!("{app_name} — {title}") };
+            out.push((app_name.clone(), full));
+        }
+    }
+    out
+}
+
 /// The first window that is `want`ed, by the name of its app, its title and its state.
 pub(super) fn window(bus: &Connection, want: impl Fn(&str, &str, u32) -> bool) -> Result<Option<Found>> {
     for (app, app_name) in apps(bus)? {

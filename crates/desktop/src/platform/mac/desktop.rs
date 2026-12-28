@@ -31,6 +31,61 @@ impl Desktop for Native {
             .filter(|s| s.is_finite() && *s >= 0.)
             .any(|s| s < 0.5)
     }
+    fn watch_window(&mut self, window_id: Option<u64>) -> crate::agent::later::WatchSample {
+        use crate::agent::later::{Grey, WatchSample, WATCH_WIDTH};
+        let list = window_list();
+        if list.iter().any(|w| w.layer > 0 && matches!(w.name.as_str(), "loginwindow" | "ScreenSaverEngine")) {
+            return WatchSample::Locked;
+        }
+        let (pid, number, name, title, rect) = match window_id.filter(|&id| id > 0) {
+            Some(id) => match list.iter().find(|w| w.number == id as u32) {
+                Some(w) => (w.pid, w.number, w.name.clone(), w.title.clone(), w.rect),
+                None => {
+                    // Option 1 is on-screen only; check full list (16) before saying Closed.
+                    if windows_of(16).iter().any(|w| w.number == id as u32) {
+                        return WatchSample::Hidden;
+                    }
+                    return WatchSample::Closed;
+                }
+            },
+            None => {
+                let Some(w) = self.front_window() else { return WatchSample::Closed };
+                (w.pid, w.number, w.name, w.title, w.rect)
+            }
+        };
+        if crate::keep_out::rules().app(&name).is_err() {
+            return WatchSample::Refused("Excluded apps are never watched.".into());
+        }
+        if crate::engine::session::place::private_words(&title) {
+            return WatchSample::Refused("Private windows are never watched.".into());
+        }
+        // This small picture never leaves the computer. Password fields are blacked out in the one for the model.
+        if tree::watched(pid, rect, &title).iter().filter_map(|w| w.string("AXDocument")).any(|u| crate::keep_out::rules().url(&u).is_err()) {
+            return WatchSample::Refused("Excluded sites are never watched.".into());
+        }
+        let Some(rgb) = capture::window_part(number, false, [0., 0., 1., 1.], WATCH_WIDTH) else {
+            return WatchSample::Hidden;
+        };
+        let Some(grey) = Grey::from_rgb(&rgb, WATCH_WIDTH) else {
+            return WatchSample::Hidden;
+        };
+        WatchSample::Picture { id: number as u64, grey, rect: Some(rect) }
+    }
+    fn watch_shot(&mut self, window_id: u64) -> Option<crate::capture::shot::Shot> {
+        let list = window_list();
+        if list.iter().any(|w| w.layer > 0 && matches!(w.name.as_str(), "loginwindow" | "ScreenSaverEngine")) {
+            return None;
+        }
+        let w = list.iter().find(|w| w.number == window_id as u32)?;
+        if crate::keep_out::rules().app(&w.name).is_err() { return None; }
+        if crate::engine::session::place::private_words(&w.title) { return None; }
+        // Pages of some browsers show their fields only once they were asked to. Nothing comes to the front.
+        if self.pid != w.pid { let _ = self.bind_pid(w.pid, w.name.clone(), false); }
+        let fields = tree::secret_fields(w.pid, w.rect, &w.title)?;
+        let mut rgb = capture::window_part(w.number, false, [0., 0., 1., 1.], crate::agent::later::ASK_WIDTH)?;
+        mask(&mut rgb, w.rect, &fields);
+        rgb.shot(w.rect, true).ok()
+    }
     fn settings(&self, words: &str) -> Option<(String, bool)> { settings::find(words) }
     fn show(&mut self, what: &str) -> Result<()> { apps::show(what) }
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { Some(Box::new(install::Folders::new())) }

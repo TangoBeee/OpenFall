@@ -223,6 +223,21 @@ impl Desktop for Guard<'_> {
     fn replace_selection(&mut self, field: &FocusedText, with: &str, method: crate::engine::session::Replacement) -> Result<bool> { self.here()?; self.inner.replace_selection(field, with, method) }
     fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> { self.here()?; self.inner.replace_text_range(before, range, with) }
     fn upload_file(&mut self, index: usize, path: &std::path::Path) -> Result<bool> { self.here()?; self.inner.upload_file(index, path) }
+    fn watch_window(&mut self, window_id: Option<u64>) -> crate::agent::later::WatchSample {
+        if window_id.is_none() {
+            if let Err(why) = self.here() { return crate::agent::later::WatchSample::Refused(why); }
+            if crate::engine::session::place::private_words(&self.inner.app()) {
+                return crate::agent::later::WatchSample::Refused("Private windows are never watched.".into());
+            }
+        }
+        self.inner.watch_window(window_id)
+    }
+    fn watch_shot(&mut self, window_id: u64) -> Option<crate::capture::shot::Shot> {
+        self.inner.watch_shot(window_id)
+    }
+    fn open_windows(&self) -> Vec<(String, String)> {
+        self.inner.open_windows().into_iter().filter(|(app, _)| self.rules.app(app).is_ok()).collect()
+    }
 }
 
 #[test]
@@ -322,4 +337,32 @@ fn keep_out_file_undo_front_changes() {
     check().unwrap();
     front.set("Paper");
     assert_eq!(check().unwrap_err(), BLOCKED);
+}
+
+#[test]
+fn keep_out_blocks_watch_window() {
+    use crate::agent::later::{Grey, WatchSample};
+    struct Mock { title: String, sample: WatchSample }
+    impl Desktop for Mock {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { self.title.clone() }
+        fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn watch_window(&mut self, _: Option<u64>) -> WatchSample { self.sample.clone() }
+    }
+    let rules = Rules::parse("Paper");
+    let pic = WatchSample::Picture { id: 9, grey: Grey { width: 2, height: 2, px: vec![0; 4] }, rect: None };
+    // Excluded app returns Refused.
+    let mut g = Guard { inner: Box::new(Mock { title: "Paper — Doc".into(), sample: pic.clone() }), rules: &rules };
+    assert!(matches!(g.watch_window(None), WatchSample::Refused(_)));
+    // Private window returns Refused.
+    let mut g = Guard { inner: Box::new(Mock { title: "Browser — Private Browsing".into(), sample: pic.clone() }), rules: &rules };
+    assert!(matches!(g.watch_window(None), WatchSample::Refused(_)));
+    // Password refusal from inner stays Refused.
+    let mut g = Guard { inner: Box::new(Mock { title: "Leaf — Login".into(), sample: WatchSample::Refused("Password fields are never watched.".into()) }), rules: &rules };
+    assert!(matches!(g.watch_window(None), WatchSample::Refused(_)));
+    // Allowed normal window returns Picture.
+    let mut g = Guard { inner: Box::new(Mock { title: "Leaf — Export".into(), sample: pic }), rules: &rules };
+    assert!(matches!(g.watch_window(None), WatchSample::Picture { id: 9, .. }));
 }

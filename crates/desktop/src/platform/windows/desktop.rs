@@ -83,6 +83,13 @@ impl Desktop for Native {
     fn app(&self) -> String {
         if self.title.is_empty() || self.title == self.name { self.name.clone() } else { format!("{} — {}", self.name, self.title) }
     }
+    fn open_windows(&self) -> Vec<(String, String)> {
+        let Ok(ui) = api() else { return vec![] };
+        windows(&ui, false).into_iter().map(|w| {
+            let full = if w.title.is_empty() || w.title == w.name { w.name.clone() } else { format!("{} — {}", w.name, w.title) };
+            (w.name, full)
+        }).collect()
+    }
     fn read(&mut self) -> Result<Vec<Node>> {
         self.confirm_identity()?;
         self.follow();

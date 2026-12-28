@@ -225,6 +225,10 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var conflictShown = false
   /// What waits for its time: when to look again, where the one that starts now was asked, and who tells.
   var signals: Signals?, suppressUntil = -1000.0
+  var windowHits = [Int]()
+  var windowWatches: [Int: () -> Void] = [:]
+  var windowWatchRetries: [Int: Int] = [:]
+  lazy var startWindowWatch: (Int, @escaping (String?) -> Void) -> (() -> Void)? = { [weak self] id, done in self?.spawnWindowWatch(id, done: done) }
   var watchRecorder: WatchRecorder?
   var timers = false
   var laterFile = ""
@@ -1091,6 +1095,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     endSpeech()
     show("")
     stopRun()
+    stopAllWindowWatches()
     CursorOverlay.shared.shutdown(into: home.map(global))
     guard home != nil, !Island.still() else { NSApp.terminate(nil); return }
     DispatchQueue.main.asyncAfter(deadline: .now() + Ghost.leaves) { NSApp.terminate(nil) }

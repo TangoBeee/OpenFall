@@ -3,10 +3,11 @@ use crate::agent::telling::{end, End};
 use super::tasks::{Answer, Confirm, TaskCmd, Tasks};
 use std::{
     collections::HashMap,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 const SHORTCUTS: [&str; 4] = ["Alt-Space", "Ctrl-Alt-Space", "Shift-Alt-Space", "Off"];
@@ -106,6 +107,9 @@ struct Bar {
     later_probe: crate::ui::later::NativeProbe,
     last_later_poll: Instant,
     waiting_tasks: Vec<crate::agent::later::Task>,
+    window_watches: HashMap<u64, WindowWatchProc>,
+    window_watch_retries: HashMap<u64, u8>,
+    window_hits: Vec<u64>,
     late_question: Option<(String, String)>,
     release: Option<String>,
     summon: super::summon::Shortcut,
@@ -227,6 +231,48 @@ fn make_task_dir(id: &str, shared: bool) -> io::Result<PathBuf> {
     }
     Ok(dir)
 }
+/// One `openfall later watch <id>` process. Closing its stdin or dropping stops it at once.
+struct WindowWatchProc {
+    child: Child,
+    _stdin: Option<ChildStdin>,
+    done: mpsc::Receiver<Option<String>>,
+}
+impl WindowWatchProc {
+    fn start(id: u64, provider: &str, model: &str) -> io::Result<Self> {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        cmd.args(["later", "watch", &id.to_string(), "--provider", provider]);
+        if !model.is_empty() {
+            cmd.args(["--model", model]);
+        }
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let _stdin = child.stdin.take();
+        let out = child.stdout.take();
+        let (tx, done) = mpsc::channel();
+        thread::spawn(move || {
+            let line = out.and_then(|o| {
+                let mut buf = String::new();
+                BufReader::new(o).read_line(&mut buf).ok()?;
+                let s = buf.trim().to_owned();
+                (!s.is_empty()).then_some(s)
+            });
+            let _ = tx.send(line);
+        });
+        Ok(Self { child, _stdin, done })
+    }
+}
+impl Drop for WindowWatchProc {
+    fn drop(&mut self) {
+        self._stdin = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn spawn(provider: &str, model: &str, auto: bool, checks: bool, starts: bool, id: &str, dir: &Path) -> io::Result<(Child, ChildStdin)> {
     let bridge = std::env::current_exe()?;
     let agent = bridge.with_file_name(if cfg!(windows) { "openfall-runner.exe" } else { "openfall-runner" });
@@ -366,13 +412,60 @@ impl Bar {
         self.waiting_tasks = if self.automatic {
             later.all().to_vec()
         } else {
-            later.all().iter().filter(|t| t.timer()).cloned().collect()
+            later.all().iter().filter(|t| t.timer() || t.spoken_window_watch()).cloned().collect()
         };
         if self.automatic {
             self.signals.sync(&self.waiting_tasks, &self.later_probe);
         }
+        let active_ids: std::collections::HashSet<u64> = self.waiting_tasks.iter().filter(|t| !t.paused).map(|t| t.id).collect();
+        self.window_hits.retain(|id| active_ids.contains(id));
+        let running: std::collections::HashSet<u64> = self.window_watches.keys().copied().collect();
+        let pending: std::collections::HashSet<u64> = self.window_hits.iter().copied().collect();
+        let (start, stop) = crate::ui::later::window_watch_sync(
+            &self.waiting_tasks,
+            &running,
+            &pending,
+            crate::agent::later::MAX_WINDOWS,
+        );
+        for id in stop {
+            self.window_watches.remove(&id);
+            self.window_watch_retries.remove(&id);
+        }
+        for id in start {
+            if let Ok(proc) = WindowWatchProc::start(id, &self.provider, &self.model) {
+                self.window_watches.insert(id, proc);
+            }
+        }
     }
     fn poll_later(&mut self, ctx: &egui::Context) {
+        let finished: Vec<(u64, Option<String>)> = self.window_watches
+            .iter()
+            .filter_map(|(&id, p)| p.done.try_recv().ok().map(|line| (id, line)))
+            .collect();
+        if !finished.is_empty() {
+            let mut later = crate::agent::later::Later::load();
+            for (id, line) in finished {
+                self.window_watches.remove(&id);
+                let retries = self.window_watch_retries.get(&id).copied().unwrap_or(0);
+                match crate::ui::later::window_watch_outcome(line.as_deref(), retries) {
+                    crate::ui::later::WindowWatchAction::Match => {
+                        self.window_watch_retries.remove(&id);
+                        if !self.window_hits.contains(&id) { self.window_hits.push(id); }
+                    }
+                    crate::ui::later::WindowWatchAction::Retry => {
+                        self.window_watch_retries.insert(id, retries + 1);
+                    }
+                    crate::ui::later::WindowWatchAction::Cancel(msg) => {
+                        self.window_watch_retries.remove(&id);
+                        let _ = later.cancel(id);
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        self.result = msg;
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                    }
+                }
+            }
+            self.refresh_waiting();
+        }
         if self.request.is_some() || self.last_later_poll.elapsed() < Duration::from_secs(1) {
             return;
         }
@@ -397,7 +490,9 @@ impl Bar {
         }
         let mut later = crate::agent::later::Later::load();
         let mut file_id = None;
-        let due = if self.automatic {
+        let due = if let Some(wid) = (!self.window_hits.is_empty()).then(|| self.window_hits.remove(0)) {
+            later.claim_due(now, Some(wid))
+        } else if self.automatic {
             if let Some(hit) = self.signals.pop_valid(&self.later_probe) {
                 file_id = (hit.file_id != 0).then_some(hit.file_id);
                 later.claim_due(now, Some(hit.id))
@@ -441,7 +536,7 @@ impl Bar {
         self.refresh_waiting();
     }
     fn start_due(&mut self, text: String, place: Option<String>, file_event: Option<String>) -> bool {
-        if !self.automatic || !self.inside() || self.live.is_some() || !self.procs.is_empty() { return false; }
+        if !self.inside() || self.live.is_some() || !self.procs.is_empty() { return false; }
         let Some(id) = self.tasks.start_due(&text) else { return false };
         self.spawn_task_with(id, text, false, true, place, file_event);
         true
@@ -1020,6 +1115,9 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 later_probe: crate::ui::later::NativeProbe,
                 last_later_poll: Instant::now() - Duration::from_secs(2),
                 waiting_tasks: Vec::new(),
+                window_watches: HashMap::new(),
+                window_watch_retries: HashMap::new(),
+                window_hits: Vec::new(),
                 late_question: None,
                 preview: None,
                 preview_at: None,

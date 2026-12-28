@@ -4,6 +4,8 @@
 //! task itself ("tell Ana to come at 5") nobody guesses: the model tells, with the words of the person.
 mod events;
 pub use events::*;
+mod window_watch;
+pub use window_watch::*;
 use super::early::{trim_fillers, LOOK};
 use super::guard::DO;
 use crate::net::live::Here;
@@ -12,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Where it was asked, for a task that speaks of "this" or "here".
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place { pub app: String, #[serde(default)] pub window: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub url: Option<String> }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -233,6 +235,25 @@ pub fn here(session: &crate::engine::session::Session) -> Place {
     // Only compare the place when it fires. Neither page addresses nor window titles go to disk.
     signature(app, &crate::engine::session::clip(&session.app(), 200), session.address())
 }
+/// Where a watched window was when the watch was requested (app and title signature, without URL).
+pub fn window_place(session: &crate::engine::session::Session) -> Place {
+    let app = session.app_name();
+    signature(app, &crate::engine::session::clip(&session.app(), 200), None)
+}
+/// Whether an open window `(app, full_title)` matches a saved window `Place`.
+pub fn matches_window_place(place: &Place, app: &str, full_title: &str) -> bool {
+    if !place.app.is_empty() && !app.eq_ignore_ascii_case(&place.app) {
+        return false;
+    }
+    if place.window.is_empty() {
+        return true;
+    }
+    if place.window.starts_with('#') {
+        signature(place.app.clone(), &crate::engine::session::clip(full_title, 200), None).window == place.window
+    } else {
+        full_title == place.window
+    }
+}
 fn signature(app: String, window: &str, url: Option<&str>) -> Place {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -362,6 +383,9 @@ fn reminder(rest: &str, now: DateTime<Local>) -> Option<Plan> {
 pub struct Later { path: Option<PathBuf>, all: Vec<Task>, broken: bool }
 impl Task {
     pub fn timer(&self) -> bool { self.spoken && self.event.is_none() && self.every.is_none() }
+    pub fn spoken_window_watch(&self) -> bool {
+        self.spoken && self.event.as_ref().is_some_and(|e| e.is_window() && !e.repeated())
+    }
 }
 
 impl Later {
@@ -412,7 +436,8 @@ impl Later {
         if self.all.len() >= MOST { return Err(format!("{MOST} things are waiting already. Cancel some first.")); }
         if plan.text.contains(char::is_control) { return Err("I can only keep a single line for later.".into()); }
         if plan.text.chars().count() > LONG { return Err("That is too long to keep for later.".into()); }
-        let place = place.filter(|p| !plan.remind && !p.app.is_empty() && words(&plan.text).iter().any(|w| matches!(w.low.as_str(), "this" | "here" | "it" | "that" | "these" | "those" | "them" | "current" | "ye" | "yeh" | "yahan" | "isko" | "ise")));
+        let is_win = event.as_ref().is_some_and(Event::is_window);
+        let place = place.filter(|p| !p.app.is_empty() && (is_win || !plan.remind && words(&plan.text).iter().any(|w| matches!(w.low.as_str(), "this" | "here" | "it" | "that" | "these" | "those" | "them" | "current" | "ye" | "yeh" | "yahan" | "isko" | "ise"))));
         let told = format!("Got it ⏰ {}: {}", told(&plan.when, now), crate::engine::session::clip(&plan.text, 90));
         let asleep = !plan.remind && plan.when.at - now >= Duration::minutes(10);
         let id = self.all.iter().map(|t| t.id).max().unwrap_or(0).saturating_add(1).max(Local::now().timestamp_micros() as u64);

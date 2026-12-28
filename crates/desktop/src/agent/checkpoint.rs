@@ -353,8 +353,14 @@ pub(crate) fn resume_at(session: &mut Session, gate: &dyn crate::engine::session
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("resume-{}-{name}", std::process::id())).join("test.json")
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() { let _ = fs::remove_dir_all(dir); }
+        }
+    }
+    fn path(name: &str) -> Temp {
+        Temp(std::env::temp_dir().join(format!("resume-{}-{name}", std::process::id())).join("test.json"))
     }
     #[test]
     fn wake_does_not_cancel_a_manual_pause() {
@@ -378,11 +384,11 @@ mod tests {
         let p = path("desktop");
         let mut s = Session::new(Box::<crate::platform::Notes>::default(), true);
         s.observe(None, &Allow).unwrap();
-        s.book = Some(Book::new(p.clone(), "check all items"));
+        s.book = Some(Book::new(p.0.clone(), "check all items"));
         s.list_progress = true;
         s.run(&Step::Fill { id: 1, text: "never in checkpoint".into() }, &Allow).unwrap();
-        assert!(!fs::read_to_string(&p).unwrap().contains("never in checkpoint"));
-        let state = load(&p, now()).unwrap();
+        assert!(!fs::read_to_string(&p.0).unwrap().contains("never in checkpoint"));
+        let state = load(&p.0, now()).unwrap();
         assert_eq!(state.pending, None);
         assert_eq!(state.done, [Action::Edit]);
         s.book.as_mut().unwrap().private();
@@ -390,11 +396,11 @@ mod tests {
     #[test]
     fn restart_offers_once_and_never_dispatches_a_pending_send() {
         let p = path("offer");
-        let mut b = Book::new(p.clone(), "send all invitations");
+        let mut b = Book::new(p.0.clone(), "send all invitations");
         b.before(Action::Click).unwrap();
-        assert!(offer(&p).is_some());
-        assert!(offer(&p).is_none());
-        let mut saved = load(&p, now()).unwrap();
+        assert!(offer(&p.0).is_some());
+        assert!(offer(&p.0).is_none());
+        let mut saved = load(&p.0, now()).unwrap();
         assert!(saved.reconcile(None).is_err());
         assert!(saved.reconcile(Some("https://test.invalid/1")).is_err());
         assert!(saved.pending.is_some());
@@ -402,7 +408,8 @@ mod tests {
     }
     #[test]
     fn restart_checks_the_actual_destination() {
-        let mut b = Book::new(path("compare"), "open all links");
+        let p = path("compare");
+        let mut b = Book::new(p.0.clone(), "open all links");
         b.items(["a","b"].into_iter(), true);
         b.state.list.start(id("a")).unwrap();
         assert!(b.state.reconcile(Some("b")).is_err());
@@ -412,13 +419,13 @@ mod tests {
     #[test]
     fn five_hundred_restart_after_123() {
         let p = path("many");
-        let mut b = Book::new(p.clone(), "open all links");
+        let mut b = Book::new(p.0.clone(), "open all links");
         let mut visits = vec![0;500];
         for n in 0..500 { b.state.list.add(&format!("https://test.invalid/{n}")); }
         while let Some(key) = b.state.list.next() {
             if b.state.list.done() == 123 {
                 b.flush().unwrap();
-                b.state = load(&p, now()).unwrap();
+                b.state = load(&p.0, now()).unwrap();
                 b.state.list.0.reverse();
                 assert_eq!(b.state.list.done(), 123);
             }
@@ -449,56 +456,56 @@ mod tests {
     #[test]
     fn crash_during_send_never_repeats() {
         let p = path("send");
-        let mut book = Book::new(p.clone(), "send all invitations");
+        let mut book = Book::new(p.0.clone(), "send all invitations");
         book.before(Action::Click).unwrap();
-        let saved = load(&p, now()).unwrap();
+        let saved = load(&p.0, now()).unwrap();
         assert_eq!(saved.pending, Some(Action::Click));
         assert!(saved.done.is_empty());
         assert!(book.before(Action::Click).is_err());
         book.proven(Action::Click, "outbox", true).unwrap();
-        let saved = load(&p, now()).unwrap();
+        let saved = load(&p.0, now()).unwrap();
         assert_eq!(saved.pending, None);
         assert_eq!(saved.done, [Action::Click]);
         book.private();
-        assert!(!p.exists());
+        assert!(!p.0.exists());
     }
     #[test]
     fn short_and_private_leave_nothing() {
         let p = path("private");
-        let mut book = Book::new(p.clone(), "open all links");
+        let mut book = Book::new(p.0.clone(), "open all links");
         book.proven(Action::Open, "desk", false).unwrap();
-        assert!(!p.exists());
+        assert!(!p.0.exists());
         book.private();
         book.proven(Action::Open, "desk", true).unwrap();
         drop(book);
-        assert!(!p.parent().unwrap().exists());
+        assert!(!p.0.parent().unwrap().exists());
     }
     #[test]
     fn proven_only_and_expiry() {
         let p = path("progress");
-        let mut book = Book::new(p.clone(), "open the first 12 links");
+        let mut book = Book::new(p.0.clone(), "open the first 12 links");
         book.proven(Action::Open, "desk", true).unwrap();
         drop(book);
-        let state = load(&p, now()).unwrap();
+        let state = load(&p.0, now()).unwrap();
         assert_eq!(state.goal, "open the first 12 links");
         assert_eq!(state.done, [Action::Open]);
-        assert!(!fs::read_to_string(&p).unwrap().contains("desk"));
+        assert!(!fs::read_to_string(&p.0).unwrap().contains("desk"));
         assert!(goal("send a message saying hello").is_empty());
         assert!(goal("open secret123").is_empty());
         #[cfg(unix)] {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&p.0).unwrap().permissions().mode() & 0o777, 0o600);
         }
-        assert!(load(&p, now()+WEEK).is_none() && !p.exists());
+        assert!(load(&p.0, now()+WEEK).is_none() && !p.0.exists());
     }
     #[test]
     fn damaged_or_old_is_set_aside() {
         let p = path("broken");
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::create_dir_all(p.0.parent().unwrap()).unwrap();
         for data in ["{", r#"{"version":0}"#] {
-            fs::write(&p, data).unwrap();
-            assert!(load(&p, now()).is_none());
-            assert!(!p.exists() && p.with_extension("bad").exists());
+            fs::write(&p.0, data).unwrap();
+            assert!(load(&p.0, now()).is_none());
+            assert!(!p.0.exists() && p.0.with_extension("bad").exists());
         }
     }
 }

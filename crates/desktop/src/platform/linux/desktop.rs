@@ -84,6 +84,9 @@ impl Desktop for Native {
             format!("{} — {}", self.app, self.title)
         }
     }
+    fn open_windows(&self) -> Vec<(String, String)> {
+        connect().map(|bus| all_windows(&bus)).unwrap_or_default()
+    }
     fn read(&mut self) -> Result<Vec<Node>> {
         self.confirm_identity()?;
         self.follow()?;

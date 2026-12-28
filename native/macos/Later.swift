@@ -32,16 +32,107 @@ extension Composer {
     signals?.pending.removeAll()
     planLater()
   }
+  enum WindowWatchAction: Equatable {
+    case match
+    case retry
+    case cancel(String)
+  }
+  /// Pure decision: which window watches must be started and which stopped, capped at `limit`.
+  static func windowWatchSync(rows: [Due], running: Set<Int>, pendingHits: Set<Int>, limit: Int = 3) -> (start: [Int], stop: [Int]) {
+    let wanted = Array(rows.filter { $0.kind == "window" && !$0.paused }.map(\.id).prefix(limit))
+    let wantedSet = Set(wanted)
+    let stop = running.filter { !wantedSet.contains($0) }.sorted()
+    let start = wanted.filter { !running.contains($0) && !pendingHits.contains($0) }
+    return (start, stop)
+  }
+  /// Pure decision: what one output line (or unexpected exit) from `openfall later watch` leads to.
+  static func windowWatchOutcome(line: String?, retries: Int) -> WindowWatchAction {
+    let text = (line ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if text == "matched" { return .match }
+    if text == "closed" { return .cancel("That window was closed, so I stopped watching it.") }
+    if text == "expired" { return .cancel("I stopped watching that window after 8 hours.") }
+    if text.hasPrefix("refused") {
+      let why = text.dropFirst("refused".count).trimmingCharacters(in: .whitespaces)
+      return .cancel(why.isEmpty ? "I can’t watch that window, so I stopped." : why)
+    }
+    if retries < 1 { return .retry }
+    return .cancel("The window watch stopped unexpectedly, so I cancelled it.")
+  }
+  func stopAllWindowWatches() {
+    let stops = Array(windowWatches.values)
+    windowWatches.removeAll()
+    windowWatchRetries.removeAll()
+    windowHits.removeAll()
+    for stop in stops { stop() }
+  }
+  func syncWindowWatches(_ all: [Due]) {
+    let active = Set(all.filter { !$0.paused }.map(\.id))
+    windowHits.removeAll { !active.contains($0) }
+    let (start, stop) = Self.windowWatchSync(rows: all, running: Set(windowWatches.keys), pendingHits: Set(windowHits))
+    for id in stop {
+      let end = windowWatches.removeValue(forKey: id)
+      windowWatchRetries.removeValue(forKey: id)
+      end?()
+    }
+    for id in start {
+      if let end = startWindowWatch(id, { [weak self] line in self?.handleWindowWatchEnd(id: id, line: line) }) {
+        windowWatches[id] = end
+      }
+    }
+  }
+  func handleWindowWatchEnd(id: Int, line: String?) {
+    guard windowWatches.removeValue(forKey: id) != nil else { return }
+    let retries = windowWatchRetries[id] ?? 0
+    switch Self.windowWatchOutcome(line: line, retries: retries) {
+    case .match:
+      windowWatchRetries.removeValue(forKey: id)
+      if !windowHits.contains(id) { windowHits.append(id) }
+      wakeLater(in: 0.2)
+    case .retry:
+      windowWatchRetries[id] = retries + 1
+      planLater()
+    case .cancel(let message):
+      windowWatchRetries.removeValue(forKey: id)
+      _ = askLater(["cancel", String(id)])
+      planLater()
+      reply(message, for: 60)
+    }
+  }
+  func spawnWindowWatch(_ id: Int, done: @escaping (String?) -> Void) -> (() -> Void)? {
+    guard let path = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("openfall") else { return nil }
+    let p = Process(), out = Pipe(), feed = Pipe()
+    p.executableURL = path
+    var args = ["later", "watch", String(id), "--provider", agent]
+    if !model.isEmpty { args += ["--model", model] }
+    p.arguments = args
+    p.standardOutput = out
+    p.standardInput = feed
+    _ = fcntl(feed.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+    p.terminationHandler = { _ in
+      let data = out.fileHandleForReading.readDataToEndOfFile()
+      let text = String(decoding: data, as: UTF8.self)
+      let line = text.split(whereSeparator: \.isNewline).first.map { String($0).trimmingCharacters(in: .whitespaces) }
+      try? feed.fileHandleForWriting.close()
+      DispatchQueue.main.async { done(line) }
+    }
+    guard (try? p.run()) != nil else { return nil }
+    return {
+      try? feed.fileHandleForWriting.close()
+      if p.isRunning { p.terminate() }
+    }
+  }
+
   func planLater() {
     laterTimer?.invalidate()
     laterTimer = nil
     stopCallWatch?(); stopCallWatch = nil
-    guard clockEnabled else { return }
+    guard clockEnabled else { stopAllWindowWatches(); return }
     let all = waiting()
     if !automatic { timers = !all.isEmpty }
     signals?.update(all, self)
+    syncWindowWatches(all)
     island.watching = all.contains { !$0.paused }
-    if signals?.pending.isEmpty == false { wakeLater(in: 0.2); return }
+    if signals?.pending.isEmpty == false || !windowHits.isEmpty { wakeLater(in: 0.2); return }
     guard let next = all.filter({ $0.kind.isEmpty && !$0.paused }).map(\.at).min() else { return }
     // Not further ahead than some minutes: the clock may be set, and a sleeping Mac counts no time.
     wakeLater(in: min(max(next - Date().timeIntervalSince1970, 0.2), 300))
@@ -75,8 +166,23 @@ extension Composer {
       return
     }
     signals?.expire(Date().timeIntervalSince1970)
-    if signals?.pending.isEmpty == false, now < suppressUntil { wakeLater(in: suppressUntil - now); return }
+    if (signals?.pending.isEmpty == false || !windowHits.isEmpty), now < suppressUntil { wakeLater(in: suppressUntil - now); return }
     guard idleForLater else { wakeLater(in: 3); return }
+    if let wid = windowHits.first {
+      let due = waiting().filter { !$0.paused && $0.id == wid }
+      guard !due.isEmpty else { windowHits.removeFirst(); planLater(); return }
+      if run != nil, !due.allSatisfy(\.remind) {
+        if watches && !cancelled { leftWatch = true; stop(work) }
+        wakeLater(in: 3)
+        return
+      }
+      windowHits.removeFirst()
+      guard let v = try? JSONSerialization.jsonObject(with: Data(askLater(["event", String(wid)]).utf8)) as? [String: Any], let claimed = Due(v) else { planLater(); return }
+      suppressUntil = now + 3
+      begin(claimed)
+      if run == nil { planLater() }
+      return
+    }
     if let signals {
       while let hit = signals.pending.first, !signals.valid(hit) { signals.pending.removeFirst() }
     }

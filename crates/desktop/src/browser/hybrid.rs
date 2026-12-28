@@ -117,6 +117,15 @@ impl Desktop for Hybrid {
     }
     fn open_apps(&self) -> Vec<String> { self.native.open_apps() }
     fn person_busy(&self) -> bool { self.native.person_busy() }
+    fn watch_window(&mut self, window_id: Option<u64>) -> crate::agent::later::WatchSample {
+        self.native.watch_window(window_id)
+    }
+    fn watch_shot(&mut self, window_id: u64) -> Option<crate::capture::shot::Shot> {
+        self.native.watch_shot(window_id)
+    }
+    fn open_windows(&self) -> Vec<(String, String)> {
+        self.native.open_windows()
+    }
     fn settings(&self, words: &str) -> Option<(String, bool)> {
         self.native.settings(words)
     }

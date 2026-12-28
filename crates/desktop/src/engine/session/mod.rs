@@ -405,8 +405,22 @@ pub trait Desktop {
     fn arrange(&mut self, _words: &str, _gate: &dyn Gate, _adjust: Option<(repeat::Placement, f64)>) -> Option<Result<(String, Option<repeat::Placement>)>> { None }
     /// Names of apps with an open on-screen window, front to back.
     fn open_apps(&self) -> Vec<String> { vec![] }
+    /// Open windows as (app_name, full_title), used when no platform window number is available.
+    fn open_windows(&self) -> Vec<(String, String)> {
+        let full = self.app();
+        if full.is_empty() {
+            vec![]
+        } else {
+            let app = full.split(" — ").next().unwrap_or(&full).to_owned();
+            vec![(app, full)]
+        }
+    }
     /// True while the person is actively dragging or typing anywhere on screen.
     fn person_busy(&self) -> bool { false }
+    /// Free local look at one watched window by its platform number (None for the attached window).
+    fn watch_window(&mut self, _window_id: Option<u64>) -> crate::agent::later::WatchSample { crate::agent::later::WatchSample::Unsupported }
+    /// Normal-resolution picture of one watched window for the model at the moment of asking.
+    fn watch_shot(&mut self, _window_id: u64) -> Option<crate::capture::shot::Shot> { None }
     /// The page of the computer's own settings that these words lead to: what `show` opens it by, and
     /// whether they are its very name.
     fn settings(&self, _words: &str) -> Option<(String, bool)> { None }
@@ -1338,7 +1352,17 @@ impl Session {
         }))
     }
     pub fn open_apps(&self) -> Vec<String> { self.desk.open_apps() }
+    pub fn open_windows(&self) -> Vec<(String, String)> { self.desk.open_windows() }
     pub fn person_busy(&self) -> bool { self.desk.person_busy() }
+    pub fn watch_window(&mut self, window_id: Option<u64>) -> crate::agent::later::WatchSample {
+        self.desk.watch_window(window_id)
+    }
+    pub fn watch_shot(&mut self, window_id: u64) -> Option<crate::capture::shot::Shot> {
+        self.desk.watch_shot(window_id)
+    }
+    pub fn watch_rows(&mut self) -> Result<Vec<Node>> {
+        self.desk.read()
+    }
     pub(crate) fn private_flag(&self) -> std::sync::Arc<crate::agent::TaskState> { self.private.clone() }
     pub(crate) fn fact(&mut self, fact: crate::platform::facts::Fact, gate: &dyn Gate) -> Result<String> {
         gate.check()?;

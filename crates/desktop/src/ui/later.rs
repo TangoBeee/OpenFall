@@ -90,6 +90,64 @@ impl Arrivals {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowWatchAction {
+    Match,
+    Retry,
+    Cancel(String),
+}
+
+/// Pure decision: which window watches to start and which to stop, capped at `limit`.
+pub fn window_watch_sync(
+    rows: &[Task],
+    running: &HashSet<u64>,
+    pending_hits: &HashSet<u64>,
+    limit: usize,
+) -> (Vec<u64>, Vec<u64>) {
+    let wanted: Vec<u64> = rows
+        .iter()
+        .filter(|t| !t.paused && t.event.as_ref().is_some_and(|e| e.is_window()))
+        .map(|t| t.id)
+        .take(limit)
+        .collect();
+    let wanted_set: HashSet<u64> = wanted.iter().copied().collect();
+    let mut stop: Vec<u64> = running.iter().copied().filter(|id| !wanted_set.contains(id)).collect();
+    stop.sort_unstable();
+    let start: Vec<u64> = wanted
+        .into_iter()
+        .filter(|id| !running.contains(id) && !pending_hits.contains(id))
+        .collect();
+    (start, stop)
+}
+
+/// Pure decision: what one line (or unexpected exit) from `openfall later watch` leads to.
+pub fn window_watch_outcome(line: Option<&str>, retries: u8) -> WindowWatchAction {
+    let text = line.unwrap_or("").trim();
+    if text == "matched" {
+        return WindowWatchAction::Match;
+    }
+    if text == "closed" {
+        return WindowWatchAction::Cancel("That window was closed, so I stopped watching it.".into());
+    }
+    if text == "expired" {
+        return WindowWatchAction::Cancel("I stopped watching that window after 8 hours.".into());
+    }
+    if let Some(rest) = text.strip_prefix("refused") {
+        let why = rest.trim();
+        let msg = if why.is_empty() {
+            "I can’t watch that window, so I stopped.".into()
+        } else {
+            why.to_owned()
+        };
+        return WindowWatchAction::Cancel(msg);
+    }
+    if retries < 1 {
+        WindowWatchAction::Retry
+    } else {
+        WindowWatchAction::Cancel("The window watch stopped unexpectedly, so I cancelled it.".into())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BeginAction {
     Remind(String),
     Refuse(String),
@@ -613,5 +671,39 @@ mod tests {
         assert!(matches!(begin_action(&task, "9:00", TOO_LATE + 10, false, true, None), BeginAction::AskLate { .. }));
         task.place = Some(Place { app: "Browser".into(), window: "Mail".into(), url: None });
         assert!(matches!(begin_action(&task, "9:00", TOO_LATE + 10, false, true, None), BeginAction::Refuse(_)));
+    }
+
+    #[test]
+    fn window_watch_sync_and_outcome_decisions() {
+        let win = |id: u64, paused: bool| -> Task {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "at": 0, "text": "done", "paused": paused,
+                "event": { "kind": "window", "name": "", "suffix": "", "words": "this window changes" }
+            })).unwrap()
+        };
+        let other: Task = serde_json::from_value(serde_json::json!({
+            "id": 99, "at": 0, "text": "open Notes",
+            "event": { "kind": "open", "name": "Quill", "suffix": "", "words": "Quill opens" }
+        })).unwrap();
+        let rows = vec![win(1, false), win(2, true), win(3, false), win(4, false), win(5, false), other];
+        // At most 3 active non-paused window watches; running #2 (paused) and #8 (gone) must stop; #4 is pending hit so not restarted.
+        let running = HashSet::from([1, 2, 8]);
+        let pending = HashSet::from([4]);
+        let (start, stop) = window_watch_sync(&rows, &running, &pending, 3);
+        assert_eq!(start, vec![3]);
+        assert_eq!(stop, vec![2, 8]);
+
+        assert_eq!(window_watch_outcome(Some("matched"), 0), WindowWatchAction::Match);
+        assert_eq!(
+            window_watch_outcome(Some("closed"), 0),
+            WindowWatchAction::Cancel("That window was closed, so I stopped watching it.".into())
+        );
+        assert!(matches!(window_watch_outcome(Some("expired"), 0), WindowWatchAction::Cancel(m) if m.contains("8 hours")));
+        assert_eq!(
+            window_watch_outcome(Some("refused Private windows are never watched."), 0),
+            WindowWatchAction::Cancel("Private windows are never watched.".into())
+        );
+        assert_eq!(window_watch_outcome(None, 0), WindowWatchAction::Retry);
+        assert!(matches!(window_watch_outcome(None, 1), WindowWatchAction::Cancel(_)));
     }
 }

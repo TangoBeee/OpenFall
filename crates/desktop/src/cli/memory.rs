@@ -9,13 +9,63 @@ pub fn later(args: &[String]) -> Result<()> {
     match (args.first().map(String::as_str), args.get(1)) {
         (None | Some("show"), _) => println!("{}", l.show(now)),
         (Some("list"), _) => println!("{}", serde_json::Value::from(l.all().iter().map(row).collect::<Vec<_>>())),
-        (Some("timers"), _) => println!("{}", serde_json::Value::from(l.all().iter().filter(|t| t.timer()).map(row).collect::<Vec<_>>())),
+        (Some("timers"), _) => println!("{}", serde_json::Value::from(l.all().iter().filter(|t| t.timer() || t.spoken_window_watch()).map(row).collect::<Vec<_>>())),
         (Some("timer"), _) => if let Some(t) = l.take_timer(now) { println!("{}", row(&t)) },
         (Some("resume"), _) => { l.resume(now)?; println!("Ready"); }
         (Some("event"), Some(id)) => if let Some(t) = l.claim_due(now, Some(id.parse().map_err(|_| "Invalid task")?)) { println!("{}", row(&t)) },
         (Some("take"), _) => if let Some(t) = l.take(now) { println!("{}", row(&t)) },
+        (Some("watch"), Some(id)) => watch_task(id, &args[2..])?,
         (Some("cancel"), Some(id)) => println!("{}", if l.cancel(id.parse().map_err(|_| "later cancel <number>")?) { "Cancelled." } else { "Nothing like that is waiting." }),
-        _ => return Err("later show | list | take | cancel <number>".into()),
+        _ => return Err("later show | list | take | watch <number> | cancel <number>".into()),
+    }
+    Ok(())
+}
+
+/// `openfall later watch <task id> [--provider P] [--model M]`: watch one window task and print one outcome line.
+fn watch_task(id_str: &str, args: &[String]) -> Result<()> {
+    use crate::agent::later::{Later, WatchOutcome};
+    use std::io::BufRead;
+    use std::sync::{Arc, atomic::Ordering::SeqCst};
+    let id: u64 = id_str.parse().map_err(|_| "later watch <number>")?;
+    let later = Later::load();
+    let Some(task) = later.all().iter().find(|t| t.id == id && !t.paused) else {
+        println!("closed");
+        return Ok(());
+    };
+    let Some(ev) = task.event.as_ref().filter(|e| e.is_window()) else {
+        println!("refused Not a window watch.");
+        return Ok(());
+    };
+    let Some(target) = crate::agent::later::WatchTarget::from_task(task) else {
+        println!("refused That watch has no fixed window.");
+        return Ok(());
+    };
+    let provider = crate::flag(args, "--provider").unwrap_or_else(|| "codex".into());
+    let model_name = crate::flag(args, "--model").unwrap_or_default();
+    let gate = Arc::new(crate::mcp::Control::default());
+    let stdin_gate = gate.clone();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let mut input = std::io::stdin().lock();
+        loop {
+            line.clear();
+            match input.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if crate::agent::words::is_stop(line.trim()) => break,
+                Ok(_) => {}
+            }
+        }
+        stdin_gate.closed.store(true, SeqCst);
+    });
+    let mut session = crate::engine::session::Session::new(crate::cli::desktop(false), false);
+    let mut model = crate::providers::brief(&provider, &model_name, crate::agent::later::WATCH_SYSTEM, gate.as_ref())?;
+    let outcome = crate::agent::later::watch_live(&mut session, model.as_mut(), gate.as_ref(), &target, &ev.words, ev.repeated())?;
+    match outcome {
+        WatchOutcome::Matched(_) => println!("matched"),
+        WatchOutcome::Closed => println!("closed"),
+        WatchOutcome::Expired => println!("expired"),
+        WatchOutcome::Refused(why) => println!("refused {}", why.replace(['\r', '\n'], " ").trim()),
+        WatchOutcome::Stopped => {}
     }
     Ok(())
 }

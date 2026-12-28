@@ -539,9 +539,17 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
         if let Some(done) = platform::direct(session, gate, text)? { return Ok(done); }
     }
     let watch = plain && !conflict && !session.demo && early.is_empty();
-    if watch && !session.starts.on() && agent::later::disabled_watch(text) {
+    if watch && !session.starts.on() && agent::later::disabled_watch_for(text, session.spoken) {
         session.finish(agent::later::OFF);
         return Ok(agent::Outcome { message: agent::later::OFF.into(), ok: true });
+    }
+    if watch && (session.starts.on() || session.spoken && !session.starts.fired()) && text.trim().trim_end_matches(['.', '?', '!']).eq_ignore_ascii_case("stop watching") && session.later.has_window_watch() {
+        gate.settle()?;
+        if gate.waiting() { return Err("The request changed.".into()); }
+        if let Some(message) = agent::later::control(session, text, |_| None)? {
+            session.finish(&message);
+            return Ok(agent::Outcome { message, ok: true });
+        }
     }
     if plainly && !session.starts.fired() && session.mode == session::Mode::Run && !session.demo && agent::watch::voice::might_be_watch(text) {
         if let Some(cmd) = agent::watch::voice::parse_control(text) {
@@ -592,7 +600,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             }
         }
     }
-    if watch && session.starts.on() && agent::later::event_words(text) {
+    if watch && (session.starts.on() || session.spoken && !session.starts.fired()) && agent::later::event_words(text) {
         gate.settle()?;
         if gate.waiting() { return Err("The request changed.".into()); }
         if let Some(message) = agent::later::control(session, text, |prompt| {

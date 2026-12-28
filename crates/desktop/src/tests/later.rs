@@ -210,3 +210,42 @@ fn spoken_localized_timers_use_the_existing_timer_path() {
 fn spoken_model_timer_without_automatic() {
     spoken_timer("send hi to Pine after 5 hours", Some("later \"after 5 hours\" \"send hi to Pine\"\n"));
 }
+
+#[test]
+fn spoken_window_watch_cap_stop_and_switch() {
+    let mut s = Session::new(Box::new(Chat::default()), false);
+    s.spoken = true;
+    s.attach(None, &Allow).unwrap();
+    // Explicit spoken window watches need no Automatic tasks switch, up to 3 windows.
+    for req in [
+        "tell me when the export is done",
+        "when this download finishes, open the folder",
+        "watch this window and tell me when something new comes",
+    ] {
+        let out = route(&mut s, &Allow, req, None, "", &[], None, false).unwrap();
+        assert!(!out.message.contains("Automatic tasks"), "{req}: {}", out.message);
+    }
+    assert_eq!(s.later.window_watch_count(), 3);
+    assert!(s.later.all()[0].spoken_window_watch());
+    // 4th window watch is refused by the 3-window cap.
+    let fourth = route(&mut s, &Allow, "tell me when the build finishes", None, "", &[], None, false).unwrap();
+    assert!(fourth.message.contains("3 windows"), "{}", fourth.message);
+    assert_eq!(s.later.window_watch_count(), 3);
+    // Standing repeated watch still requires Automatic tasks switch.
+    let rep = route(&mut s, &Allow, "whenever this window changes, tell me", None, "", &[], None, false).unwrap();
+    assert!(rep.message.contains("Automatic tasks"), "{}", rep.message);
+    // "stop watching" by voice stops active window watches even without Automatic tasks.
+    let stopped = route(&mut s, &Allow, "stop watching", None, "", &[], None, false).unwrap();
+    assert!(stopped.message.contains("Stopped"), "{}", stopped.message);
+    assert_eq!(s.later.window_watch_count(), 0);
+}
+
+#[test]
+fn private_window_is_never_watched() {
+    let mut s = Session::new(Box::new(Chat::default()), false);
+    s.spoken = true;
+    s.begin_place("new private window");
+    let res = route(&mut s, &Allow, "tell me when the export is done", None, "", &[], None, false);
+    assert!(res.is_err());
+    assert_eq!(s.later.window_watch_count(), 0);
+}

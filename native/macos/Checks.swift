@@ -2412,6 +2412,66 @@ extension Composer {
     wakeLater(in: 0)
     startLater()
     precondition(waiting().isEmpty && laterTimer == nil && signals == nil && !island.watching)
+
+    // Window watch decisions and made-up starter closure (also when automatic is off).
+    let wRow = { (id: Int, paused: Bool) -> Due in
+      Due(["id": id, "at": 0.0, "text": "export done", "remind": true, "paused": paused, "event": ["kind": "window", "name": "", "suffix": ""]])!
+    }
+    let sync = Self.windowWatchSync(rows: [wRow(10, false), wRow(11, true), wRow(12, false), wRow(13, false), wRow(14, false)], running: [10, 11, 99], pendingHits: [13])
+    precondition(sync.start == [12] && sync.stop == [11, 99])
+    precondition(Self.windowWatchOutcome(line: "matched", retries: 0) == .match)
+    precondition(Self.windowWatchOutcome(line: "closed", retries: 0) == .cancel("That window was closed, so I stopped watching it."))
+    precondition(Self.windowWatchOutcome(line: nil, retries: 0) == .retry)
+    if case .cancel = Self.windowWatchOutcome(line: nil, retries: 1) {} else { preconditionFailure("second death must cancel") }
+
+    let prevStarter = startWindowWatch
+    defer { startWindowWatch = prevStarter; stopAllWindowWatches() }
+    var startedWatches = [Int](), stoppedWatches = [Int](), watchCallbacks: [Int: (String?) -> Void] = [:]
+    startWindowWatch = { id, done in
+      startedWatches.append(id)
+      watchCallbacks[id] = done
+      return { stoppedWatches.append(id) }
+    }
+    var winList: [[String: Any]] = [
+      ["id": 41, "at": 0.0, "when": "When export done", "text": "export done", "remind": true, "event": ["kind": "window", "name": "", "suffix": ""]],
+      ["id": 42, "at": 0.0, "when": "When build done", "text": "build done", "remind": true, "event": ["kind": "window", "name": "", "suffix": ""]],
+    ]
+    var winCancelled = [String]()
+    timers = true
+    askLater = { a in
+      func json(_ v: Any) -> String { String(decoding: try! JSONSerialization.data(withJSONObject: v), as: UTF8.self) }
+      switch a[0] {
+      case "timers": return json(winList)
+      case "event": guard let i = winList.firstIndex(where: { "\($0["id"]!)" == a[1] }) else { return "" }; return json(winList.remove(at: i))
+      case "cancel": winCancelled += a.dropFirst(); winList.removeAll { "\($0["id"]!)" == a[1] }; return ""
+      default: return ""
+      }
+    }
+    let audioBeforeWin = SoundUse.now
+    let beforeWin = (Self.attended, agents, agent, suppressUntil)
+    SoundUse.now = { SoundUse() }
+    Self.attended = { true }
+    agents = try! JSONDecoder().decode([AgentChoice].self, from: Data(Self.sampleAgents.utf8))
+    agent = agents[0].id
+    suppressUntil = -1000
+    finishAccess()
+    planLater()
+    precondition(startedWatches == [41, 42] && signals == nil)
+    // Matched row goes through windowHits -> event claim -> begin(due), even with automatic off.
+    watchCallbacks[41]?("matched")
+    precondition(windowHits == [41])
+    startLater()
+    precondition(windowHits.isEmpty && bubble.isUp && bubble.text.contains("export done") && winList.count == 1)
+    // Unexpected death retries once, then cancels and replies.
+    watchCallbacks[42]?(nil)
+    precondition(startedWatches == [41, 42, 42] && winCancelled.isEmpty)
+    watchCallbacks[42]?(nil)
+    precondition(winCancelled == ["42"] && winList.isEmpty && bubble.isUp)
+    SoundUse.now = audioBeforeWin
+    (Self.attended, agents, agent, suppressUntil) = beforeWin
+    stopAllWindowWatches()
+    timers = false
+
     setupDefaults.set(true, forKey: "openfall.automatic")
     signals = Signals()
     defer { setupDefaults.removeObject(forKey: "openfall.automatic"); resetAutomatic() }

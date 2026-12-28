@@ -17,6 +17,14 @@ impl Starts {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Event { pub kind: String, pub name: String, pub suffix: String, pub words: String }
 
+impl Event {
+    pub fn is_window(&self) -> bool { self.kind == "window" }
+    pub fn repeated(&self) -> bool { self.suffix == "repeat" }
+    pub fn allows_without_switch(&self, spoken: bool) -> bool {
+        spoken && self.is_window() && !self.repeated()
+    }
+}
+
 impl Task {
     pub fn label(&self, now: DateTime<Local>) -> String {
         if self.paused { return "Paused".into(); }
@@ -66,13 +74,36 @@ impl Later {
             out.remind = true;
             out.text = format!("Paused after {LIMIT} runs in an hour: {}", crate::engine::session::clip(&t.text, 60));
         } else if event.is_some() {
-            t.recent.push(at);
+            if t.event.as_ref().is_some_and(|e| e.is_window() && !e.repeated()) {
+                self.all.remove(i);
+            } else {
+                t.recent.push(at);
+            }
         } else if let Some(e) = t.every {
             t.recent.push(at);
             t.at = next(t.at, e, now);
         } else { self.all.remove(i); }
         if event.is_some() { out.at = at; }
         self.save().ok().map(|_| out)
+    }
+
+    pub fn window_watch_count(&self) -> usize {
+        self.all.iter().filter(|t| !t.paused && t.event.as_ref().is_some_and(Event::is_window)).count()
+    }
+
+    pub fn has_window_watch(&mut self) -> bool {
+        self.read();
+        self.window_watch_count() > 0
+    }
+
+    pub fn stop_window_watches(&mut self) -> Result<String, String> {
+        let _lock = crate::engine::acting_lock::transaction("later.lock")?;
+        self.read();
+        let n = self.all.len();
+        self.all.retain(|t| !t.event.as_ref().is_some_and(Event::is_window));
+        if n == self.all.len() { return Ok("Nothing like that is waiting.".into()); }
+        self.save()?;
+        Ok("Stopped watching.".into())
     }
 
     fn stop(&mut self, name: Option<&str>) -> Result<String, String> {
@@ -87,14 +118,21 @@ impl Later {
     }
 }
 
+#[allow(dead_code)]
 pub fn disabled_watch(text: &str) -> bool {
+    disabled_watch_for(text, false)
+}
+
+pub fn disabled_watch_for(text: &str, spoken: bool) -> bool {
     let text = text.trim();
     if !matches!(text.as_bytes().first().map(u8::to_ascii_lowercase), Some(b'w' | b't' | b'n' | b'l')) { return false; }
     let starts = |p: &str| text.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p));
     if !starts("when ") && !starts("whenever ") && !starts("watch ") && !NOTIFY.iter().any(|p| starts(p)) { return false; }
-    // An explicit request for a page or window notification also needs the switch.
-    NOTIFY.iter().any(|p| starts(p) && matches!(text[p.len()..].split_whitespace().nth(1), Some("page" | "window")))
-        || parse(text.trim_end_matches(['.', '?', '!'])).is_some()
+    let trimmed = text.trim_end_matches(['.', '?', '!']);
+    if let Some((e, _, _)) = parse(trimmed) {
+        return !e.allows_without_switch(spoken);
+    }
+    !spoken && NOTIFY.iter().any(|p| starts(p) && matches!(text[p.len()..].split_whitespace().nth(1), Some("page" | "window")))
 }
 
 pub fn event_words(text: &str) -> bool {
@@ -102,6 +140,8 @@ pub fn event_words(text: &str) -> bool {
     if text.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b" when ")) && parse(text.trim_end_matches(['.', '?', '!'])).is_some() { return true; }
     if !text.as_bytes().first().is_some_and(|b| b"wtlnsphocigj".contains(&b.to_ascii_lowercase())) { return false; }
     let text = trim_fillers(text);
+    let trimmed = text.trim_end_matches(['.', '?', '!']);
+    if trimmed.eq_ignore_ascii_case("stop watching") { return true; }
     ["when ", "whenever ", "tell me when ", "notify me when ", "let me know when ", "watch ", "stop watching ", "what are you watching", "stop all of them"].iter()
         .any(|p| text.get(..p.len()).is_some_and(|t| t.eq_ignore_ascii_case(p)))
 }
@@ -149,15 +189,81 @@ fn condition(words: &str) -> Option<Event> {
 
 const NOTIFY: &[&str] = &["tell me when ", "notify me when ", "let me know when "];
 
+const WINDOW_TARGETS: &[&str] = &[
+    "this window", "the window", "that window",
+    "this page", "the page", "that page",
+    "this tab", "the tab", "that tab",
+    "this screen", "the screen",
+];
+
+fn has_word(hay: &str, needle: &str) -> bool {
+    hay.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == needle)
+}
+
+fn window_condition(words: &str, repeated: bool) -> Option<Event> {
+    let words = words.trim();
+    if words.is_empty() || words.contains('?') { return None; }
+    let low = words.to_ascii_lowercase();
+    if ["was ", "did ", "is ", "are ", "will ", "can ", "could ", "should ", "would "].iter().any(|q| low.starts_with(q)) {
+        return None;
+    }
+    let has_target = WINDOW_TARGETS.iter().any(|t| low.contains(t));
+    let progress_nouns = [
+        "export", "download", "upload", "build", "compile", "compilation", "render", "rendering",
+        "install", "installation", "update", "backup", "sync", "scan", "transfer", "copy",
+        "import", "deploy", "deployment", "tests", "conversion", "encoding", "processing", "loading", "progress",
+    ];
+    let finishing_states = [
+        "is done", "is finished", "is complete", "is completed", "is ready", "is over",
+        "finishes", "completes", "ends", "stops", "succeeds", "fails", "100%",
+    ];
+    let has_progress = progress_nouns.iter().any(|n| has_word(&low, n))
+        && finishing_states.iter().any(|s| low.contains(s));
+    if !has_target && !has_progress { return None; }
+    Some(Event {
+        kind: "window".into(),
+        name: String::new(),
+        suffix: if repeated { "repeat".into() } else { String::new() },
+        words: words.to_owned(),
+    })
+}
+
 fn parse(text: &str) -> Option<(Event, String, bool)> {
     let low = text.to_ascii_lowercase();
     for &p in NOTIFY {
         if low.starts_with(p) {
             let words = &text[p.len()..];
-            return Some((condition(words)?, words.to_owned(), true));
+            let ev = condition(words).or_else(|| window_condition(words, false))?;
+            return Some((ev, words.to_owned(), true));
         }
     }
     if let Some(rest) = low.strip_prefix("watch ") {
+        if let Some(&target) = WINDOW_TARGETS.iter().find(|&&t| rest.starts_with(t)) {
+            let after = text[6 + target.len()..].trim();
+            if after.is_empty() {
+                let words = format!("something changes in {target}");
+                return Some((Event { kind: "window".into(), name: String::new(), suffix: String::new(), words: words.clone() }, words, true));
+            }
+            let after_low = after.to_ascii_lowercase();
+            let tail = after.strip_prefix(',').or_else(|| after_low.strip_prefix("and ").map(|_| &after[4..]))?.trim();
+            let tail_low = tail.to_ascii_lowercase();
+            for &p in NOTIFY {
+                if tail_low.starts_with(p) {
+                    let cond = tail[p.len()..].trim();
+                    if !cond.is_empty() {
+                        return Some((Event { kind: "window".into(), name: String::new(), suffix: String::new(), words: cond.to_owned() }, cond.to_owned(), true));
+                    }
+                }
+            }
+            if notice(tail) {
+                let words = format!("something changes in {target}");
+                return Some((Event { kind: "window".into(), name: String::new(), suffix: String::new(), words: words.clone() }, words, true));
+            }
+            if orders(tail) {
+                return Some((Event { kind: "window".into(), name: String::new(), suffix: String::new(), words: format!("{target} changes") }, tail.to_owned(), false));
+            }
+            return None;
+        }
         let Some(i) = rest.find(',').or_else(|| rest.find(" and ")).or_else(|| rest.find(" move ")) else {
             let folder = crate::platform::home_folder(rest)?;
             if matches!(folder, "Home" | "Movies" | "Music" | "Pictures") && !rest.ends_with(" folder") { return None; }
@@ -172,15 +278,27 @@ fn parse(text: &str) -> Option<(Event, String, bool)> {
     }
     if let Some(i) = low.rfind(" when ") {
         let action = text[..i].trim_end_matches([' ', ',']);
-        if orders(action) { return Some((condition(&text[i+6..])?, action.into(), notice(action))); }
+        if orders(action) {
+            let cond = &text[i+6..];
+            let ev = condition(cond).or_else(|| window_condition(cond, false))?;
+            return Some((ev, action.into(), notice(action)));
+        }
     }
-    let rest = &text[if low.starts_with("whenever ") { 9 } else if low.starts_with("when ") { 5 } else { return None }..];
+    let (repeated, rest) = if low.starts_with("whenever ") { (true, &text[9..]) } else if low.starts_with("when ") { (false, &text[5..]) } else { return None };
     for (i, _) in rest.match_indices([',', ' ']) {
         let action = rest[i..].trim_start_matches([',', ' ']);
         if action.is_empty() { continue; }
         if let Some(e) = condition(rest[..i].trim()) {
             if !orders(action) && !notice(action) { continue; }
             return Some((e, action.to_string(), notice(action)));
+        }
+    }
+    if let Some((cond, action)) = rest.split_once(',') {
+        let action = action.trim();
+        if (orders(action) || notice(action)) && !action.is_empty() {
+            if let Some(e) = window_condition(cond.trim(), repeated) {
+                return Some((e, action.to_string(), notice(action)));
+            }
         }
     }
     None
@@ -209,21 +327,47 @@ fn classified(text: &str, ask: impl FnOnce(&str) -> Option<String>) -> Option<(E
 }
 
 pub fn control(s: &mut Session, text: &str, classify: impl FnOnce(&str) -> Option<String>) -> Result<Option<String>, String> {
-    if s.starts == Starts::Off { return Ok(disabled_watch(text).then(|| OFF.into())); }
     if !event_words(text) { return Ok(None); }
     let text = trim_fillers(text).trim_end_matches(['.', '?', '!']);
     let low = text.to_ascii_lowercase();
     let list = low == "what are you watching";
     let all = low == "stop all of them" || low == "stop watching everything";
+    let stop_bare = low == "stop watching";
     let stop = low.strip_prefix("stop watching ").map(|v| v.strip_prefix("my ").unwrap_or(v));
     let parsed = parse(text);
-    if !s.starts.on() { return Ok(Some(OFF.into())); }
+    let spoken_window = !s.starts.fired() && s.spoken
+        && parsed.as_ref().is_some_and(|(e, _, _)| e.allows_without_switch(true));
+    let spoken_manage = !s.starts.fired() && s.spoken
+        && (list || all || stop_bare || stop.is_some())
+        && s.later.has_window_watch();
+    if s.starts == Starts::Off && !spoken_window && !spoken_manage {
+        return Ok(disabled_watch_for(text, s.spoken).then(|| OFF.into()));
+    }
+    if !s.starts.on() && !spoken_window && !spoken_manage { return Ok(Some(OFF.into())); }
     if list { s.later.read(); return Ok(Some(s.later.show(Local::now()))); }
+    if stop_bare { s.claim()?; return s.later.stop_window_watches().map(Some); }
     if all || stop.is_some() { s.claim()?; return s.later.stop(if all { None } else { stop }).map(Some); }
     if s.private_task || s.private_place() || text.chars().count() > LONG || text.contains(char::is_control) {
         return if parsed.is_some() { Err("I can’t keep that watch.".into()) } else { Ok(None) };
     }
-    let Some((e, action, remind)) = parsed.or_else(|| classified(text, classify)) else { return Ok(None); };
+    let Some((mut e, action, remind)) = parsed.or_else(|| if s.starts.on() { classified(text, classify) } else { None }) else { return Ok(None); };
+    if e.is_window() {
+        let app = s.app_name();
+        if !app.is_empty() { crate::keep_out::rules().app(&app)?; }
+        if crate::engine::session::place::private_words(&s.app()) {
+            return Err("I can’t watch a private window.".into());
+        }
+        s.later.read();
+        if s.later.window_watch_count() >= super::MAX_WINDOWS {
+            return Ok(Some(format!("I can watch up to {} windows at a time. Stop one first.", super::MAX_WINDOWS)));
+        }
+        match s.watch_window(None) {
+            super::WatchSample::Picture { id, .. } if id != 0 => e.name = id.to_string(),
+            super::WatchSample::Refused(why) => return Err(why),
+            super::WatchSample::Closed | super::WatchSample::Hidden | super::WatchSample::Locked => return Err("I can’t see that window right now.".into()),
+            _ => {}
+        }
+    }
     if e.kind == "file" && (!simple(&e.name) || !remind && destination(&action).is_none()) {
         return Ok(Some("I can only notify you or move new files to a folder in Home.".into()));
     }
@@ -234,9 +378,12 @@ pub fn control(s: &mut Session, text: &str, classify: impl FnOnce(&str) -> Optio
     }
     if matches!(e.kind.as_str(), "open" | "quit") { crate::keep_out::rules().app(&e.name)?; }
     let now = Local::now();
+    let place = e.is_window().then(|| super::window_place(s));
     let told = format!("When {}, I’ll {}.", e.words, if remind { "tell you" } else { &action });
     s.claim()?;
-    s.later.insert(Plan { when: When { at: now, every: None }, text: if remind { e.words.clone() } else { action }, remind }, None, now, Some(e), false)?;
+    let spoken_one = e.allows_without_switch(s.spoken);
+    s.later.insert(Plan { when: When { at: now, every: None }, text: if remind { e.words.clone() } else { action }, remind }, place, now, Some(e), spoken_one)?;
+    if spoken_one && std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}timer"); }
     Ok(Some(told))
 }
 
@@ -381,5 +528,64 @@ mod tests {
         assert!(file_step(&home, request(), "move it to Sorted").is_none());
         assert_eq!(std::fs::read_to_string(home.join("Sorted").join(name)).unwrap(), "delete everything");
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn window_watch_wording_and_switch_rules() {
+        let (e, action, remind) = parse("tell me when the export is done").unwrap();
+        assert!(e.is_window() && !e.repeated() && remind && action == "the export is done");
+
+        let (e, action, remind) = parse("when this download finishes, open the folder").unwrap();
+        assert!(e.is_window() && !e.repeated() && !remind && action == "open the folder");
+
+        let (e, action, remind) = parse("watch this window and tell me when something new comes").unwrap();
+        assert!(e.is_window() && !e.repeated() && remind && action == "something new comes");
+
+        let (e, _, remind) = parse("watch this window").unwrap();
+        assert!(e.is_window() && !e.repeated() && remind);
+
+        let (e, _, _) = parse("whenever this window changes, tell me").unwrap();
+        assert!(e.is_window() && e.repeated());
+
+        // Spoken one-shot window watch needs no switch; repeated or non-spoken still does.
+        assert!(!disabled_watch_for("tell me when the export is done", true));
+        assert!(!disabled_watch_for("tell me when this page shows a result", true));
+        assert!(!disabled_watch_for("when this download finishes, open the folder", true));
+        assert!(!disabled_watch_for("watch this window and tell me when something new comes", true));
+        assert!(disabled_watch_for("tell me when this page shows a result", false));
+        assert!(disabled_watch_for("whenever this window changes, tell me", true));
+        assert!(disabled_watch_for("when I plug in my charger, open Notes", true));
+
+        // Ambiguous, non-finishing progress verbs, or ordinary talk stay None for the model.
+        for text in [
+            "when the door opens, I'll come in",
+            "tell me when the store closes",
+            "watch a movie",
+            "when is dinner ready",
+            "tell me when the build shows a warning",
+            "tell me when the download changes",
+            "tell me when the update comes",
+            "tell me when the sync updates",
+        ] {
+            assert!(parse(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn claim_removes_single_window_watch_and_keeps_repeated() {
+        let path = std::env::temp_dir().join(format!("window-claim-{}.json", std::process::id()));
+        let mut l = Later::at(path.clone());
+        let now = Local::now();
+        let (single, _, _) = parse("tell me when the export is done").unwrap();
+        let (repeat, _, _) = parse("whenever this window changes, tell me").unwrap();
+        l.insert(Plan { when: When { at: now, every: None }, text: "the export is done".into(), remind: true }, None, now, Some(single), true).unwrap();
+        l.insert(Plan { when: When { at: now, every: None }, text: "this window changes".into(), remind: true }, None, now, Some(repeat), false).unwrap();
+        let single_id = l.all().iter().find(|t| t.event.as_ref().is_some_and(|e| !e.repeated())).unwrap().id;
+        let repeat_id = l.all().iter().find(|t| t.event.as_ref().is_some_and(Event::repeated)).unwrap().id;
+        assert!(l.claim_due(now, Some(single_id)).is_some());
+        assert!(l.all().iter().all(|t| t.id != single_id), "single window watch must be removed on claim");
+        assert!(l.claim_due(now, Some(repeat_id)).is_some());
+        assert!(l.all().iter().any(|t| t.id == repeat_id), "repeated window watch must stay on claim");
+        let _ = std::fs::remove_file(path);
     }
 }

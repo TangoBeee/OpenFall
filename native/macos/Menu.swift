@@ -257,11 +257,16 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     let admin = data["admin"] as? Bool == true
     let peers = data["peers"] as? [[String: String]] ?? []
     alert.informativeText = linked
-      ? (peers.map { $0["name"] ?? "" }.joined(separator: ", ") + (admin ? "" : "\nManage devices on the computer that started the link."))
-      : "Pair on your local network or through a relay. Shared facts are encrypted."
+      ? (peers.map { $0["name"] ?? "" }.joined(separator: ", ") + (admin ? "" : "\nAdd or remove devices on the computer that started the link."))
+      : "Pair once and choose what to remember on all your devices."
+    let share = NSButton(checkboxWithTitle: "Usually share what I ask Openfall to remember", target: nil, action: nil)
+    if !linked { alert.accessoryView = share }
     alert.addButton(withTitle: "Done")
-    if !linked || admin { alert.addButton(withTitle: "Link a device…") }
-    if !linked { alert.addButton(withTitle: "Join a computer…") }
+    if !linked || admin { alert.addButton(withTitle: "Link a device") }
+    if !linked {
+      alert.addButton(withTitle: "Join a computer…")
+      alert.addButton(withTitle: "Use my own relay…")
+    }
     if admin {
       for peer in peers { alert.addButton(withTitle: "Remove " + (peer["name"] ?? "device")) }
     }
@@ -277,37 +282,54 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
       linkRun(peers[taskIndex]["tasks"] == "true" ? "deny-ui" : "allow-ui", Data(id.utf8))
       return
     }
-    if index == 1 && (!linked || admin) { linkForm(joining: false, existing: linked); return }
-    if index == 2 && !linked { linkForm(joining: true, existing: false); return }
+    if index == 1 && (!linked || admin) {
+      let setup = linked ? Data("{}".utf8) : ((try? JSONSerialization.data(withJSONObject: ["share": share.state == .on])) ?? Data("{}".utf8))
+      linkRun("pair-ui", setup)
+      return
+    }
+    if index == 2 && !linked { linkJoin(share: share.state == .on); return }
+    if index == 3 && !linked { linkRelay(share: share.state == .on); return }
     if admin, peers.indices.contains(index - 2), let id = peers[index - 2]["id"] {
       linkRun("remove-ui", Data(id.utf8))
     }
   }
 
-  private func linkForm(joining: Bool, existing: Bool) {
-    if existing { linkRun("pair-ui", Data("{}".utf8)); return }
+  private func linkJoin(share: Bool) {
     let form = NSAlert()
-    form.messageText = joining ? "Join a computer" : "Link a device"
-    form.informativeText = joining ? "Paste the invitation from the computer. Enter the access key if it uses a relay." : "Leave the address blank for a local network invitation. Enter a wss:// address and access key to use a relay."
-    let name = NSTextField(), address = NSTextField(), access = NSSecureTextField(), room = NSTextField()
-    let share = NSButton(checkboxWithTitle: "Usually share what I ask Openfall to remember", target: nil, action: nil)
-    name.placeholderString = "Name for this device"
-    address.placeholderString = "Local address:port or wss:// relay"
-    access.placeholderString = "Relay access key"
+    form.messageText = "Join a computer"
+    form.informativeText = "Paste the invitation from the computer."
+    let room = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
     room.placeholderString = "Invitation from the computer"
-    let fields: [NSView] = joining ? [name, address, access, room, share] : [name, address, access, share]
-    let stack = NSStackView(views: fields)
-    stack.orientation = .vertical
-    stack.alignment = .leading
-    stack.frame = NSRect(x: 0, y: 0, width: 320, height: joining ? 132 : 106)
-    for field in fields { field.widthAnchor.constraint(equalToConstant: 320).isActive = true }
-    form.accessoryView = stack
-    form.addButton(withTitle: joining ? "Join" : "Continue")
+    form.accessoryView = room
+    form.addButton(withTitle: "Join")
     form.addButton(withTitle: "Cancel")
     guard form.runModal() == .alertFirstButtonReturn,
-          let data = try? JSONSerialization.data(withJSONObject: ["name": name.stringValue, "address": address.stringValue,
-            "access": access.stringValue, "room": room.stringValue, "share": share.state == .on]) else { return }
-    linkRun(joining ? "join-ui" : "pair-ui", data)
+          let data = try? JSONSerialization.data(withJSONObject: ["room": room.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), "share": share]) else { return }
+    linkRun("join-ui", data)
+  }
+
+  private func linkRelay(share: Bool) {
+    let form = NSAlert()
+    form.messageText = "Use my own relay"
+    form.informativeText = "Enter your wss:// relay address and access key."
+    let address = NSTextField(), access = NSSecureTextField()
+    address.placeholderString = "Relay address (wss://)"
+    access.placeholderString = "Relay access key"
+    let stack = NSStackView(views: [address, access])
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.frame = NSRect(x: 0, y: 0, width: 320, height: 54)
+    for field in [address, access] { field.widthAnchor.constraint(equalToConstant: 320).isActive = true }
+    form.accessoryView = stack
+    form.addButton(withTitle: "Continue")
+    form.addButton(withTitle: "Cancel")
+    guard form.runModal() == .alertFirstButtonReturn,
+          let data = try? JSONSerialization.data(withJSONObject: [
+            "address": address.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            "access": access.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            "share": share
+          ]) else { return }
+    linkRun("pair-ui", data)
   }
 
   private func linkRun(_ operation: String, _ data: Data) {
@@ -352,9 +374,16 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     let details = event["data"] as? [String: String] ?? [:]
     let alert = NSAlert()
     switch event["event"] as? String {
+    case "taken":
+      alert.messageText = "Linked devices"
+      alert.informativeText = event["data"] as? String ?? "Start over with this device?"
+      alert.addButton(withTitle: "Start over")
+      alert.addButton(withTitle: "Cancel")
+      let response = alert.runModal() == .alertFirstButtonReturn ? "yes\n" : "no\n"
+      try? input.fileHandleForWriting.write(contentsOf: Data(response.utf8))
     case "invite":
       alert.messageText = "Link a device"
-      alert.informativeText = "Choose Join a computer on the other device. Paste this invitation within 90 seconds."
+      alert.informativeText = "Scan with your camera or paste this invitation in Join a computer within 90 seconds. Then choose Continue."
       let field = NSTextField(string: details["invitation"] ?? "")
       field.isEditable = false
       field.isSelectable = true
@@ -362,7 +391,6 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
       field.frame = NSRect(x: 0, y: 0, width: 420, height: 56)
       let rows = (details["qr"] ?? "").split(separator: "\n")
       if !rows.isEmpty {
-        alert.informativeText = "Scan with your camera or enter the address and code in Join a computer within 90 seconds. Then choose Continue."
         let size = CGFloat((rows.count + 8) * 5)
         let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
           NSColor.white.setFill()

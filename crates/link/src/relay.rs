@@ -159,8 +159,10 @@ impl Endpoint {
         } else { r.vault.clone() };
         let mut copy = Replica::new(r.me.clone(), vault)?;
         let mut previous = [0; 32];
+        let mut stale = false;
         for (writer, data) in records {
-            if data[36..44] < generation[..] && r.me.member.sign == r.vault.admin && publish {
+            if data[36..44] < generation[..] && r.me.member.sign == r.vault.admin && (publish || repair) {
+                stale = true;
                 continue;
             }
             copy.apply(&data)?;
@@ -168,7 +170,7 @@ impl Endpoint {
         }
         let remote = copy.doc.transact().snapshot();
         carry(&mut copy, r)?;
-        if publish || repair && remote != copy.doc.transact().snapshot() {
+        if publish || repair && (stale || remote != copy.doc.transact().snapshot()) {
             let record = copy.snapshot()?;
             let roster = if copy.me.member.sign == copy.vault.admin { pack_roster(&copy)? } else { vec![] };
             send(&mut ws, [previous.as_slice(), &(roster.len() as u32).to_be_bytes(), &roster, &record].concat())?;
@@ -761,7 +763,7 @@ fn home_client(stream: TcpStream, path: &Path, handler: Option<Handler>) -> Resu
     };
     if me.member.sign != vault.admin { return Err(BAD); }
     if task {
-        return run_tasks(ws, path, &me, &vault, handler, Some(here.address));
+        return run_tasks(ws, path, &me, handler, Some(here.address));
     }
     let mut ch = handshake(ws, &me, true, &[], |m, _| m.sign != vault.admin && vault.members.contains(m))?;
     let mut copy = {
@@ -779,7 +781,9 @@ fn home_client(stream: TcpStream, path: &Path, handler: Option<Handler>) -> Resu
     ch.send(b"received")
 }
 
-fn run_tasks(ws: Socket, path: &Path, me: &Identity, vault: &Vault, handler: Option<Handler>, home: Option<SocketAddr>) -> Result<()> {
+fn run_tasks(ws: Socket, path: &Path, me: &Identity, handler: Option<Handler>, home: Option<SocketAddr>) -> Result<()> {
+    let (now_me, vault, _) = local::Local::home(path).ok_or(BAD)?;
+    if now_me.member != me.member { return Err(BAD); }
     let mut ch = handshake(ws, me, true, TASK, |m, _| m.sign != vault.admin && vault.members.contains(m))?;
     tcp_mut(&mut ch.ws).set_read_timeout(Some(if home.is_some() { TIME } else { FAR })).map_err(|_| DOWN)?;
     let Some(handle) = handler else {
@@ -821,7 +825,7 @@ fn next_call(path: &Path) -> Result<Option<(Socket, Identity, Vault)>> {
             ws.send(Message::Ping(Vec::new().into())).map_err(|_| DOWN)?;
             asked = true;
         }
-        if local::Local::home(path).is_none_or(|(_, v, e)| task_room(&e, &v) != room) { return Ok(None); }
+        if local::Local::home(path).is_none_or(|(_, v, e)| v.generation != vault.generation || task_room(&e, &v) != room) { return Ok(None); }
     }
 }
 
@@ -831,13 +835,13 @@ pub fn serve_relay(path: &Path, handler: Handler) -> Result<()> {
     while local::Local::home(&path).is_some() {
         let began = Instant::now();
         match next_call(&path) {
-            Ok(Some((mut ws, me, vault))) => {
+            Ok(Some((mut ws, me, _))) => {
                 pause = 1;
                 if Arc::strong_count(&path) > 4 { continue; }
                 let (path, handle) = (path.clone(), handler.clone());
                 let _ = std::thread::Builder::new().spawn(move || {
                     let _ = tcp_mut(&mut ws).set_read_timeout(Some(FAR));
-                    let _ = run_tasks(ws, &path, &me, &vault, Some(handle), None);
+                    let _ = run_tasks(ws, &path, &me, Some(handle), None);
                 });
             }
             Ok(None) => {}
@@ -1108,4 +1112,82 @@ fn next_call_taken_over(ep: &Endpoint, path: &Path) -> bool {
     tcp_mut(&mut ws).set_read_timeout(Some(Duration::from_secs(8))).unwrap();
     // The real host lost its place, waits a second and takes it again: this one is let go.
     matches!(ws.read(), Ok(Message::Close(_)) | Err(_))
+}
+
+#[cfg(test)]
+#[test]
+fn link_relay_accepts_newly_added_device_without_restart() {
+    let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")).unwrap();
+    let (path, first, added) = (dir.path().join("host.db"), dir.path().join("first.db"), dir.path().join("added.db"));
+    let store = dir.path().join("relay.db");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ep = Endpoint { address: listener.local_addr().unwrap(), access: random().unwrap(), url: None, direct: false };
+    let access = ep.access;
+    std::thread::spawn(move || serve(listener, &store, Some(access)));
+    let (host, phone1, phone2) = (Identity::new("Desk").unwrap(), Identity::new("Pocket").unwrap(), Identity::new("Slate").unwrap());
+    let mut vault = Vault::new(&host).unwrap();
+    vault.add(&host, phone1.member()).unwrap();
+    drop(local::Local::create(&first, Replica::new(phone1, vault.clone()).unwrap(), ep.clone()).unwrap());
+    let mut desk = local::Local::create(&path, Replica::new(host.clone(), vault).unwrap(), ep.clone()).unwrap();
+    desk.sync().unwrap();
+    drop(desk);
+    let host_path = path.clone();
+    std::thread::spawn(move || serve_relay(&host_path, Arc::new(|mut ch| ch.send(b"ready"))));
+    let reach = |p: &Path| (0..40).find_map(|_| task_channel(p).ok().or_else(|| { std::thread::sleep(Duration::from_millis(100)); None }));
+    // Confirm the host is already waiting on the old vault generation.
+    assert_ne!(reach(&first).unwrap().receive().unwrap(), b"ready");
+    // Pair a second device while serve_relay is already waiting.
+    let mut desk = local::Local::load(&path).unwrap();
+    desk.replica.vault.add(&host, phone2.member()).unwrap();
+    desk.allow_tasks(phone2.member().sign, true).unwrap();
+    let updated = desk.replica.vault.clone();
+    drop(desk);
+    drop(local::Local::create(&added, Replica::new(phone2, updated).unwrap(), ep).unwrap());
+    assert_eq!(reach(&added).unwrap().receive().unwrap(), b"ready");
+}
+
+#[cfg(test)]
+#[test]
+fn link_discovery_rejects_stranger_and_finds_moved_task_host() {
+    let dir = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")).unwrap();
+    let (path, other) = (dir.path().join("host.db"), dir.path().join("phone.db"));
+    let old = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stale = Endpoint::direct(old.local_addr().unwrap()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let present = Endpoint::direct(listener.local_addr().unwrap()).unwrap();
+    drop(old);
+    let (host, phone, stranger) = (Identity::new("Desk").unwrap(), Identity::new("Pocket").unwrap(), Identity::new("Stranger").unwrap());
+    let mut vault = Vault::new(&host).unwrap();
+    vault.add(&host, phone.member()).unwrap();
+    drop(local::Local::create(&other, Replica::new(phone.clone(), vault.clone()).unwrap(), stale).unwrap());
+    let mut desk = local::Local::create(&path, Replica::new(host.clone(), vault).unwrap(), present.clone()).unwrap();
+    desk.allow_tasks(phone.member().sign, true).unwrap();
+    drop(desk);
+    // Stranger probes UDP discovery: must get Err and zero reply bytes.
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    probe.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+    probe.send_to(b"openfall-find-1", udp.local_addr().unwrap()).unwrap();
+    assert!(discovery::answer(&udp, &path, present.address.port(), &host, &mut Rate::new()).is_err());
+    assert!(probe.recv_from(&mut [0; 161]).is_err());
+    let mut fake_vault = Vault::new(&stranger).unwrap();
+    let fake_replica = Replica::new(stranger, fake_vault.clone()).unwrap();
+    let fake_req = discovery::request(&fake_replica, &[2; 32]).unwrap();
+    probe.send_to(&fake_req, udp.local_addr().unwrap()).unwrap();
+    assert!(discovery::answer(&udp, &path, present.address.port(), &host, &mut Rate::new()).is_err());
+    assert!(probe.recv_from(&mut [0; 161]).is_err());
+    // Paired phone finds the moved host for task_channel and persists the new address.
+    let dest = udp.local_addr().unwrap();
+    let host_path = path.clone();
+    let job = std::thread::spawn(move || {
+        discovery::answer(&udp, &host_path, present.address.port(), &host, &mut Rate::new()).unwrap();
+        let handle: Handler = Arc::new(|mut ch| ch.send(b"ready"));
+        home_client(listener.accept().unwrap().0, &host_path, Some(handle)).unwrap();
+    });
+    discovery::TEST_DESTINATION.set(Some(dest));
+    let mut ch = task_channel(&other).unwrap();
+    assert_eq!(ch.receive().unwrap(), b"ready");
+    job.join().unwrap();
+    assert_eq!(local::Local::load(&other).unwrap().endpoint.address, present.address);
+    let _ = &mut fake_vault;
 }

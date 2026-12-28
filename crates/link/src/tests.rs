@@ -290,3 +290,25 @@ fn link_remaining_device_rekeys_offline_changes() {
     assert!(!removed.facts().contains_key(&next));
     server.join().unwrap();
 }
+
+#[test]
+fn link_rolled_back_relay_generation_repairs_on_admin_sync_and_rejects_broken_restore() {
+    let (mut a, mut b, c) = group();
+    let (ep, server) = relay::test_server(3);
+    a.add("before removal").unwrap();
+    ep.sync(&mut a, true).unwrap();
+    // Admin rotates locally (removing c) while the relay still holds the older generation.
+    a.remove(c.me.member.sign).unwrap();
+    // A read-only admin sync must repair the rolled-back relay instead of failing.
+    ep.sync(&mut a, false).unwrap();
+    // A remaining device now upgrades to the new generation from the repaired relay.
+    ep.sync(&mut b, false).unwrap();
+    assert_eq!(b.vault.generation, a.vault.generation);
+    assert_eq!(b.vault.members.len(), 2);
+    server.join().unwrap();
+    // A crafted backup with u32::MAX length prefix must fail cleanly without panicking.
+    let secret = random::<32>().unwrap();
+    let code = hex(&secret) + &hex(&Sha256::digest(secret)[..4]);
+    let bad = seal(&secret, b"OFK1", &u32::MAX.to_be_bytes()).unwrap();
+    assert!(Replica::restore("Desk", &code, &bad).is_err());
+}

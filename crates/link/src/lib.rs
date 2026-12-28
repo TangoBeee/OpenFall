@@ -296,13 +296,14 @@ impl Replica {
         }
         let raw = open(&secret, package, 4)?;
         let n = u32::from_be_bytes(raw.get(..4).ok_or(BAD)?.try_into().unwrap()) as usize;
-        let vault: Vault = serde_json::from_slice(raw.get(4..4 + n).ok_or(BAD)?).map_err(|_| BAD)?;
+        let end = 4usize.checked_add(n).ok_or(BAD)?;
+        let vault: Vault = serde_json::from_slice(raw.get(4..end).ok_or(BAD)?).map_err(|_| BAD)?;
         verify(&vault.admin, &vault.message(), &vault.signature)?;
         let me = Identity::new(name)?;
         let fresh = Vault::new(&me)?;
         let mut r = Self::new(me, fresh.clone())?;
         r.vault = vault;
-        r.apply(&raw[4 + n..])?;
+        r.apply(&raw[end..])?;
         r.vault = fresh;
         Ok(r)
     }

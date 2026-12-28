@@ -145,7 +145,9 @@ public final class Hands extends AccessibilityService {
         filter.addAction(Intent.ACTION_USER_PRESENT);
         filter.addAction(Intent.ACTION_SCREEN_ON);
         registerReceiver(locks,filter);
-        Session.get(this).draw();
+        Session s = Session.get(this);
+        s.draw();
+        s.linkedReady();
         refresh();
     }
 
@@ -199,6 +201,7 @@ public final class Hands extends AccessibilityService {
             current = null;
             Session session = Session.get(this);
             session.end();
+            if (session.screen == null) session.stopLinks();
         }
         front = null;
         super.onDestroy();

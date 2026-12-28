@@ -7,19 +7,26 @@ enum Event {
     Finish,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Join,
+    Relay,
+}
+
 #[derive(Default)]
 pub(super) struct Linked {
     pub(super) open: bool,
     listener: Option<(mpsc::Sender<Value>, thread::JoinHandle<()>)>,
     events: Option<mpsc::Receiver<Value>>,
     phone: Option<(String, String, String)>,
+    phone_question: Option<u64>,
     updates: Option<mpsc::Receiver<Event>>,
     input: Option<ChildStdin>,
     info: Value,
+    taken: String,
     invite: Value,
     confirm: Value,
-    form: Option<bool>,
-    name: String,
+    form: Option<Form>,
     address: String,
     access: String,
     room: String,
@@ -116,7 +123,8 @@ impl Linked {
             match event {
                 Event::Input(input) => self.input = Some(input),
                 Event::Line(line) => match line["event"].as_str() {
-                    Some("invite") => self.invite = line["data"].clone(),
+                    Some("taken") => self.taken = line["data"].as_str().unwrap_or_default().into(),
+                    Some("invite") => { self.taken.clear(); self.invite = line["data"].clone(); }
                     Some("confirm") => self.confirm = line["data"].clone(),
                     Some("done" | "error") => {
                         refresh = line["event"] == "done";
@@ -131,6 +139,7 @@ impl Linked {
         if ended {
             self.updates = None;
             self.input = None;
+            self.taken.clear();
             self.invite = Value::Null;
             self.confirm = Value::Null;
             if self.form.take().is_some() || self.listener.is_none() && (refresh || self.info["linked"] == true) {
@@ -145,11 +154,21 @@ impl Linked {
         let mut open = self.open;
         egui::Window::new("Linked devices").open(&mut open).show(ctx, |ui| {
             if !self.message.is_empty() { ui.label(&self.message); }
+            if !self.taken.is_empty() {
+                ui.label(&self.taken);
+                ui.horizontal(|ui| {
+                    let yes = ui.button("Start over").clicked();
+                    if yes || ui.button("Cancel").clicked() {
+                        if let Some(input) = self.input.as_mut() {
+                            let _ = writeln!(input, "{}", if yes { "yes" } else { "no" });
+                            let _ = input.flush();
+                        }
+                        self.taken.clear();
+                    }
+                });
+            }
             if !self.invite.is_null() {
-                ui.label("Choose Join a computer on the other device.");
-                ui.monospace(self.invite["address"].as_str().unwrap_or_default());
-                let room = self.invite["room"].as_str().unwrap_or_default();
-                ui.monospace(room);
+                ui.label("Scan with your camera or paste this invitation in Join a computer within 90 seconds.");
                 if let Some(qr) = self.invite["qr"].as_str().filter(|s| !s.is_empty()) {
                     let width = (qr.lines().count() + 8) as f32 * 4.;
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(width,width), egui::Sense::hover());
@@ -161,7 +180,9 @@ impl Linked {
                         }
                     }
                 }
-                if ui.button("Copy invitation").clicked() { ctx.copy_text(self.invite["invitation"].as_str().unwrap_or_default().to_owned()); }
+                let line = self.invite["invitation"].as_str().unwrap_or_default();
+                ui.monospace(line);
+                if ui.button("Copy invitation").clicked() { ctx.copy_text(line.to_owned()); }
             }
             if !self.confirm.is_null() {
                 let name = self.confirm["name"].as_str().unwrap_or_default();
@@ -178,25 +199,36 @@ impl Linked {
                 });
             }
             if self.updates.is_some() || self.info["unavailable"] == true { return; }
-            if let Some(joining) = self.form {
-                ui.label("Name for this device");
-                ui.text_edit_singleline(&mut self.name);
-                ui.label(if joining { "Relay address (optional when pasting the full invitation)" } else { "Relay address (leave blank to use the local network)" });
-                ui.text_edit_singleline(&mut self.address);
-                if self.address.starts_with("wss://") || self.room.starts_with("wss://") {
-                    ui.label("Relay access key");
-                    ui.add(egui::TextEdit::singleline(&mut self.access).password(true));
-                }
-                if joining {
-                    ui.label("Invitation from the computer");
-                    ui.text_edit_singleline(&mut self.room);
-                }
-                ui.checkbox(&mut self.share, "Usually share what I ask Openfall to remember");
-                if ui.button(if joining { "Join" } else { "Continue" }).clicked() {
-                    let setup = json!({"name":self.name,"address":self.address.trim(),"access":self.access.trim(),
-                        "room":self.room.trim(),"share":self.share});
-                    self.access.clear();
-                    self.run(ctx, if joining { "join-ui" } else { "pair-ui" }, setup.to_string());
+            if let Some(form) = self.form {
+                match form {
+                    Form::Join => {
+                        ui.label("Paste the invitation from the computer.");
+                        ui.text_edit_singleline(&mut self.room);
+                        ui.checkbox(&mut self.share, "Usually share what I ask Openfall to remember");
+                        ui.horizontal(|ui| {
+                            if ui.button("Join").clicked() {
+                                let setup = json!({"room":self.room.trim(),"share":self.share});
+                                self.room.clear();
+                                self.run(ctx, "join-ui", setup.to_string());
+                            }
+                            if ui.button("Cancel").clicked() { self.form = None; }
+                        });
+                    }
+                    Form::Relay => {
+                        ui.label("Relay address (wss://)");
+                        ui.text_edit_singleline(&mut self.address);
+                        ui.label("Relay access key");
+                        ui.add(egui::TextEdit::singleline(&mut self.access).password(true));
+                        ui.checkbox(&mut self.share, "Usually share what I ask Openfall to remember");
+                        ui.horizontal(|ui| {
+                            if ui.button("Continue").clicked() {
+                                let setup = json!({"address":self.address.trim(),"access":self.access.trim(),"share":self.share});
+                                self.access.clear();
+                                self.run(ctx, "pair-ui", setup.to_string());
+                            }
+                            if ui.button("Cancel").clicked() { self.form = None; }
+                        });
+                    }
                 }
                 return;
             }
@@ -217,11 +249,13 @@ impl Linked {
             }
             if let Some((action,id)) = grant { self.run(ctx, action, id); }
             if let Some(id) = remove { self.run(ctx, "remove-ui", id); }
+            if !linked { ui.checkbox(&mut self.share, "Usually share what I ask Openfall to remember"); }
             if (!linked || admin) && ui.button("Link a device").clicked() {
-                if linked { self.run(ctx, "pair-ui", "{}".into()); }
-                else { self.form = Some(false); }
+                let setup = if linked { "{}".into() } else { json!({"share":self.share}).to_string() };
+                self.run(ctx, "pair-ui", setup);
             }
-            if !linked && ui.button("Join a computer").clicked() { self.form = Some(true); }
+            if !linked && ui.button("Join a computer").clicked() { self.form = Some(Form::Join); }
+            if !linked && ui.button("Use my own relay").clicked() { self.form = Some(Form::Relay); }
         });
         if !open && self.open {
             self.input = None;
@@ -245,10 +279,14 @@ impl Linked {
         let Some((_,phone,_)) = self.phone.as_ref().filter(|(job,..)| job == id) else { return false };
         match event {
             TaskEvent::Confirm(c) => {
+                self.phone_question = Some(c.n as u64);
                 self.reply(phone,json!({"confirm":{"n":c.n,"question":c.question,"about":c.about}}));
                 return true;
             }
-            TaskEvent::Settled(n) => self.reply(phone,json!({"settled":n})),
+            TaskEvent::Settled(n) => {
+                if self.phone_question == Some(*n as u64) { self.phone_question = None; }
+                self.reply(phone,json!({"settled":n}));
+            }
             TaskEvent::Status(step) => self.reply(phone,json!({"step":step.chars().take(160).collect::<String>()})),
             _ => {}
         }
@@ -258,6 +296,7 @@ impl Linked {
     pub(super) fn finish(&mut self, id: &str, done: &End) {
         if self.name(id).is_none() { return; }
         let (_,phone,_) = self.phone.take().unwrap();
+        self.phone_question = None;
         let text = match done { End::Words(s) => s.as_str(), End::Tick => "Done.", End::Nothing => "Stopped." };
         self.reply(&phone,json!({"done":text.chars().take(950).collect::<String>()}));
     }
@@ -297,8 +336,14 @@ impl Bar {
             } else if let Some((job,..)) = self.linked.phone.as_ref().filter(|(_,phone,_)| phone == id) {
                 if msg["stop"] == true { self.stop_phone(); }
                 else if let Some(proc) = self.procs.get(job) {
-                    if let Some(line) = msg["answer"].as_str() { let _ = proc.tx.send(Tell::Wire(line.into())); }
+                    if let Some(line) = msg["answer"].as_str() {
+                        if self.linked.phone_question.is_some_and(|n| msg["n"].as_u64() == Some(n)) {
+                            self.linked.phone_question = None;
+                            let _ = proc.tx.send(Tell::Wire(line.into()));
+                        }
+                    }
                     if let Some(text) = msg["more"].as_str() {
+                        self.linked.phone_question = None;
                         let input = if msg["ambient"] == true { Tell::Wire(format!("\x01perhaps {text}")) } else { Tell::More(text.into()) };
                         let _ = proc.tx.send(input);
                     }

@@ -55,7 +55,7 @@ pub(super) fn normal(action: &str) -> bool {
     matches!(shortcut(action.rsplit('>').next().unwrap_or_default()).as_str(), "newwindow" | "cmd+n" | "ctrl+n")
 }
 
-fn private_controls(nodes: &[Node]) -> bool {
+pub(crate) fn private_controls(nodes: &[Node]) -> bool {
     nodes.iter().any(|n| {
         if !n.toolbar || n.edit || !matches!(n.role.as_str(), "button" | "menubutton" | "text" | "status" | "label") { return false; }
         let name = n.name.trim().to_lowercase();

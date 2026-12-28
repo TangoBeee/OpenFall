@@ -4,6 +4,8 @@ import android.Manifest;
 import android.app.KeyguardManager;
 import android.content.*;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.os.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -42,6 +44,9 @@ final class Session {
     String action = "", retry = "", words = "";
     String preview = "", draft = "";
     android.graphics.Bitmap picture;
+    private volatile java.lang.Process linkedListener;
+    private ConnectivityManager.NetworkCallback linkNetwork;
+    volatile boolean linking;
     final Runnable hide = () -> { dismiss(); draw(); };
 
     void dismiss() {
@@ -189,6 +194,53 @@ final class Session {
         result.environment().put("HOME",home.getPath());
         result.environment().put("TMPDIR",app.getCacheDir().getPath());
         return result;
+    }
+
+    java.lang.Process linkProcess(String action) throws IOException {
+        return engine("link",action).redirectError(new File("/dev/null")).start();
+    }
+
+    synchronized void stopLinkedListener() {
+        java.lang.Process old = linkedListener;
+        linkedListener = null;
+        if (old != null) old.destroy();
+    }
+
+    void linkedReady() {
+        if (linking || !new File(app.getFilesDir(),"linked.db").isFile()) return;
+        if (linkNetwork == null) {
+            ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) { ui.post(Session.this::syncLinks); }
+            };
+            try {
+                app.getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(callback);
+                linkNetwork = callback;
+            } catch (RuntimeException unavailable) { }
+        }
+        syncLinks();
+    }
+
+    void syncLinks() {
+        if (linking || !new File(app.getFilesDir(),"linked.db").isFile()) return;
+        new Thread(() -> {
+            try {
+                synchronized (this) {
+                    if (linking) return;
+                    if (linkedListener == null || !linkedListener.isAlive()) linkedListener = linkProcess("listen");
+                }
+                java.lang.Process sync = linkProcess("sync");
+                sync.getOutputStream().close();
+                sync.waitFor();
+            } catch (Exception unavailable) { }
+        }).start();
+    }
+
+    void stopLinks() {
+        ConnectivityManager.NetworkCallback callback = linkNetwork;
+        linkNetwork = null;
+        if (callback != null) try { app.getSystemService(ConnectivityManager.class).unregisterNetworkCallback(callback); }
+        catch (RuntimeException ignored) { }
+        stopLinkedListener();
     }
 
     String setting(String... args) throws Exception {

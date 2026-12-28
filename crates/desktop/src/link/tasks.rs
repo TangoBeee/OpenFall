@@ -22,8 +22,10 @@ fn words(s: &str) -> bool {
 
 fn private(s: &str) -> bool {
     let low = s.to_ascii_lowercase();
-    ["password","passcode","passphrase","secret","api key","api_key","private key","access key","token","verification code","one-time","credential"]
-        .iter().any(|w| low.contains(w)) || crate::agent::diary::clean(s) != s
+    crate::engine::session::place::private_words(s)
+        || ["password","passcode","passphrase","secret","api key","api_key","private key","access key","token","verification code","one-time","credential"]
+            .iter().any(|w| low.contains(w))
+        || crate::agent::diary::clean(s) != s
 }
 
 impl Task {
@@ -31,12 +33,14 @@ impl Task {
         if v["id"] != self.id || self.status["done"].is_string() { return; }
         if let Some(done) = v["done"].as_str() {
             self.question = None;
-            self.status = json!({"done": if self.sensitive || private(done) { "Check the result on the computer." } else { done }});
+            if private(done) { self.sensitive = true; }
+            self.status = json!({"done": if self.sensitive { "Check the result on the computer." } else { done }});
         } else if let Some(n) = v["confirm"]["n"].as_u64().filter(|n| *n > self.last) {
             self.last = n;
             let q = &v["confirm"];
             let text = format!("{} {}", q["question"].as_str().unwrap_or(""), q["about"].as_str().unwrap_or(""));
             if self.sensitive || private(&text) || text.trim().is_empty() {
+                self.sensitive = true;
                 self.status = json!({"step":"This step is private. Stop and use the computer."});
                 self.question = None;
             } else {
@@ -47,7 +51,8 @@ impl Task {
             self.question = None;
             self.status = json!({"step":"Working…"});
         } else if let Some(step) = v["step"].as_str().filter(|_| self.question.is_none()) {
-            self.status = json!({"step": if self.sensitive || private(step) { "Working…" } else { step }});
+            if private(step) { self.sensitive = true; }
+            self.status = json!({"step": if self.sensitive { "Working…" } else { step }});
         }
     }
 
@@ -79,7 +84,9 @@ fn preview(desk: &mut dyn crate::engine::session::Desktop) -> Option<String> {
         let nodes = d.read().ok()?;
         let cut = d.truncation();
         if !d.in_front() || d.moved_on() || d.instance().ok()?? != identity || cut.truncated || cut.empty_web
-            || nodes.is_empty() || private(&d.app()) || nodes.iter().any(|n| risk::secret(n) || private(&n.name) || private(&n.value))
+            || nodes.is_empty() || private(&d.app()) || crate::engine::session::place::private_controls(&nodes)
+            || d.document_url().is_some_and(|u| private(&u))
+            || nodes.iter().any(|n| risk::secret(n) || private(&n.name) || private(&n.value))
         { return None; }
         Some(())
     };
@@ -176,10 +183,10 @@ fn handler(path: PathBuf, state: Arc<Mutex<Option<Task>>>, notify: impl Fn(Value
             let request = read(&mut ch)?;
             let id = request["id"].as_str().ok_or(ENDED)?;
             let line = request["line"].as_str().unwrap_or("");
-            if (first || !line.is_empty()) && !Local::may_run(&path,&ch.peer) { return Err(ENDED); }
+            if !Local::may_run(&path,&ch.peer) { return Err(ENDED); }
             let locked = !cfg!(test) && (first || !line.is_empty() && line != "stop") && !awake();
             let mut reply = {
-                let mut guard = state.lock().unwrap();
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(text) = request["start"].as_str() {
                     if !first || id != ticket || !words(text) { return Err(ENDED); }
                     if locked {
@@ -203,10 +210,10 @@ fn handler(path: PathBuf, state: Arc<Mutex<Option<Task>>>, notify: impl Fn(Value
                 } else { json!({"done":ENDED}) }
             };
             if line == "picture" && reply["done"].is_null() {
-                let sensitive = state.lock().unwrap().as_ref().is_none_or(|t| t.id != id || t.sensitive);
+                let sensitive = state.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|t| t.id != id || t.sensitive);
                 let image = if sensitive { None } else { picture() };
                 if !Local::load(&path)?.permits(&ch.peer) { return Err(ENDED); }
-                let guard = state.lock().unwrap();
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 let task = guard.as_ref().filter(|t| t.owner == ch.peer && t.id == id).ok_or(ENDED)?;
                 reply = task.status.clone();
                 if !task.sensitive && reply["done"].is_null() { reply["picture"] = json!(image.unwrap_or_default()); }
@@ -335,7 +342,8 @@ fn link_preview_requires_one_safe_complete_window() {
     struct Window { mode: &'static str, captured: bool }
     impl Desktop for Window {
         fn attach(&mut self, _: Option<&str>) -> std::result::Result<(),String> { Ok(()) }
-        fn app(&self) -> String { "Paper".into() }
+        fn app(&self) -> String { if self.mode == "private_title" { "Firefox Private Browsing".into() } else { "Paper".into() } }
+        fn document_url(&self) -> Option<String> { (self.mode == "private_url").then(|| "https://example.org/?token=abc".into()) }
         fn open(&mut self, _: &str) -> std::result::Result<(),String> { panic!() }
         fn perform(&mut self, _: Option<usize>, _: &Op) -> std::result::Result<(),String> { panic!() }
         fn instance(&self) -> std::result::Result<Option<Identity>,String> { Ok(Some(Identity::default())) }
@@ -343,17 +351,22 @@ fn link_preview_requires_one_safe_complete_window() {
         fn pictured(&mut self) -> bool { true }
         fn read(&mut self) -> std::result::Result<Vec<Node>,String> {
             assert_ne!(self.mode,"excluded");
+            if self.mode == "private_badge" {
+                let mut badge = Node::new("1","status","Private Browsing","");
+                badge.toolbar = true;
+                return Ok(vec![badge]);
+            }
             let role = if self.mode == "secret" || self.mode == "late" && self.captured { "password" } else { "button" };
             Ok(vec![Node::new("1",role,"Field","")])
         }
         fn truncation(&self) -> Truncation { Truncation { truncated:self.mode == "cut", ..Default::default() } }
         fn capture_rgb(&mut self) -> std::result::Result<(Rgb,[f64;4]),String> {
-            assert!(!matches!(self.mode,"cut"|"secret"|"excluded"));
+            assert!(!matches!(self.mode,"cut"|"secret"|"excluded"|"private_badge"|"private_title"|"private_url"));
             self.captured = true;
             Ok((Rgb {w:16,h:16,px:vec![128;768]},[0.,0.,16.,16.]))
         }
     }
-    for mode in ["secret","late","changed","cut","excluded","safe"] {
+    for mode in ["secret","late","changed","cut","excluded","private_badge","private_title","private_url","safe"] {
         let rules = crate::keep_out::Rules::parse(if mode == "excluded" { "Paper" } else { "" });
         let mut desk = crate::keep_out::guarded(Box::new(Window{mode,captured:false}), &rules);
         assert_eq!(preview(&mut desk).is_some(),mode == "safe","{mode}");
@@ -406,4 +419,46 @@ fn link_reconnect_polls_the_same_task_without_restarting() {
     assert!(read(&mut ch).is_err());
     job.join().unwrap();
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn link_revoked_device_cannot_poll_status_and_private_task_stays_hidden() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let dir = tempfile::tempdir_in(root).unwrap();
+    let path = dir.path().join("host.db");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ep = Endpoint::direct(listener.local_addr().unwrap()).unwrap();
+    let desk = Identity::new("Desk").unwrap();
+    let phone = Identity::new("Pocket").unwrap();
+    let mut vault = Vault::new(&desk).unwrap();
+    vault.add(&desk, phone.member()).unwrap();
+    Local::create(&path, Replica::new(desk.clone(), vault).unwrap(), ep.clone()).unwrap()
+        .allow_tasks(phone.member().sign, true).unwrap();
+    let state = Arc::new(Mutex::new(None));
+    let serve = handler(path.clone(), state.clone(), |_| {});
+    let server = ep.clone();
+    let invite = relay::room().unwrap();
+    let expected = phone.member();
+    let job = std::thread::spawn(move || {
+        let ch = server.accept_invite(&listener, &desk, invite, |m, _| *m == expected).unwrap();
+        let _ = serve(ch);
+    });
+    let mut ch = ep.channel(&phone, invite, false, None, |_, _| true).unwrap();
+    let id = read(&mut ch).unwrap()["ticket"].clone();
+    send(&mut ch, json!({"id": id, "start": "Check the weather"})).unwrap();
+    assert_eq!(read(&mut ch).unwrap()["step"], "Starting…");
+    // Revoke tasks mid-run: even an empty status poll must be rejected immediately.
+    Local::load(&path).unwrap().allow_tasks(phone.member().sign, false).unwrap();
+    state.lock().unwrap().as_mut().unwrap().update(&json!({"id": id, "step": "Reading private mail"}));
+    send(&mut ch, json!({"id": id})).unwrap();
+    assert!(read(&mut ch).is_err());
+    job.join().unwrap();
+    // Once a task enters a private window, subsequent steps and results stay hidden.
+    let mut task = Task { id: "p".into(), owner: phone.member(), question: None, last: 0, sensitive: false, status: Value::Null };
+    task.update(&json!({"id": "p", "step": "Opened Private Browsing"}));
+    assert_eq!(task.status["step"], "Working…");
+    task.update(&json!({"id": "p", "step": "Reading account balance"}));
+    assert_eq!(task.status["step"], "Working…");
+    task.update(&json!({"id": "p", "done": "Balance is 500"}));
+    assert_eq!(task.status["done"], "Check the result on the computer.");
 }

@@ -102,16 +102,9 @@ fn it_waits_as_long_as_makes_sense() {
     assert!(s(1.2, 0) == 5. && (7. ..8.).contains(&s(2.4, 0)) && s(9., 0) == 8. && s(2.4, 1) > 10. && s(9., 1) <= 12.);
 }
 
-/// When a model falls silent it does so for everybody and for half a minute. So for that long another
-/// one of the same plan answers: it has the whole conversation, too.
-const RELIEF: Duration = Duration::from_secs(60);
-fn relief(model: &str) -> Option<(String, String)> {
-    let other = crate::providers::models::usual().filter(|m| m != model).or_else(|| crate::providers::models::list().into_iter().find(|m| m != model))?;
-    let effort = crate::providers::models::least_effort(&other)?;
-    Some((other, effort))
-}
-
 pub struct Codex {
+    careful: bool,
+    ponder: bool,
     process: Child,
     messages: Receiver<Value>,
     thread: String,
@@ -126,9 +119,7 @@ pub struct Codex {
     /// Seconds until its answers begin, lately.
     usual: f64,
     least: f64,
-    /// Who answers while this one is silent, with its effort, and until when that is so.
-    other: Option<(String, String)>,
-    relieved: Option<Instant>,
+    spare: Option<Beside>,
     /// What was said in this thread, both sides, for a second one that is asked beside it. Only in memory.
     talk: Vec<(String, String)>,
     /// After so many seconds without a sign of life the same is asked a second time.
@@ -226,7 +217,7 @@ impl Codex {
             .or_else(|| crate::providers::models::least_effort(model))
             .or_else(|| low_effort_models().contains(&model.to_string()).then(|| "low".into()))
             .unwrap_or_else(|| "none".into());
-        let mut c = Self { process, messages, thread: String::new(), next: 10, model: model.into(), effort, image: None, thread_params: Value::Null, last: None, usual: 3., least: LEAST, other: relief(model).filter(|_| !model.is_empty()), relieved: None, talk: vec![], early: 4. };
+        let mut c = Self { careful: false, ponder: false, process, messages, thread: String::new(), next: 10, model: model.into(), effort, image: None, thread_params: Value::Null, last: None, usual: 2., least: LEAST, spare: None, talk: vec![], early: 1.5 };
         c.write(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"openfall","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}}))?;
         c.response(gate, 1)?;
         c.write(json!({"method":"initialized","params":{}}))?;
@@ -256,6 +247,7 @@ impl Codex {
         self.write(json!({"method":"thread/start","params":params,"id":id}))?;
         self.thread = self.response(gate, id)?["thread"]["id"].as_str().map(str::to_owned).ok_or(CODEX_FAIL)?;
         self.last = None;
+        self.spare = None;
         self.talk.clear();
         Ok(())
     }
@@ -265,18 +257,16 @@ impl Codex {
         self.next += 1;
         let _ = self.write(json!({"id":self.next,"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn}}));
     }
-    /// Begin a second thread for the same question. It is there in some milliseconds; what was said so far is put
-    /// into it, and then it is asked (`beside`). Another model of the plan, where there is one: silence is mostly
-    /// that of one model.
-    fn ask_beside(&mut self, input: &Value, relieved: bool) -> Result<Beside> {
-        let (model, effort) = match &self.other { Some(o) if !relieved => o.clone(), _ => (self.model.clone(), self.effort.clone()) };
+    /// Prepare an empty thread while the first request is in flight.
+    fn standby(&mut self) -> Result<Beside> {
+        let (model, effort) = (self.model.clone(), self.effort.clone());
         let mut params = self.thread_params.clone();
         params["config"]["model_reasoning_effort"] = json!(effort);
         if !model.is_empty() { params["model"] = json!(model); }
         self.next += 1;
         let ask = self.next;
         self.write(json!({"method":"thread/start","params":params,"id":ask}))?;
-        Ok(Beside { ask, start: 0, turn: Turn { id: None, old: None, thread: String::new() }, model, effort, input: input.clone() })
+        Ok(Beside { ask, start: 0, turn: Turn { id: None, old: None, thread: String::new() }, model, effort, input: Value::Null })
     }
     /// The second thread is there: tell it what was said, and ask.
     fn beside(&mut self, b: &mut Beside, thread: &str) -> Result<()> {
@@ -349,13 +339,15 @@ impl Codex {
         if let Some(url) = image { input.push(json!({"type":"image","url":url})); }
         input.push(json!({"type":"text","text":user,"text_elements":[]}));
         let input = Value::Array(input);
-        let mut params = json!({"threadId":self.thread,"effort":self.effort,"input":input});
-        let mut relieved = self.relieved.is_some_and(|t| t > Instant::now());
-        // Named every time: Codex goes on with the one it had last.
-        if let Some((other, effort)) = &self.other { (params["model"], params["effort"]) = if relieved { (json!(other), json!(effort)) } else { (json!(self.model), json!(self.effort)) }; }
+        let effort = if super::requested_effort().is_some() { self.effort.as_str() }
+            else if self.ponder { "medium" } else if self.careful { "low" } else { &self.effort };
+        let effort = effort.to_owned();
+        let mut params = json!({"threadId":self.thread,"effort":effort,"input":input});
+        if !self.model.is_empty() { params["model"] = json!(self.model); }
         if let Ok(tier) = env::var("OPENFALL_TIER") { params["serviceTierForTurn"] = json!(tier); }
         self.write(json!({"id":id,"method":"turn/start","params":params}))?;
         let sent = Instant::now();
+        if twice && self.spare.is_none() { self.spare = self.standby().ok(); }
         let mut turn = Turn { id: None, old: self.last.take(), thread: self.thread.clone() };
         let (mut heard, mut thinks, mut took) = (sent, false, false);
         // While a step of ours runs nobody listens: that time is no silence of its own.
@@ -365,23 +357,28 @@ impl Codex {
         let mut final_text = None;
         // What it says to itself before the answer is a message of its own: no command.
         let (mut aside, mut remarks) = (Value::Null, String::new());
-        let mut retry_low = false;
+        let (mut retry_low, mut trouble) = (false, false);
         // The same, asked beside it, and whether any sign of life came.
-        let (mut second, mut alive) = (None::<Beside>, false);
-        // The very first one is what they wait for with nothing on the screen yet, and it is short: sooner.
-        let early = sent + Duration::from_secs_f64((self.usual * 1.6).min(6.).max(self.early) * if self.talk.is_empty() { 0.7 } else { 1. });
+        let (mut second, mut alive, mut raced) = (None::<Beside>, false, false);
+        let early = sent + Duration::from_secs_f64((self.usual * 2.).min(5.).max(self.early));
         loop {
             if let Some(until) = busy.take() { heard = heard.max(until); }
             let mut end = heard + if thinks { THINKS } else { wait };
             // Also after a first sign of life, as long as it has said nothing: its answer follows at once as a rule.
             let early = if alive { early.max(heard + if thinks { LONG } else { SOON }) } else { early };
-            let may = twice && streamed.is_empty() && final_text.is_none() && second.is_none() && early < end;
+            let may = twice && !raced && !trouble && !retry_low && self.spare.is_some() && streamed.is_empty() && final_text.is_none() && second.is_none() && early < end;
             if may { end = early; }
             let msg = match self.maybe_msg(gate, end) {
                 Ok(Some(msg)) => msg,
                 Ok(None) if may => {
-                    crate::agent::trace(sent, "Codex is silent: the same asked beside it");
-                    second = Some(self.ask_beside(&input, relieved)?);
+                    let mut b = self.spare.take().unwrap();
+                    b.input = input.clone();
+                    b.effort = effort.clone();
+                    let thread = b.turn.thread.clone();
+                    if !thread.is_empty() { self.beside(&mut b, &thread)?; }
+                    second = Some(b);
+                    raced = true;
+                    super::extra();
                     heard = Instant::now();
                     continue;
                 }
@@ -394,13 +391,18 @@ impl Codex {
                     return Ok(Heard::Nothing { took, begun: !streamed.is_empty() || final_text.is_some() });
                 }
             };
+            if let Some(b) = self.spare.as_mut().filter(|b| msg["id"] == b.ask) {
+                if let Some(t) = msg["result"]["thread"]["id"].as_str() { b.turn.thread = t.into(); }
+                else { self.spare = None; }
+                continue;
+            }
             if msg["id"] == id {
                 if let Some(e) = msg["error"]["message"].as_str().map(codex_reason) {
-                    if !super::BRIEF.get() && effort_rejected(&e) && self.effort != "low" {
+                    if !raced && twice && !super::BRIEF.get() && effort_rejected(&e) && self.effort != "low" {
                         // This model does not take that effort level: retry once at low.
                         self.retry_at_low(gate)?;
                         if !on_text("") { return Ok(Heard::All(streamed)); }
-                        return self.once(user, image, wait, twice, gate, on_text);
+                        return self.once(user, image, wait, false, gate, on_text);
                     }
                     return Err(crate::providers::redact::scrub(format!("Codex: {e}")));
                 }
@@ -423,12 +425,11 @@ impl Codex {
                     let b = second.take().unwrap();
                     self.thread = b.turn.thread.clone();
                     turn = b.turn;
-                    if !relieved && self.other.is_some() { self.relieved = Some(Instant::now() + RELIEF); }
-                    relieved = true;
+
                 }
             }
             if !turn.mine(&msg) { continue; }
-            if speaks(&msg) { if let Some(b) = second.take() { if let Some(t) = &b.turn.id { self.interrupt_in(&b.turn.thread, t); } } }
+            if speaks(&msg) || matches!(msg["method"].as_str(), Some("error" | "turn/completed")) { if let Some(b) = second.take() { if let Some(t) = &b.turn.id { self.interrupt_in(&b.turn.thread, t); } } }
             self.last = turn.id.clone();
             let p = &msg["params"];
             let method = msg["method"].as_str().unwrap_or_default();
@@ -445,7 +446,7 @@ impl Codex {
                 "item/completed" if !aside.is_null() && p["item"]["id"] == aside => remarks.push_str(p["item"]["text"].as_str().unwrap_or_default()),
                 "item/agentMessage/delta" => {
                     if let Some(d) = p["delta"].as_str() {
-                        if streamed.is_empty() && final_text.is_none() && !relieved { self.usual = self.usual * 0.6 + sent.elapsed().as_secs_f64() * 0.4; }
+                        if streamed.is_empty() && final_text.is_none() && !raced { self.usual = self.usual * 0.6 + sent.elapsed().as_secs_f64() * 0.4; }
                         streamed.push_str(d);
                         if !d.is_empty() && !on_text(d) {
                             // Done early: interrupt the rest of the turn and return now.
@@ -471,10 +472,10 @@ impl Codex {
                 "turn/completed" => {
                     let why = codex_reason(p["turn"]["error"]["message"].as_str().unwrap_or("turn did not complete"));
                     if p["turn"]["status"] != "completed" || retry_low {
-                        if !super::BRIEF.get() && (retry_low || effort_rejected(&why)) && self.effort != "low" {
+                        if !raced && twice && !super::BRIEF.get() && (retry_low || effort_rejected(&why)) && self.effort != "low" {
                             self.retry_at_low(gate)?;
                             if !on_text("") { return Ok(Heard::All(streamed)); }
-                            return self.once(user, image, wait, twice, gate, on_text);
+                            return self.once(user, image, wait, false, gate, on_text);
                         }
                         failure::record(failure::limited(&why));
                         return Err(crate::providers::redact::scrub(format!("Codex: {why}")));
@@ -483,6 +484,7 @@ impl Codex {
                     return Ok(Heard::All(final_text.unwrap_or_else(|| { if !remarks.is_empty() { on_text(&remarks); } remarks })));
                 }
                 "error" => {
+                    trouble = true;
                     let why = codex_reason(p["error"]["message"].as_str().unwrap_or("error"));
                     if effort_rejected(&why) && self.effort != "low" {
                         // This model does not take that effort level. Let this turn close, then retry at low.
@@ -504,6 +506,8 @@ impl Codex {
     }
 }
 impl Model for Codex {
+    fn careful(&mut self, on: bool) { self.careful = on; }
+    fn ponder(&mut self, on: bool) { self.ponder = on; }
     fn thinks(&self) -> bool { true }
     fn sees(&self) -> bool {
         true
@@ -532,12 +536,14 @@ impl Model for Codex {
         failure::record(None);
         let image = self.image.take();
         let (mut text, mut picture) = (user, image.as_deref());
+        let before = super::EXTRA.get();
         for asked in 0..2 {
+            if asked > 0 { super::extra(); }
             match self.once(text, picture, patience(self.usual, self.least, asked), asked == 0 && !super::BRIEF.get(), gate, on_text)? {
                 Heard::All(said) => { self.talk.push((user.into(), said.clone())); return Ok(said); }
                 Heard::Nothing { took, begun } => {
                     crate::agent::trace(Instant::now(), if begun { "Codex fell silent in the middle of a reply" } else { "Codex gave no answer" });
-                    self.relieved = self.other.is_some().then(|| Instant::now() + RELIEF).filter(|_| self.relieved.is_none_or(|t| t < Instant::now()));
+                    if super::EXTRA.get() != before { break; }
                     // What it had begun to say may have been done already: the caller goes on from there.
                     if begun || super::BRIEF.get() { break; }
                     if took { (text, picture) = (AGAIN, None); }
@@ -598,7 +604,7 @@ done
 "##, log = dir.join("log").display())).unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
         let mut c = Codex::run(&exe, "x", "you are", &Go).unwrap();
-        (c.usual, c.least, c.early, c.other) = (0.05, 0.4, 99., Some(("y".into(), "low".into())));
+        (c.usual, c.least, c.early) = (0.05, 0.4, 99.);
         (c, dir)
     }
     fn said(c: &mut Codex, what: &str, stop: bool) -> (Result<String>, String) {
@@ -626,9 +632,7 @@ done
         let log = fs::read_to_string(dir.join("log")).unwrap();
         let asked: Vec<&str> = log.lines().filter(|l| l.contains("turn/start")).collect();
         assert!(asked[0].contains("first words") && asked[0].contains("image") && asked[0].contains(r#""model":"x""#), "{asked:?}");
-        // Another model answers for a while.
-        assert!(asked[1].contains("did not arrive") && !asked[1].contains("image") && asked[1].contains(r#""model":"y""#), "{asked:?}");
-        c.relieved = None;
+        assert!(asked[1].contains("did not arrive") && !asked[1].contains("image") && asked[1].contains(r#""model":"x""#), "{asked:?}");
         // Twice in a row it is a failure that can be tried again, and not an endless wait.
         c.see(&Shot { jpeg: vec![1, 2, 3], ..Default::default() });
         assert!(said(&mut c, "second", false).0.unwrap_err().contains("stopped answering") && failure::take().is_some_and(|f| f.transient() && f.wait() == 0));
@@ -643,7 +647,17 @@ done
         drop(c);
         let _ = fs::remove_dir_all(dir);
     }
-    /// Silent for some seconds: the same is asked beside it, with all that was said before, and the first answer counts.
+    #[test]
+    fn two_silent_threads_do_not_start_a_third() {
+        let (mut c, dir) = codex("both-mute", &["mute", "mute", "say click 3"]);
+        c.early = 0.1;
+        assert!(said(&mut c, "task", false).0.is_err());
+        let log = fs::read_to_string(dir.join("log")).unwrap();
+        assert_eq!(log.lines().filter(|l| l.contains("turn/start")).count(), 2);
+        assert_eq!(super::super::EXTRA.get(), 1);
+        drop(c);
+        let _ = fs::remove_dir_all(dir);
+    }
     #[test]
     fn a_silent_one_is_asked_beside() {
         let (mut c, dir) = codex("beside", &["say click 1", "mute", "say click 2", "say click 3"]);
@@ -655,6 +669,7 @@ done
         assert_eq!((r.unwrap().as_str(), all.as_str()), ("click 2", "click 2"));
         assert!(begun.elapsed() < Duration::from_secs(3), "{:?}", begun.elapsed());
         // It goes on where the answer came from.
+        assert_eq!(super::super::EXTRA.get(), 1);
         assert_eq!(c.thread, "T2");
         assert_eq!(said(&mut c, "third words", false).0.unwrap(), "click 3");
         let log = fs::read_to_string(dir.join("log")).unwrap();

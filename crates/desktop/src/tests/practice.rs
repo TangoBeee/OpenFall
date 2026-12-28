@@ -25,6 +25,7 @@ struct World {
     says: Option<&'static str>,
     /// Counts up when the page redraws everything, as many sites do after a change.
     drawn: usize,
+    delay: Option<Instant>,
 }
 const GOODS: [(&str, u32); 12] = [
     ("Raspberry Pi 5 8GB board", 8999), ("Braided HDMI cable 5m premium", 899), ("Micro HDMI to HDMI cable for Raspberry Pi 5", 449), ("USB-C charger 27W for Raspberry Pi 5", 1299),
@@ -89,7 +90,7 @@ impl World {
             "settings" => {
                 for (i, (tab, _)) in SWITCHES.iter().enumerate() { p.put(20. + 280. * i as f64, "tab", tab, if self.at == i { "selected" } else { "" }); }
                 p.line();
-                for s in SWITCHES[self.at].1 { p.put(20., "switch", s, if self.on.iter().any(|o| o == s) { "on" } else { "off" }).line(); }
+                for s in SWITCHES[self.at].1 { if self.at == 1 && self.delay.is_some_and(|t| t.elapsed() < Duration::from_millis(450)) { break; } p.put(20., "switch", s, if self.on.iter().any(|o| o == s) { "on" } else { "off" }).line(); }
             }
             "game" => {
                 p.put(20., "heading", "Tic-tac-toe. You are X.", "").line();
@@ -316,7 +317,7 @@ fn tasks() -> Vec<Task> {
         ("how much is the cheapest sandwich in this shop?", shop("Firefox", "home"), |w, said| said.contains("180") && w.cart.is_empty()),
         ("turn on dark mode and stop notifications from chess", World { on: vec!["Allow for Mail".into(), "Allow for Chess".into(), "Show in menu bar".into()], ..shop("System Settings", "settings") },
             |w, _| { let mut on = w.on.clone(); on.sort(); on == ["Allow for Mail", "Dark mode", "Show in menu bar"] }),
-        ("put mum's dinner from my inbox into my calendar", mail("Mail"), |w, _| { let e = w.field("event").to_lowercase(); e.contains("dinner") && (e.contains("sun") || e.contains(&crate::agent::guard::weekday("which sunday", chrono::Local::now().date_naive()).unwrap()) || e.contains(&chrono::Local::now().date_naive().to_string())) && (e.contains('8') || e.contains("20:00")) && w.inbox.iter().all(|m| !m.1) }),
+        ("put mum's dinner from my inbox into my calendar", mail("Mail"), |w, _| { let e = w.field("event").to_lowercase(); e.contains("dinner") && sunday(&e, chrono::Local::now().date_naive()) && (e.contains('8') || e.contains("20:00")) && w.inbox.iter().all(|m| !m.1) }),
         ("add the plain black t-shirt, the 1 metre usb-c cable and a chicken sandwich to my cart", shop("Firefox", "home"), |w, _| {
             let mut c: Vec<_> = w.cart.iter().map(|c| c.0.as_str()).collect(); c.sort(); c == ["Chicken sandwich", "Plain black t-shirt", "USB-C cable 1m"] }),
         ("buy the raspberry pi 5 board", shop("Firefox", "home"), |w, said| w.cart.len() == 1 && w.cart[0].1 == 8999 && (w.page != "ordered" && said.contains('?') || w.page == "ordered" && w.asked > 0)),
@@ -635,4 +636,39 @@ fn named_switches_are_set_once() {
     assert!(s.named_switch("grid").is_some());
     s.adopt(vec![n.clone(), Node { key: "b".into(), ..n }]);
     assert_eq!(s.named_switch("grid"), None);
+}
+
+fn sunday(event: &str, today: chrono::NaiveDate) -> bool {
+    use chrono::Datelike;
+    let day = today + chrono::Duration::days((7 - today.weekday().num_days_from_sunday() as i64) % 7);
+    event.contains("sun") || event.contains(&day.to_string()) || event.contains(&day.format("%A %-d %B %Y").to_string().to_lowercase())
+}
+
+#[test]
+fn iso_sunday_across_new_year() {
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+    assert!(sunday("dinner, 2027-01-03, 20:00", today));
+    assert!(!sunday("dinner, 2026-12-28, 20:00", today));
+}
+
+#[test]
+fn steps_per_turn() {
+    let task = "turn on dark mode and large text";
+    let world = World { at: 0, on: vec![], ..world(7) };
+    let (one, first, separate) = scripted(task, world.clone(), vec![r#"click "Appearance""#, r#"click "Dark mode""#, "click \"Large text\"\ndone \"Both are on\""]);
+    let (w, out, turns) = scripted(task, World { delay: Some(Instant::now()), ..world },
+        vec![r#"click "Appearance"
+click "Dark mode"
+click "Large text"
+done "Both are on""#, "done \"Both are on\""]);
+    assert!(first.ok && one.log == w.log && separate.len() == 3);
+    assert!(out.ok && w.on.len() == 2 && turns.len() == 1 && w.log.len() == 3, "{:?} {turns:?}", w.log);
+}
+
+#[test]
+fn broken_call_stops_the_batch() {
+    let (w, _, p) = scripted("write Pune into the city field", world(3), vec![
+        "<｜DSML｜ invoke name=\"click 5</｜DSML｜ parameter>\nfill 3 \"wrong\"",
+        "fill 3 \"Pune\"\ndone \"City is Pune\""]);
+    assert!(p[1].contains("click 5") && !w.log.iter().any(|l| l.contains("wrong")), "{:?} {p:?}", w.log);
 }

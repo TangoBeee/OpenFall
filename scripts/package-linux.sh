@@ -10,8 +10,8 @@ out="dist/Openfall-Linux-$arch"
 app="$stage/Openfall.AppDir"
 mkdir -p "$app/usr/bin"
 cp target/release/openfall target/release/openfall-runner "$app/usr/bin/"
-cp LICENSE README.md SECURITY.md "$app/"
-tar -czf "$out.tar.gz" -C "$app" LICENSE README.md SECURITY.md -C usr/bin openfall openfall-runner
+cp LICENSE THIRD-PARTY.md README.md SECURITY.md "$app/"
+tar -czf "$out.tar.gz" -C "$app" LICENSE THIRD-PARTY.md README.md SECURITY.md -C usr/bin openfall openfall-runner
 if command -v appimagetool >/dev/null; then
   cp packaging/linux/AppRun packaging/linux/openfall.* "$app/"
   chmod +x "$app/AppRun"

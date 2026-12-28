@@ -189,6 +189,8 @@ fn private_folder() -> Result<PathBuf> {
 }
 
 pub struct Claude {
+    careful: bool,
+    ponder: bool,
     exe: PathBuf,
     system: String,
     model: String,
@@ -217,7 +219,7 @@ impl Claude {
         Self::run(&crate::providers::models::locate("claude").ok_or(MISSING)?, if model.is_empty() { USUAL } else { model }, system)
     }
     fn run(exe: &Path, model: &str, system: &str) -> Result<Self> {
-        Ok(Self { exe: exe.into(), system: system.into(), model: model.into(), program: Program::start(exe, model, system)?, call: None, owed: false, image: None, shown: 0, told: 0, first: String::new(), spare: None, usual: 2., least: 6. })
+        Ok(Self { careful: false, ponder: false, exe: exe.into(), system: system.into(), model: model.into(), program: Program::start(exe, model, system)?, call: None, owed: false, image: None, shown: 0, told: 0, first: String::new(), spare: None, usual: 2., least: 6. })
     }
     /// The next thing that comes in, or None when nothing has until then.
     fn next(&mut self, gate: &dyn Gate, end: Instant) -> Result<Option<Event>> {
@@ -258,6 +260,47 @@ impl Claude {
         (self.call, self.owed, self.shown, self.told) = (None, false, 0, 0);
         Ok(())
     }
+    // Only the winner reaches the stream parser. Dropping a program stops its child.
+    fn first_event(&mut self, user: &str, image: Option<&str>, gate: &dyn Gate, sent: Instant, wait: Duration) -> Result<Option<Event>> {
+        let early = Duration::from_secs_f64((self.usual * 2.).min(5.).max((self.least / 4.).min(1.5)));
+        let mut end = sent + wait;
+        let mut other = None::<Program>;
+        let first = |e: &Event| match e {
+            Event::Said(v) => matches!(v["type"].as_str(), Some("result" | "assistant" | "stream_event" | "error")) || v["type"] == "rate_limit_event" && v["rate_limit_info"]["status"] == "rejected",
+            _ => true,
+        };
+        while Instant::now() < end {
+            if self.spare.is_some() && Instant::now() >= sent + early {
+                // A limit or reply may already have arrived during startup.
+                if let Ok(e) = self.program.events.try_recv() {
+                    if matches!(e, Event::Gone) { return Err(FAIL.into()); }
+                    if first(&e) { return Ok(Some(e)); }
+                    continue;
+                }
+                let mut ready = self.spare.take().unwrap();
+                let text = if user == self.first || user.starts_with(&self.first) { user.to_owned() } else { format!("{}{TAKES_OVER}{user}", self.first) };
+                let picture = image.map(|data| json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":data}}));
+                let content: Vec<Value> = picture.into_iter().chain([json!({"type":"text","text":text})]).collect();
+                if ready.write(json!({"type":"user","message":{"role":"user","content":content}})).is_ok() {
+                    super::extra();
+                    other = Some(ready);
+                    end = Instant::now() + wait;
+                }
+            }
+            if let Some(ready) = &other {
+                if let Ok(e) = ready.events.try_recv() {
+                    if first(&e) && !matches!(e, Event::Gone) {
+                        self.program = other.take().unwrap();
+                        (self.shown, self.told) = (usize::from(image.is_some()), self.first.len() + user.len());
+                        return Ok(Some(e));
+                    }
+                }
+            }
+            let until = if other.is_some() { end.min(Instant::now() + Duration::from_millis(10)) } else if self.spare.is_some() { end.min(sent + early) } else { end };
+            if let Some(e) = self.next(gate, until)? { if first(&e) { return Ok(Some(e)); } }
+        }
+        Ok(None)
+    }
     /// Tell it something, and read what comes back for as long as there are signs of life.
     fn once(&mut self, user: &str, image: Option<&str>, wait: Duration, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Heard> {
         // The call that was not listened to until its end comes first: what it is told now is its result.
@@ -287,6 +330,10 @@ impl Claude {
             }
         }
         let sent = Instant::now();
+        if self.spare.is_none() && !super::BRIEF.get() && self.exe.is_file() {
+            self.spare = Program::start(&self.exe, &self.model, &self.system).ok();
+        }
+        let mut first_event = if self.spare.is_some() && !super::BRIEF.get() { Some(self.first_event(user, image, gate, sent, wait)?) } else { None };
         let (mut heard, mut thinks, mut begun) = (sent, false, false);
         // While a step of ours runs nobody listens: that time is no silence of its own.
         let busy = std::cell::Cell::new(None::<Instant>);
@@ -294,7 +341,7 @@ impl Claude {
         let (mut lines, mut said, mut words) = (Lines::default(), String::new(), String::new());
         loop {
             if let Some(until) = busy.take() { heard = heard.max(until); }
-            let Some(event) = self.next(gate, heard + if thinks { THINKS } else { wait })? else {
+            let Some(event) = (match first_event.take() { Some(e) => e, None => self.next(gate, heard + if thinks { THINKS } else { wait })? }) else {
                 self.interrupt(gate)?;
                 return Ok(Heard::Nothing { begun: !said.is_empty() });
             };
@@ -347,6 +394,8 @@ impl Claude {
     }
 }
 impl Model for Claude {
+    fn careful(&mut self, on: bool) { self.careful = on; }
+    fn ponder(&mut self, on: bool) { self.ponder = on; }
     fn label(&self) -> String { format!("Claude Code {}", self.model) }
     fn sees(&self) -> bool { true }
     fn see(&mut self, shot: &Shot) -> bool { self.image = Some(base64(&shot.jpeg)); true }
@@ -362,8 +411,13 @@ impl Model for Claude {
     fn turn(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
         failure::record(None);
         let image = self.image.take();
-        let mut text = (user, image.as_deref());
+        let hint = if self.ponder { "Check why the last attempt failed and work out another way before acting." }
+            else if self.careful { "Think briefly through all parts before acting." } else { "" };
+        let asked = if hint.is_empty() { None } else { Some(format!("{user}\n({hint})")) };
+        let mut text = (asked.as_deref().unwrap_or(user), image.as_deref());
+        let before = super::EXTRA.get();
         for asked in 0..2 {
+            if asked > 0 { super::extra(); }
             let wait = Duration::from_secs_f64((self.usual * 3.).clamp(self.least, 12.) * if asked == 0 { 1. } else { 1.5 });
             // It has to start first.
             let wait = if self.shown == 0 && self.call.is_none() && !self.owed { wait.max(Duration::from_secs(20).min(wait * 4)) } else { wait };
@@ -375,7 +429,7 @@ impl Model for Claude {
                 Heard::Nothing { begun } => {
                     crate::agent::trace(Instant::now(), if begun { "Claude Code fell silent in the middle of a reply" } else { "Claude Code gave no answer" });
                     // What it had begun to say may have been done already: the caller goes on from there.
-                    if begun || super::BRIEF.get() { break; }
+                    if begun || super::BRIEF.get() || super::EXTRA.get() != before { break; }
                     // The one that took over knows nothing of it.
                     if self.told > 0 { text = (AGAIN, None); }
                 }
@@ -443,7 +497,7 @@ mod tests {
             }
             thread::sleep(Duration::from_secs(5));
         });
-        (Claude { exe: "/nowhere/claude".into(), system: String::new(), model: "x".into(), program, call: None, owed: false, image: None, shown: 1, told: 0, first: String::new(), spare: None, usual: 0.05, least: 0.4 }, told)
+        (Claude { careful: false, ponder: false, exe: "/nowhere/claude".into(), system: String::new(), model: "x".into(), program, call: None, owed: false, image: None, shown: 1, told: 0, first: String::new(), spare: None, usual: 0.05, least: 0.4 }, told)
     }
     fn said(c: &mut Claude, what: &str, stop: bool) -> (Result<String>, String) {
         let mut all = String::new();
@@ -482,6 +536,21 @@ mod tests {
         assert!(c.fresh().unwrap() && c.spare.is_none());
         assert_eq!(said(&mut c, "a new task", false).0.unwrap(), "click 3");
         assert_eq!(text(&last), "a new task");
+    }
+    #[test]
+    fn standby_wins_once() {
+        let program = || {
+            let (tx, events) = mpsc::channel();
+            (Program { _alive: None, to: Box::new(Vec::<u8>::new()), events, back: Arc::new(Mutex::new(None)) }, tx)
+        };
+        let (primary, _quiet) = program();
+        let (ready, reply) = program();
+        let mut c = Claude { careful: false, ponder: false, exe: PathBuf::new(), system: String::new(), model: "x".into(), program: primary,
+            call: None, owed: false, image: None, shown: 1, told: 0, first: String::new(), spare: Some(ready), usual: 0.02, least: 0.4 };
+        reply.send(Event::Call { id: json!(1), commands: "click 2".into() }).unwrap();
+        let (r, all) = said(&mut c, "task", false);
+        assert_eq!((r.unwrap(), all.trim()), ("click 2".into(), "click 2"));
+        assert_eq!(super::super::EXTRA.get(), 1);
     }
     #[test]
     fn silence_is_noticed_and_what_is_wrong_is_told() {

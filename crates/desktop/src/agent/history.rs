@@ -26,12 +26,14 @@ pub fn with_history(session: &mut Session, request: &str, run: impl FnOnce(&mut 
     if reset { return Ok(Outcome { message:"Conversation cleared.".into(), ok:true }); }
     (session.entered, session.offhand, session.unseen, session.asking) = (false, false, false, false);
     session.opened_tool = None;
-    session.began = Some(Instant::now());
+    let at = Instant::now();
+    session.began = Some(at);
     session.history.current = None;
     session.history.volume = None;
     let off = session.memory.off;
     session.private_task = false;
     session.begin_place(request);
+    let _time = times::Task::start(at);
     session.list_progress = false;
     session.checkpoint_start(request);
     let low = request.to_lowercase();

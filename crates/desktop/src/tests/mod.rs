@@ -202,8 +202,12 @@ impl crate::providers::Model for Script {
         self.prompts.borrow_mut().push(user.to_owned());
         assert!(!self.replies.is_empty(), "asked once more than expected: {user}");
         let reply = self.replies.remove(0);
-        for chunk in reply.as_bytes().chunks(7) {
-            if !on_text(std::str::from_utf8(chunk).unwrap()) {
+        let mut rest = reply;
+        while !rest.is_empty() {
+            let n = rest.char_indices().nth(7).map_or(rest.len(), |(i, _)| i);
+            let (chunk, tail) = rest.split_at(n);
+            rest = tail;
+            if !on_text(chunk) {
                 break;
             }
         }

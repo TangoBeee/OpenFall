@@ -6,6 +6,8 @@ use super::*;
 const DEFAULT: &str = "claude-haiku-5-5";
 
 pub struct Anthropic {
+    careful: bool,
+    ponder: bool,
     pub(super) url: String,
     model: String,
     system: String,
@@ -39,11 +41,13 @@ impl Anthropic {
             auth,
             history: vec![],
             image: None,
-            cut: false,
+            cut: false, careful: false, ponder: false,
         }
     }
 }
 impl Model for Anthropic {
+    fn careful(&mut self, on: bool) { self.careful = on; }
+    fn ponder(&mut self, on: bool) { self.ponder = on; }
     fn label(&self) -> String {
         format!("Anthropic {}", self.model)
     }
@@ -65,6 +69,12 @@ impl Model for Anthropic {
         let _permit = super::limit::begin()?;
         // Only the newest screenshot stays in the history: older ones are stale and costly.
         strip_images(&mut self.history, "image", json!({"type":"text","text":"(earlier screenshot removed)"}));
+        let before = self.history.len();
+        let long;
+        let user = if self.careful && !self.ponder {
+            long = format!("{user}\n(Think briefly through all parts before acting.)");
+            long.as_str()
+        } else { user };
         match self.image.take() {
             Some(data) => self.history.push(json!({"role":"user","content":[
                 {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":data}},
@@ -76,6 +86,10 @@ impl Model for Anthropic {
             "none" | "minimal" => "low".to_string(),
             e => e.to_string(),
         };
+        let markers = ["haiku-5-5", "sonnet-5-5", "sonnet-5-6", "opus-5-5", "opus-5-6", "fable-5-1", "fable-5-2"].iter().any(|m| self.model.contains(m));
+        if markers && super::requested_effort().is_none() {
+            mark(&mut self.history, if self.ponder { "medium" } else { "low" });
+        }
         let mut body = json!({
             "model": self.model,
             "max_tokens": if super::BRIEF.get() { 128 } else { 16000 },
@@ -86,6 +100,7 @@ impl Model for Anthropic {
             "messages": self.history,
         });
         let mut headers = vec![self.auth.clone(), "anthropic-version: 2026-10-21".into()];
+        if markers { headers.push("anthropic-beta: mid-conversation-output-config-2026-07-01".into()); }
         // Server-side refusal fallback on the models that support it.
         if !super::BRIEF.get() && ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"].contains(&self.model.as_str()) {
             headers.push("anthropic-beta: server-side-fallback-2026-07-01".into());
@@ -151,11 +166,11 @@ impl Model for Anthropic {
         crate::providers::usage::record(&self.model, usage);
         result.or_else(|e| if e == EARLY { Ok(()) } else { Err(e) })
         .inspect_err(|_| {
-            self.history.pop();
+            self.history.truncate(before);
         })?;
         self.cut = stop == "max_tokens";
         if stop == "refusal" {
-            self.history.pop();
+            self.history.truncate(before);
             return Err("The model declined this request.".into());
         }
         // The thoughts of a model that declined are not sent back, the rest is.
@@ -170,4 +185,28 @@ impl Model for Anthropic {
         self.history.push(json!({"role":"assistant","content":blocks}));
         Ok(text)
     }
+}
+
+// Keep the cached prefix and the top-level effort unchanged.
+fn mark(history: &mut Vec<Value>, desired: &str) {
+    let current = history.iter().rev().find_map(|m| m["output_config"]["effort"].as_str()).unwrap_or("low");
+    if current != desired {
+        history.insert(history.len() - 1, json!({"role":"system","output_config":{"effort":desired}}));
+    }
+}
+
+#[test]
+fn effort_changes_only_at_the_tail() {
+    let mut h = vec![json!({"role":"user","content":"first"})];
+    mark(&mut h, "low");
+    assert_eq!(h.len(), 1);
+    h.push(json!({"role":"assistant","content":"click 1"}));
+    let prefix = h.clone();
+    h.push(json!({"role":"user","content":"failed"}));
+    mark(&mut h, "medium");
+    assert_eq!(&h[..2], prefix.as_slice());
+    assert_eq!(h[2]["output_config"]["effort"], "medium");
+    h.push(json!({"role":"user","content":"ok"}));
+    mark(&mut h, "low");
+    assert_eq!(h[4]["output_config"]["effort"], "low");
 }

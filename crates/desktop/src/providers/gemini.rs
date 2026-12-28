@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 pub const DEFAULT: &str = "gemini-3.1-flash-lite";
 
 pub struct Gemini {
+    careful: bool,
+    ponder: bool,
     model: String,
     system: String,
     header: String,
@@ -31,7 +33,7 @@ impl Gemini {
             header: format!("x-goog-api-key: {key}"),
             history: vec![],
             image: None,
-            cut: false,
+            cut: false, careful: false, ponder: false,
         })
     }
 
@@ -77,6 +79,8 @@ fn parse(line: &str, usage: &mut usage::Request, cut: &mut bool) -> Result<Strin
 }
 
 impl Model for Gemini {
+    fn careful(&mut self, on: bool) { self.careful = on; }
+    fn ponder(&mut self, on: bool) { self.ponder = on; }
     fn label(&self) -> String {
         format!("Gemini {}", self.model)
     }
@@ -102,6 +106,10 @@ impl Model for Gemini {
             self.model
         );
         let mut body = self.request(user);
+        if self.model.starts_with("gemini-3") {
+            let level = if self.ponder { "medium" } else if self.careful || !self.model.contains("flash") { "low" } else { "minimal" };
+            body["generationConfig"] = json!({"thinkingConfig":{"thinkingLevel":level}});
+        }
         if super::BRIEF.get() {
             body["generationConfig"] = json!({"maxOutputTokens":128});
             if self.model.starts_with("gemini-3") {
@@ -145,7 +153,7 @@ fn multimodal_request() {
         header: "private".into(),
         history: vec![],
         image: Some("abc".into()),
-        cut: false,
+        cut: false, careful: false, ponder: false,
     };
     let body = g.request("look");
     assert_eq!(body["systemInstruction"]["parts"][0]["text"], "rules");

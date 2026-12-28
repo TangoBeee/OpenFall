@@ -45,7 +45,7 @@ for bin in openfall openfall-runner openfall-tools OpenfallUI openfall-shortcut 
   lipo -create "$@" -output "$exe/$bin"
 done
 for arch in $archs; do rm -r "${stage:?}/$arch"; done
-cp build/Openfall.icns site/brand/openfall.svg LICENSE SECURITY.md "$app/Contents/Resources/"
+cp build/Openfall.icns site/brand/openfall.svg LICENSE THIRD-PARTY.md SECURITY.md "$app/Contents/Resources/"
 cp -R native/macos/turn/smart_turn.mlmodelc "$app/Contents/Resources/"
 cp native/macos/turn/LICENSE "$app/Contents/Resources/smart_turn-LICENSE"
 cp native/macos/meant/meant.bin "$app/Contents/Resources/"

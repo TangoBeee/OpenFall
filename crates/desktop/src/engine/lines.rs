@@ -202,7 +202,12 @@ fn mcp_tool_line(line: &str) -> Option<Result<Line, String>> {
 
 /// Parse one line, telling prose apart from commands. Known verbs with bad
 /// arguments stay hard errors.
+mod calls;
 pub fn parse_line(line: &str) -> Parsed {
+    if line == "invalid_call" { return Parsed::Line(Err("Incomplete or ambiguous call. Use one plain command per line.".into())); }
+    if let Some(hint) = line.strip_prefix("invalid_call ") {
+        return Parsed::Line(Err(format!("Broken call. If intended, reply with this plain line: {hint}")));
+    }
     let line = line.trim().trim_start_matches(['-', '*', '>']).trim();
     if let Some(res) = mcp_tool_line(line) { return Parsed::Line(res); }
     if let Some(text) = shell(line) { return Parsed::Line(Ok(Line::Act { verb: "run".into(), target: None, text: Some(text), expect: None, extra: vec![] })); }
@@ -712,6 +717,13 @@ impl Splitter {
         let mut out = vec![];
         let mut from = 0;
         while let Some(i) = self.buf[from..].find('\n').map(|i| from + i) {
+            if let Some(calls) = calls::read(&self.buf[..i], false) {
+                let Some(lines) = calls else { from = i + 1; continue };
+                out.extend(lines);
+                self.buf.drain(..=i);
+                from = 0;
+                continue;
+            }
             if goes_on(&self.buf[..i]) {
                 self.buf.replace_range(i..=i, "\\n");
                 from = i + 2;
@@ -725,6 +737,7 @@ impl Splitter {
     }
     pub fn finish(&mut self) -> Option<String> {
         let mut rest = std::mem::take(&mut self.buf);
+        if let Some(Some(lines)) = calls::read(&rest, true) { return Some(lines.join("\n")); }
         // The reply ended in the middle of its last text: that is all of it.
         if goes_on(&rest) && ["done", "ask", "say"].iter().any(|v| rest.trim_start_matches(['-', '*', '>', ' ']).to_lowercase().starts_with(v)) { rest.push('"'); }
         if let Some(all) = unwrapped(&rest) { rest = all.join("\n"); }

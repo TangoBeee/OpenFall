@@ -8,6 +8,8 @@ const CONTEXT: u64 = 16_384;
 const LEAST: u64 = 8000;
 
 pub struct Ollama {
+    careful: bool,
+    ponder: bool,
     root: String,
     model: String,
     history: Vec<Value>,
@@ -15,6 +17,7 @@ pub struct Ollama {
     context: u64,
     /// What to say about thinking; None where the model cannot do it.
     think: Option<Value>,
+    levels: Value,
     /// Tokens for one reply.
     reply: u64,
     room: usize,
@@ -64,12 +67,16 @@ impl Ollama {
         // Thoughts count as reply, and some models have them whatever they are told.
         let reply = if BRIEF.get() { 128 } else if thinks(&show) { 4000 } else { 1500 }.min(context / 4);
         let room = local::room(context, reply, system, sees);
-        Ok(Self { root: root.into(), model, history: vec![json!({"role":"system","content":system})], sees, context, think, reply, room, image: None, cut: false })
+        Ok(Self { careful: false, ponder: false, levels: show["thinking"].clone(), root: root.into(), model, history: vec![json!({"role":"system","content":system})], sees, context, think, reply, room, image: None, cut: false })
     }
     fn body(&self) -> Value {
         let mut body = json!({"model":self.model,"messages":self.history,"stream":true,
             "options":{"num_ctx":self.context,"num_predict":self.reply,"temperature":0}});
-        if let Some(t) = &self.think { body["think"] = t.clone(); }
+        if let Some(t) = &self.think {
+            let level = if self.ponder { "medium" } else { "low" };
+            body["think"] = if !(self.careful || self.ponder) || super::requested_effort().is_some() { t.clone() }
+                else if self.levels["values"].as_array().is_some_and(|a| a.iter().any(|v| v == level)) { json!(level) } else { json!(true) };
+        }
         body
     }
     fn ask(&mut self, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
@@ -102,6 +109,8 @@ impl Ollama {
 }
 
 impl Model for Ollama {
+    fn careful(&mut self, on: bool) { self.careful = on; }
+    fn ponder(&mut self, on: bool) { self.ponder = on; }
     fn label(&self) -> String { format!("ollama {}", self.model) }
     fn sees(&self) -> bool { self.sees }
     fn truncated(&self) -> bool { self.cut }

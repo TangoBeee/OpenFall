@@ -32,7 +32,7 @@ impl OpenAi {
             "openrouter" => (
                 "https://openrouter.ai/api/v1".into(),
                 env::var("OPENROUTER_API_KEY").ok().or_else(|| stored_key("openrouter")),
-                "anthropic/claude-haiku-5.5",
+                super::models::ROUTER_DEFAULT,
             ),
             _ => (
                 env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into()),
@@ -99,7 +99,7 @@ impl OpenAi {
         if self.model == "gpt-4.1-mini" { return None; }
         // Not every server knows the field: elsewhere it is sent only when the person asks for it.
         if set.is_none() && !self.hosted() && !self.router() { return None; }
-        let effort = set.unwrap_or_else(|| if self.careful || self.ponder { "low" } else { "none" }.into());
+        let effort = set.unwrap_or_else(|| if self.ponder { "medium" } else if self.careful { "low" } else { "none" }.into());
         if effort == "none" && self.must_think { return Some("low".into()); }
         (!effort.is_empty() && effort != "default").then_some(effort)
     }
@@ -109,6 +109,24 @@ impl OpenAi {
         // The hosted OpenAI models reject or ignore `temperature`; other servers keep it.
         if !self.hosted() { body["temperature"] = json!(0); }
         if self.router() {
+            let id = self.model.to_ascii_lowercase();
+            if id.starts_with("anthropic/claude-") {
+                let messages = body["messages"].as_array_mut().unwrap();
+                for i in [0, messages.len() - 1] {
+                    let content = &mut messages[i]["content"];
+                    if content.is_string() { *content = json!([{"type":"text","text":content}]); }
+                    if let Some(block) = content.as_array_mut().and_then(|a| a.last_mut()) {
+                        block["cache_control"] = json!({"type":"ephemeral"});
+                    }
+                }
+            } else if !id.starts_with("google/gemini-") && !(id.starts_with("openai/gpt-") && !id.starts_with("openai/gpt-oss")) {
+                // Unknown weights get the private route too. Never retry without it.
+                body["provider"] = json!({"zdr":true,"data_collection":"deny"});
+                if id.split(':').next() == Some(super::models::ROUTER_DEFAULT) {
+                    body["provider"]["only"] = json!(["fireworks","baseten","inference-net","modal","morph","together"]);
+                    body["service_tier"] = json!("ultrafast");
+                }
+            }
             // It checks the balance against the longest reply allowed, and thoughts count as reply.
             body["max_tokens"] = json!(if matches!(effort.as_deref(), Some("none" | "minimal" | "low")) { 4000 } else { 16000 });
             if let Some(e) = effort { body["reasoning"] = json!({"effort":e}); }
@@ -125,7 +143,9 @@ impl OpenAi {
     fn adapt(&mut self, body: &Value, error: &str) -> bool {
         let error = error.to_lowercase();
         let effort = ["reasoning", "effort", "thinking"].iter().any(|w| error.contains(w));
-        if error.contains("temperature") && body.get("temperature").is_some() {
+        if body.get("service_tier").is_some() && ["service_tier", "service tier", "ultrafast", "unsupported field", "unrecognized request argument"].iter().any(|w| error.contains(w)) {
+            self.refused.push("service_tier");
+        } else if error.contains("temperature") && body.get("temperature").is_some() {
             self.refused.push("temperature");
         } else if effort && !self.must_think && (body["reasoning_effort"] == "none" || body["reasoning"]["effort"] == "none") {
             // Not every model can answer without thinking.
@@ -225,6 +245,7 @@ impl Model for OpenAi {
         let mut generation = None;
         let mut usage = crate::providers::usage::Request::default();
         let mut cut = false;
+        let mut unnamed = false;
         let result = loop {
             let body = self.body(self.effort());
             let result = post_stream(&self.url, &self.headers, &body, gate, &mut |line| {
@@ -244,7 +265,10 @@ impl Model for OpenAi {
                     let changed = ev["id"].as_str().is_some_and(|id| {
                         generation.replace(id.to_owned()).is_some_and(|old| old != id)
                     });
-                    let start = delta["role"] == "assistant" && delta["content"].as_str().unwrap_or_default().is_empty();
+                    // Some services name the role in every piece, the empty last one too: that starts nothing over.
+                    let named = delta["role"] == "assistant";
+                    let start = named && unnamed && delta["content"].as_str().unwrap_or_default().is_empty();
+                    unnamed |= !named && delta["content"].is_string();
                     if changed || (start && !deltas.text.is_empty()) {
                         if !on_text("") { return Err(EARLY.into()); }
                         deltas = Default::default();
@@ -297,4 +321,31 @@ fn each_service_gets_the_fields_it_knows() {
     assert_eq!(body["reasoning_effort"], "low");
     assert!(own.adapt(&body, "Unrecognized request argument: reasoning_effort"));
     assert!(ask(&own, Some("low")).get("reasoning_effort").is_none());
+}
+
+#[test]
+fn router_keeps_privacy_and_caches_claude() {
+    let at = |model| OpenAi::build("openrouter", "https://openrouter.ai/api/v1", model, vec![], "rules");
+    let mut quick = at(super::models::ROUTER_DEFAULT);
+    let first = quick.body(None);
+    assert_eq!(first["service_tier"], "ultrafast");
+    assert_eq!(first["provider"]["only"].as_array().unwrap().len(), 6);
+    assert!(quick.adapt(&first, "unsupported service_tier"));
+    let again = quick.body(None);
+    assert!(again.get("service_tier").is_none());
+    assert_eq!(again["provider"], first["provider"]);
+    assert_eq!(again["model"], first["model"]);
+    let chosen = at("qwen/example").body(None);
+    assert_eq!(chosen["provider"], json!({"zdr":true,"data_collection":"deny"}));
+    assert_eq!(chosen["model"], "qwen/example");
+    assert!(chosen.get("service_tier").is_none());
+    let mut claude = at("anthropic/claude-haiku-5.5");
+    claude.history.push(json!({"role":"user","content":"task"}));
+    claude.history.push(json!({"role":"assistant","content":"click 1"}));
+    claude.history.push(json!({"role":"user","content":[{"type":"image_url"},{"type":"text","text":"next"}]}));
+    let body = claude.body(None);
+    assert!(body.get("provider").is_none() && body.get("service_tier").is_none());
+    for (i,j) in [(0,0),(3,1)] { assert_eq!(body["messages"][i]["content"][j]["cache_control"]["type"], "ephemeral"); }
+    assert_eq!(body["messages"][1]["content"], "task");
+    assert_eq!(claude.history[0]["content"], "rules");
 }

@@ -41,11 +41,13 @@ pub(crate) mod telling;
 pub(crate) mod which;
 
 pub use history::{with_history, Conversation, Marked};
+pub(crate) mod times;
 pub use prompt::SYSTEM;
 pub use shortcuts::{local, sure};
 
 #[derive(Default)]
 pub(crate) struct TaskState {
+    clock: std::sync::Mutex<Option<Instant>>,
     pub budget: std::sync::Mutex<crate::providers::limit::Budget>,
     pub hidden: std::sync::atomic::AtomicBool,
     pub live: std::sync::Mutex<crate::ui::show::LiveStatus>,
@@ -99,6 +101,7 @@ pub(crate) fn public_text(text: &str) -> &str {
 
 pub(crate) fn trace(started: Instant, what: &str) {
     if is_private() { return; }
+    let started = times::clock(started);
     diary::timed(what);
     if std::env::var_os("OPENFALL_TRACE").is_some() {
         eprintln!("[{:>7.1} ms] {}", started.elapsed().as_secs_f64() * 1000., crate::providers::redact::scrub(what));
@@ -122,6 +125,7 @@ fn window_place_private_timing() {
 fn timing(dir: &std::path::Path, started: Instant, what: &str) -> std::io::Result<()> {
     use std::io::Write;
     if is_private() { return Ok(()); }
+    let what = if what.starts_with("no step:") { "no step" } else { what };
     let path = dir.join("timing.log");
     let full = std::fs::symlink_metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
     let mut open = std::fs::OpenOptions::new();
@@ -133,7 +137,7 @@ fn timing(dir: &std::path::Path, started: Instant, what: &str) -> std::io::Resul
 }
 
 /// The kind of a step without its contents: `Fill`, `Click`.
-fn kind(step: &crate::engine::session::Step) -> String {
+pub(crate) fn kind(step: &crate::engine::session::Step) -> String {
     format!("{step:?}").chars().take_while(|c| c.is_alphanumeric()).collect()
 }
 
@@ -366,6 +370,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     let mut useful = useful_before;
     // The last turn brought trouble: think before the next one.
     let mut trouble = false;
+    let mut first_reply = true;
     // Whether any step ran at all.
     let mut tried = useful_before > 0;
     // Switches flipped and things added so far. True once a second press was held back.
@@ -791,7 +796,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         if loads { changed |= session.catch_up(true, gate)?.moved; }
                         match wait {
                             crate::engine::session::Step::Pause { secs } => if !loads { session.until_quiet(Duration::from_secs_f64(secs), gate)?; },
-                            wait => { let _ = session.run(&wait, gate); }
+                            wait => if !session.run(&wait, gate).is_ok_and(|v| v["verified"] == true) {
+                                gate.check()?;
+                                feedback.push("✗ The expected text did not appear. Check the new screen.".into());
+                                halted = true;
+                                return Ok(());
+                            }
                         }
                         loading = false;
                     }
@@ -816,19 +826,37 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         halted = true;
                         return Ok(());
                     }
-                    let resolve = |s: &Session| act.step(&|label, edit| s.called_so(act.verb(), label, edit));
-                    let mut step = resolve(session);
+                    if loading && matches!(&act, Line::Act { target: Some(crate::engine::lines::Target::Label(_)), .. }) {
+                        changed |= session.catch_up(true, gate)?.moved;
+                        loading = false;
+                    }
+                    let resolve = |s: &Session, changed: bool| act.step(&|label, edit| {
+                        if changed && matches!(act.verb(), "click" | "fill" | "focus" | "hover" | "double_click" | "right_click") {
+                            s.only(label, edit).ok_or_else(|| format!("No control named {label:?} uniquely matches."))
+                        } else { s.called_so(act.verb(), label, edit) }
+                    });
+                    let mut step = resolve(session, changed);
                     if step.as_ref().is_err_and(|e| e.starts_with("No control named")) {
+                        trace(started, "waiting for control");
                         // It may have come since the last look, or come with the page that is loading.
                         changed |= session.catch_up(session.on_the_way(), gate)?.moved;
                         loading = false;
                         feedback.extend(session.clear_way(gate)?);
                         session.glance(gate)?;
-                        step = resolve(session);
-                        // Or it is on this page, further down.
-                        if let (Err(_), Line::Act { target: Some(crate::engine::lines::Target::Label(name)), .. }) = (&step, &act) {
-                            if session.fetch(name, gate)? { step = resolve(session); }
+                        step = resolve(session, changed);
+                        // A dialog can appear just after its parent stops changing.
+                        let until = Instant::now() + Duration::from_millis(900);
+                        while ran > 0 && step.as_ref().is_err_and(|e| e.starts_with("No control named")) && Instant::now() < until {
+                            gate.sleep(Duration::from_millis(60))?;
+                            if gate.waiting() { halted = true; return Ok(()); }
+                            changed |= session.catch_up(false, gate)?.moved;
+                            step = resolve(session, changed);
                         }
+                        // Or it is on this page, further down.
+                        if let (Err(e), Line::Act { target: Some(crate::engine::lines::Target::Label(name)), .. }) = (&step, &act) {
+                            if e.starts_with("No control named") && session.fetch(name, gate)? { step = resolve(session, changed); }
+                        }
+                        trace(started, "control checked");
                     }
                     let mut step = match step {
                         Ok(s) => s,
@@ -1094,7 +1122,6 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     opened = matches!(step, Step::Open { .. } | Step::Goto { .. });
                     // Going to a field shows nothing by itself: the text that follows is what counts.
                     let field = matches!(step, Step::Click { id, expect: None } | Step::Focus { id } if session.is_field(id));
-                    trace(started, &format!("{} step started", kind(&step)));
                     if !added && items > 0 { before_it.look(&session.rows()); }
                     let its_own = !added && items > 0 && (ranked.as_ref().is_some_and(|r| r.took(guard::by_id(&act), &label))
                         || step.target().is_some() && ranked.as_ref().and_then(|r| r.one()).and_then(|name| session.own_add(name)) == step.target());
@@ -1157,7 +1184,6 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     if result.is_ok() && !matches!(step, crate::engine::session::Step::Look | crate::engine::session::Step::Zoom(_) | crate::engine::session::Step::ZoomAt(_)) {
                         if let Some(rt) = live { rt.settled(session, gate)?; }
                     }
-                    trace(started, &format!("{} {}", kind(&step), if result.is_ok() { "step returned" } else { "step failed" }));
                     match result {
                         Ok(mut v) => {
                             unseen |= looks && v["screenshot"] == "unavailable";
@@ -1172,6 +1198,10 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                             // What it waits for may be out of sight, and to wait for it has changed nothing.
                             if let (Step::Wait { text, absent: false, .. }, false) = (&step, ok) { each.missed(text, session); waited = true; }
                             if ok {
+                                // A verified action on the new page settles the earlier navigation.
+                                // Keep changed set: coordinates and ids still belong to the old page.
+                                if big && !loading && !followed && !covered && !guard::big_change(&step, &v)
+                                    && matches!(step, Step::Fill { .. } | Step::Click { .. }) { big = false; }
                                 verified += 1;
                                 last_line = line.to_string();
                                 if let Step::Click { id, .. } = &step { let name = session.button_told(*id); missed.retain(|m| Some(m) != name.as_ref()); }
@@ -1343,9 +1373,11 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             }
             let (mut stop_early, mut stuck) = (false, crate::providers::stuck::Stuck::default());
             let mut attempt = 0u64;
-            // Not at first: a small model that thinks before its first step often answers as if it had
-            // tried already ("I was not able to"). Most screens speak for themselves.
-            model.careful(trouble || long);
+            let extras = crate::providers::EXTRA.get();
+            let (careful, ponder) = thinking(if session.user_request.is_empty() { request } else { &session.user_request }, first_reply, trouble);
+            model.careful(careful);
+            model.ponder(ponder);
+            first_reply = false;
             let mut asked = Instant::now();
             let mut notified = false;
             let _stretch = crate::ui::show::stretch("Waiting for reply");
@@ -1377,11 +1409,13 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 // Nothing ran yet and the provider hiccuped (connect error, 5xx): wait a moment, try once
                 // more. Its limit per minute passes by itself, and a shorter conversation helps.
                 let reconnect = session.book.is_some() && (session.list_progress || started.elapsed() >= Duration::from_secs(30));
-                if r.is_err() && (attempt <= 4 || reconnect) && failure.is_none() && !got_line {
+                if r.is_err() && extras == crate::providers::EXTRA.get() && (attempt <= 4 || reconnect) && failure.is_none() && !got_line {
                     if let Some(f) = crate::providers::failure::take().filter(|f| f.transient() && (attempt == 1 || f.busy() && attempt <= 4 || reconnect && f.network)) {
                         trace(started, "transient provider error, retrying");
                         if !f.busy() && !reconnect { session.show.status("Retrying"); }
+                        trace(started, "waiting for provider");
                         let delay = wait_for_provider(session, gate, &f, &mut notified)?;
+                        trace(started, "provider ready");
                         worked.1 += delay;
                         asked += delay;
                         if f.network && reconnect {
@@ -2397,4 +2431,17 @@ fn long_task_invalid_second_wait() {
     let mut s = Session::new(Box::<crate::platform::Notes>::default(), true);
     let f = crate::providers::failure::Failure { status: Some(429), retry_after: Some(u64::MAX), ..Default::default() };
     assert!(wait_for_provider(&mut s, &crate::mcp::Control::default(), &f, &mut true).is_err());
+}
+
+fn thinking(request: &str, first: bool, trouble: bool) -> (bool, bool) {
+    (first && request.split_whitespace().nth(25).is_some(), trouble)
+}
+
+#[test]
+fn thought_on_the_first_long_turn_and_after_trouble() {
+    let long = "word ".repeat(26);
+    assert_eq!(thinking("open this", true, false), (false, false));
+    assert_eq!(thinking(&long, true, false), (true, false));
+    assert_eq!(thinking(&long, false, false), (false, false));
+    assert_eq!(thinking("open this", false, true), (false, true));
 }

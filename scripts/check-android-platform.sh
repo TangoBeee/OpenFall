@@ -15,3 +15,5 @@ check 34 "Install platform 35 or newer."
 check 35 "Android build tools missing."
 check 34.9 "Install platform 35 or newer."
 check 37.0 "Android build tools missing."
+# The APK ships the same notices as the desktop packages.
+test -s THIRD-PARTY.md || { echo "Missing THIRD-PARTY.md" >&2; exit 1; }

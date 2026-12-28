@@ -471,3 +471,9 @@ pub(crate) fn post_stream(url: &str, headers: &[String], body: &Value, gate: &dy
         }
     }
 }
+
+thread_local! { pub(crate) static EXTRA: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+fn extra() {
+    EXTRA.set(EXTRA.get() + 1);
+    crate::agent::trace(Instant::now(), "silent model extra request");
+}

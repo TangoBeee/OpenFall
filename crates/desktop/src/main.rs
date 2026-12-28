@@ -40,6 +40,7 @@ const USAGE: &str = concat!("Openfall ", env!("CARGO_PKG_VERSION"), " — let yo
   openfall setup claude-code|codex|antigravity [--demo]
   openfall models add NAME --base-url URL --model M [--key-from-store NAME]
   openfall models test NAME              list server models before using --provider NAME
+  openfall timing                        last 10 tasks, newest first (seconds model, silent model, doing, waiting, then extra requests)
   openfall usage                         daily token totals and estimated costs
   openfall key anthropic|openai|openrouter|gemini|NAME   store an API key (read from stdin)
   openfall doctor                        check permissions and agents
@@ -74,6 +75,7 @@ fn run() -> Result<(), String> {
     let demo = args.iter().any(|s| s == "--demo");
     match args.first().map(String::as_str) {
         Some("agents") => cli::agents::command(),
+        Some("timing") => agent::times::print()?,
         Some("usage") => usage::print()?,
         Some("models") if args.len() > 1 => cli::models::command(&args[1..])?,
         Some("models") => cli::models::list(),

@@ -241,3 +241,10 @@ fn a_field_a_server_refuses_is_left_out_from_then_on() {
     let asked: Vec<_> = seen.lock().unwrap().iter().map(|(_, b)| b.get("temperature").is_some()).collect();
     assert_eq!(asked, [true, false, false]);
 }
+
+#[test]
+fn a_role_in_every_piece_does_not_start_the_reply_over() {
+    let piece = |text: &str, end: Value| json!({"id":"a","choices":[{"delta":{"role":"assistant","content":text},"finish_reason":end}]});
+    let (root, _) = stub(vec![(200, sse(&[piece("", Value::Null), piece("open ", Value::Null), piece("\"Notes\"", Value::Null), piece("", json!("stop"))]))]);
+    assert_eq!(OpenAi::build("openrouter", &root, "m", vec![], "rules").turn("go", &Go, &mut |_| true).unwrap(), "open \"Notes\"");
+}

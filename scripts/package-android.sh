@@ -52,7 +52,8 @@ compile() {
 }
 compile "$@"
 "$tools/d8" --lib "$jar" --min-api 30 --output "$work" "$work"/classes/org/openfall/*.class
-(cd "$work" && zip -q -0 raw.apk classes.dex lib/arm64-v8a/libopenfall.so)
+cp THIRD-PARTY.md "$work/"
+(cd "$work" && zip -q -0 raw.apk THIRD-PARTY.md classes.dex lib/arm64-v8a/libopenfall.so)
 "$tools/zipalign" -f 4 "$work/raw.apk" "$work/aligned.apk"
 keytool -genkeypair -keystore "$work/debug.p12" -alias debug -storepass android -keypass android \
     -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Openfall Debug"

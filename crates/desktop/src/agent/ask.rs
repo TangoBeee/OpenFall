@@ -193,10 +193,13 @@ pub(crate) fn run(session: &mut Session, gate: &dyn Gate, text: &str, heard: boo
     let mut sources = format!("{text} {} {}", chrono::Local::now().format("%-d %-m %Y %H %M"), session.history.context());
     let mut checked = false;
     if let Some(Ok(f)) = &found { sources.push_str(f); }
-    for _ in 0..MOST {
+    for turn in 0..MOST {
         gate.check()?;
         if gate.waiting() { break; }
         session.show.status("Thinking");
+        let (careful, ponder) = super::thinking(text, turn == 0, false);
+        model.careful(careful);
+        model.ponder(ponder);
         trace(started, &format!("question sent ({} chars)", prompt.len()));
         // Whatever is wrong with the provider is dealt with where every other request deals with it.
         let Ok(said) = reply(session, model, &prompt, gate) else { gate.check()?; break };

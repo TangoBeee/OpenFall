@@ -151,7 +151,7 @@ fn entries((codex, made): (Vec<String>, Option<String>), ollama: Vec<String>, lm
         json!({"id":"gemini","name":"Gemini","route":"builtin","available":crate::providers::has_key("gemini"),"models":[crate::providers::gemini::DEFAULT],"hint":"Use openfall key gemini."}),
         json!({"id":"openai","name":"OpenAI API","route":"builtin","available":crate::providers::has_key("openai"),"models":["gpt-6-luna","gpt-6-sol","gpt-6-astra"],
          "hint":"Your OpenAI key, or any compatible server via OPENAI_BASE_URL."}),
-        json!({"id":"openrouter","name":"OpenRouter","route":"builtin","available":crate::providers::has_key("openrouter"),"models":["anthropic/claude-haiku-5.5","google/gemini-3.1-flash-lite","openai/gpt-6-luna"],
+        json!({"id":"openrouter","name":"OpenRouter","route":"builtin","available":crate::providers::has_key("openrouter"),"models":[ROUTER_DEFAULT,"anthropic/claude-haiku-5.5","google/gemini-3.1-flash-lite","openai/gpt-6-luna"],
          "hint":"Your OpenRouter key."}),
         json!({"id":"ollama","name":"Ollama","route":"builtin","available":!ollama.is_empty(),"models":ollama,
          "hint":"Local models, nothing leaves this computer. Listed while Ollama runs. Needs a capable model (8B+ recommended)."}),
@@ -334,3 +334,5 @@ fn the_menu_starts_with_the_small_model() {
     let of = |id: &str| all.iter().find(|a| a["id"] == id).unwrap()["models"][0].clone();
     assert_eq!((of("anthropic"), of("openai")), (json!("claude-haiku-5-5"), json!("gpt-6-luna")));
 }
+
+pub(super) const ROUTER_DEFAULT: &str = "deepseek/deepseek-v4.1-flash-1214";

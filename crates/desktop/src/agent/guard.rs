@@ -17,6 +17,7 @@ pub const VERBS: &[&str] = &[
 
 /// A parse error for a line that never was a command (the model chatted).
 pub fn is_prose(line: &str, error: &str) -> bool {
+    if line.starts_with("invalid_call ") { return false; }
     // "Click the cheapest one and look at its page.": a sentence, though it starts like a command.
     if !line.contains(['"', '#']) && !line.contains(char::is_numeric) && line.split_whitespace().count() > 4 { return true; }
     if !error.starts_with("Unknown command") {

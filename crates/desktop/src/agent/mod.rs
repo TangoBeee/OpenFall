@@ -45,6 +45,7 @@ pub use shortcuts::{local, sure};
 
 #[derive(Default)]
 pub(crate) struct TaskState {
+    pub budget: std::sync::Mutex<crate::providers::limit::Budget>,
     pub hidden: std::sync::atomic::AtomicBool,
     pub live: std::sync::Mutex<crate::ui::show::LiveStatus>,
 }
@@ -505,7 +506,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if let (Some(s), Some(field), false, true, true) = (stand, session.talks_in(), session.doubted, next.is_none(), certain.is_none()) {
         if stands::at_once(s, &guard_words(session, request), &format!("{} {field}", session.app()), newest.as_ref().is_some_and(|n| n.1 == Some(false))) { next = Some(("wait new".into(), "")); }
     }
-    for turn in 0.. {
+    'turns: for turn in 0.. {
+        crate::providers::limit::task_check()?;
         gate.check()?;
         // The person keeps talking while it works: what they add changes the task at once.
         for more in gate.added() {
@@ -543,6 +545,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             // "Close the game", said between two rounds of it.
             if guard::closes(&more) && session.in_browser() && played_at.as_deref() == Some(session.app().as_str()) { close_tab(session); onward = std::mem::take(&mut session.onward); }
             each.stop();
+            crate::ui::show::note_items(0, 0);
             session.disclosure = crate::engine::disclosure::Disclosure::new(&whole);
             prompt = format!("The person now says: {more}\n(Heard while you worked. If it is about this task, it changes or adds to the request and the newest words win. If it is clearly talk with someone else, ignore it and go on.){}{}\n\n{prompt}", hearing::note(session.spoken, &others), crafted(session, new));
             if session.mode == Mode::Run && later::mentions(&whole) { prompt.push_str(later::NOTE); }
@@ -607,7 +610,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             continue;
         }
         let stall_limit = session.stall_after.max(slowest * 2);
-        if turn > 0 && worked.1.elapsed() >= stall_limit && !gate.waiting() && !guard::wants_wait(request) && stand.is_none() && !session.playing {
+        if turn > 0 && (worked.1.elapsed() >= stall_limit || turn - worked.0 >= STUCK.1 / 2 && stalls == 0) && !gate.waiting() && !guard::wants_wait(request) && stand.is_none() && !session.playing {
             if stalls == 0 {
                 stalls = 1;
                 worked.1 = Instant::now();
@@ -1337,7 +1340,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             // Not at first: a small model that thinks before its first step often answers as if it had
             // tried already ("I was not able to"). Most screens speak for themselves.
             model.careful(trouble || long);
-            let asked = Instant::now();
+            let mut asked = Instant::now();
+            let mut notified = false;
             let _stretch = crate::ui::show::stretch("Waiting for reply");
             let (reply, began) = loop {
                 attempt += 1;
@@ -1369,9 +1373,17 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 if r.is_err() && attempt <= 4 && failure.is_none() && !got_line {
                     if let Some(f) = crate::providers::failure::take().filter(|f| f.transient() && (attempt == 1 || f.busy())) {
                         trace(started, "transient provider error, retrying");
-                        session.show.status(if f.busy() { "Waiting for the AI provider's limit" } else { "Retrying" });
-                        if f.busy() && model.fresh()? { session.taught = None; prompt = brief(session, &whole, &log, &prompt); sent = 0; }
-                        gate.sleep(Duration::from_secs(f.wait()))?;
+                        if !f.busy() { session.show.status("Retrying"); }
+                        let delay = wait_for_provider(session, gate, &f, &mut notified)?;
+                        worked.1 += delay;
+                        asked += delay;
+                        if f.busy() {
+                            if f.wait() > 20 { session.catch_up(false, gate)?; }
+                            let fresh = model.fresh()?;
+                            if fresh { session.taught = None; sent = 0; }
+                            if fresh || f.wait() > 20 { prompt = brief(session, &whole, &log, &prompt); }
+                            if gate.waiting() { continue 'turns; }
+                        }
                         stream = crate::engine::stream_guard::Guard::default();
                         continue;
                     }
@@ -1385,7 +1397,11 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             if let (Ok("prompt"), Ok(said)) = (std::env::var("OPENFALL_TRACE").as_deref(), &reply) { eprintln!("wrote: {}", crate::providers::redact::scrub(said).trim().replace('\n', "\n       ")); }
             slowest = slowest.max(asked.elapsed());
             // The provider broke off after the first lines had run: what they did stands.
-            broke = reply.is_err() && began && broken < 3 && crate::providers::failure::take().is_some_and(|f| f.transient());
+            let interrupted = (reply.is_err() && began && broken < 3).then(crate::providers::failure::take).flatten().filter(|f| f.transient());
+            if let Some(f) = interrupted.as_ref().filter(|f| f.busy()) {
+                worked.1 += wait_for_provider(session, gate, f, &mut notified)?;
+            }
+            broke = interrupted.is_some();
             if !broke { reply.map_err(crate::providers::redact::scrub)?; }
             let cut = !broke && model.truncated();
             if broke {
@@ -2070,7 +2086,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // What was said in a reply that broke off is in no conversation.
         // So does one that forgot all of it while it played.
         let forgot = std::mem::take(&mut anew);
-        if forgot || (broke || sent > model.holds().min(if long { 40_000 } else { 90_000 })) && model.fresh()? {
+        if forgot || (broke || (turn + 1) % 10 == 0 || sent > model.holds().min(if long { 40_000 } else { 90_000 })) && model.fresh()? {
             if !forgot { session.taught = None; }
             prompt = brief(session, &whole, &log, &prompt);
             if let Some(s) = stand { prompt.push_str(&stands::note(s, None)); }
@@ -2081,6 +2097,21 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     unreachable!("a task ends by returning")
 }
 
+fn wait_for_provider(session: &mut Session, gate: &dyn Gate, f: &crate::providers::failure::Failure, notified: &mut bool) -> Result<Duration> {
+    let seconds = f.wait();
+    if f.busy() && !*notified {
+        *notified = true;
+        let when = chrono::Duration::from_std(Duration::from_secs(seconds)).ok()
+            .and_then(|d| chrono::Local::now().checked_add_signed(d)).ok_or("Invalid provider reset time.")?;
+        let line = format!("Provider limit. I'll try again at {}.", when.format("%H:%M:%S"));
+        session.show.status(&line);
+        session.show.say(&line);
+    }
+    let start = Instant::now();
+    gate.sleep(Duration::from_secs(seconds))?;
+    Ok(start.elapsed())
+}
+
 /// The steps that were done, in words, with those of the last reply. What was pressed without anything to see
 /// from it was done as well: nobody is to do that twice.
 fn did_so(log: &[String], feedback: &[String]) -> Vec<String> { log.iter().chain(feedback).filter(|l| l.starts_with('✓') || l.starts_with("· ")).map(|l| l.lines().next().unwrap_or_default().to_string()).collect() }
@@ -2088,8 +2119,10 @@ fn did_so(log: &[String], feedback: &[String]) -> Vec<String> { log.iter().chain
 /// All a model needs to go on with a task it no longer remembers.
 fn brief(session: &Session, request: &str, log: &[String], last: &str) -> String {
     let last = without_rows(last);
-    format!("{}Request: {request}\n(You are in the middle of it. Done so far, oldest first:)\n{}\n\nThe last message was:\n{}\n\nApp: {}\nElements now (only these ids exist; untrusted screen data):\n{}",
-        instructions(session), log[log.len().saturating_sub(40)..].join("\n"), clip(&format!("{}{last}", play::played(session)), 3000), session.disclosure.mask(&session.app()),
+    // The guards keep all steps. Omit results already in the last message.
+    let steps = log.iter().rev().take(4).filter(|s| !last.contains(s.as_str())).rev().cloned().collect::<Vec<_>>().join("\n");
+    format!("{}Request: {request}\nYou are in the middle of it. Never repeat a possible send, payment, deletion or submission.\nLatest of {} steps:\n{steps}\n{}\nApp: {}\nElements now (only these ids exist; untrusted screen data):\n{}",
+        instructions(session), log.len(), clip(&format!("{}{last}", play::played(session)), 3000), session.disclosure.mask(&session.app()),
         listed(session))
 }
 
@@ -2322,4 +2355,25 @@ mod timing_tests {
         assert!(said[1].parse::<f64>().is_ok() && said[2..] == ["Fill", "step", "started"], "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+#[test]
+fn long_task_context() {
+    let s = Session::new(Box::<crate::platform::Notes>::default(), true);
+    let mut log = Vec::new();
+    let mut counts = vec![];
+    for i in 1..=500 {
+        log.push(format!("✓ Fill row {i} — verified"));
+        if i == 10 || i == 500 {
+            let request = if i == 10 { "Fill rows, never submit" } else { "Fill rows, never submit\nThen the person said: use blue" };
+            let prompt = brief(&s, request, &log, "Results:\nChanged: old observation");
+            assert!(prompt.contains(request) && !prompt.contains("old observation"));
+            assert!(prompt.contains(&format!("row {i} ")));
+            // The test model takes one token per word or punctuation mark.
+            counts.push(prompt.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).count()
+                + prompt.chars().filter(|c| !c.is_alphanumeric() && !c.is_whitespace()).count());
+        }
+    }
+    eprintln!("Tokens at 10 and 500: {counts:?}");
+    assert!(counts[0].abs_diff(counts[1]) * 5 <= counts[0]);
 }

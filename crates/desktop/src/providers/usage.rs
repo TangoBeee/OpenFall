@@ -109,6 +109,7 @@ impl Request {
 /// Call once per completed response, including Realtime response.done.
 pub fn record(model: &str, mut request: Request) {
     request.reported = request.usd;
+    crate::agent::private_flag().budget.lock().unwrap().charge(request.reported);
     let missing = request.reported.is_none();
     if request == Request::default() {
         let _ = super::limit::inspect(true);

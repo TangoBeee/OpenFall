@@ -120,6 +120,7 @@ pub(super) fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, m
     // The word for the own side; the longest that the other one has taken, and how often it did not come.
     let (mut side, mut slowest, mut vain) = (None::<String>, 0f64, 0);
     // Moves in a row that did not happen, ends that were none, replies without a command, and those that never came.
+    let mut notified = false;
     let (mut failed, mut early, mut quiet, mut lost, mut turn) = (0, 0, 0, 0, 0);
     let mut history: Vec<String> = vec![];
     loop {
@@ -172,7 +173,7 @@ pub(super) fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, m
             let Some(f) = may else { return Err(scrub(e)); };
             lost += 1;
             super::trace(started, "transient provider error, retrying");
-            gate.sleep(Duration::from_secs(f.wait()))?;
+            super::wait_for_provider(session, gate, &f, &mut notified)?;
             // It never got that message: the rules, or what the person said, would be lost with it.
             if said.made.is_empty() && said.end.is_none() { sent = sent.saturating_sub(prompt.len()); prompt.truncate(without); continue; }
         } else { lost = 0; said.finish(session, gate); }

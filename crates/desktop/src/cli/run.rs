@@ -202,6 +202,13 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
                 let plain = agent::hearing::perhaps(&more).unwrap_or(&more);
                 if agent::words::is_stop(plain) { break; }
                 if watcher.deny_in_words(plain) { continue; }
+                if agent::hearing::perhaps(&more).is_none() {
+                    if let Some(reply) = watcher.pause_in_words(plain) {
+                        show::say_now(reply);
+                        *watcher.hold.lock().unwrap() = None;
+                        continue;
+                    }
+                }
                 if let Some(reply) = show::answer_status(plain) {
                     show::say_now(&reply);
                     *watcher.hold.lock().unwrap() = None;

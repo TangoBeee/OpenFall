@@ -590,6 +590,9 @@ impl Each {
         if ok && (session.deeds > self.deeds || self.names && !session.covered()) { if let Some(i) = self.at { (self.all[i].deeds, self.all[i].by_code) = (self.all[i].deeds + 1, by_code); if self.first == Some(i) && !self.whole { self.upto = self.way.len(); } } }
         if let Some(i) = self.at.filter(|_| to.is_some() && self.opens()) { self.all[i].by_code = by_code; }
         self.deeds = session.deeds;
+        if self.all.len() > 1 {
+            crate::ui::show::note_items(self.all.iter().filter(|o| o.deeds > 0).count(), self.all.len());
+        }
     }
 
     /// Is this one through, as far as can be told?

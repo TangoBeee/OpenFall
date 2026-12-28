@@ -470,6 +470,9 @@ pub fn source(site: &str) {
 
 /// Live task status kept in memory for quiet-stretch ticks and instant "what are you doing?" answers.
 pub(crate) struct LiveStatus {
+    verified: usize,
+    failures: usize,
+    items: Option<(usize, usize, Instant, usize)>,
     what: String,
     since: Instant,
     moved: Instant,
@@ -479,7 +482,7 @@ pub(crate) struct LiveStatus {
 impl Default for LiveStatus {
     fn default() -> Self {
         let now = Instant::now();
-        Self { what: "Starting".into(), since: now, moved: now, seq: 0, last_bar: String::new() }
+        Self { verified: 0, failures: 0, items: None, what: "Starting".into(), since: now, moved: now, seq: 0, last_bar: String::new() }
     }
 }
 /// Reset live status between tasks so stale phase or quiet durations never carry over.
@@ -493,6 +496,21 @@ pub fn note_moved() {
     let task = crate::agent::private_flag();
     let mut live = task.live.lock().unwrap_or_else(|e| e.into_inner());
     live.moved = Instant::now();
+    live.verified += 1;
+}
+
+pub fn note_failure() {
+    crate::agent::private_flag().live.lock().unwrap_or_else(|e| e.into_inner()).failures += 1;
+}
+
+pub fn note_items(done: usize, total: usize) {
+    let task = crate::agent::private_flag();
+    let mut live = task.live.lock().unwrap_or_else(|e| e.into_inner());
+    live.items = match live.items {
+        Some((n, count, start, first)) if count == total && n <= done => Some((done, total, start, first)),
+        _ if total > 1 => Some((done, total, Instant::now(), done)),
+        _ => None,
+    };
 }
 
 /// Set the live status phase directly (used by tests and quiet-stretch helpers).
@@ -522,7 +540,8 @@ pub fn answer_status(said: &str) -> Option<String> {
     let phrase = trimmed.join(" ");
     let asks_stuck = matches!(phrase.as_str(), "are you stuck" | "is it stuck" | "you stuck" | "stuck" | "did you freeze" | "are you frozen" | "did it freeze" | "is it frozen" | "are you hung" | "still stuck");
     let asks_doing = matches!(phrase.as_str(), "what are you doing" | "what are you doing right now" | "what are you doing now" | "what's happening" | "whats happening" | "what is happening" | "what's going on" | "whats going on" | "what is going on" | "what are you up to" | "still working" | "are you still working" | "how is it going" | "how's it going" | "hows it going" | "status" | "what step are you on" | "where are you at");
-    if !asks_stuck && !asks_doing { return None; }
+    let progress = matches!(phrase.as_str(), "how far are you" | "how far along are you" | "how much is done" | "how much is left" | "progress" | "progress update");
+    if !progress && !asks_stuck && !asks_doing { return None; }
     if crate::agent::is_private() { return Some("Working in a private window.".into()); }
     let task = crate::agent::private_flag();
     let live = task.live.lock().unwrap_or_else(|e| e.into_inner());
@@ -530,7 +549,18 @@ pub fn answer_status(said: &str) -> Option<String> {
     let quiet_s = live.moved.elapsed().as_secs();
     let what = live.what.trim_end_matches('.');
     let what = if what.is_empty() { "Working on your request" } else { what };
-    if asks_stuck {
+    if progress {
+        let mut line = format!("{what}. {} step{} verified", live.verified, if live.verified == 1 { "" } else { "s" });
+        if let Some((done, total, start, first)) = live.items {
+            line.push_str(&format!(", actions verified on {done} of {total} items"));
+            if done >= first + 3 && done < total && start.elapsed().as_secs() >= 60 {
+                let mins = start.elapsed().as_secs_f64() / (done - first) as f64 * (total - done) as f64 / 60.;
+                line.push_str(&format!(", about {:.0} min left", mins.ceil()));
+            }
+        }
+        if live.failures > 0 { line.push_str(&format!(", {} failed attempts", live.failures)); }
+        Some(line + ".")
+    } else if asks_stuck {
         if quiet_s >= 18 {
             Some(format!("Nothing has moved for {quiet_s}s — trying another way."))
         } else if phase_s >= 2 {
@@ -706,4 +736,22 @@ fn the_bar_shows_plain_step_words() {
     assert!(answer_status("What are you doing?").unwrap().contains("Adding music"));
     assert!(answer_status("Are you stuck?").unwrap().contains("Not stuck"));
     assert!(answer_status("open safari").is_none());
+}
+
+#[test]
+fn long_task_progress() {
+    reset_live();
+    set_live("Editing");
+    note_moved();
+    let line = answer_status("How far are you?").unwrap();
+    assert!(line.contains("1 step verified") && line.contains("Editing"));
+    note_items(20, 120);
+    note_items(40, 120);
+    let line = answer_status("progress").unwrap();
+    assert!(line.contains("40 of 120") && !line.contains("min left"));
+    let task = crate::agent::private_flag();
+    task.live.lock().unwrap().items.as_mut().unwrap().2 -= Duration::from_secs(900);
+    assert!(answer_status("progress").unwrap().contains("min left"));
+    reset_live();
+    assert!(!answer_status("How far are you?").unwrap().contains("1 step"));
 }

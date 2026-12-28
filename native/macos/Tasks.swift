@@ -1,5 +1,17 @@
 import Foundation
 
+struct TaskPower {
+  enum Change { case hold, release, warn }
+  private var mains: Bool?
+  mutating func update(running: Bool, plugged: Bool) -> Change? {
+    let next = running ? plugged : nil
+    guard mains != next else { return nil }
+    mains = next
+    guard running else { return .release }
+    return plugged ? .hold : .warn
+  }
+}
+
 final class Work {
   let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
   var edit: String?

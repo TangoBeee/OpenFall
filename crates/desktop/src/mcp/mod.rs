@@ -59,6 +59,7 @@ pub struct Control {
     cancelled: AtomicBool,
     pub closed: AtomicBool,
     pending: AtomicBool,
+    paused: AtomicBool,
     pub said: Mutex<Vec<String>>,
     pub hold: Mutex<Option<std::time::Instant>>,
     status: Mutex<Value>,
@@ -72,6 +73,17 @@ pub struct Control {
     pub answer: Mutex<Option<(usize, Answer)>>,
 }
 impl Control {
+    pub fn pause_in_words(&self, words: &str) -> Option<&'static str> {
+        let low = words.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+        match low.as_str() {
+            "pause" | "pause task" | "pause the task" | "pause work" => {
+                self.paused.store(true, SeqCst);
+                Some("Paused. Say go on to continue.")
+            }
+            "go on" | "resume" | "continue" | "resume task" if self.paused.swap(false, SeqCst) => Some("Continuing."),
+            _ => None,
+        }
+    }
     pub fn deny_in_words(&self, words: &str) -> bool {
         if !self.in_words.load(SeqCst) || !self.pending.load(SeqCst)
             || crate::agent::words::approval(words.trim_end_matches(['.', '!', '।']).trim()) != Some(false) { return false; }
@@ -155,6 +167,11 @@ impl Gate for Control {
         self.check()
     }
     fn check(&self) -> Result<()> {
+        crate::providers::limit::task_check()?;
+        while self.paused.load(SeqCst) && !self.closed.load(SeqCst) && !self.cancelled.load(SeqCst) && !crate::ui::show::stopped() {
+            thread::sleep(std::time::Duration::from_millis(40));
+            crate::providers::limit::task_check()?;
+        }
         if self.speech.lock().unwrap().changed.is_some() { return Err(CHANGED.into()); }
         if self.closed.load(SeqCst) || self.cancelled.load(SeqCst) {
             Err("Cancelled or disconnected".into())
@@ -466,4 +483,18 @@ mod speech {
         c.speech.lock().unwrap().end("open boats");
         assert!(c.settle().unwrap_err() == CHANGED && c.check().is_err());
     }
+}
+
+#[test]
+fn long_task_pause() {
+    let gate = Control::default();
+    assert!(gate.pause_in_words("pause the song").is_none());
+    assert!(gate.pause_in_words("go on").is_none());
+    assert!(gate.pause_in_words("Pause!").is_some());
+    assert!(gate.paused.load(SeqCst));
+    assert!(gate.pause_in_words("go on").is_some());
+    assert!(!gate.paused.load(SeqCst));
+    gate.pause_in_words("pause");
+    gate.closed.store(true, SeqCst);
+    assert!(gate.check().is_err());
 }

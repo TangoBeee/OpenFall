@@ -1,5 +1,6 @@
 // Only amounts returned by the provider count. Old usage rows can contain estimates.
 use super::usage::Request;
+use std::time::{Duration, Instant};
 use crate::engine::session::Result;
 use std::{fs, io::{self, BufRead, BufReader}, path::Path, sync::Mutex};
 
@@ -80,10 +81,11 @@ fn reserve(dir: &Path) -> Result<Permit> {
 }
 
 pub fn begin() -> Result<Permit> {
+    task_check()?;
     match super::config_dir() { Some(dir) => reserve(&dir), None => Ok(None) }
 }
 
-pub fn check() -> Result<()> { inspect(false) }
+pub fn check() -> Result<()> { task_check()?; inspect(false) }
 pub(super) fn inspect(missing: bool) -> Result<()> {
     let Some(dir) = super::config_dir() else { return Ok(()) };
     let Some(state) = status(&dir, super::usage::day()).map_err(|_| "Cannot verify the daily API spending limit.")? else { return Ok(()) };
@@ -125,4 +127,78 @@ fn only_reported_dollars_stop_calls() {
     fs::remove_file(dir.join(FILE)).unwrap();
     fs::remove_file(dir.join("usage.jsonl")).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn long_task_budget() {
+    let now = std::time::Instant::now();
+    let mut b = Budget::new("Work through the list for at most two hours.", now);
+    assert!(b.check(now + std::time::Duration::from_secs(7199)).is_ok());
+    assert!(b.check(now + std::time::Duration::from_secs(7200)).is_err());
+    b = Budget::new("Find a book for at most $8", now);
+    assert!(b.remaining.is_none());
+    b = Budget::new("Fill the table, API budget $0.50", now);
+    b.charge(Some(0.25));
+    assert!(b.check(now).is_ok());
+    b.charge(Some(0.25));
+    assert!(b.check(now).is_err());
+    let mut missing = Budget::new("Edit, spend at most 2 dollars on API calls", now);
+    missing.charge(None);
+    assert!(missing.check(now).is_err());
+    {
+        let _task = task("Write notes, API budget $1");
+        crate::agent::private_flag().budget.lock().unwrap().charge(Some(1.));
+        assert!(begin().is_err());
+    }
+    assert!(task_check().is_ok());
+}
+
+#[derive(Default)]
+pub(crate) struct Budget {
+    until: Option<Instant>,
+    remaining: Option<f64>,
+    unknown: bool,
+}
+
+impl Budget {
+    fn new(request: &str, now: Instant) -> Self {
+        let low = request.trim().trim_end_matches(['.', '!']).to_lowercase();
+        let seconds = ["at most ", "no more than ", "time limit "].iter()
+            .find_map(|p| crate::agent::later::task_seconds(low.rsplit_once(p)?.1));
+        // A price for something on the screen is never an API budget.
+        let dollars = low.rsplit_once("api budget ").map(|(_, s)| s)
+            .or_else(|| low.strip_suffix(" on api calls")?.rsplit_once("spend at most ").map(|(_, s)| s));
+        Self {
+            until: seconds.and_then(|s| now.checked_add(Duration::from_secs(s))),
+            remaining: dollars.and_then(amount).filter(|n| *n > 0.),
+            unknown: false,
+        }
+    }
+    pub(super) fn charge(&mut self, cost: Option<f64>) {
+        if let Some(left) = &mut self.remaining {
+            if let Some(n) = cost.filter(|n| n.is_finite() && *n >= 0.) { *left -= n; }
+            else { self.unknown = true; }
+        }
+    }
+    fn check(&self, now: Instant) -> Result<()> {
+        if self.until.is_some_and(|t| now >= t) { return Err("Task time limit reached.".into()); }
+        if self.unknown { return Err("Stopped because the provider did not report a cost for this task.".into()); }
+        if self.remaining.is_some_and(|n| n <= 0.) { return Err("Task API spending limit reached.".into()); }
+        Ok(())
+    }
+}
+
+pub(crate) struct Task(std::sync::Arc<crate::agent::TaskState>);
+impl Drop for Task {
+    fn drop(&mut self) { *self.0.budget.lock().unwrap() = Budget::default(); }
+}
+
+pub(crate) fn task(request: &str) -> Task {
+    let state = crate::agent::private_flag();
+    *state.budget.lock().unwrap() = Budget::new(request, Instant::now());
+    Task(state)
+}
+
+pub(crate) fn task_check() -> Result<()> {
+    crate::agent::private_flag().budget.lock().unwrap().check(Instant::now())
 }

@@ -56,16 +56,34 @@ final class Composer: NSObject, NSTextFieldDelegate {
       if newValue != nil { running.insert(work, at: 0) }
       CursorOverlay.shared.tasks(running)
       if !running.isEmpty, light == nil {
+        powerTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.checkTaskPower() }
         light = ProcessInfo.processInfo.beginActivity(options: [.idleDisplaySleepDisabled, .userInitiatedAllowingIdleSystemSleep], reason: "A task is running")
         pause()
       } else if running.isEmpty, let done = light {
         ProcessInfo.processInfo.endActivity(done)
         light = nil
+        powerTimer?.invalidate()
+        powerTimer = nil
+        checkTaskPower()
         pause()
       }
     }
   }
   private var light: NSObjectProtocol?
+  private var powerTimer: Timer?
+  private var taskPower = TaskPower()
+  private var awake: NSObjectProtocol?
+  private func checkTaskPower() {
+    let active = !running.isEmpty
+    guard let change = taskPower.update(running: active, plugged: active && Signals.onPower()) else { return }
+    if let awake { ProcessInfo.processInfo.endActivity(awake); self.awake = nil }
+    switch change {
+    case .hold:
+      awake = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "Finishing a desktop task on mains power")
+    case .warn: show("Running on battery. This Mac may sleep during the task.")
+    case .release: break
+    }
+  }
   var setupProgress: String?
   var releaseURL: URL?
   /// The window of the first start: where it is, whether that is the whole way through or only the permissions,

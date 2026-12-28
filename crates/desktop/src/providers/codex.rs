@@ -476,6 +476,7 @@ impl Codex {
                             if !on_text("") { return Ok(Heard::All(streamed)); }
                             return self.once(user, image, wait, twice, gate, on_text);
                         }
+                        failure::record(failure::limited(&why));
                         return Err(crate::providers::redact::scrub(format!("Codex: {why}")));
                     }
                     // It said nothing else: then that was the answer.
@@ -493,6 +494,7 @@ impl Codex {
                         streamed.clear();
                         final_text = None;
                     } else {
+                        failure::record(failure::limited(&why));
                         return Err(crate::providers::redact::scrub(format!("Codex: {why}")));
                     }
                 }

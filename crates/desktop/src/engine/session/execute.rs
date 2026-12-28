@@ -25,6 +25,7 @@ impl Session {
     /// Run one step with risk checks, overlay, dispatch and verification.
     pub fn run(&mut self, step: &Step, gate: &dyn Gate) -> Result<Value> {
         let _privacy = self.began.is_none().then(|| crate::agent::Privacy::enter(&self.private, self.private_task));
+        crate::providers::limit::task_check()?;
         if self.editor_blocked(step) { return Err("Editor blocked. Offer a free alternative and respect the named tool.".into()); }
         if self.unconfirmed && matches!(step, Step::Run { .. } | Step::Web { .. } | Step::ToolCall { .. }) { return Err("Blocked: unconfirmed speech.".into()); }
         // Check before special field setters, web requests and any implicit attachment.
@@ -121,7 +122,8 @@ impl Session {
             Err(_) => ("fail", "failed"),
         };
         self.show.step(n, &text, state);
-        if outcome == "verified" { crate::ui::show::note_moved(); }
+        if outcome == "verified" && !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Scroll { .. }) { crate::ui::show::note_moved(); }
+        if matches!(outcome, "failed" | "blocked") { crate::ui::show::note_failure(); }
         crate::agent::diary::step(logged.as_ref().unwrap_or(&text), &result, started.elapsed());
         let op = match step {
             Step::Gesture { kind, .. } => kind.op(false),

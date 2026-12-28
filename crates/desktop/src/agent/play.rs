@@ -405,6 +405,7 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
     let (mut worded, mut stays, mut prompt_note) = (false, 0, None::<&str>);
     // In a game by turns: the other side, replies that came too late for their picture, ends that were
     // none, and replies that never came.
+    let mut notified = false;
     let (mut other, mut stale, mut early, mut failed_ones) = (Other::default(), 0, 0, 0);
     // The board, once two places on it were pressed, and the place that was pressed last.
     let (mut table, mut pressed_last) = (None::<Table>, None::<(f64, f64)>);
@@ -617,7 +618,7 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
             let Some(f) = may else { return Err(scrub(e)); };
             failed_ones += 1;
             super::trace(started, "transient provider error, retrying");
-            gate.sleep(Duration::from_secs(f.wait()))?;
+            super::wait_for_provider(session, gate, &f, &mut notified)?;
             prompt.push_str("(Your last reply did not come, or broke off. Answer now, for the picture that comes with this.)\n");
             continue;
         }

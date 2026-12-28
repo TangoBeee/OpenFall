@@ -162,7 +162,7 @@ final class Signals {
     }
   }
 
-  private static func onPower() -> Bool {
+  static func onPower() -> Bool {
     guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(), let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else { return false }
     return type as String == kIOPSACPowerValue
   }

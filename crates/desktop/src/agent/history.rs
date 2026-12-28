@@ -2,6 +2,7 @@ use super::*;
 
 pub fn with_history(session: &mut Session, request: &str, run: impl FnOnce(&mut Session) -> Result<Outcome>) -> Result<Outcome> {
     let _privacy = Privacy::enter(&session.private, false);
+    let _budget = crate::providers::limit::task(request);
     session.last_mark = None;
     if !super::shortcuts::follows_edit(request) { session.last_text_edit = None; }
     let reset = matches!(request.trim().to_ascii_lowercase().as_str(), "new" | "reset");

@@ -2,7 +2,14 @@
 import Foundation
 
 struct SoundUse { static let muted = true }
+enum Ear {
+  static func bare(_ text: String) -> String { text.lowercased() }
+  static func isStop(_ text: String) -> Bool { text == "stop" }
+}
 final class Composer {
+  var watchRecorder: Bool?, signals: Bool?
+  var automatic = false, watching = false
+  var island: Composer { self }
   var work = Work(), running = [Work](), backlog = [Work](), unanswered = [Work]()
   var choice: (line: String, jobs: [Work])?
   var owner: Work?, asking: String?
@@ -34,6 +41,13 @@ final class Composer {
 
 @main struct Checks {
   static func main() {
+    var power = TaskPower()
+    precondition(power.update(running: true, plugged: true) == .hold)
+    precondition(power.update(running: true, plugged: true) == nil)
+    precondition(power.update(running: true, plugged: false) == .warn)
+    precondition(power.update(running: true, plugged: false) == nil)
+    precondition(power.update(running: true, plugged: true) == .hold)
+    precondition(power.update(running: false, plugged: true) == .release)
     let jobs = ["keep chatting", "keep playing", "scroll the journal"]
     let cases: [(Destination,[String])] = [
       (.all, ["stop", "STOP!", "stop all", "stop both", "please stop", "stop everything"]),

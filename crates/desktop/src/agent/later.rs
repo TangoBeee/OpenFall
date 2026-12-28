@@ -625,3 +625,9 @@ mod tests {
         assert_eq!(next(nine(24).timestamp(), Every::Secs(3600), nine(24) + Duration::minutes(150)), (nine(24) + Duration::hours(3)).timestamp());
     }
 }
+
+pub(crate) fn task_seconds(s: &str) -> Option<u64> {
+    let w = words(s);
+    let (seconds, used) = span(&w, 0)?;
+    (used == w.len()).then_some(seconds as u64)
+}

@@ -688,6 +688,7 @@ fn a_limit_per_minute_does_not_end_a_task() {
     assert!(out.ok && out.message.starts_with("Won"), "{}", out.message);
     assert_eq!(fresh.get(), 1);
     let p = prompts.borrow();
+    assert!(p[2].contains("in the middle of it"));
     assert!(p[2].starts_with("Request: sort all of these") && p[2].contains("✓ Click “Move 0”") && p[2].contains("button \"Move 1\""), "{}", p[2]);
 }
 
@@ -1637,4 +1638,58 @@ fn editor_import_uses_only_the_named_asset() {
     std::fs::remove_dir_all(home).unwrap();
     assert_eq!(result.unwrap()["verified"], true);
     assert_eq!(given.borrow().len(), 1);
+}
+
+#[test]
+fn long_task_turns() {
+    use crate::providers::{Model, failure};
+    use std::{cell::Cell, time::Duration};
+    struct Clock(Cell<u64>, Cell<bool>);
+    impl Gate for Clock {
+        fn check(&self) -> Result<()> { Ok(()) }
+        fn ask(&self, _: &str, _: &str) -> Result<()> { Err("Unexpected consent".into()) }
+        fn sleep(&self, d: Duration) -> Result<()> {
+            if d.as_secs() >= 60 { self.0.set(self.0.get() + d.as_secs()); }
+            Ok(())
+        }
+        fn added(&self) -> Vec<String> {
+            if self.0.get() > 0 && !self.1.replace(true) { vec!["Use blue now".into()] } else { vec![] }
+        }
+    }
+    #[derive(Default)]
+    struct Counter { step: usize, limited: bool, context: String, counts: Vec<usize> }
+    impl Model for Counter {
+        fn label(&self) -> String { "counter".into() }
+        fn fresh(&mut self) -> Result<bool> { self.context.clear(); Ok(true) }
+        fn turn(&mut self, prompt: &str, _: &dyn Gate, emit: &mut dyn FnMut(&str) -> bool) -> Result<String> {
+            if self.step == 250 && !self.limited {
+                self.limited = true;
+                failure::record(Some(failure::of("x", 429, "", "", Some(7200))));
+                return Err("Busy".into());
+            }
+            self.context.push_str(prompt);
+            self.step += 1;
+            assert!(self.context.contains("never save"));
+            if self.step > 252 { assert!(self.context.contains("Use blue now")); }
+            if matches!(self.step, 10 | 500) {
+                self.counts.push(self.context.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).count()
+                    + self.context.chars().filter(|c| !c.is_alphanumeric() && !c.is_whitespace()).count());
+            }
+            assert!(self.step <= 501);
+            let color = if self.context.contains("Use blue now") { "blue" } else { "red" };
+            let reply = if self.step == 501 { "done \"Finished\"\n".into() } else { format!("fill 1 \"{color} {}\"\n", self.step) };
+            emit(&reply);
+            self.context.push_str(&reply);
+            Ok(reply)
+        }
+    }
+    let mut session = Session::new(Box::<Notes>::default(), true);
+    let clock = Clock(Cell::new(0), Cell::new(false));
+    let mut model = Counter::default();
+    let out = crate::agent::run(&mut session, &clock, "Count to 500 in the note in red, never save", &mut model).unwrap();
+    assert!(out.ok && out.message.contains("500 steps verified"), "{}", out.message);
+    assert_eq!(clock.0.get(), 7200);
+    let n = model.counts;
+    eprintln!("Context tokens at steps 10 and 500: {n:?}");
+    assert!(n[0].abs_diff(n[1]) * 5 <= n[0]);
 }

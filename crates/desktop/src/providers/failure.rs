@@ -19,10 +19,9 @@ impl Failure {
     pub fn transient(&self) -> bool {
         !self.quota && (self.network || matches!(self.status, Some(429 | 500..=599)))
     }
-    /// Seconds to wait before a retry: the server's hint, at most 20, default 1. Waiting is
-    /// better than leaving a task half done.
+    /// Never retry before a rate limit resets.
     pub fn wait(&self) -> u64 {
-        self.retry_after.unwrap_or(1).min(20)
+        if self.busy() { self.retry_after.unwrap_or(5).max(1) } else { self.retry_after.unwrap_or(1).min(20) }
     }
     /// Too many words in one minute, which passes by itself.
     pub fn busy(&self) -> bool {
@@ -72,6 +71,7 @@ pub fn midway(error: &Value) -> Failure {
         "overloaded_error" | "api_error" | "timeout_error" | "server_error" => 503,
         _ => 400,
     });
+    if status == 429 { return of("", status, error["message"].as_str().unwrap_or_default(), "", None); }
     Failure { status: Some(status), quota: status == 402, ..Default::default() }
 }
 
@@ -99,16 +99,43 @@ pub fn http2() -> bool {
 #[cfg_attr(not(feature = "realtime"), allow(dead_code))]
 pub fn limited(msg: &str) -> Option<Failure> {
     let m = msg.to_lowercase();
-    if !m.contains("rate limit") { return None; }
-    Some(Failure { status: Some(429), retry_after: Some(soon(&m).unwrap_or(5)), quota: quota_text(msg) && !m.contains("tokens per min"), ..Default::default() })
+    if !m.contains("limit") { return None; }
+    let delay = soon(&m);
+    if !m.contains("rate limit") && delay.is_none() { return None; }
+    Some(Failure { status: Some(429), retry_after: Some(delay.unwrap_or(5)), quota: quota_text(msg) && !m.contains("tokens per min"), ..Default::default() })
 }
 /// "try again in 4.372s", "retry in 36s", "in 320ms": the seconds.
 fn soon(m: &str) -> Option<u64> {
-    let r = ["try again in ", "retry in "].iter().find_map(|w| m.split(w).nth(1))?;
-    let n: String = r.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    let unit = &r[n.len()..];
-    let n: f64 = n.parse().ok()?;
-    Some(if unit.starts_with("ms") { 1 } else { (n * if unit.starts_with('m') { 60. } else if unit.starts_with('h') { 3600. } else { 1. }).ceil() as u64 })
+    let Some(mut r) = ["try again in ", "retry in "].iter().find_map(|w| m.split_once(w).map(|(_, r)| r)) else {
+        let (_, clock) = ["until ", "resets at ", "resets ", "try again at "].iter().find_map(|w| m.split_once(w))?;
+        return reset(clock, chrono::Local::now());
+    };
+    let mut seconds = 0.;
+    loop {
+        let end = r.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(r.len());
+        let n: f64 = r[..end].parse().ok()?;
+        let unit = r[end..].trim_start();
+        let (scale, len) = if unit.starts_with("ms") { (0.001, 2) }
+            else if unit.starts_with('h') { (3600., 1) } else if unit.starts_with('m') { (60., 1) }
+            else if unit.starts_with('d') { (86400., 1) } else { (1., 0) };
+        seconds += n * scale;
+        r = unit[len..].trim_start();
+        if len == 0 || !r.starts_with(|c: char| c.is_ascii_digit()) { return Some(seconds.ceil() as u64); }
+    }
+}
+
+fn reset(clock: &str, now: chrono::DateTime<chrono::Local>) -> Option<u64> {
+    use chrono::{Local, NaiveTime, TimeZone};
+    let end = clock.find(|c: char| !c.is_ascii_digit() && c != ':').unwrap_or(clock.len());
+    let suffix = clock[end..].trim_start();
+    let time = if suffix.starts_with("am") || suffix.starts_with("pm") {
+        let minute = if clock[..end].contains(':') { "" } else { ":00" };
+        NaiveTime::parse_from_str(&format!("{}{minute}{}", &clock[..end], &suffix[..2]), "%I:%M%P").ok()?
+    } else { NaiveTime::parse_from_str(&clock[..end], "%H:%M").ok()? };
+    let today = now.date_naive();
+    let day = if time > now.time() { today } else { today.succ_opt()? };
+    let at = Local.from_local_datetime(&day.and_time(time)).latest()?;
+    Some((at - now).to_std().ok()?.as_secs_f64().ceil() as u64)
 }
 
 #[test]
@@ -171,7 +198,7 @@ fn a_limit_of_a_minute_is_not_used_up_credit() {
     let google = "https://generativelanguage.googleapis.com/v1beta/models/x";
     let msg = "You exceeded your current quota, please check your plan and billing details.\n* Quota exceeded for metric: generate_content_free_tier_requests, limit: 15\nPlease retry in 36.4s.";
     let minute = of(google, 429, msg, r#"{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}"#, None);
-    assert!(minute.busy() && minute.transient() && minute.wait() == 20 && minute.retry_after == Some(37));
+    assert!(minute.busy() && minute.transient() && minute.wait() == 37 && minute.retry_after == Some(37));
     assert!(!minute.hint(google).contains("credit"), "{}", minute.hint(google));
     for body in [r#"{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}"#, r#"{"code":"quota_exceeded"}"#] {
         let day = of(google, 429, msg, body, None);
@@ -196,4 +223,16 @@ fn credit_that_is_used_up_says_so() {
 fn a_server_here_that_is_not_running() {
     let f = Failure { network: true, ..Default::default() };
     assert!(f.hint("http://127.0.0.1:1234/v1/chat/completions").contains("start the model server"));
+}
+
+#[test]
+fn waits_for_the_reset() {
+    use chrono::TimeZone;
+    let now = chrono::Local.with_ymd_and_hms(2026, 1, 12, 16, 17, 0).single().unwrap();
+    assert_eq!(reset("5:17 pm", now), Some(3600));
+    assert_eq!(reset("5:17", now), Some(13 * 3600));
+    assert_eq!(of("x", 429, "", "", Some(7200)).wait(), 7200);
+    assert_eq!(limited("Rate limit reached, retry in 2m15s").unwrap().wait(), 135);
+    assert_eq!(limited("Limit until 5:17").unwrap().status, Some(429));
+    assert!(!limited("Rate limit: configured spend limit until 5:17").unwrap().transient());
 }

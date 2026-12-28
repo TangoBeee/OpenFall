@@ -334,6 +334,7 @@ impl Claude {
                 Event::Said(v) if v["type"] == "result" => {
                     let text = v["result"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(&words).trim().to_owned();
                     if v["is_error"] == true || text.is_empty() {
+                        failure::record(failure::limited(&text));
                         let why = if text.is_empty() { FAIL.to_string() } else if text.contains("/login") { SIGN_IN.to_string() } else { format!("Claude Code: {}", text.chars().take(300).collect::<String>()) };
                         return Err(crate::providers::redact::scrub(why));
                     }

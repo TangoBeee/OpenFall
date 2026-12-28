@@ -1,0 +1,65 @@
+package org.openfall;
+
+import java.nio.file.*;
+import javax.xml.parsers.DocumentBuilderFactory;
+import org.w3c.dom.*;
+
+public class PersonTest {
+    static String read(String path) throws Exception { return Files.readString(Path.of(path)); }
+    static String source(String name) throws Exception { return read("android/src/org/openfall/"+name+".java"); }
+    static boolean has(String tag, String name) throws Exception {
+        NodeList nodes = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+            .parse("android/AndroidManifest.xml").getElementsByTagName(tag);
+        for (int i=0; i<nodes.getLength(); i++)
+            if (name.equals(((Element)nodes.item(i)).getAttribute("android:name"))) return true;
+        return false;
+    }
+    public static void main(String[] args) throws Exception {
+        Turn t = new Turn();
+        assert Turn.stop(" Stop! ") && !Turn.stop("stop later");
+        assert Turn.more("再来", true).equals("\001perhaps 再来");
+        assert Turn.more("one more", false).equals("\001more one more");
+        assert Turn.more("a\n\001yes 1",false)==null && Turn.more("語".repeat(3000),true)==null;
+        System.out.println("voice");
+        int old = t.listen();
+        t.typing();
+        assert !t.accept(old) && t.accept(t.listen());
+        assert has("service",".Tile") && has("action","android.intent.action.ASSIST")
+            && has("meta-data","android.app.shortcuts") && read("android/res/xml/accessibility.xml").contains("flagRequestAccessibilityButton");
+        assert source("Main").lines().anyMatch(line -> line.trim().equals("import android.app.role.RoleManager;"));
+        System.out.println("entry");
+        assert !Turn.external("self","self") && Turn.external("self","ink");
+        assert source("Island").contains("FLAG_NOT_TOUCHABLE") && !has("uses-permission","android.permission.SYSTEM_ALERT_WINDOW");
+        System.out.println("overlay");
+        int before = t.listen();
+        t.ask(7);
+        assert !t.accept(before);
+        assert t.answer(7,"yes please",false)==null && t.answer(6,"yes",false)==null;
+        assert t.answer(7,"yes",true)==null && t.answer(7,"Yes.",false).equals("\001yes 7");
+        assert t.answer(7,"yes",false)==null;
+        t.ask(8);
+        assert t.answer(8,"no",false).equals("\001no 8");
+        t.ask(9);
+        int stale = t.listen();
+        t.ask(10);
+        assert !t.accept(stale) && t.answer(9,"yes",false)==null;
+        t.ask(0);
+        assert t.answer(10,"yes",false)==null;
+        System.out.println("approval");
+        assert source("Vault").contains("AndroidKeyStore") && source("Vault").contains("getNoBackupFilesDir");
+        assert !source("Session").contains("OPENAI_API_KEY") && read("android/AndroidManifest.xml").contains("android:allowBackup=\"false\"");
+        javax.crypto.SecretKey key = javax.crypto.KeyGenerator.getInstance("AES").generateKey();
+        byte[] sample = "sample".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] sealed = Envelope.seal(key,sample);
+        assert !java.util.Arrays.equals(sealed,Envelope.seal(key,sample));
+        assert java.util.Arrays.equals(sample,Envelope.open(key,sealed));
+        assert source("Vault").contains("setInstanceFollowRedirects(false)");
+        System.out.println("setup");
+        assert has("service",".Work") && source("Work").contains("startForeground(")
+            && source("Work").contains("channel.setSound(null,null)") && !source("Main").contains("destroyForcibly");
+        System.out.println("lifetime");
+        String doc = read("docs/android.md");
+        assert doc.contains("adb install") && doc.contains("Accessibility") && doc.contains("package-android.sh");
+        System.out.println("docs");
+    }
+}

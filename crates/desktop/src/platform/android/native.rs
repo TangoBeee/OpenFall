@@ -4,9 +4,9 @@ use std::{io::BufReader, os::unix::net::UnixStream, sync::{Mutex, OnceLock}, tim
 
 type Link = BufReader<UnixStream>;
 
-fn connect() -> Result<Link> {
+fn connect(suffix: &str) -> Result<Link> {
     use std::os::fd::{AsRawFd, FromRawFd};
-    let name = std::env::var("OPENFALL_SOCKET").map_err(|_| LOST)?;
+    let name = std::env::var("OPENFALL_SOCKET").map_err(|_| LOST)? + suffix;
     let word = std::env::var("OPENFALL_WORD").map_err(|_| LOST)?;
     if name.len() > 100 || name.is_empty() || word.len() < 32 { return Err(LOST.into()); }
     // Abstract addresses have a leading zero and no trailing terminator.
@@ -34,12 +34,24 @@ fn connect() -> Result<Link> {
     socket.set_write_timeout(timeout).map_err(|_| LOST)?;
     let mut io = BufReader::new(socket);
     exchange(&mut io,json!({"word":word}))?;
+    // The service may be waiting for the person to unlock the phone.
+    io.get_ref().set_read_timeout(None).map_err(|_| LOST)?;
     Ok(io)
+}
+
+pub(crate) fn completion(body: &Value, gate: &dyn Gate, line: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+    gate.check()?;
+    let mut io = connect(".model")?;
+    let bytes = body.to_string();
+    if bytes.len() > 4194304 { return Err("Request too large.".into()); }
+    io.get_mut().write_all(&(bytes.len() as u32).to_be_bytes()).map_err(|_| LOST)?;
+    io.get_mut().write_all(bytes.as_bytes()).map_err(|_| LOST)?;
+    super::events(io,gate,line)
 }
 
 fn call(request: Value) -> Result<Value> {
     static LINK: OnceLock<Mutex<Result<Link>>> = OnceLock::new();
-    let mut link = LINK.get_or_init(|| Mutex::new(connect())).lock().map_err(|_| LOST)?;
+    let mut link = LINK.get_or_init(|| Mutex::new(connect(""))).lock().map_err(|_| LOST)?;
     let result = exchange(link.as_mut().map_err(|_| LOST)?,request);
     if result.as_ref().err().map(String::as_str) == Some(LOST) { *link = Err(LOST.into()); }
     result

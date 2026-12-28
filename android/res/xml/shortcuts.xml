@@ -1,0 +1,5 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="listen" android:shortcutShortLabel="@string/listen">
+        <intent android:action="org.openfall.LISTEN" android:targetPackage="org.openfall" android:targetClass="org.openfall.Main"/>
+    </shortcut>
+</shortcuts>

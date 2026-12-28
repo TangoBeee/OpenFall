@@ -1,171 +1,224 @@
 package org.openfall;
 
+import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
-import android.content.Intent;
-import android.os.Bundle;
+import android.app.role.RoleManager;
+import android.content.*;
+import android.os.*;
 import android.provider.Settings;
-import android.view.WindowManager;
+import android.text.*;
+import android.view.*;
+import android.view.inputmethod.EditorInfo;
 import android.widget.*;
-import java.io.*;
-import java.nio.charset.StandardCharsets;
-import java.util.Map;
-import org.json.JSONObject;
 
 public final class Main extends Activity {
-    private Button run;
-    private TextView reply;
-    private volatile Process child;
-    private volatile boolean stopped;
-    private AlertDialog approval;
-    private int pending;
+    private Session session;
+    private SharedPreferences prefs;
+    private LinearLayout column;
+    private EditText input;
+    private TextView status, reply, question;
+    private Button yes, no;
+    private int page;
+    private boolean listen, clearing;
+    private String draft = "";
+
+    static Intent listen(Context c) {
+        return new Intent(c,Main.class).setAction("org.openfall.LISTEN").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    }
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        LinearLayout column = new LinearLayout(this);
-        column.setOrientation(LinearLayout.VERTICAL);
-        int p = (int)(20 * getResources().getDisplayMetrics().density);
-        column.setPadding(p, p, p, p);
-        TextView title = new TextView(this);
-        title.setText("Openfall");
-        title.setTextSize(26);
-        column.addView(title);
-        Button enable = new Button(this);
-        enable.setText("Accessibility settings");
-        enable.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        column.addView(enable);
-        EditText input = new EditText(this);
-        input.setHint("Open an app or page");
-        input.setSingleLine(true);
-        input.setSaveEnabled(false);
-        input.setImportantForAutofill(android.view.View.IMPORTANT_FOR_AUTOFILL_NO);
-        column.addView(input);
-        run = new Button(this);
-        run.setText("Run");
-        column.addView(run);
-        Button cancel = new Button(this);
-        cancel.setText("Stop");
-        cancel.setOnClickListener(v -> stopRequest());
-        column.addView(cancel);
-        ScrollView scroll = new ScrollView(this);
-        reply = new TextView(this);
-        reply.setSaveEnabled(false);
-        scroll.addView(reply);
-        column.addView(scroll);
-        setContentView(column);
-        run.setOnClickListener(v -> {
-            String text = input.getText().toString().trim();
-            if (text.isEmpty() || text.chars().anyMatch(Character::isISOControl)
-                    || text.getBytes(StandardCharsets.UTF_8).length >= 8192) {
-                reply.setText("Enter one short request.");
-                return;
-            }
-            stopped = false;
-            run.setEnabled(false);
-            reply.setText("");
-            new Thread(() -> request(text)).start();
-        });
+        session = Session.get(this);
+        prefs = getSharedPreferences("setup",MODE_PRIVATE);
+        listen = state == null && !"org.openfall.VIEW".equals(getIntent().getAction());
+        page = prefs.getBoolean("ready",false) ? 4 : 0;
+        if (state != null) page = state.getInt("page",page);
+        show(page);
     }
 
-    private void stopRequest() {
-        stopped = true;
-        Process process = child;
-        if (process != null) process.destroyForcibly();
-        clearApproval();
+    @Override protected void onSaveInstanceState(Bundle out) {
+        out.putInt("page",page);
+        super.onSaveInstanceState(out);
     }
 
-    @Override protected void onDestroy() { stopRequest(); super.onDestroy(); }
-
-    private void clearApproval() {
-        pending = 0;
-        if (approval != null) approval.dismiss();
-        approval = null;
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        listen = !"org.openfall.VIEW".equals(intent.getAction());
+        if (page == 4 && hasWindowFocus()) begin();
     }
 
-    private void answer(Process process, int n, boolean yes) {
-        if (process != child || pending != n || stopped) return;
-        clearApproval();
-        try { send(process, (yes ? "\001yes " : "\001no ") + n); }
-        catch (IOException lost) { stopRequest(); }
+    @Override protected void onResume() {
+        super.onResume();
+        session.screen = this;
+        session.draw();
     }
 
-    private void event(Process process, String line) {
-        if (process != child || stopped) return;
-        try {
-            if (line.startsWith("\001confirm ")) {
-                JSONObject q = new JSONObject(line.substring(9));
-                int n = q.getInt("n");
-                clearApproval();
-                pending = n;
-                approval = new AlertDialog.Builder(this).setTitle(q.getString("question"))
-                    .setMessage(q.getString("about"))
-                    .setNegativeButton("Deny", (d,i) -> answer(process,n,false))
-                    .setPositiveButton("Allow once", (d,i) -> answer(process,n,true))
-                    .setOnCancelListener(d -> answer(process,n,false)).create();
-                approval.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-                approval.show();
-            } else if (line.equals("\001settled " + pending)) clearApproval();
-            else if (line.startsWith("\001status ")) reply.append(line.substring(8) + "\n");
-            else if (!line.startsWith("\001")) reply.append(line + "\n");
-        } catch (Exception invalid) { stopRequest(); }
+    @Override public void onWindowFocusChanged(boolean focus) {
+        super.onWindowFocusChanged(focus);
+        if (focus) begin();
     }
 
-    private static void send(Process process, String line) throws IOException {
-        OutputStream out = process.getOutputStream();
-        out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
-        out.flush();
-    }
-
-    private void request(String text) {
-        try (Bridge bridge = new Bridge()) {
-            File home = getFilesDir();
-            ProcessBuilder builder = new ProcessBuilder(getApplicationInfo().nativeLibraryDir + "/libopenfall.so",
-                    "run", "--provider", "local").directory(home);
-            Map<String,String> env = builder.environment();
-            env.put("OPENFALL_SOCKET",bridge.name);
-            env.put("OPENFALL_WORD",bridge.word);
-            env.put("OPENFALL_ASKS","voice");
-            env.put("OPENFALL_BAR_STATUS","1");
-            env.put("OPENFALL_OVERLAY","0");
-            env.put("HOME",home.getPath());
-            env.put("OPENFALL_HOME",home.getPath());
-            env.put("TMPDIR",getCacheDir().getPath());
-            Process process = builder.start();
-            child = process;
-            if (stopped) return;
-            new Thread(bridge::serve).start();
-            send(process,text);
-            Thread events = new Thread(() -> {
-                try (BufferedReader err = new BufferedReader(new InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = err.readLine()) != null) {
-                        String message = line;
-                        runOnUiThread(() -> event(process,message));
-                    }
-                } catch (IOException lost) { process.destroyForcibly(); }
-            });
-            events.start();
-            try (BufferedReader out = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = out.readLine()) != null) {
-                    String message = line;
-                    runOnUiThread(() -> reply.append(message + "\n"));
-                }
-            }
-            process.waitFor();
-            events.join();
-        } catch (Exception failed) {
-            runOnUiThread(() -> reply.setText("Could not run the Android engine."));
-        } finally {
-            Process process = child;
-            if (process != null && process.isAlive()) process.destroyForcibly();
-            runOnUiThread(() -> {
-                child = null;
-                clearApproval();
-                if (stopped) reply.setText("Stopped.");
-                run.setEnabled(true);
-            });
+    private void begin() {
+        if (page != 4 || !listen || session.screen != this || session.locked()) return;
+        listen = false;
+        if (session.turn.pending != 0) return;
+        if (input.length() == 0 && session.mic()) {
+            session.typing = false;
+            session.voice.listen();
         }
+    }
+
+    @Override protected void onPause() {
+        if (session.screen == this) session.screen = null;
+        if (!session.running() || !session.spoken && session.turn.pending == 0) session.voice.quiet();
+        session.draw();
+        super.onPause();
+    }
+
+    private TextView label(String words, int size) {
+        TextView view = new TextView(this);
+        view.setTextSize(size);
+        view.setText(words);
+        view.setSaveEnabled(false);
+        column.addView(view);
+        return view;
+    }
+
+    private Button button(String words, Runnable action) {
+        Button b = new Button(this);
+        b.setText(words);
+        b.setAllCaps(false);
+        b.setFilterTouchesWhenObscured(true);
+        b.setOnClickListener(v -> action.run());
+        column.addView(b);
+        return b;
+    }
+
+    private EditText field(String hint) {
+        EditText e = new EditText(this);
+        e.setSingleLine(true);
+        e.setHint(hint);
+        e.setSaveEnabled(false);
+        e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        e.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING | EditorInfo.IME_ACTION_GO);
+        column.addView(e);
+        return e;
+    }
+
+    private void show(int next) {
+        page = next;
+        ScrollView scroll = new ScrollView(this);
+        column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        int p = (int)(22 * getResources().getDisplayMetrics().density);
+        column.setPadding(p,p*2,p,p*2);
+        scroll.addView(column);
+        setContentView(scroll);
+        label("Openfall",26);
+        switch (page) {
+            case 0:
+                label("Ask to open an app or page, set an alarm, or bring up the dialer. You stay in control.",18);
+                button("Get started", () -> show(1));
+                break;
+            case 1:
+                label("Accessibility lets Openfall notice app changes, show progress and navigate for you. It can’t read page contents.",18);
+                button("Open Android Accessibility", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                button("Continue", () -> show(2));
+                break;
+            case 2:
+                label("Use your voice or type. We use on-device speech when available. Otherwise Android’s speech service may send audio online. Say stop to cancel.",18);
+                button("Use microphone", () -> requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},2));
+                button("Type instead", () -> show(3));
+                break;
+            case 3:
+                label("Use simple commands offline, or send requests and task context to OpenAI with your own API key. Usage may cost money.",18);
+                EditText key = field("OpenAI API key");
+                key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                button("Save key", () -> {
+                    if (key.length() == 0) { key.setError("Enter your key"); return; }
+                    String value = key.getText().toString();
+                    key.getText().clear();
+                    save(value);
+                });
+                button("Offline only · remove saved key", () -> save(""));
+                if (prefs.getBoolean("ready",false)) button("Keep current choice", () -> show(4));
+                break;
+            default:
+                status = label("",16);
+                question = label("",18);
+                yes = button("Allow once", () -> {});
+                no = button("Deny", () -> {});
+                input = field("Ask or add a detail");
+                input.setText(draft);
+                input.setSelection(input.length());
+                input.setShowSoftInputOnFocus(false);
+                input.requestFocus();
+                input.setShowSoftInputOnFocus(true);
+                input.addTextChangedListener(new TextWatcher() {
+                    public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+                    public void onTextChanged(CharSequence s,int start,int before,int count) {
+                        if (!clearing && count > 0) session.type();
+                    }
+                    public void afterTextChanged(Editable e) { draft = e.toString(); }
+                });
+                input.setOnEditorActionListener((v,id,event) -> { send(); return true; });
+                button("Run",this::send);
+                button("Listen", () -> {
+                    session.typing = false;
+                    if (session.mic()) session.voice.listen();
+                    else requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},4);
+                });
+                button("Stop",session::stop);
+                reply = label("",18);
+                button("Setup", () -> {
+                    if (!session.running()) { session.voice.quiet(); show(1); }
+                });
+                RoleManager roles = getSystemService(RoleManager.class);
+                if (roles.isRoleAvailable(RoleManager.ROLE_ASSISTANT) && !roles.isRoleHeld(RoleManager.ROLE_ASSISTANT))
+                    button("Choose as assistant", () -> startActivityForResult(roles.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT),5));
+                render();
+                begin();
+        }
+    }
+
+    private void save(String value) {
+        try { new Vault(this).save(value); }
+        catch (Exception failed) { label("Couldn’t save that choice.",16); return; }
+        prefs.edit().putBoolean("ready",true).apply();
+        listen = true;
+        if (Build.VERSION.SDK_INT >= 33 && !getSystemService(android.app.NotificationManager.class).areNotificationsEnabled())
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},3);
+        else show(4);
+    }
+
+    @Override public void onRequestPermissionsResult(int code,String[] names,int[] results) {
+        super.onRequestPermissionsResult(code,names,results);
+        if (code == 2) show(3);
+        else if (code == 3) show(4);
+        else if (code == 4 && session.mic()) { listen = true; begin(); }
+    }
+
+    private void send() {
+        session.voice.quiet();
+        String words = input.getText().toString();
+        clearing = true;
+        input.getText().clear();
+        clearing = false;
+        session.submit(words,false);
+    }
+
+    void render() {
+        if (page != 4 || reply == null) return;
+        boolean locked = session.locked();
+        int n = session.turn.pending;
+        Session.Job job = session.job;
+        status.setText(locked ? "Unlock to continue" : (session.step + "  " + session.voice.state).trim());
+        reply.setText(locked ? "" : session.reply);
+        question.setText(locked ? "" : session.question);
+        yes.setVisibility(!locked && n != 0 ? View.VISIBLE : View.GONE);
+        no.setVisibility(yes.getVisibility());
+        yes.setOnClickListener(v -> { if (session.job == job) session.answer(n,"yes"); });
+        no.setOnClickListener(v -> { if (session.job == job) session.answer(n,"no"); });
     }
 }

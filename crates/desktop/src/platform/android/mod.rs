@@ -172,3 +172,28 @@ fn approval_precedes_dispatch() {
         Ok(Value::Null)
     }).unwrap();
 }
+
+fn events(mut io: impl BufRead, gate: &dyn Gate, line: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+    use std::io::Read;
+    loop {
+        gate.check()?;
+        let mut event = String::new();
+        io.by_ref().take(1024 * 1024).read_line(&mut event).map_err(|_| LOST)?;
+        if !event.ends_with('\n') { return Err("Check your connection and agent key.".into()); }
+        if event.trim_end() == "data: [DONE]" { return Ok(()); }
+        line(event.trim_end())?;
+    }
+}
+
+#[test]
+fn model_stream_requires_a_complete_reply() {
+    struct Ready;
+    impl Gate for Ready {
+        fn check(&self) -> Result<()> { Ok(()) }
+        fn ask(&self, _: &str, _: &str) -> Result<()> { panic!("unexpected question") }
+    }
+    let mut got = String::new();
+    events(&b"data: first\r\ndata: [DONE]\n"[..],&Ready,&mut |s| { got += s; Ok(()) }).unwrap();
+    assert_eq!(got,"data: first");
+    assert!(events(&b"data: partial\n"[..],&Ready,&mut |_| Ok(())).is_err());
+}

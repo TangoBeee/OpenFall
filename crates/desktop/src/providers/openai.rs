@@ -23,6 +23,11 @@ pub struct OpenAi {
 }
 impl OpenAi {
     pub(super) fn new(provider: &str, model: &str, system: &str) -> Result<Self> {
+        #[cfg(target_os = "android")]
+        if provider == "openai" {
+            let model = if model.is_empty() { "gpt-4.1-mini" } else { model };
+            return Ok(Self::build(provider, "https://api.openai.com/v1", model, vec![], system));
+        }
         let (base, key, default_model) = match provider {
             "openrouter" => (
                 "https://openrouter.ai/api/v1".into(),
@@ -90,6 +95,8 @@ impl OpenAi {
     /// OPENFALL_EFFORT overrides.
     fn effort(&self) -> Option<String> { self.effort_from(super::requested_effort()) }
     fn effort_from(&self, set: Option<String>) -> Option<String> {
+        #[cfg(target_os = "android")]
+        if self.model == "gpt-4.1-mini" { return None; }
         // Not every server knows the field: elsewhere it is sent only when the person asks for it.
         if set.is_none() && !self.hosted() && !self.router() { return None; }
         let effort = set.unwrap_or_else(|| if self.careful || self.ponder { "low" } else { "none" }.into());

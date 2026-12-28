@@ -1,6 +1,7 @@
 package org.openfall;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.AccessibilityButtonController;
 import android.content.Intent;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
@@ -22,16 +23,38 @@ public final class Hands extends AccessibilityService {
         Front(String owner, int window) { this.owner = owner; this.window = window; }
     }
 
-    @Override protected void onServiceConnected() { current = this; }
+    private Island island;
+    private final AccessibilityButtonController.AccessibilityButtonCallback button =
+        new AccessibilityButtonController.AccessibilityButtonCallback() {
+            @Override public void onClicked(AccessibilityButtonController controller) {
+                startActivity(Main.listen(Hands.this));
+            }
+        };
+
+    @Override protected void onServiceConnected() {
+        current = this;
+        island = new Island(this);
+        getAccessibilityButtonController().registerAccessibilityButtonCallback(button);
+        Session.get(this).draw();
+    }
+
+    static void show(String step, String reply) {
+        Hands service = current;
+        if (service != null) service.island.show(step, reply);
+    }
     @Override public void onInterrupt() { front = null; }
     @Override public void onDestroy() {
+        getAccessibilityButtonController().unregisterAccessibilityButtonCallback(button);
+        if (island != null) island.show("", "");
         if (current == this) current = null;
         super.onDestroy();
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
         CharSequence owner = event.getPackageName();
-        front = owner == null ? null : new Front(owner.toString(), event.getWindowId());
+        if (owner == null) front = null;
+        else if (Turn.external(getPackageName(), owner.toString()))
+            front = new Front(owner.toString(), event.getWindowId());
     }
 
     private Map<String, ResolveInfo> launchers() {

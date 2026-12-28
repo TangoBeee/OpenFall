@@ -92,6 +92,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   }
   var setupProgress: String?
   var releaseURL: URL?
+  var updating = false
   /// The window of the first start: where it is, whether that is the whole way through or only the permissions,
   /// and which request of its last page is under way.
   var step = Step.hello, touring = false

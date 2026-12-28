@@ -877,7 +877,9 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     login.toolTip = "Starts out of sight, so the shortcut works right after you log in"
     row("Check uncertain actions with AI","checkmark.circle",#selector(toggleChecks)).state = checksEnabled ? .on : .off
     row("Check for updates daily","arrow.clockwise",#selector(toggleUpdates)).state = updatesEnabled ? .on : .off
-    if releaseURL != nil { row("Update available…","arrow.up.circle",#selector(openRelease)) }
+    if let tag = releaseURL?.lastPathComponent {
+      row(updating ? "Updating… Openfall opens again by itself" : "Update to \(tag.hasPrefix("v") ? String(tag.dropFirst()) : tag)…","arrow.up.circle",#selector(openRelease)).isEnabled = !updating && run == nil
+    }
     row("Close Openfall","xmark.circle",#selector(dismiss)).toolTip = closeHint
     row("Quit Openfall","power",#selector(quit)).keyEquivalent = "q"
   }
@@ -1160,7 +1162,18 @@ extension Composer {
     checkUpdate()
   }
   @objc func openRelease() {
-    if let url = releaseURL { NSWorkspace.shared.open(url) }
+    // A running task is never cut off by it.
+    guard let url = releaseURL, !updating, run == nil else { return }
+    updating = true
+    let bar = String(ProcessInfo.processInfo.processIdentifier)
+    DispatchQueue.global().async {
+      let done = self.engine(["update",url.lastPathComponent,bar]).hasSuffix("ready")
+      DispatchQueue.main.async {
+        self.updating = false
+        // It could not replace itself: then the page of the new version, to do it by hand.
+        if done { NSApp.terminate(nil) } else { NSWorkspace.shared.open(url) }
+      }
+    }
   }
   func checkUpdate() {
     guard updatesEnabled, let cache = FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask).first else { return }

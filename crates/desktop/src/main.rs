@@ -113,6 +113,8 @@ fn run() -> Result<(), String> {
         #[cfg(feature = "realtime")]
         Some("live") => cli::live::live(flag(&args, "--model").unwrap_or_default(), demo, args.iter().any(|a| a == "--events"), args.iter().any(|a| a == "--mic"))?,
         Some("key") => cli::key::command(&args)?,
+        #[cfg(not(target_os = "android"))]
+        Some("update") => net::upgrade::command(&args[1..])?,
         Some("plan") => println!("{}", providers::plan::status()?),
         Some("mcp") => cli::mcp::command(demo),
         Some("run") => cli::run::request(

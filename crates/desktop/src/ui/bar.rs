@@ -28,6 +28,7 @@ enum Event {
     Progress(u8),
     Pulled(&'static str),
     Update(String),
+    Updated(Result<(), String>),
 }
 
 fn preview() -> Result<String, String> {
@@ -115,6 +116,7 @@ struct Bar {
     window_hits: Vec<u64>,
     late_question: Option<(String, String)>,
     release: Option<String>,
+    updating: bool,
     summon: super::summon::Shortcut,
     shortcut: &'static str,
     resident: bool,
@@ -311,7 +313,7 @@ fn spawn(provider: &str, model: &str, auto: bool, checks: bool, starts: bool, id
     Ok((child, input))
 }
 impl Bar {
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Preview(text) => { if self.preview.is_some() { self.preview = Some(text); } }
@@ -332,6 +334,8 @@ impl Bar {
                 }
                 Event::Update(url) if self.updates => self.release = Some(url),
                 Event::Update(_) => {}
+                Event::Updated(Ok(())) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Event::Updated(Err(why)) => { self.updating = false; self.result = why; if let Some(url) = &self.release { ctx.open_url(egui::OpenUrl::new_tab(url)); } }
             }
         }
     }
@@ -688,7 +692,17 @@ impl Bar {
                 self.release = None;
             }
         }
-        if let Some(url) = &self.release { ui.hyperlink_to("Update available", url); }
+        if self.updating { ui.label("Updating… Openfall opens again by itself."); }
+        else if let Some(url) = self.release.clone() {
+            let tag = url.rsplit('/').next().unwrap_or_default().to_owned();
+            if !crate::net::upgrade::able() { ui.hyperlink_to("Update available", url); }
+            // A running task is never cut off by it.
+            else if ui.add_enabled(self.procs.is_empty(), egui::Button::new(format!("Update to {}", tag.trim_start_matches('v')))).clicked() {
+                self.updating = true;
+                let (tx, ctx) = (self.send.clone(), ui.ctx().clone());
+                std::thread::spawn(move || { let _ = tx.send(Event::Updated(crate::net::upgrade::install(&tag, std::process::id()))); ctx.request_repaint(); });
+            }
+        }
         ui.separator();
     }
 
@@ -1161,6 +1175,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 servers: None,
                 pulling: false,
                 release: None,
+                updating: false,
                 started: Instant::now(),
                 draft: String::new(),
                 result: String::new(),

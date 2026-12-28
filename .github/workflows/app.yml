@@ -60,6 +60,8 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       # Where the app looks for newer versions of itself: the repository that built it.
       OPENFALL_REPOSITORY: ${{ github.repository }}
+      # The public half of the key that updates are signed with. Without it the app only links to a new version.
+      OPENFALL_UPDATE_KEY: ${{ vars.OPENFALL_UPDATE_KEY }}
       # The tests that watch the clock.
       TIMED: >-
         engine::live tests::board tests::craft turns::speed a_picture_that_moves_by_itself
@@ -196,7 +198,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: v${{ needs.version.outputs.version }}
+          UPDATE_KEY: ${{ secrets.OPENFALL_UPDATE_PRIVATE_KEY }}
         run: |
           cd dist
-          sha256sum -- * > SHA256SUMS.txt
+          sha256sum -- * > "$RUNNER_TEMP/sums"
+          if [ -n "$UPDATE_KEY" ]; then
+            { echo "$TAG"; cat "$RUNNER_TEMP/sums"; } > Openfall-update.txt
+            (umask 077; printf '%s\n' "$UPDATE_KEY" > "$RUNNER_TEMP/update.pem")
+            openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/update.pem" -in Openfall-update.txt -out "$RUNNER_TEMP/sig"
+            rm "$RUNNER_TEMP/update.pem"
+            od -An -v -tx1 "$RUNNER_TEMP/sig" | tr -d ' \n' > Openfall-update.sig
+          fi
+          cp "$RUNNER_TEMP/sums" SHA256SUMS.txt
           gh release create "$TAG" --target "$GITHUB_SHA" --title "Openfall ${TAG#v}" --generate-notes -- *

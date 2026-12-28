@@ -2,7 +2,7 @@ use super::*;
 
 impl eframe::App for Bar {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.poll();
+        self.poll(ctx);
         self.poll_phone(ctx);
         if self.edit.as_ref().is_some_and(|(until,_)| *until <= Instant::now()) { self.edit = None; }
         let signal = crate::providers::config_dir()

@@ -36,7 +36,16 @@ The website takes its download links from `site/links.js`. While they are empty 
 
 **App**
 
-Nothing is needed for the first versions. The Mac app is not checked by Apple yet, so people have to allow it once by hand, and Windows shows a warning too.
+For the update button, updates are signed with a key of your own. Make it once, and keep a copy somewhere safe: without it, people have to install the next version by hand.
+
+```
+openssl genpkey -algorithm ed25519 -out openfall-update.pem
+openssl pkey -in openfall-update.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32
+```
+
+The file goes into the secret `OPENFALL_UPDATE_PRIVATE_KEY`, the line that is printed into the variable `OPENFALL_UPDATE_KEY`. Without them the app only links to a new version.
+
+Otherwise nothing is needed for the first versions. The Mac app is not checked by Apple yet, so people have to allow it once by hand, and Windows shows a warning too.
 
 **Repository**
 

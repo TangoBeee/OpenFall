@@ -23,6 +23,7 @@ pub mod craft;
 pub(crate) mod diary;
 pub(crate) mod each;
 pub mod early;
+pub mod early_arrange;
 pub mod opening;
 pub mod hearing;
 pub(crate) mod later;
@@ -856,12 +857,14 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         session.glance(gate)?;
                         step = resolve(session, changed);
                         // A dialog can appear just after its parent stops changing.
-                        let until = Instant::now() + Duration::from_millis(900);
+                        let until = Instant::now() + Duration::from_millis(2500);
+                        let mut quiet = Instant::now();
                         while ran > 0 && step.as_ref().is_err_and(|e| e.starts_with("No control named")) && Instant::now() < until {
-                            gate.sleep(Duration::from_millis(60))?;
+                            session.wait_change(Duration::from_millis(60).min(until.saturating_duration_since(Instant::now())), gate)?;
                             if gate.waiting() { halted = true; return Ok(()); }
-                            changed |= session.catch_up(false, gate)?.moved;
+                            if session.catch_up(false, gate)?.moved { changed = true; quiet = Instant::now(); }
                             step = resolve(session, changed);
+                            if !session.on_the_way() && quiet.elapsed() >= Duration::from_millis(500) { break; }
                         }
                         // Or it is on this page, further down.
                         if let (Err(e), Line::Act { target: Some(crate::engine::lines::Target::Label(name)), .. }) = (&step, &act) {
@@ -1402,19 +1405,30 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             let mut asked = Instant::now();
             let mut notified = false;
             let _stretch = crate::ui::show::stretch("Waiting for reply");
-            let (reply, began) = loop {
+            let mut retried_empty = false;
+            let (reply, began, mut row) = loop {
+                let mut row = crate::engine::session::KeyRow::default();
                 attempt += 1;
                 let mut got_line = false;
                 let r = model.turn_steps(&prompt, gate, &mut |chunk, mut live| {
                     if failure.is_some() || stop_early {
                         return false;
                     }
-                    for line in stream.push(chunk) {
+                    if chunk.is_empty() { row = Default::default(); }
+                    let mut lines = stream.push(chunk).into_iter().peekable();
+                    while let Some(raw) = lines.next() {
+                      for line in row.push(raw, session) {
                         got_line = true;
                         diary::wrote(&line);
                         let done_line = line.trim_start().starts_with("done") || line.trim_start().starts_with("ask");
                         let parts = each::parts(&line);
-                        if let Err(e) = stream.accept(&line).and_then(|new| if new { parts.iter().enumerate().try_for_each(|(i, part)| handle(part, session, &mut feedback, if i + 1 == parts.len() { live.take() } else { None })) } else { Ok(()) }) {
+                        session.next_control = lines.peek().and_then(|line| match crate::engine::lines::parse(line)? {
+                            Ok(Line::Act { target: Some(crate::engine::lines::Target::Id(id)), .. }) => Some(id),
+                            _ => None,
+                        });
+                        let accepted = stream.accept(&line).and_then(|new| if new { parts.iter().enumerate().try_for_each(|(i, part)| handle(part, session, &mut feedback, if i + 1 == parts.len() { live.take() } else { None })) } else { Ok(()) });
+                        session.next_control = None;
+                        if let Err(e) = accepted {
                             failure = Some(e);
                             return false;
                         }
@@ -1424,10 +1438,17 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                             return false;
                         }
                     }
+                    }
                     if stuck.is(chunk) { trace(started, "the reply goes round in circles: cut off"); stop_early = true; return false; }
                     true
                 });
-                if attempt == 1 && !got_line && failure.is_none() && !stop_early && r.as_ref().is_ok_and(|s| s.trim().is_empty()) {
+                if !got_line && failure.is_none() && !stop_early && r.as_ref().is_ok_and(|s| s.trim().is_empty()) {
+                    if retried_empty {
+                        let message = format!("{} returned an empty reply twice.", model.label());
+                        session.finish(&message);
+                        return Ok(Outcome { message, ok: false });
+                    }
+                    retried_empty = true;
                     gate.check()?;
                     stream = Default::default();
                     continue;
@@ -1460,7 +1481,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         continue;
                     }
                 }
-                break (r, got_line);
+                break (r, got_line, row);
             };
             if let Some(e) = failure {
                 return Err(crate::providers::redact::scrub(e));
@@ -1480,14 +1501,17 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 broken += 1;
                 trace(started, "the reply broke off: going on from there");
                 feedback.push("(your last reply broke off on the way. What it said until then has been done, see above. Go on from here.)".into());
-            } else if let Some(rest) = stream.tail() {
-                if cut {
-                    feedback.push(format!("(reply was cut off; the unfinished last line {:?} was not run. Send fewer, shorter commands.)", clip(&rest, 40)));
-                } else if !stop_early {
-                    for line in rest.lines() { if stream.accept(line)? { for part in each::parts(line) { handle(part, session, &mut feedback, None)?; } } }
+            } else if !stop_early {
+                let tail = stream.tail();
+                if cut { feedback.push("(reply was cut off at the length limit; check the results and continue.)".into()); }
+                let mut rest = Vec::new();
+                for line in tail.as_deref().filter(|_| !cut).unwrap_or_default().lines() {
+                    rest.extend(row.push(line.into(), session));
                 }
-            } else if cut {
-                feedback.push("(reply was cut off at the length limit; check the results and continue.)".into());
+                rest.extend(row.finish());
+                for line in rest {
+                    if stream.accept(&line)? { for part in each::parts(&line) { handle(part, session, &mut feedback, None)?; } }
+                }
             }
             if !broke { stream.complete()?; }
         }

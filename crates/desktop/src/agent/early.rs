@@ -312,6 +312,139 @@ pub fn early_ok(c: &Certain) -> bool {
     matches!(c, Certain::App(_) | Certain::Site { .. })
 }
 
+/// A second foreground launch steals the first window. A browser and its address are one destination.
+pub(crate) fn first_destination(done: &[Certain], step: &Certain, front: Option<&str>) -> bool {
+    match (done, step) {
+        ([], Certain::App(a)) => !front.is_some_and(|f| opening::called(f) == opening::called(a)),
+        ([], Certain::Site { .. }) => true,
+        ([Certain::App(a)], Certain::Site { browser: Some(b), .. }) => opening::called(a) == opening::called(b),
+        _ => false,
+    }
+}
+
+/// Known installed apps or sites named in `words` in order, without any single-language verb list.
+/// The last word may still be unfinished ("google" of "google docs"), so a name counts only once
+/// another word has begun.
+pub fn mentions(words: &str, names: &dyn Names) -> Vec<Certain> {
+    let tokens: Vec<String> = words.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '.').to_string())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if tokens.len() < 2 { return vec![]; }
+    let mut out: Vec<Certain> = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() - 1 {
+        let max_len = 4.min(tokens.len() - 1 - at);
+        let mut step = 1;
+        for len in (1..=max_len).rev() {
+            let cand = tokens[at..at + len].join(" ");
+            let found = if cand.chars().count() > 2 && !cand.contains('.') && names.app(&cand) {
+                Some(Certain::App(cand))
+            } else if cand.chars().count() > 2 {
+                navigation::known(&cand).map(|host| Certain::Site { host: navigation::nearest(&host), browser: None })
+            } else {
+                None
+            };
+            if let Some(m) = found {
+                if !out.iter().any(|x| same(x, &m)) { out.push(m); }
+                step = len;
+                break;
+            }
+        }
+        at += step;
+    }
+    out
+}
+
+/// Asks the model (no picture, at most 2 per sentence) whether a mentioned app/site should open now,
+/// covering languages and phrasings where code has no verb list.
+#[derive(Default)]
+pub struct EarlyAsk {
+    asked: Vec<Certain>,
+    questions: usize,
+}
+
+impl EarlyAsk {
+    pub const MOST_QUESTIONS: usize = 2;
+    pub const INSTRUCTIONS: &'static str = "\
+The person is speaking a request to their computer assistant. Answer only \"yes\" or \"no\": \
+should the assistant open the named app or site right now as the first step? \
+Answer \"no\" if it is only mentioned, negated, wanted later, or not the first thing to open.";
+
+    pub(crate) fn next_question(
+        &mut self,
+        partial: &str,
+        names: &dyn Names,
+        done: &[Certain],
+        front: Option<&str>,
+    ) -> Option<(Certain, String)> {
+        let trimmed = partial.trim();
+        if trimmed.split_whitespace().count() < 3 { return None; }
+        if super::guard::asks(trimmed) || super::guard::asks(trim_fillers(trimmed)) { return None; }
+        for m in mentions(trimmed, names) {
+            if self.questions >= Self::MOST_QUESTIONS { break; }
+            if !first_destination(done, &m, front) || self.asked.iter().any(|x| same(x, &m)) { continue; }
+            self.asked.push(m.clone());
+            self.questions += 1;
+            let name = match &m {
+                Certain::App(a) => a.as_str(),
+                Certain::Site { host, .. } => host.as_str(),
+                Certain::Keys(_) => continue,
+            };
+            let q = format!("Target: {name}\nThey said so far: \"{}…\"", trimmed.chars().take(400).collect::<String>());
+            return Some((m, q));
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub fn hear(
+        &mut self,
+        partial: &str,
+        names: &dyn Names,
+        done: &[Certain],
+        front: Option<&str>,
+        ask: &mut dyn FnMut(&str) -> Option<bool>,
+    ) -> Option<Certain> {
+        while let Some((m, q)) = self.next_question(partial, names, done, front) {
+            if ask(&q) == Some(true) { return Some(m); }
+        }
+        None
+    }
+}
+
+#[test]
+fn speech_prepares_only_the_first_destination() {
+    let app = Certain::App("Birch".into());
+    let site = Certain::Site { host: "tree.example".into(), browser: Some("Birch".into()) };
+    assert!(first_destination(&[], &app, None));
+    assert!(!first_destination(&[], &app, Some("birch")));
+    assert!(!first_destination(std::slice::from_ref(&app), &app, None));
+    assert!(first_destination(&[app], &site, None));
+    assert!(!first_destination(&[site.clone()], &site, None));
+}
+
+#[test]
+fn mentions_work_across_languages_and_cap_questions() {
+    struct Apps;
+    impl Names for Apps {
+        fn app(&self, n: &str) -> bool { matches!(n.to_lowercase().as_str(), "notes" | "calendar" | "terminal" | "chrome") }
+    }
+    // Last word alone does not trigger; once another word follows, it is found without English verbs.
+    assert!(mentions("Notes", &Apps).is_empty());
+    assert_eq!(mentions("Notes खोलो और", &Apps), [Certain::App("Notes".into())]);
+    assert_eq!(mentions("abre Notes y escribe", &Apps), [Certain::App("Notes".into())]);
+
+    let mut asker = EarlyAsk::default();
+    let mut calls = 0;
+    // Already in front is skipped with zero model calls.
+    assert_eq!(asker.hear("abre Notes y escribe", &Apps, &[], Some("Notes"), &mut |_| { calls += 1; Some(true) }), None);
+    assert_eq!(calls, 0);
+    // Caps at 3 questions per sentence.
+    assert_eq!(asker.hear("Notes Calendar Terminal Chrome more", &Apps, &[], None, &mut |_| { calls += 1; Some(false) }), None);
+    assert_eq!(calls, EarlyAsk::MOST_QUESTIONS);
+}
+
 pub(crate) fn place_words(text: &str) -> bool {
     crate::engine::session::place::private_words(text) || text.split(|c: char| !c.is_alphanumeric())
         .any(|w| matches!(w.to_ascii_lowercase().as_str(), "window" | "tab" | "profile"))

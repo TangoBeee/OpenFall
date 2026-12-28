@@ -493,7 +493,7 @@ impl Session {
         // A tool or a colour that is chosen shows at once, or not at all.
         let looks: &[u64] = if self.draws() && way.is_none() { &[20, 30, 40, 50, 60] } else if was.quick && way.is_none() { &[20, 30, 40, 60, 80, 100] } else { &[20, 30, 40, 60, 80, 100, 120, 120, 120] };
         for (i, d) in looks.iter().enumerate() {
-            gate.sleep(Duration::from_millis(*d))?;
+            self.wait_change(Duration::from_millis(*d), gate)?;
             let now = self.desk.capture(false).ok();
             if let Some(now) = &now {
                 if way.is_some_and(|(a, b)| was.shot.thumb.drawn(&now.thumb, a, b)) { return Ok(Came::More); }

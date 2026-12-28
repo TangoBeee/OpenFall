@@ -1,6 +1,10 @@
 use super::{load::{bare, calm, failed, working, Watch, STILL}, *};
 
 impl Session {
+    pub(crate) fn wait_change(&mut self, d: Duration, gate: &dyn Gate) -> Result<()> {
+        self.desk.until_change(d, gate)
+    }
+
     /// Re-read until the expected effect shows, or the view changes and holds
     /// still for one more read. Event-driven backoff, no fixed sleep.
     pub(super) fn settle(
@@ -21,16 +25,19 @@ impl Session {
         // a site the time it takes to answer.
         let drawing = matches!(op, Op::Click) && self.draws();
         let pointing = std::mem::take(&mut self.pointing);
+        let next = self.next_control.and_then(|id| self.index(id).ok()).and_then(|i| before.get(i))
+            .filter(|n| matches!(op, Op::Click) && target.is_some_and(|t| t.key != n.key) && n.click);
         let caps = |s: &Self| match &s.left {
             Some(l) if l.web && l.sent => (l.patience(s.truncation.loading, s.load_for).as_millis() as u64, l.idle(s.truncation.loading, s.load_for).as_millis() as u64),
             Some(_) => (5000, 2500),
+            None if expect.is_some() => (2500, 2500),
             // Moving the cursor or copying shows nothing: that is not waited for.
             None if matches!(op, Op::Key(k) if crate::platform::keys::quiet(k)) || unseen => (600, 200),
             // A tool or colour that is chosen shows at once, or not at all.
             None if drawing => (500, 180),
             // What comes up under the pointer does so at once.
             None if pointing => (900, 450),
-            None => (1500, 800),
+            None => (1200, 500),
         };
         let mut cap = caps(self).0;
         // In an app that draws itself the picture is all that can tell of an effect.
@@ -101,7 +108,7 @@ impl Session {
             && matches!(n.value.as_str(), "on" | "off" | "true" | "false" | "1" | "0"));
         let mut immediate = toggle.is_some() || typing.is_some() || matches!(op, Op::Fill(_)) && target.is_some();
         let mut round = 0;
-        while round < delays.len() || (nav && elapsed() < cap) {
+        while round == 0 || elapsed() < cap {
             // Once something has changed, only one more look is needed.
             let d = Duration::from_millis(if came || still && slid.is_some() || seen.is_some() { 30 } else if slid.is_some() { 120 } else { delays.get(round).copied().unwrap_or(300) });
             let first = std::mem::take(&mut immediate);
@@ -110,7 +117,11 @@ impl Session {
                 gate.check()?;
             } else {
                 round += 1;
-                gate.sleep(match &watch { Some(w) => w.rest(need(self), took), None if web => d.min(Duration::from_millis(100)), None => d })?;
+                let delay = match &watch { Some(w) => w.rest(need(self), took), None if web => d.min(Duration::from_millis(100)), None => d };
+                let limit = if web || last.as_ref().is_some_and(|l| effect(self, l)) || slid.is_some() || seen.is_some() { cap }
+                    else if !nav && expect.is_none() && next.is_some() && elapsed() < 300 { 300 }
+                    else { caps(self).1 };
+                self.wait_change(delay.min(Duration::from_millis(limit.saturating_sub(elapsed()).max(1))), gate)?;
             }
             let looked = Instant::now();
             // A sheet or new window of the same app is the step's effect: follow it.
@@ -219,9 +230,11 @@ impl Session {
             }
             // One that has something to say after all.
             if changed { (drawn, slid) = (None, None); }
+            let ready = !nav && expect.is_none() && elapsed() >= 300 &&
+                next.is_some_and(|n| now.iter().any(|m| m.key == n.key && m.same_view(n) && m.rect == n.rect));
             last = Some(now);
             // Give up early when nothing has happened at all.
-            if !changed && slid.is_none() && seen.is_none() && elapsed() >= idle_cap {
+            if !changed && slid.is_none() && seen.is_none() && (elapsed() >= idle_cap || ready) {
                 break;
             }
             // The keys were all sent before this: a value that stands still and is wrong stays wrong.
@@ -359,7 +372,7 @@ impl Session {
                 if settled && !found { self.never_came = Some(text.to_string()); v["note"] = json!("The screen has settled without it. Work from the current elements."); }
                 return Ok(v);
             }
-            gate.sleep(delay.min(deadline.saturating_duration_since(Instant::now())))?;
+            self.wait_change(delay.min(deadline.saturating_duration_since(Instant::now())), gate)?;
             delay = (delay * 2).min(Duration::from_millis(250));
         }
     }
@@ -652,6 +665,31 @@ mod tests {
         // A whole new view is not motion.
         note_baseline(&[n("a", "text", "1")], &[n("b", "text", "2")]);
         assert!(take_baseline().is_empty());
+    }
+
+    #[test]
+    fn a_notification_wakes_a_read_but_does_not_prove_a_press() {
+        struct Window(usize);
+        impl Desktop for Window {
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn app(&self) -> String { "Board".into() }
+            fn read(&mut self) -> Result<Vec<Node>> {
+                Ok(vec![n("a", "button", if self.0 >= 2 { "Ready" } else { "Start" })])
+            }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { unreachable!() }
+            fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+            fn until_change(&mut self, _: Duration, gate: &dyn Gate) -> Result<()> { self.0 += 1; gate.check() }
+        }
+        struct Awake;
+        impl Gate for Awake {
+            fn check(&self) -> Result<()> { Ok(()) }
+            fn ask(&self, _: &str, _: &str) -> Result<()> { unreachable!() }
+            fn sleep(&self, _: Duration) -> Result<()> { panic!("missed the notification") }
+        }
+        let mut s = Session::new(Box::new(Window(0)), true);
+        let before = s.desk.read().unwrap();
+        let (after, verified, _) = s.settle(&before, &Op::Click, None, Some("Ready"), false, &Awake).unwrap();
+        assert!(verified && after[0].name == "Ready");
     }
 
     #[test]

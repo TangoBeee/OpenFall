@@ -33,6 +33,7 @@ extern "C" {
     fn CGEventCreateScrollWheelEvent(source: *const c_void, units: u32, count: u32, wheel1: i32, ...) -> *mut c_void;
     fn CGEventSetLocation(event: *mut c_void, point: CGPoint);
     fn CGEventSourceSecondsSinceLastEventType(state: u32, kind: u32) -> f64;
+    fn CGEventSourceButtonState(state: u32, button: u32) -> bool;
     fn CGWindowListCopyWindowInfo(option: u32, relative: u32) -> CFTypeRef;
     fn CGEventCreateMouseEvent(source: *const c_void, kind: u32, point: CGPoint, button: u32) -> *mut c_void;
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
@@ -214,6 +215,7 @@ fn is_openfall(name: &str) -> bool {
 
 #[derive(Default)]
 pub struct Native {
+    changes: Option<changes::Changes>,
     modifiers: u64,
     pub(super) bound: Option<super::Identity>,
     secure: SecureFields,
@@ -558,6 +560,7 @@ mod input;
 mod menus;
 
 mod capture;
+mod changes;
 mod hands;
 mod glide;
 use capture::*;

@@ -46,6 +46,13 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     // While the person speaks, the bar sends what was heard so far. Clauses that are
     // already certain (open an app or a site, followed by more words) start now.
     let mut early: Vec<agent::early::Certain> = vec![];
+    let mut early_hear = agent::early_arrange::EarlyHear::new(
+        (provider != "local").then(|| -> agent::early_arrange::Connector {
+            let (p, m) = (provider.clone(), model.clone());
+            Box::new(move |g| providers::brief(&p, &m, agent::early_arrange::EarlyHear::SYSTEM, g).ok())
+        }),
+        gate.clone(),
+    );
     // The question this request answers, with the request it was about.
     let mut open_question: Option<(String, String)> = None;
     let mut heard = false;
@@ -55,6 +62,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     // The request was spoken: other ways it was written down.
     let mut also: Option<Vec<String>> = None;
     let mut loaded = false;
+    let mut previous = String::new();
     let mut early_live = mode == session::Mode::Run && !session.needs_access;
     let mut shown = false;
     let mut input = io::stdin().lock();
@@ -70,12 +78,13 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             arrival = Some(serde_json::from_str::<[String; 3]>(data).map_err(|_| "Invalid file event")?);
             session.starts = agent::later::Starts::Fired;
             early_live = false;
+            early_hear.stop();
             continue;
         }
         match line.trim_end() {
             "\u{1}starts" if !demo && !session.starts.fired() && platform::from_the_bar() => { session.starts = agent::later::Starts::On; continue; }
             "\u{1}watch" if !demo && platform::from_the_bar() => { session.watch_enabled = true; continue; }
-            "\u{1}fired" => { session.starts = agent::later::Starts::Fired; early_live = false; continue; }
+            "\u{1}fired" => { session.starts = agent::later::Starts::Fired; early_live = false; early_hear.stop(); continue; }
             _ => {}
         }
         got.store(true, SeqCst);
@@ -110,8 +119,10 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         let begins = line.strip_prefix("\u{1}begin ");
         let Some(partial) = begins.or(line.strip_prefix("\u{1}early ")) else { break line.trim().to_owned() };
         // "After 5 hours open …": nothing of that is for now.
-        early_live &= !agent::later::mentions(partial) && !needs_final(partial, session.starts.on());
+        early_live &= partial.trim().starts_with(&previous) && !agent::later::mentions(partial) && !needs_final(partial, session.starts.on());
+        partial.trim().clone_into(&mut previous);
         if !early_live {
+            early_hear.stop();
             continue;
         }
         if !loaded && !session.starts.fired() { session.history = agent::Conversation::load(demo); loaded = true; }
@@ -119,14 +130,18 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         let split = agent::early::split(partial.trim(), false, &session);
         if !split.done.starts_with(&early) {
             early_live = false; // The transcript was revised: leave the rest to the final request.
+            early_hear.stop();
             continue;
         }
         for step in split.done[early.len()..].to_vec() {
             if matches!(step, agent::early::Certain::Site { .. }) && !agent::early::site_ready(partial, session.placed()) { break; }
             if !agent::early::early_ok(&step) {
                 early_live = false;
+                early_hear.stop();
                 break;
             }
+            let front = (early.is_empty() && matches!(step, agent::early::Certain::App(_)) && session.plain_to_see()).then(|| session.app_name());
+            if !agent::early::first_destination(&early, &step, front.as_deref()) { break; }
             if !shown {
                 session.show = show::Show::start();
                 shown = true;
@@ -134,9 +149,50 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             if early.is_empty() { session.begun = Some((std::time::SystemTime::now(), session.app_name())); }
             if run_certain(&mut session, gate.as_ref(), &step, false).is_err() {
                 early_live = false;
+                early_hear.stop();
                 break;
             }
             early.push(step);
+        }
+        if early_live {
+            let can_arrange = !demo && session.approve == session::Approve::Risky && !session.consent_per_app;
+            let open = if can_arrange { session.open_apps() } else { vec![] };
+            let front_arrange = (!session.app_name().is_empty()).then(|| session.app_name());
+            let front_open = session.plain_to_see().then(|| session.app_name());
+            let busy = session.person_busy();
+            let ready = early_hear.hear(
+                partial,
+                &open,
+                front_arrange.as_deref(),
+                front_open.as_deref(),
+                &session,
+                &early,
+                can_arrange,
+                !split.done.is_empty(),
+                busy,
+            );
+            for wp in ready.places {
+                if !shown {
+                    session.show = show::Show::start();
+                    shown = true;
+                }
+                let _ = session.arrange(&wp.place.command(&wp.app), gate.as_ref());
+            }
+            if early.is_empty() {
+                if let Some(step) = ready.open {
+                    if !shown {
+                        session.show = show::Show::start();
+                        shown = true;
+                    }
+                    session.begun = Some((std::time::SystemTime::now(), session.app_name()));
+                    if run_certain(&mut session, gate.as_ref(), &step, false).is_ok() {
+                        early.push(step);
+                    } else {
+                        early_live = false;
+                        early_hear.stop();
+                    }
+                }
+            }
         }
         // More than that waits for a model, but not for the end of the sentence.
         if begins.is_some() && early_live && provider != "local" && !agent::early::place_words(partial) && early.len() == split.done.len() {
@@ -151,6 +207,35 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
     };
     drop(input);
+    if early_live && !agent::later::mentions(&text) && !needs_final(&text, session.starts.on()) {
+        let can_arrange = !demo && session.approve == session::Approve::Risky && !session.consent_per_app;
+        let open = if can_arrange { session.open_apps() } else { vec![] };
+        let front_arrange = (!session.app_name().is_empty()).then(|| session.app_name());
+        let front_open = session.plain_to_see().then(|| session.app_name());
+        let busy = session.person_busy();
+        let ready = early_hear.finish(&text, &open, front_arrange.as_deref(), front_open.as_deref(), &early, can_arrange, busy);
+        for wp in ready.places {
+            if !shown {
+                session.show = show::Show::start();
+                shown = true;
+            }
+            let _ = session.arrange(&wp.place.command(&wp.app), gate.as_ref());
+        }
+        if early.is_empty() {
+            if let Some(step) = ready.open {
+                if !shown {
+                    session.show = show::Show::start();
+                    shown = true;
+                }
+                session.begun = Some((std::time::SystemTime::now(), session.app_name()));
+                if run_certain(&mut session, gate.as_ref(), &step, false).is_ok() {
+                    early.push(step);
+                }
+            }
+        }
+    } else {
+        early_hear.stop();
+    }
     let (keep_out,file_wish) = if !session.starts.fired() && !demo && !heard && mode == session::Mode::Run && place.is_none() && open_question.is_none() && early.is_empty() {
         let mut fw = platform::file_step::undo::wish(&text);
         if matches!(fw, Some(platform::file_step::undo::Wish::UndoMaybe)) {
@@ -286,6 +371,14 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         let mut outcome = agent::with_history(&mut session, &text, |s| {
             if let Some(file) = arrival.take() {
                 return agent::later::arrival(s, gate.as_ref(), file, &text);
+            }
+            if !early_hear.placed().is_empty() {
+                let open = s.open_apps();
+                let front = (!s.app_name().is_empty()).then(|| s.app_name());
+                if early_hear.covers_all(&text, &open, front.as_deref()) {
+                    s.finish("Window placed.");
+                    return Ok(agent::Outcome { message: "Window placed.".into(), ok: true });
+                }
             }
             if let Some(place) = there { s.user_request = text.clone(); agent::later::go_back(s, gate.as_ref(), place)?; }
             route(s, gate.as_ref(), &text, warm.take(), &provider, &early, open_question.as_ref(), heard)

@@ -1,9 +1,10 @@
 use super::*;
+use crate::agent::early_arrange::Place;
 pub(super) use crate::engine::session::repeat::Placement;
 
 type Rect = [f64; 4];
 
-enum Layout<'a> { Pair(&'a str, &'a str), Tile, Full, Other(Option<usize>) }
+enum Layout<'a> { Pair(&'a str, &'a str), Single { app: Option<&'a str>, place: Place }, Tile, Full, Other(Option<usize>) }
 
 fn request(words: &str) -> Option<Layout<'_>> {
     Some(match words {
@@ -12,8 +13,37 @@ fn request(words: &str) -> Option<Layout<'_>> {
         "move this to the other screen" | "move this window to the other screen" => Layout::Other(None),
         _ if words.starts_with("move this to screen ") => Layout::Other(Some(words.strip_prefix("move this to screen ")?.parse::<usize>().ok()?.checked_sub(1)?)),
         _ => {
-            let (a,b) = words.strip_prefix("put ")?.strip_suffix(" right")?.split_once(" left and ")?;
-            Layout::Pair(a,b)
+            if let Some((a, b)) = words.strip_prefix("put ").and_then(|s| s.strip_suffix(" right")).and_then(|s| s.split_once(" left and ")) {
+                return Some(Layout::Pair(a, b));
+            }
+            if let Some(app) = words.strip_prefix("maximize ").or_else(|| words.strip_prefix("maximise ")) {
+                if !app.is_empty() && !matches!(app, "this" | "this window" | "it") {
+                    return Some(Layout::Single { app: Some(app), place: Place::Full });
+                }
+            }
+            if let Some(rest) = ["put ", "move ", "place ", "snap ", "tile "].iter().find_map(|v| words.strip_prefix(v)) {
+                for sep in [" to the ", " on the ", " in the ", " to ", " on ", " in "] {
+                    if let Some((target, place_raw)) = rest.rsplit_once(sep) {
+                        if Place::is_only_a_place(place_raw) {
+                            let place = Place::parse(place_raw)?;
+                            let app = (!matches!(target, "this" | "this window")).then_some(target);
+                            if app.is_none_or(|a| !a.is_empty() && a != "it") {
+                                return Some(Layout::Single { app, place });
+                            }
+                        }
+                    }
+                }
+                for suffix in [" top left", " top right", " bottom left", " bottom right", " left", " right", " top", " bottom", " full"] {
+                    if let Some(target) = rest.strip_suffix(suffix) {
+                        let place = Place::parse(suffix)?;
+                        let app = (!matches!(target, "this" | "this window")).then_some(target);
+                        if app.is_none_or(|a| !a.is_empty() && a != "it") {
+                            return Some(Layout::Single { app, place });
+                        }
+                    }
+                }
+            }
+            return None;
         }
     })
 }
@@ -26,12 +56,18 @@ fn plan(layout: Layout, windows: &[Win], screens: &[Rect]) -> Option<Vec<(usize,
         let i = found.next()?.0;
         found.next().is_none().then_some(i)
     };
+    if let Layout::Single { app, place } = layout {
+        let i = match app { Some(a) => named(a)?, None => 0 };
+        let here = screen(windows.get(i)?.rect)?;
+        return Some(vec![(i, place.frame(*screens.get(here)?))]);
+    }
     let ids = match layout {
         Layout::Pair(a,b) => {
             let (i,j) = (named(a)?, named(b)?);
             if i == j { return None; }
             vec![i,j]
         }
+        Layout::Single { .. } => unreachable!(),
         Layout::Tile if (2..=12).contains(&windows.len()) => (0..windows.len()).collect(),
         Layout::Tile => return None,
         _ => vec![0],
@@ -93,16 +129,20 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
     let words = words.trim().trim_end_matches('.').to_lowercase();
     let layout = if adjust.is_some() { Layout::Full } else { request(&words)? };
     let wins: Vec<_> = window_list().into_iter().filter(|w| w.layer == 0 && w.pid != std::process::id() as i32 && w.rect[2] > 0. && w.rect[3] > 0.).collect();
-    if matches!(layout, Layout::Full | Layout::Other(_)) && frontmost()? != wins.first()?.pid { return None; }
-    if matches!(layout, Layout::Full | Layout::Other(_)) && desk.app.is_some() {
+    if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. }) && adjust.is_none() && frontmost()? != wins.first()?.pid { return None; }
+    if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. }) && adjust.is_none() && desk.app.is_some() {
         desk.confirm_identity().ok()?;
         if desk.front_window()?.number != wins.first()?.number || !near(desk.window()?.rect()?, wins[0].rect) { return None; }
     }
     let mut jobs = vec![];
     let planned = match adjust {
-        Some((p,f)) => vec![(0,adjusted(p,f,wins.first()?,&screens()?)?)],
+        Some((p,f)) => {
+            let i = wins.iter().position(|w| w.number == p.number)?;
+            vec![(i,adjusted(p,f,&wins[i],&screens()?)?)]
+        }
         None => plan(layout,&wins,&screens()?)?,
     };
+    let placed_window = (planned.len() == 1).then(|| wins[planned[0].0].number);
     for (i,target) in planned {
         let win = &wins[i];
         let mut matches = Element::app(win.pid)?.elements("AXWindows").into_iter().filter(|e| e.rect().is_some_and(|r| near(r,win.rect)));
@@ -124,7 +164,7 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
         }
         if jobs.iter().any(|(e,_,target)| !e.rect().is_some_and(|r| near(r,*target))) { return Err("Could not verify every window's position and size.".into()); }
         Ok(if jobs.len() == 1 {
-            ("Window placed.".into(), Some(Placement { number: wins[0].number, before: jobs[0].1, after: jobs[0].2 }))
+            ("Window placed.".into(), Some(Placement { number: placed_window.unwrap_or(wins[0].number), before: jobs[0].1, after: jobs[0].2 }))
         } else { (format!("Arranged {} windows.", jobs.len()), None) })
     })())
 }
@@ -140,6 +180,9 @@ fn arrange_named() {
     assert!(request("make it full size").is_none());
     assert_eq!(run("maximize this window")[0].1,screens[1]);
     assert_eq!(run("tile these windows")[2].1,[0.,400.,600.,400.]);
+    assert_eq!(run("put elm left"),[(1,[0.,0.,600.,800.])]);
+    assert_eq!(run("put oak top right"),[(0,[600.,0.,600.,400.])]);
+    assert_eq!(run("maximize elm"),[(1,[0.,0.,1200.,800.])]);
     wins[2].title = "Elm".into();
     assert!(plan(request("put elm left and oak right").unwrap(),&wins,&screens).is_none());
 }

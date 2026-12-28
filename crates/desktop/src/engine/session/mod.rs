@@ -19,6 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod keys;
+pub(crate) use keys::KeyRow;
 mod steps;
 pub(crate) mod place;
 mod alike;
@@ -301,6 +303,7 @@ pub enum TextFormat {
 }
 
 pub trait Desktop {
+    fn until_change(&mut self, d: Duration, gate: &dyn Gate) -> Result<()> { gate.sleep(d) }
     /// Window metadata only, before reading the page.
     fn document_url(&self) -> Option<String> { None }
     fn pointer_position(&self) -> Option<Point> { None }
@@ -400,6 +403,10 @@ pub trait Desktop {
     /// The app that a file or folder opens in, by its name, where the system tells.
     fn opens_with(&self, _path: &std::path::Path) -> Option<String> { None }
     fn arrange(&mut self, _words: &str, _gate: &dyn Gate, _adjust: Option<(repeat::Placement, f64)>) -> Option<Result<(String, Option<repeat::Placement>)>> { None }
+    /// Names of apps with an open on-screen window, front to back.
+    fn open_apps(&self) -> Vec<String> { vec![] }
+    /// True while the person is actively dragging or typing anywhere on screen.
+    fn person_busy(&self) -> bool { false }
     /// The page of the computer's own settings that these words lead to: what `show` opens it by, and
     /// whether they are its very name.
     fn settings(&self, _words: &str) -> Option<(String, bool)> { None }
@@ -754,6 +761,7 @@ pub struct Session {
     /// What code has just done for this request, for the model that goes on with it.
     pub ahead: Option<crate::agent::Ahead>,
     /// There is another way to fill the field in hand: one that takes no text is given up soon.
+    pub(crate) next_control: Option<usize>,
     hurried: bool,
     /// Notices of a page that were sent away: each once.
     sent_away: HashSet<String>,
@@ -1039,6 +1047,7 @@ impl Session {
             input_tab: None,
             show: Show::off(),
             approve,
+            next_control: None,
             hurried: false,
             sent_away: HashSet::new(),
             consent_per_app: false,
@@ -1328,6 +1337,8 @@ impl Session {
             message
         }))
     }
+    pub fn open_apps(&self) -> Vec<String> { self.desk.open_apps() }
+    pub fn person_busy(&self) -> bool { self.desk.person_busy() }
     pub(crate) fn private_flag(&self) -> std::sync::Arc<crate::agent::TaskState> { self.private.clone() }
     pub(crate) fn fact(&mut self, fact: crate::platform::facts::Fact, gate: &dyn Gate) -> Result<String> {
         gate.check()?;

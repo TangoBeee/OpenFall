@@ -268,7 +268,7 @@ impl Left {
     pub(super) fn patience(&self, loading: Option<bool>, load_for: Duration) -> Duration {
         match loading.filter(|_| !self.busy) {
             _ if !self.web || !self.sent => Duration::from_secs(3),
-            Some(true) => load_for * 2,
+            Some(true) => (load_for * 2).min(Duration::from_secs(8)),
             // A link that loads nothing changes this page soon or never. A search may still be
             // on its way, on sites that fetch the results themselves.
             Some(false) if self.search.is_none() => load_for.min(Duration::from_secs(3)),
@@ -478,7 +478,7 @@ impl Session {
         let mut watch = before.filter(|w| look(self, &w.was) == page).unwrap_or_else(|| Watch::new(&last));
         watch.look(&last, page.rule());
         if !page.sure() { watch.came = begun; }
-        let limit = most.min(self.load_for * 2 + ms(3000));
+        let limit = most.min((self.load_for * 2 + ms(3000)).min(Duration::from_secs(8)));
         while loading && !gate.waiting() && begun.elapsed() < limit {
             let ready = match page {
                 Page::Here(need) => watch.over(need),
@@ -494,7 +494,7 @@ impl Session {
                 self.show.status("Waiting for the page");
             }
             let rest = match page { Page::Here(need) => watch.rest(need, took), _ => ms(100) };
-            gate.sleep(rest.min(limit.saturating_sub(begun.elapsed())))?;
+            self.wait_change(rest.min(limit.saturating_sub(begun.elapsed())), gate)?;
             looked = Instant::now();
             let Ok(now) = self.sync_instance().and_then(|_| self.read(gate)) else { gate.check()?; break };
             took = looked.elapsed();
@@ -574,7 +574,7 @@ mod tests {
         assert_eq!([left(Some("usb cable"), false).page(&anew, "Shop", None), left(Some("usb cable"), true).page(&anew, "Shop", None)], [Page::Here(2500), Page::Here(1000)]);
         assert_eq!([left(Some("usb cable"), false).page(&same, "Shop", None), left(Some("usb cable"), true).page(&same, "Shop", None)], [Page::Unclear; 2]);
         let wait = |again, loading| left(Some("usb cable"), again).idle(loading, Duration::from_secs(8)).as_millis();
-        assert_eq!([wait(false, None), wait(false, Some(false)), wait(true, None), wait(true, Some(true))], [8000, 2000, 1500, 16000]);
+        assert_eq!([wait(false, None), wait(false, Some(false)), wait(true, None), wait(true, Some(true))], [8000, 2000, 1500, 8000]);
         assert!(kept(&same, &anew) && !kept(&same, &page("a", "shop.example", &RESULTS)) && !kept(&[], &same));
     }
     #[test]
@@ -716,7 +716,7 @@ mod tests {
             assert_eq!(page(&left_field, None), page(&rows(all), None));
             assert_eq!((left.shown, page(&rows(all), None), wait(None)), (shown, Page::Unclear, if shown { 1500 } else { 8000 }));
             // Suggestions that closed, and a browser that says it is loading: there is more to come.
-            assert_eq!((page(&rows(0), None), page(&rows(all), Some(true)), wait(Some(true))), (if shown { Page::Coming } else { Page::Unclear }, Page::Coming, 16000));
+            assert_eq!((page(&rows(0), None), page(&rows(all), Some(true)), wait(Some(true))), (if shown { Page::Coming } else { Page::Unclear }, Page::Coming, 8000));
         }
         // Or it says while one types that it has none, where it spoke of another search before.
         let says = |key: &str, t: &str, click: bool| [field("rice"), button("go", "", 410.), Node { click, ..place(n(key, "text", t, ""), 100., 90., 200.) }];

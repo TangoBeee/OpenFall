@@ -115,6 +115,8 @@ impl Desktop for Hybrid {
     fn arrange(&mut self, words: &str, gate: &dyn crate::engine::session::Gate, adjust: Option<(crate::engine::session::repeat::Placement, f64)>) -> Option<crate::engine::session::Result<(String, Option<crate::engine::session::repeat::Placement>)>> {
         self.native.arrange(words, gate, adjust)
     }
+    fn open_apps(&self) -> Vec<String> { self.native.open_apps() }
+    fn person_busy(&self) -> bool { self.native.person_busy() }
     fn settings(&self, words: &str) -> Option<(String, bool)> {
         self.native.settings(words)
     }
@@ -359,6 +361,9 @@ impl Desktop for Hybrid {
     fn private_after_close(&mut self, old: &crate::platform::Identity) -> crate::engine::session::Result<()> { if self.in_browser() { return Err("No native browser window.".into()); } self.native.private_after_close(old) }
     fn gecko(&self) -> bool { !self.in_browser() && self.native.gecko() }
     fn private_focus(&self) -> Result<Option<Box<dyn std::any::Any>>> { if self.in_browser() { Ok(None) } else { self.native.private_focus() } }
+    fn until_change(&mut self, d: Duration, gate: &dyn Gate) -> crate::engine::session::Result<()> {
+        if self.in_browser() { gate.sleep(d) } else { self.native.until_change(d, gate) }
+    }
     fn in_front(&self) -> bool { self.in_browser() || self.native.in_front() }
     fn moved_on(&self) -> bool { !self.in_browser() && self.native.moved_on() }
     fn elsewhere(&self) -> bool {

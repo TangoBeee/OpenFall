@@ -2,6 +2,7 @@ use super::*;
 use crate::engine::session::{FocusedText, Replacement, TextFormat};
 
 impl Desktop for Native {
+    fn until_change(&mut self, d: Duration, gate: &dyn Gate) -> Result<()> { self.wait_for_change(d, gate) }
     fn document_url(&self) -> Option<String> { self.window()?.string("AXDocument") }
     fn landmarks(&self, area: crate::engine::session::Area) -> Result<Vec<Node>> { landmarks::read(self, area) }
     fn exposed(&self, at: Point) -> bool { landmarks::exposed(self, at) }
@@ -12,6 +13,24 @@ impl Desktop for Native {
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { files::find(want, stop) }
     fn opens_with(&self, path: &std::path::Path) -> Option<String> { apps::app_for(path) }
     fn arrange(&mut self, words: &str, gate: &dyn Gate, adjust: Option<(arrange::Placement, f64)>) -> Option<Result<(String, Option<arrange::Placement>)>> { arrange::run(self, words, gate, adjust) }
+    fn open_apps(&self) -> Vec<String> {
+        let mut seen = Vec::new();
+        for w in window_list() {
+            if w.layer == 0 && w.pid != std::process::id() as i32 && w.rect[2] > 0. && w.rect[3] > 0.
+                && !w.name.is_empty() && !seen.iter().any(|s: &String| s.eq_ignore_ascii_case(&w.name))
+            {
+                seen.push(w.name);
+            }
+        }
+        seen
+    }
+    fn person_busy(&self) -> bool {
+        if unsafe { CGEventSourceButtonState(1, 0) } { return true; }
+        [1, 3, 6, 7, 10].into_iter()
+            .map(|kind| unsafe { CGEventSourceSecondsSinceLastEventType(1, kind) })
+            .filter(|s| s.is_finite() && *s >= 0.)
+            .any(|s| s < 0.5)
+    }
     fn settings(&self, words: &str) -> Option<(String, bool)> { settings::find(words) }
     fn show(&mut self, what: &str) -> Result<()> { apps::show(what) }
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { Some(Box::new(install::Folders::new())) }

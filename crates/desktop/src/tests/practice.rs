@@ -752,6 +752,15 @@ fn batch_replay_timed() {
     assert!(out.ok && began.elapsed() >= Duration::from_secs(1));
 }
 
+#[test]
+fn an_empty_reply_gets_one_retry() {
+    let request = "is the picnic on Friday?";
+    let (_, out, prompts) = scripted(request, world(2), vec!["", " "]);
+    assert!(!out.ok && out.message.contains("empty reply") && prompts.len() == 2);
+    let (_, out, prompts) = scripted(request, world(2), vec!["", "done \"It is on Sunday.\""]);
+    assert!(out.ok && prompts.len() == 2);
+}
+
 /// "Done" written before the page was seen that the last step opened. All of these came from a real model.
 #[test]
 fn a_step_on_the_way_is_not_the_end() {

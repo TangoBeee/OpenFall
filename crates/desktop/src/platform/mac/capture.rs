@@ -158,3 +158,23 @@ impl Native {
         Ok((_cleanup, png, win))
     }
 }
+
+/// Run manually with a non-private, continuously changing front window on macOS 14+.
+#[test]
+#[ignore = "times live capture of the front window"]
+fn time_window_pixels_and_warm_stream() {
+    let pid = frontmost().unwrap();
+    let number = window_list().into_iter().find(|w| w.pid == pid && w.layer == 0).unwrap().number;
+    let frame = window_pixels(number, false).expect("window capture unavailable");
+    let mut times = Vec::new();
+    for _ in 0..30 {
+        let start = Instant::now();
+        let next = window_pixels(number, false).unwrap();
+        times.push(start.elapsed().as_micros());
+        assert_eq!((frame.w, frame.h), (next.w, next.h));
+    }
+    times.sort_unstable();
+    eprintln!("window_pixels median {} us, p90 {} us", times[15], times[26]);
+    assert!(Command::new("swift").args(["-O", "tests/warm.swift"])
+        .args([number.to_string(), frame.w.to_string(), frame.h.to_string()]).status().unwrap().success());
+}

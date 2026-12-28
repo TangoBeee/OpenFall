@@ -84,6 +84,7 @@ fn run() -> Result<(), String> {
         Some("notes") => cli::notes::command(&args[1..])?,
         Some("tools") => cli::tools::command(&args[1..])?,
         Some("memory") => cli::memory::command(&args[1..])?,
+        Some("checkpoint") => agent::checkpoint::command(&args[1..]),
         Some("later") => cli::memory::later(&args[1..])?,
         Some("log") => cli::memory::log(&args[1..])?,
         Some("doctor") => cli::doctor::doctor(),

@@ -45,6 +45,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var asked: Bool { get { work.asked } set { work.asked = newValue } }
   var source: String { get { work.source } set { work.source = newValue } }
   var work = Work()
+  var checkpointOffer: (id: String, until: Double)?
+  var recovering: String?
+  var crashed = Set<String>()
   var running = [Work](), backlog = [Work](), unanswered = [Work]()
   var choice: (line: String, jobs: [Work])?
   var owner: Work?
@@ -272,10 +275,15 @@ final class Composer: NSObject, NSTextFieldDelegate {
     #if !CHECK_UI
     let center = NSWorkspace.shared.notificationCenter
     for note in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
-      center.addObserver(forName: note, object: nil, queue: .main) { [weak self] _ in self?.wokeLater() }
+      center.addObserver(forName: note, object: nil, queue: .main) { [weak self] _ in self?.wokeLater(); self?.deskAway(false) }
     }
-    DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in self?.wokeLater() }
+    DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in self?.wokeLater(); self?.deskAway(false) }
     resetAutomatic()
+    for note in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+      center.addObserver(forName: note, object: nil, queue: .main) { [weak self] _ in self?.deskAway(true) }
+    }
+    DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in self?.deskAway(true) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.offerCheckpoint() }
     #endif
   }
 
@@ -435,6 +443,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
     env["OPENFALL_NEEDS_ACCESS"] = Self.trusted() ? nil : "1"
     env["PATH"] = commandPath
     env["OPENFALL_TASK"] = work.id
+    env["OPENFALL_PROGRESS"] = recovering ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    env["OPENFALL_RESUME"] = recovering
     env["OPENFALL_BAR_STATUS"] = "1"
     env["OPENFALL_CLAIM"] = dir.appendingPathComponent("claimed").path
     env["OPENFALL_BESIDE"] = checksEnabled ? "1" : "0"
@@ -462,9 +472,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
       return nil
     }
     // The first thing it hears. It believes this only from the bar that started it.
-    if signals != nil, automatic, !laterStarts, snapshot == nil { Self.write("\u{1}starts", to: input) }
-    if learnByWatching, !laterStarts, snapshot == nil { Self.write("\u{1}watch", to: input) }
-    if autoWorks, !laterStarts, snapshot == nil { Self.write("\u{1}auto on", to: input) }
+    if signals != nil, recovering == nil, automatic, !laterStarts, snapshot == nil { Self.write("\u{1}starts", to: input) }
+    if learnByWatching, recovering == nil, !laterStarts, snapshot == nil { Self.write("\u{1}watch", to: input) }
+    if autoWorks, recovering == nil, !laterStarts, snapshot == nil { Self.write("\u{1}auto on", to: input) }
     // Progress lines ("\u{1}status …") become the island's one line of text; everything else is kept for errors.
     errors.fileHandleForReading.readabilityHandler = { [weak self, process = p] h in
       let chunk = h.availableData
@@ -570,6 +580,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
         resumeTasks()
       }
     }
+    let checkpoint = run?.environment?["OPENFALL_PROGRESS"]
+    let restart = (code == 78 || code == 101) && !untouched && !cancelled && !leaving && added.isEmpty && !work.automatic
+    if cancelled && !leaving, let checkpoint { engine(["checkpoint", "cancel", checkpoint]) }
     let retry = repeatRequest
     repeatRequest = nil
     let failedWrite = writeFailed
@@ -587,6 +600,13 @@ final class Composer: NSObject, NSTextFieldDelegate {
     calm()
     pipe = nil
     field.isEnabled = true
+    if restart, let checkpoint {
+      let position = engine(["checkpoint", "position", checkpoint])
+      guard !position.isEmpty else { show("The engine stopped before I could save progress."); return }
+      guard crashed.insert(checkpoint + position).inserted else { show("The engine stopped again. I left the task paused."); return }
+      resumeCheckpoint(checkpoint)
+      return
+    }
     if (silent || failedWrite) && code != 77 {
       if !cancelled, untouched, added.isEmpty, !away, !recovered.contains("silent"), let retry {
         forget()
@@ -904,7 +924,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     self.recovered = recovered
     let key = agent + "|" + model
     work.automatic = laterStarts
-    let canRepeat = !laterStarts && snapshot == nil && browserTarget == nil && laterPlace.isEmpty && warmable.contains(agent)
+    let canRepeat = recovering == nil && !laterStarts && snapshot == nil && browserTarget == nil && laterPlace.isEmpty && warmable.contains(agent)
     repeatRequest = canRepeat ? { [weak self, job = work] reason in
       guard let self, job.run == nil else { return }
       guard self.running.count < 3 else { self.backlog.append(job); return }

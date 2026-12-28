@@ -60,6 +60,8 @@ pub struct Control {
     pub closed: AtomicBool,
     pending: AtomicBool,
     paused: AtomicBool,
+    away: AtomicBool,
+    refresh: AtomicBool,
     pub said: Mutex<Vec<String>>,
     pub hold: Mutex<Option<std::time::Instant>>,
     status: Mutex<Value>,
@@ -73,6 +75,10 @@ pub struct Control {
     pub answer: Mutex<Option<(usize, Answer)>>,
 }
 impl Control {
+    pub(crate) fn desk_away(&self, away: bool) {
+        if !away { self.refresh.store(true, SeqCst); }
+        self.away.store(away, SeqCst);
+    }
     pub fn pause_in_words(&self, words: &str) -> Option<&'static str> {
         let low = words.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
         match low.as_str() {
@@ -166,9 +172,10 @@ impl Gate for Control {
         while self.speech.lock().unwrap().guess { self.talking(); self.sleep(std::time::Duration::from_millis(8))?; }
         self.check()
     }
+    fn woke(&self) -> bool { self.refresh.swap(false, SeqCst) }
     fn check(&self) -> Result<()> {
         crate::providers::limit::task_check()?;
-        while self.paused.load(SeqCst) && !self.closed.load(SeqCst) && !self.cancelled.load(SeqCst) && !crate::ui::show::stopped() {
+        while (self.paused.load(SeqCst) || self.away.load(SeqCst)) && !self.closed.load(SeqCst) && !self.cancelled.load(SeqCst) && !crate::ui::show::stopped() {
             thread::sleep(std::time::Duration::from_millis(40));
             crate::providers::limit::task_check()?;
         }

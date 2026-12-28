@@ -414,6 +414,7 @@ extension Composer {
         return
       }
     }
+    if checkpointOffer != nil, !moment.aside, !speaker.on, (sure ?? 1) >= 0.8, checkpointReply(Ear.bare(said)) { return }
     if answered(said, others, sure) {
       if held { tell("go") }
       return

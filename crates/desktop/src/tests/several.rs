@@ -121,6 +121,39 @@ fn run(state: State, gate: &dyn Gate, request: &str, replies: Vec<&'static str>)
     let told = prompts.borrow().clone();
     (out, hub.0, told)
 }
+#[test]
+fn checkpoint_restart_uses_the_live_links() {
+    let path = std::env::temp_dir().join(format!("checkpoint-break-{}", std::process::id())).join("task.json");
+    let mut book = crate::agent::checkpoint::Book::new(path.clone(), "open all links");
+    let list = [12,9,31,14,7].map(address);
+    book.items(list.iter().map(String::as_str), true);
+    for url in &list[..2] {
+        book.start_item(url).unwrap();
+        book.finish_item(url, true).unwrap();
+    }
+    drop(book);
+    let hub = Hub(Rc::new(RefCell::new(State::default())));
+    let mut s = Session::new(Box::new(hub.clone()), false);
+    crate::agent::checkpoint::resume_at(&mut s, &Allow, path.clone()).unwrap();
+    assert_eq!(hub.0.borrow().opened, [31,14,7]);
+    assert!(!path.exists());
+}
+
+#[test]
+fn checkpoint_open_list_in_the_agent() {
+    let hub = Hub(Rc::new(RefCell::new(State::default())));
+    let mut s = Session::new(Box::new(hub.clone()), false);
+    let request = "open all the links";
+    s.user_request = request.into();
+    let path = std::env::temp_dir().join(format!("checkpoint-list-{}", std::process::id())).join("task.json");
+    s.book = Some(crate::agent::checkpoint::Book::new(path.clone(), request));
+    let result = crate::agent::run(&mut s, &Allow, request, &mut Script {
+        replies: vec!["click 5\n", "done \"All five are open\"\n", "done \"All five are open\"\n"], prompts: Default::default()
+    });
+    assert!(result.is_ok_and(|o| o.ok));
+    assert_eq!(hub.0.borrow().opened, [12,9,31,14,7]);
+    assert!(path.parent().unwrap().exists() && !path.exists());
+}
 const REQUEST: &str = "open all the PRs from Ana's latest message and approve them";
 
 #[test]

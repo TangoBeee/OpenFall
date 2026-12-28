@@ -59,6 +59,7 @@ impl Session {
             }
         }
         if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Web { .. } | Step::ToolInfo { .. }) { gate.settle()?; }
+        if gate.woke() { self.observe(None, gate)?; }
         if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Find { .. }) { self.claim()?; }
         if self.steps == 0 && self.began.is_none() && !self.placed() && !self.user_request.is_empty() {
             self.begin_place(&self.user_request.clone());
@@ -86,8 +87,10 @@ impl Session {
         };
         let page_before = self.title_now();
         let change = self.before_change(step);
+        if self.book.is_some() { self.checkpoint_before(step)?; }
         let set = if let Step::Fill { id, text: to } = step { self.set(*id, to, &text, gate) } else { None };
         let mut result = match set { Some(done) => done, None => self.run_inner(step, &text, gate) };
+        if self.book.is_some() && result.as_ref().is_ok_and(|v| v["verified"] == true) { self.checkpoint_step(step)?; }
         if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Find { .. }) {
             let volume = self.history.volume.take();
             if self.mode == Mode::Run && result.as_ref().is_ok_and(|v| v["verified"] == true) {

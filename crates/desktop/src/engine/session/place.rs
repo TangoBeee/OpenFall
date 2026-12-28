@@ -336,6 +336,7 @@ impl Session {
 
     fn hide_place(&mut self) {
         self.private.hidden.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(book) = &mut self.book { book.private(); }
         self.private_task = true;
         self.memory.off = true;
         crate::agent::diary::private_window();

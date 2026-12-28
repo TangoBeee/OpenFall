@@ -543,6 +543,7 @@ pub trait Desktop {
 }
 
 pub trait Gate {
+    fn woke(&self) -> bool { false }
     fn check(&self) -> Result<()>;
     fn ask(&self, title: &str, detail: &str) -> Result<()>;
     /// A question that only the person can answer, in words that can be spoken. `about`: what it is
@@ -662,6 +663,9 @@ pub struct Session {
     place_failed: bool,
     pub private_answer: bool,
     pub file_answer: bool,
+    pub(crate) book: Option<crate::agent::checkpoint::Book>,
+    pub(crate) keep_progress: bool,
+    pub(crate) list_progress: bool,
     pub history: crate::agent::Conversation,
     pub(crate) beside: Option<crate::cli::run::beside::Check>,
     pending_files: Option<(String, Vec<crate::platform::files::Found>)>,
@@ -1015,6 +1019,7 @@ impl Session {
             place_failed: false,
             private_answer: false,
             file_answer: false,
+            book: None, keep_progress: false, list_progress: false,
             history: Default::default(),
             beside: None,
             pending_files: None,
@@ -1322,6 +1327,7 @@ impl Session {
     pub(crate) fn private_flag(&self) -> std::sync::Arc<crate::agent::TaskState> { self.private.clone() }
     pub(crate) fn fact(&mut self, fact: crate::platform::facts::Fact, gate: &dyn Gate) -> Result<String> {
         gate.check()?;
+        if let Some(book) = &mut self.book { book.private(); }
         self.private_answer = true;
         let result = self.desk.local_fact(fact, &|| gate.check().is_err());
         gate.check()?;
@@ -1449,6 +1455,16 @@ impl Session {
         })
     }
     /// The address that the browser in front shows.
+    pub(crate) fn checkpoint_links(&mut self) -> Vec<String> {
+        let link = |n: &Node| n.role == "link" && !n.toolbar;
+        let mut urls: Vec<_> = self.nodes.iter().filter(|n| link(n)).map(|n| n.value.trim().to_owned()).collect();
+        if self.truncation.above + self.truncation.below > 0 || self.truncation.truncated {
+            if let Ok((all, _)) = self.check_instance().and_then(|_| self.desk.every(&link, 800)) {
+                urls.extend(all.iter().filter(|n| link(n)).map(|n| n.value.trim().to_owned()));
+            }
+        }
+        urls
+    }
     pub fn address(&self) -> Option<&str> { load::address(&self.nodes) }
     /// The app in front, and in a browser the site: "Firefox, example.org".
     pub fn where_it_is(&self) -> String {

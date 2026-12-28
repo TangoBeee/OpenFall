@@ -32,11 +32,17 @@ pub fn with_history(session: &mut Session, request: &str, run: impl FnOnce(&mut 
     let off = session.memory.off;
     session.private_task = false;
     session.begin_place(request);
+    session.list_progress = false;
+    session.checkpoint_start(request);
     let low = request.to_lowercase();
     let mut outcome = if low.split(|c:char| !c.is_alphanumeric()).any(|w| w == "profile")
         && (low.contains("browser") || low.contains("go to") || low.contains('.') || crate::platform::is_browser(&session.app_name())) {
         Err("I can’t verify which browser profile is active.".into())
     } else { run(session).map_err(crate::providers::redact::scrub) };
+    if let Some(mut book) = session.book.take() {
+        if session.private_task || session.private_answer || !session.asking && outcome.as_ref().is_ok_and(|o| o.ok && o.message != stands::TIRED) && !book.incomplete()
+            || outcome.as_ref().is_err_and(|e| e.starts_with("Denied") || e.starts_with("Stopped by") || e.starts_with("Cancelled") && std::env::var_os("OPENFALL_PROGRESS").is_none()) { book.private(); }
+    }
     session.release_destination();
     if let Ok(o) = &mut outcome {
         if !session.asking && o.message != stands::TIRED && o.ok { session.place_outcome(o); }

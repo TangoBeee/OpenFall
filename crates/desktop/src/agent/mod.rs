@@ -31,6 +31,7 @@ pub mod memory;
 mod named;
 pub mod play;
 mod history;
+pub(crate) mod checkpoint;
 mod prompt;
 pub(crate) mod point;
 pub(crate) mod shortcuts;
@@ -1099,6 +1100,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         || step.target().is_some() && ranked.as_ref().and_then(|r| r.one()).and_then(|name| session.own_add(name)) == step.target());
                     let (there, was) = (session.in_sight(), (big, changed));
                     each.goes(session, &step);
+                    let item = if session.book.is_some() { each.checkpoint(session, &step)? } else { None };
                     session.passing = by_code.get() && each.passes(&step);
                     let deeds = session.deeds;
                     let mut result = session.run(&step, gate);
@@ -1141,7 +1143,11 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     if session.deeds > deeds && !result.as_ref().is_ok_and(|v| v["verified"] == true) {
                         return Err("I couldn't verify that action. It may have worked, so I stopped without retrying.".into());
                     }
+                    if let (Some(url), Some(book), Ok(v)) = (item, &mut session.book, &result) {
+                        book.finish_item(&url, v["verified"] == true)?;
+                    }
                     each.went(session, result.as_ref().ok().map(|v| v["verified"] == true), by_code.get());
+                    if session.deeds > deeds && session.list_progress { each.checkpoint_deed(session)?; }
                     loading = session.on_the_way();
                     // Not when it was never sent, nor when something came of it.
                     if words && result.as_ref().is_ok_and(guard::idle) && session.blind() {
@@ -1336,7 +1342,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 }
             }
             let (mut stop_early, mut stuck) = (false, crate::providers::stuck::Stuck::default());
-            let mut attempt = 0;
+            let mut attempt = 0u64;
             // Not at first: a small model that thinks before its first step often answers as if it had
             // tried already ("I was not able to"). Most screens speak for themselves.
             model.careful(trouble || long);
@@ -1370,13 +1376,19 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 });
                 // Nothing ran yet and the provider hiccuped (connect error, 5xx): wait a moment, try once
                 // more. Its limit per minute passes by itself, and a shorter conversation helps.
-                if r.is_err() && attempt <= 4 && failure.is_none() && !got_line {
-                    if let Some(f) = crate::providers::failure::take().filter(|f| f.transient() && (attempt == 1 || f.busy())) {
+                let reconnect = session.book.is_some() && (session.list_progress || started.elapsed() >= Duration::from_secs(30));
+                if r.is_err() && (attempt <= 4 || reconnect) && failure.is_none() && !got_line {
+                    if let Some(f) = crate::providers::failure::take().filter(|f| f.transient() && (attempt == 1 || f.busy() && attempt <= 4 || reconnect && f.network)) {
                         trace(started, "transient provider error, retrying");
-                        if !f.busy() { session.show.status("Retrying"); }
+                        if !f.busy() && !reconnect { session.show.status("Retrying"); }
                         let delay = wait_for_provider(session, gate, &f, &mut notified)?;
                         worked.1 += delay;
                         asked += delay;
+                        if f.network && reconnect {
+                            if gate.waiting() { continue 'turns; }
+                            session.observe(None, gate)?;
+                            prompt = brief(session, &whole, &log, &prompt);
+                        }
                         if f.busy() {
                             if f.wait() > 20 { session.catch_up(false, gate)?; }
                             let fresh = model.fresh()?;

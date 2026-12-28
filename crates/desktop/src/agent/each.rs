@@ -483,6 +483,7 @@ impl Each {
             if let (Some(one), None) = (own.next(), own.next()) { lot.push(one.clone()); }
         }
         if lot.len() < 2 { return; }
+        session.list_progress = true;
         // It had opened one that stands alone, and that was not what is meant.
         if self.all.len() == 1 && self.all[0].deeds == 0 && !lot.iter().any(|k| same(&k.1, &self.all[0].to)) { self.all.clear(); (self.at, self.first) = (None, None); }
         let known = |e: &Each, to: &str| e.all.iter().any(|o| same(&o.to, to)) || e.others.iter().any(|o| same(&o.0, to));
@@ -497,6 +498,32 @@ impl Each {
         }
         self.about(&self.request.clone());
     }
+    pub fn checkpoint(&self, session: &mut Session, step: &Step) -> Result<Option<String>> {
+        if self.all.len() < 2 || !self.opens() && !self.does() { return Ok(None); }
+        let link = session.link_to(step);
+        let here = self.at.filter(|&i| session.address() == Some(self.all[i].to.as_str()));
+        let Some(book) = &mut session.book else { return Ok(None) };
+        book.items(self.all.iter().map(|o| o.to.as_str()), self.opens());
+        if !self.opens() {
+            if let Some(i) = here.filter(|_| !self.idle && link.is_none() && !matches!(step, Step::Open { .. } | Step::Goto { .. })) {
+                book.work_on(&self.all[i].to)?;
+            }
+            return Ok(None);
+        }
+        let Some(url) = link.filter(|url| self.all.iter().any(|o| &o.to == url)) else { return Ok(None) };
+        book.start_item(&url)?;
+        Ok(Some(url))
+    }
+
+    pub fn checkpoint_deed(&self, session: &mut Session) -> Result<()> {
+        if self.does() {
+            if let (Some(i), Some(book)) = (self.at.filter(|&i| self.enough(i)), &mut session.book) {
+                book.finish_item(&self.all[i].to, true)?;
+            }
+        }
+        Ok(())
+    }
+
     /// This step comes next. Where it leads to one of several, all of them are noted.
     pub fn goes(&mut self, session: &mut Session, step: &Step) {
         (self.going, self.mark, self.names) = (None, None, false);
@@ -623,6 +650,13 @@ impl Each {
     /// the next one of them.
     pub fn further(&mut self, session: &mut Session, gate: &dyn Gate) -> Result<Option<(String, &'static str)>> {
         if let Some(to) = self.point.take().filter(|_| !gate.waiting()) { self.instead = true; return Ok(Some((format!("goto {to:?}"), POINTED))); }
+        if self.opens() && !gate.waiting() {
+            if let Some(book) = &session.book {
+                if let Some(url) = book.next(self.all.iter().map(|o| o.to.as_str())) { return Ok(Some((format!("goto {url:?}"), SAME))); }
+                let failures = book.failures();
+                if !failures.is_empty() { return Err(failures); }
+            }
+        }
         let Some(i) = self.at.filter(|_| self.all.len() > 1 && !gate.waiting()) else { return Ok(None) };
         if self.tour && self.seek.is_none() && self.vain.contains(&self.all[i].to) { if let Some(line) = self.unopened() { return Ok(Some((line, SAME))); } }
         if self.whole && self.upto > 0 { self.way.truncate(self.upto); }

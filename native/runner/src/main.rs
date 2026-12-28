@@ -198,7 +198,7 @@ fn pump(mut child: std::process::Child) -> io::Result<()> {
                 io::stdout().write_all(redact::scrub(String::from_utf8_lossy(&data)).as_bytes())?;
             }
             if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
+                std::process::exit(status.code().unwrap_or(78));
             }
             return Ok(());
         }

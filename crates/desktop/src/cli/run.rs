@@ -174,6 +174,11 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             let mut line = String::new();
             // Only words the person adds keep it open; anything else ends the task.
             if !matches!(input.by_ref().take(8192).read_line(&mut line), Ok(1..)) { break; }
+            match line.trim_end() {
+                "\u{1}desk away" => { watcher.desk_away(true); continue }
+                "\u{1}desk back" => { watcher.desk_away(false); continue }
+                _ => {}
+            }
             if switched(&watcher, &line) { continue; }
             if agent::words::is_stop(line.trim()) { break; }
             if watcher.deny_in_words(line.trim()) { continue; }
@@ -249,6 +254,12 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     if !shown {
         session.show = show::Show::start();
     }
+    if let Ok(name) = std::env::var("OPENFALL_RESUME") {
+        if demo || mode != session::Mode::Run || session.starts.fired() { return Err("Resume unavailable.".into()); }
+        let result = agent::checkpoint::resume(&mut session, gate.as_ref(), &name)?;
+        println!("{result}");
+        return Ok(());
+    }
     session.show.status("Thinking");
     if !loaded && !session.starts.fired() { session.history = agent::Conversation::load(demo); }
     if !demo { session.memory = agent::memory::Memory::load(); }
@@ -263,6 +274,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     agent::diary::begin(&session, session.memory.off, how.trim_end(), &text, heard && open_question.is_none());
     if let Some((task, question)) = &open_question { agent::diary::add(&format!("answers “{question}”, asked about “{task}”")); }
     for step in &early { agent::diary::add(&format!("begun while they spoke: {}", step.describe())); }
+    session.keep_progress = !demo && mode == session::Mode::Run && !session.starts.fired() && !heard;
     let outcome = loop {
         let said = text.clone();
         session.user_request = text.clone();

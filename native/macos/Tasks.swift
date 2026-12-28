@@ -174,7 +174,50 @@ extension Composer {
     work = before.cancelled ? running.first(where: { !$0.cancelled }) ?? before : before
   }
 
+  func deskAway(_ away: Bool) {
+    guard away || Self.attended() else { return }
+    for job in running where !job.cancelled {
+      if let input = job.pipe { Self.write(away ? "\u{1}desk away" : "\u{1}desk back", to: input) }
+    }
+  }
+
+  func offerCheckpoint() {
+    guard running.isEmpty, asking == nil, !leaving, Self.attended() else { return }
+    let answer = engine(["checkpoint", "offer"]).split(separator: " ", maxSplits: 1)
+    guard answer.count == 2 else { return }
+    checkpointOffer = (String(answer[0]), now + 15)
+    show(String(answer[1]))
+  }
+
+  func resumeCheckpoint(_ id: String) {
+    guard !leaving, live == nil, warmable.contains(agent), running.count < 3, Self.attended() else {
+      show("The task is paused. Say “go on with the list” later.")
+      return
+    }
+    dropWarm()
+    recovering = id
+    defer { recovering = nil }
+    unsure = false
+    hearings = []
+    startTask(Work(), "Go on with the list", false)
+  }
+
+  func checkpointReply(_ line: String) -> Bool {
+    guard running.isEmpty, asking == nil, unanswered.isEmpty, !asked else { checkpointOffer = nil; return false }
+    let words = Destination.words(line).joined(separator: " ")
+    defer { checkpointOffer = nil }
+    if words == "go on with the list" {
+      let id = checkpointOffer?.id ?? engine(["checkpoint", "latest"])
+      if !id.isEmpty { resumeCheckpoint(id); return true }
+    }
+    guard let offer = checkpointOffer, now < offer.until else { return false }
+    if words == "yes" { resumeCheckpoint(offer.id); return true }
+    return words == "no"
+  }
+
   func route(_ text: String, spoken: Bool) {
+    if !unsure && checkpointReply(text) { return }
+    checkpointOffer = nil
     if (!running.isEmpty || watchRecorder != nil) && Ear.isStop(Ear.bare(text)) { stopRun(); return }
     if running.isEmpty && unanswered.isEmpty && choice == nil && !text.lowercased().contains("keep ") {
       launch(text, nil, spoken: spoken)

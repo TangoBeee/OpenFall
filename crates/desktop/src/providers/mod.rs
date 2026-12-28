@@ -425,10 +425,9 @@ pub(crate) fn post_stream(url: &str, headers: &[String], body: &Value, gate: &dy
     failure::record(None);
     #[cfg(target_os = "android")]
     if url == "https://api.openai.com/v1/chat/completions" && headers.is_empty() {
-        limit::check()?;
+        limit::task_check()?;
         return crate::platform::completion(body, gate, on_line);
     }
-    if !headers.is_empty() { limit::check()?; }
     // A model on this computer may need many minutes to read a screen; Stop ends it at any time.
     let most = if BRIEF.get() { 6 } else if url.starts_with("http://") { 1800 } else { 300 };
     let mut config = format!("url = {}\nrequest = \"POST\"\nno-buffer\nsilent\nshow-error\nmax-time = {most}\nconnect-timeout = 10\n", cfg(url));

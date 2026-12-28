@@ -44,6 +44,41 @@ fn learn(session: &mut Session, gate: &Control, args: &[String]) -> Result<Vec<L
     record.template()
 }
 
+pub(crate) fn exists(name: &str) -> bool {
+    valid(name)
+        && crate::providers::config_dir()
+            .map(|d| d.join("workflows").join(format!("{name}.json")))
+            .is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
+}
+
+pub(crate) fn run_saved(session: &mut Session, gate: &Control, name: &str, args: &[String]) -> Result<agent::Outcome> {
+    if !valid(name) { return Err("Use 1–64 letters, digits, underscores or hyphens.".into()); }
+    let path = crate::providers::config_dir().ok_or("No data directory")?
+        .join("workflows").join(format!("{name}.json"));
+    let mut steps = read_steps(&path)?;
+    bind(&mut steps, args)?;
+    match &steps[..] {
+        [Line::Act { verb, text: Some(url), .. }] if verb == "website" => {
+            let site = crate::net::navigation::parse(&format!("visit {url}"))
+                .filter(|s| !s.remainder).ok_or("Invalid website")?;
+            crate::cli::run::website(session, gate, &site)
+        }
+        _ => agent::actions(session, gate, &steps, &mut Recording::default()),
+    }
+}
+
+fn read_steps(path: &std::path::Path) -> Result<Vec<Line>> {
+    let io = |e: std::io::Error| e.to_string();
+    if !path.symlink_metadata().map_err(io)?.is_file() {
+        return Err("Invalid workflow file".into());
+    }
+    let steps: Vec<Line> = serde_json::from_slice(&fs::read(path).map_err(io)?).map_err(|_| "Invalid workflow")?;
+    if steps.is_empty() {
+        return Err("Empty workflow".into());
+    }
+    Ok(steps)
+}
+
 pub fn command(args: &[String], demo: bool) -> Result<()> {
     execute(args, demo).map_err(crate::providers::redact::scrub)
 }
@@ -108,29 +143,13 @@ fn execute(args: &[String], demo: bool) -> Result<()> {
                 .write_all(&data)
                 .map_err(io)
         }
-        "show" | "run" => {
-            if !path.symlink_metadata().map_err(io)?.is_file() {
-                return Err("Invalid workflow file".into());
-            }
-            let mut steps: Vec<Line> = serde_json::from_slice(&fs::read(path).map_err(io)?).map_err(|_| "Invalid workflow")?;
-            if steps.is_empty() {
-                return Err("Empty workflow".into());
-            }
-            if op == "show" {
-                println!("{}", crate::providers::redact::scrub(serde_json::to_string_pretty(&steps).unwrap()));
-                return Ok(());
-            }
-            bind(&mut steps, rest)?;
-            let mut session = session();
-            let result = match &steps[..] {
-                [Line::Act { verb, text: Some(url), .. }] if verb == "website" => {
-                    let site = crate::net::navigation::parse(&format!("visit {url}"))
-                        .filter(|s| !s.remainder)
-                        .ok_or("Invalid website")?;
-                    crate::cli::run::website(&mut session, &gate, &site)?
-                }
-                _ => agent::actions(&mut session, &gate, &steps, &mut Recording::default())?,
-            };
+        "show" => {
+            let steps = read_steps(&path)?;
+            println!("{}", crate::providers::redact::scrub(serde_json::to_string_pretty(&steps).unwrap()));
+            Ok(())
+        }
+        "run" => {
+            let result = run_saved(&mut session(), &gate, name, rest)?;
             if !result.ok {
                 return Err(result.message);
             }

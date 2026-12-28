@@ -38,6 +38,7 @@ extension Composer {
     beginListening()
   }
   private func beginListening() {
+    refreshVoiceShortcuts()
     listening = true
     clickedAt = now
     asked = false
@@ -46,6 +47,31 @@ extension Composer {
     rest()
     // They are about to say something.
     standBy()
+  }
+  func refreshVoiceShortcuts() {
+    // Read beside: opening the bar never waits for it.
+    guard let path = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("openfall") else { return }
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let p = Process(), pipe = Pipe()
+      p.executableURL = path
+      p.arguments = ["memory", "shortcut-phrases"]
+      p.standardOutput = pipe
+      p.standardError = FileHandle.nullDevice
+      guard (try? p.run()) != nil else { return }
+      let data = pipe.fileHandleForReading.readDataToEndOfFile()
+      let phrases = Set((try? JSONDecoder().decode([String].self, from: data)) ?? [])
+      DispatchQueue.main.async { self?.voiceShortcutPhrases = phrases }
+    }
+  }
+  func isVoiceShortcut(_ text: String) -> Bool {
+    guard !voiceShortcutPhrases.isEmpty else { return false }
+    var edges = CharacterSet.whitespacesAndNewlines
+    for byte in Array(33...47) + Array(58...64) + Array(91...96) + Array(123...126) {
+      if let scalar = Unicode.Scalar(byte) { edges.insert(scalar) }
+    }
+    edges.insert(charactersIn: "“”‘’«»„‟。！？،؛؟।")
+    let key = text.trimmingCharacters(in: edges).split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+    return voiceShortcutPhrases.contains(key)
   }
   func listenOff(_ why: String) {
     guard listening else { return }
@@ -432,6 +458,19 @@ extension Composer {
       }
     }
     if checkpointOffer != nil, !moment.aside, !speaker.on, (sure ?? 1) >= 0.8, checkpointReply(Ear.bare(said)) { return }
+    let phrase = Ear.bare(said)
+    let alias = isVoiceShortcut(phrase)
+    let lower = phrase.lowercased()
+    let definition = lower.hasPrefix("when i say ") || lower.hasPrefix("whenever i say ")
+    if asking == nil, run == nil, !speaker.on, !typing, field.stringValue.isEmpty,
+      !moment.aside, Ear.named(said) || moment.first || moment.called,
+      (sure ?? 1) >= Ear.Moment.clear, alias || definition {
+      unsure = false
+      asked = false
+      hearings = []
+      sendRequest(phrase, spoken: true)
+      return
+    }
     if answered(said, others, sure) {
       if held { tell("go") }
       return

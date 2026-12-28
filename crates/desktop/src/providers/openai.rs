@@ -206,7 +206,7 @@ impl OpenAi {
         });
         self.socket = Some(socket);
         self.cut = cut;
-        crate::providers::usage::record(&self.model, usage);
+        crate::providers::usage::record(&self.model, usage, !self.headers.is_empty());
         match got {
             Ok(false) => None,
             Err(e) if e != EARLY => { self.history.pop(); Some(Err(e)) }
@@ -243,7 +243,7 @@ impl Model for OpenAi {
         self.vision
     }
     fn turn(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
-        let _permit = if self.headers.is_empty() { None } else { super::limit::begin()? };
+        if !self.headers.is_empty() { super::limit::begin(gate)?; }
         let old = |h: &mut [Value]| strip_images(h, "image_url", json!({"type":"text","text":"(earlier screenshot removed)"}));
         #[cfg(feature = "realtime")]
         let kept = self.socket.as_mut().is_some_and(|s| s.keeps_pictures());
@@ -314,7 +314,7 @@ impl Model for OpenAi {
             }
         };
         self.cut = cut;
-        crate::providers::usage::record(&self.model, usage);
+        crate::providers::usage::record(&self.model, usage, !self.headers.is_empty());
         result.or_else(|e| if e == EARLY { Ok(()) } else { Err(e) })
         .inspect_err(|_| {
             self.history.pop();

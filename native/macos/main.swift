@@ -400,6 +400,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   }
   // A runner started while the person types: the agent connects and the
   // target app is captured before Return, so the first step starts sooner.
+  var voiceShortcutPhrases = Set<String>()
   var warm: (process: Process, input: Pipe, key: String, dir: URL)?
   var warmTimer: Timer?
   private var earlyEnd: (String, Int32, Bool)?
@@ -588,6 +589,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
   /// The task is over, by itself or because it was stopped. Listening goes on as before.
   func ended(_ result: String, _ code: Int32, untouched: Bool = false) {
     let finished = work
+    if listening, code == 0, result.hasPrefix("Saved shortcut:") || result.hasPrefix("Forgotten") {
+      refreshVoiceShortcuts()
+    }
     defer {
       if finished.run == nil {
         bgCards.ended(finished.id)

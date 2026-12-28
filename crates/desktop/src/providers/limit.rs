@@ -1,13 +1,16 @@
-// Only amounts returned by the provider count. Old usage rows can contain estimates.
-use super::usage::Request;
+// Counts what API keys cost today: the provider's own figure, or its token counts at the list price.
 use std::time::{Duration, Instant};
-use crate::engine::session::Result;
-use std::{fs, io::{self, BufRead, BufReader}, path::Path, sync::Mutex};
+use crate::engine::session::{Gate, Result};
+use std::{fs, path::Path, sync::Mutex};
+#[cfg(test)]
+use std::io::Write;
 
 const FILE: &str = "daily-limit-usd";
-const STOP: &str = "Daily API spending limit reached. New API calls stop until local midnight.";
-const UNKNOWN: &str = "Provider reported no cost. The daily limit cannot include that call.";
-const NEAR: &str = "At least 80% of the daily API spending limit has been used.";
+const STOP: &str = "Today's API spending limit is reached. To go on, say “set my daily spending limit to 10 dollars”.";
+const QUESTION: &str = "Today's API spending limit is reached. Go on using your API key today?";
+const NEAR: &str = "80% of today's API spending limit is used.";
+/// Longer than any question waits for its answer.
+const STALE: Duration = Duration::from_secs(240);
 static NOTICE: Mutex<Option<&'static str>> = Mutex::new(None);
 
 pub fn notice() -> Option<&'static str> { NOTICE.lock().ok()?.take() }
@@ -36,101 +39,136 @@ pub fn command(words: &str, gate: &dyn crate::engine::session::Gate) -> Option<R
     Some((|| {
         gate.settle()?;
         let dir = super::config_dir().ok_or("No settings directory")?;
-        fs::create_dir_all(&dir).and_then(|_| fs::write(dir.join(FILE), if value == 0. { "off".into() } else { value.to_string() }))
-            .map_err(|_| "Could not save the spending limit.")?;
-        Ok(if value == 0. { "Daily spending limit off.".into() } else { format!("Daily API limit set to ${value} per local day. Only reported costs count.") })
+        set(&dir, value)
     })())
 }
 
-fn status(dir: &Path, day: u64) -> io::Result<Option<&'static str>> {
-    let limit = match fs::read_to_string(dir.join(FILE)) {
-        Ok(v) => amount(v.trim()).ok_or(io::ErrorKind::InvalidData)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if limit == 0. { return Ok(None); }
-    let file = match fs::File::open(dir.join("usage.jsonl")) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some("")),
-        Err(e) => return Err(e),
-    };
-    let (mut total, mut carry) = (0.,0.);
-    for line in BufReader::new(file).lines() {
-        let (d,r): (u64, Request) = serde_json::from_str(&line?)?;
-        if d == day {
-            let cost = r.reported.unwrap_or_default() - carry;
-            let next = total + cost;
-            carry = (next - total) - cost;
-            total = next;
-        }
-    }
-    Ok(Some(if total >= limit { STOP } else if total >= limit * 0.8 { NEAR } else { "" }))
+fn set(dir: &Path, value: f64) -> Result<String> {
+    let next = dir.join(format!(".{FILE}-{}", std::process::id()));
+    fs::create_dir_all(dir)
+        .and_then(|_| fs::write(&next, if value == 0. { "off".into() } else { value.to_string() }))
+        .and_then(|_| fs::rename(next, dir.join(FILE)))
+        .map_err(|_| "Could not save the spending limit.")?;
+    Ok(if value == 0. { "Daily spending limit off.".into() } else { format!("Daily API spending limit: ${value}.") })
 }
 
-// Hold through usage::record. A streaming callback may itself need a model, so never wait.
-static ACTIVE: Mutex<()> = Mutex::new(());
-type Permit = Option<std::sync::MutexGuard<'static, ()>>;
-
-fn reserve(dir: &Path) -> Result<Permit> {
-    let fail = "Cannot verify the daily API spending limit.";
-    match fs::read_to_string(dir.join(FILE)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Ok(v) if amount(v.trim()) == Some(0.) => return Ok(None),
-        Err(_) => return Err(fail.into()),
-        _ => {}
-    }
-    let permit = ACTIVE.try_lock().map_err(|_| "Waiting for the previous API call's cost. Try again shortly.")?;
-    if status(dir, super::usage::day()).map_err(|_| fail)? == Some(STOP) { return Err(STOP.into()); }
-    Ok(Some(permit))
+// A file that cannot be read never stops the person's work: the usual limit holds.
+fn maximum(dir: &Path) -> f64 {
+    fs::read_to_string(dir.join(FILE)).ok().and_then(|v| amount(v.trim())).unwrap_or(5.)
 }
 
-pub fn begin() -> Result<Permit> {
+fn decision(dir: &Path, day: u64) -> std::path::PathBuf {
+    dir.join(format!("daily-api-approval-{day}"))
+}
+
+fn approved(dir: &Path, day: u64) -> bool {
+    fs::read_to_string(decision(dir, day)).is_ok_and(|s| s == "yes")
+}
+
+fn status(dir: &Path, day: u64) -> &'static str {
+    let limit = maximum(dir);
+    if limit == 0. { return ""; }
+    let (total, _) = super::usage::spent_on(dir, day);
+    // Decimal sums can end a fraction of a cent short.
+    if total + 1e-9 >= limit {
+        if approved(dir, day) { "" } else { STOP }
+    } else if total >= limit * 0.8 { NEAR } else { "" }
+}
+
+/// Asked once a day. Without an answer, the next task may ask again.
+fn confirm(dir: &Path, day: u64, ask: impl FnOnce() -> Result<()>) -> Result<()> {
+    if approved(dir, day) { return Ok(()); }
+    let file = decision(dir, day);
+    // A question that ended with its process holds nothing up.
+    if fs::metadata(&file).is_ok_and(|m| m.len() == 0 && m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e > STALE))) {
+        let _ = fs::remove_file(&file);
+    }
+    // Claimed before it is asked, so that two tasks never ask at once.
+    fs::OpenOptions::new().create_new(true).write(true).open(&file).map_err(|_| STOP)?;
+    match ask() {
+        Ok(()) => { let _ = fs::write(&file, "yes"); Ok(()) }
+        Err(e) if e == crate::mcp::NO => { let _ = fs::write(&file, "no"); Err(STOP.into()) }
+        Err(e) => { let _ = fs::remove_file(&file); Err(e) }
+    }
+}
+
+/// The tests never read or write the person's own numbers.
+pub(super) fn home() -> Option<std::path::PathBuf> {
+    if cfg!(test) { std::env::var_os("OPENFALL_HOME").map(Into::into) } else { super::config_dir() }
+}
+
+/// Nothing may be spent now without asking.
+pub fn reached() -> bool { home().is_some_and(|dir| status(&dir, super::usage::day()) == STOP) }
+
+/// Before each request with an API key. Calls side by side are fine: a limit may be passed by the ones under way.
+pub fn begin(gate: &dyn Gate) -> Result<()> {
     task_check()?;
-    match super::config_dir() { Some(dir) => reserve(&dir), None => Ok(None) }
+    let Some(dir) = home() else { return Ok(()) };
+    let day = super::usage::day();
+    if status(&dir, day) != STOP { return Ok(()); }
+    if super::BRIEF.get() { return Err(STOP.into()); }
+    gate.settle()?;
+    if gate.waiting() { return Err("The person said something new".into()); }
+    confirm(&dir, day, || gate.confirm(QUESTION, "API spending", QUESTION).map(|_| ()))
 }
 
-pub fn check() -> Result<()> { task_check()?; inspect(false) }
-pub(super) fn inspect(missing: bool) -> Result<()> {
-    let Some(dir) = super::config_dir() else { return Ok(()) };
-    let Some(state) = status(&dir, super::usage::day()).map_err(|_| "Cannot verify the daily API spending limit.")? else { return Ok(()) };
-    let message = if state == STOP { STOP } else if missing { UNKNOWN } else { state };
-    if !message.is_empty() {
-        if let Ok(mut notice) = NOTICE.lock() {
-            if *notice != Some(message) { eprintln!("{message}"); }
-            *notice = Some(message);
+pub(super) fn inspect() {
+    let near = home().is_some_and(|dir| status(&dir, super::usage::day()) == NEAR);
+    if let Ok(mut notice) = NOTICE.lock() { if near { *notice = Some(NEAR); } }
+}
+
+pub(crate) fn cli(args: &[String]) -> Result<()> {
+    let dir = super::config_dir().ok_or("No settings directory")?;
+    match args {
+        [] => {
+            let day = super::usage::day();
+            let (total, unknown) = super::usage::spent_on(&dir, day);
+            let limit = maximum(&dir);
+            let cap = if limit == 0. { ", no limit".into() } else { format!(" of ${limit:.2}") };
+            println!("${total:.2}{cap}{}", if unknown { ", some prices unknown" } else { "" });
         }
+        [value] => println!("{}", set(&dir, amount(value).ok_or("Enter a positive dollar amount or off.")?)?),
+        _ => return Err("openfall spending [dollars|off]".into()),
     }
-    if state == STOP { Err(STOP.into()) } else { Ok(()) }
+    Ok(())
 }
 
 #[test]
-fn only_reported_dollars_stop_calls() {
-    let dir = std::env::temp_dir().join(format!("limit-{}",std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let put = |d, cost| super::usage::append(&dir,d,Request::priced(cost)).unwrap();
-    put(1,Some(10.));
-    put(2,None);
-    assert_eq!(status(&dir,1).unwrap(),None);
-    fs::write(dir.join(FILE),"1").unwrap();
-    assert_eq!(status(&dir,2).unwrap(),Some(""));
-    put(2,Some(0.8));
-    assert_eq!(status(&dir,2).unwrap(),Some(NEAR));
-    put(2,Some(0.2));
-    assert_eq!(status(&dir,2).unwrap(),Some(STOP));
-    assert_eq!(status(&dir,3).unwrap(),Some(""));
+fn a_daily_limit_asks_once_and_never_blocks_by_mistake() {
+    let dir = std::env::temp_dir().join(format!("limit-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let put = |d, cost| super::usage::append(&dir, d, &super::usage::Request::priced(cost)).unwrap();
+    let day = super::usage::day();
+    put(day - 1, Some(10.));
+    put(day, None);
+    assert_eq!(super::usage::spent_on(&dir, day), (0., true));
+    assert_eq!(status(&dir, day), "");
+    put(day, Some(4.));
+    assert_eq!(status(&dir, day), NEAR);
+    // Half a line of another task is passed over.
+    fs::OpenOptions::new().append(true).open(dir.join("usage.jsonl")).unwrap().write_all(b"[1,{\"inp\n").unwrap();
+    put(day, Some(1.));
+    assert_eq!(status(&dir, day), STOP);
+    // No answer: the next task may ask. A no holds for the day, and so does a yes.
+    assert!(confirm(&dir, day, || Err(crate::mcp::SILENT.into())).is_err());
+    assert_eq!(confirm(&dir, day, || { assert_eq!(confirm(&dir, day, || panic!("asked twice at once")).unwrap_err(), STOP); Err(crate::mcp::NO.into()) }).unwrap_err(), STOP);
+    assert_eq!(confirm(&dir, day, || panic!("already said no")).unwrap_err(), STOP);
+    assert_eq!(status(&dir, day), STOP);
+    fs::remove_file(decision(&dir, day)).unwrap();
+    assert!(confirm(&dir, day, || Ok(())).is_ok());
+    assert_eq!(status(&dir, day), "");
+    assert_eq!(status(&dir, day + 1), "");
+    fs::remove_file(decision(&dir, day)).unwrap();
+    // More money, and a broken setting falls back to the usual limit.
+    set(&dir, 20.).unwrap();
+    assert_eq!(status(&dir, day), "");
+    fs::write(dir.join(FILE), "?").unwrap();
+    assert_eq!(maximum(&dir), 5.);
     assert_eq!(parse("Set my daily spending limit to 5 dollars."),Some(5.));
     assert_eq!(parse("set the daily spending limit to $2.50"),Some(2.5));
     assert_eq!(parse("turn off the daily spending limit"),Some(0.));
     assert_eq!(parse("set daily spending limit to $4 and send it"),None);
-    assert_eq!(amount("5 and pay"),None);
-    let permit = reserve(&dir).unwrap().unwrap();
-    std::thread::scope(|scope| assert!(scope.spawn(|| reserve(&dir).is_err()).join().unwrap()));
-    put(super::usage::day(), Some(1.));
-    drop(permit);
-    assert_eq!(reserve(&dir).unwrap_err(), STOP);
-    fs::remove_file(dir.join(FILE)).unwrap();
-    fs::remove_file(dir.join("usage.jsonl")).unwrap();
-    fs::remove_dir(dir).unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -152,7 +190,7 @@ fn long_task_budget() {
     {
         let _task = task("Write notes, API budget $1");
         crate::agent::private_flag().budget.lock().unwrap().charge(Some(1.));
-        assert!(begin().is_err());
+        assert!(task_check().is_err());
     }
     assert!(task_check().is_ok());
 }

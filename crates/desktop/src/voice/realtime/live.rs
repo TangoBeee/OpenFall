@@ -208,7 +208,7 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
                 return fire(&mut fresh, &voice, task, rt);
             }
             if typed_request.is_none() {
-                rt.start_spoken_reply()?;
+                rt.start_spoken_reply(&voice)?;
                 request = std::mem::take(&mut speech).resolve(&rt.events, &mut rt.buffered, &voice)?;
                 if is_stop(&request) { return Err("Interrupted".into()); }
             }

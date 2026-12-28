@@ -82,7 +82,7 @@ pub fn log(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `openfall memory [show|forget|on|off]`
+/// `openfall memory [show|forget|on|off|shortcuts|forget-shortcut <phrase>]`
 pub fn command(args: &[String]) -> Result<()> {
     let mut m = Memory::load();
     match args.first().map(String::as_str) {
@@ -91,7 +91,23 @@ pub fn command(args: &[String]) -> Result<()> {
         Some("on") => { m.turn(true); println!("on") }
         Some("off") => { m.turn(false); crate::agent::diary::clear(); println!("off") }
         Some("state") => println!("{}", if m.off { "off" } else { "on" }),
-        _ => return Err("memory show | forget | on | off".into()),
+        Some("shortcuts") => println!("{}", serde_json::to_string(m.shortcuts()).map_err(|e| e.to_string())?),
+        Some("shortcut-phrases") => {
+            let keys: Vec<_> = m.shortcuts().iter().filter(|_| !m.off)
+                .map(|s| crate::agent::memory::shortcut_key(&s.phrase)).collect();
+            println!("{}", serde_json::to_string(&keys).map_err(|e| e.to_string())?);
+        }
+        Some("forget-shortcut") => {
+            let phrase = if args.len() == 1 {
+                use std::io::BufRead;
+                let mut phrase = String::new();
+                std::io::stdin().lock().read_line(&mut phrase).map_err(|_| "Cannot read the shortcut phrase.")?;
+                phrase
+            } else { args[1..].join(" ") };
+            if phrase.trim().is_empty() { return Err("memory forget-shortcut <phrase>".into()); }
+            if m.forget_shortcut(&phrase) { println!("Forgotten."); } else { return Err("No shortcut with that phrase.".into()); }
+        }
+        _ => return Err("memory show | forget | on | off | shortcuts | forget-shortcut <phrase>".into()),
     }
     Ok(())
 }

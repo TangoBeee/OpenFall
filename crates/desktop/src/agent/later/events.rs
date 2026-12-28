@@ -140,6 +140,9 @@ pub fn event_words(text: &str) -> bool {
     if text.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b" when ")) && parse(text.trim_end_matches(['.', '?', '!'])).is_some() { return true; }
     if !text.as_bytes().first().is_some_and(|b| b"wtlnsphocigj".contains(&b.to_ascii_lowercase())) { return false; }
     let text = trim_fillers(text);
+    if ["when i say ", "whenever i say "].iter().any(|p| text.get(..p.len()).is_some_and(|t| t.eq_ignore_ascii_case(p))) {
+        return false;
+    }
     let trimmed = text.trim_end_matches(['.', '?', '!']);
     if trimmed.eq_ignore_ascii_case("stop watching") { return true; }
     ["when ", "whenever ", "tell me when ", "notify me when ", "let me know when ", "watch ", "stop watching ", "what are you watching", "stop all of them"].iter()

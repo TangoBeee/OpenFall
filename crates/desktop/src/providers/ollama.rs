@@ -95,7 +95,7 @@ impl Ollama {
             if !t.is_empty() && !on_text(t) { return Err(EARLY.into()); }
             Ok(())
         });
-        usage::record(&self.model, usage);
+        usage::record(&self.model, usage, false);
         match (result, trouble) {
             (Err(e), _) if e != EARLY => Err(e),
             // The status was already sent when this happened.

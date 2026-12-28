@@ -224,7 +224,7 @@ extension Composer {
       guard let self, let ear = self.ear, let open = self.asking, open.id == q.id, open.since == q.since else { return }
       if self.now - ear.voiceAt < 0.7 { if tries < 5 { self.lookBack(before, tries + 1) }; return }
       _ = ear.hearAgain(before + ear.sentence()) { [weak self] heard in
-        guard let self, let open = self.asking, open.id == q.id, open.since == q.since, !self.moment.aside, let answer = Answer.of(heard.text, q.question, echo: true) else { return }
+        guard let self, let open = self.asking, open.id == q.id, open.since == q.since, !self.moment.aside, !self.isVoiceShortcut(Ear.bare(heard.text)), let answer = Answer.of(heard.text, q.question, echo: true) else { return }
         // How sure it was of the answer, not of the question.
         let sure = heard.words.filter { !Answer.besides($0.word, q.question).isEmpty }.map(\.sure).min() ?? 0
         if answer != .unclear, sure >= 0.6 { self.decide(answer) }
@@ -248,6 +248,7 @@ extension Composer {
   func answered(_ said: String, _ others: [String], _ sure: Double?) -> Bool {
     if speaker.on { return true }
     guard let q = asking, now >= q.since else { return false }
+    if ([said] + others).contains(where: { isVoiceShortcut(Ear.bare($0)) }) { return true }
     if Answer.leaveRunning(said, running.count) { return true }
     if ["meanwhile","separately"].contains(Destination.words(Ear.bare(said)).first ?? "") { return false }
     let age = now - q.since, named = ([said] + others).contains(where: Ear.named), busy = moment.busy
@@ -295,6 +296,7 @@ extension Composer {
   func typedAnswer(_ text: String) {
     guard let q = asking, !text.isEmpty else { return }
     field.stringValue = ""
+    guard !isVoiceShortcut(Ear.bare(text)) else { return }
     switch Answer.of(text, q.question) {
     case .unclear?: break
     case let answer?: decide(answer, typed: true)

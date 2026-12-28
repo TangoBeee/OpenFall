@@ -14,6 +14,7 @@ const NO_ACCESS: &str = "Enable Accessibility for desktop control.";
 /// so the app they were in is captured and the agent connection is warm by
 /// the time they press Return.
 pub(crate) fn request(provider: String, model: String, demo: bool, mode: session::Mode) -> Result<(), String> {
+    use session::Gate;
     let gate = Arc::new(mcp::Control::default());
     // The bar that started this asks the person itself, and hears what they say to it.
     gate.in_words.store(std::env::var("OPENFALL_ASKS").is_ok_and(|v| v == "voice"), SeqCst);
@@ -66,6 +67,8 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     let mut previous = String::new();
     let mut early_live = mode == session::Mode::Run && !session.needs_access;
     let mut shown = false;
+    // This process may have waited since before a shortcut was made: read when they begin to speak.
+    let mut remembered = demo || cfg!(target_os = "android");
     let mut input = io::stdin().lock();
     let text = loop {
         let mut line = String::new();
@@ -109,17 +112,19 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         if let Some(other) = line.strip_prefix("\u{1}also ") { also = Some(agent::hearing::others(other)); continue; }
         if !line.starts_with('\u{1}') { received(); }
         if early.is_empty() && !session.needs_access { session.join(gate.as_ref()); }
+        if !remembered { session.memory = agent::memory::Memory::load(); remembered = true; }
         // The voice says that this is all of it. It is thought about, and nothing is done yet.
         if let Some(all) = line.strip_prefix("\u{1}pause ") {
             let mut ways = all.trim().split('\u{1f}');
             let said = ways.next().unwrap_or_default().to_string();
-            if said.is_empty() || !early_live || provider == "local" || needs_final(&said, session.starts.on()) { continue; }
+            if said.is_empty() || !early_live || provider == "local" || needs_final(&said, session.starts.on()) || session.memory.shortcut_prefix(&said) { continue; }
             also = Some(ways.map(str::to_string).collect());
             *gate.speech.lock().unwrap() = mcp::Speech::start(&said, true);
             break said;
         }
         let begins = line.strip_prefix("\u{1}begin ");
         let Some(partial) = begins.or(line.strip_prefix("\u{1}early ")) else { break line.trim().to_owned() };
+        if session.memory.shortcut_prefix(partial) { early_hear.stop(); continue; }
         // "After 5 hours open …": nothing of that is for now.
         early_live &= partial.trim().starts_with(&previous) && !agent::later::mentions(partial) && !needs_final(partial, session.starts.on());
         partial.trim().clone_into(&mut previous);
@@ -209,7 +214,13 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
     };
     drop(input);
-    if early_live && !agent::later::mentions(&text) && !needs_final(&text, session.starts.on()) {
+    if !demo { session.memory = agent::memory::Memory::load(); }
+    #[cfg(target_os = "android")]
+    { session.memory.off = true; }
+    let shortcut_allowed = mode == session::Mode::Run && !heard && !session.starts.fired() && open_question.is_none() && place.is_none() && early.is_empty();
+    let shortcut = shortcut_allowed.then(|| session.memory.match_shortcut(&text).cloned()).flatten();
+    let shortcut_words = shortcut_allowed && agent::memory::shortcut_command(&text);
+    if shortcut.is_none() && !shortcut_words && early_live && !agent::later::mentions(&text) && !needs_final(&text, session.starts.on()) {
         let can_arrange = !demo && session.approve == session::Approve::Risky && !session.consent_per_app;
         let open = if can_arrange { session.open_apps() } else { vec![] };
         let front_arrange = (!session.app_name().is_empty()).then(|| session.app_name());
@@ -238,7 +249,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     } else {
         early_hear.stop();
     }
-    let (keep_out,file_wish) = if !session.starts.fired() && !demo && !heard && mode == session::Mode::Run && place.is_none() && open_question.is_none() && early.is_empty() {
+    let (keep_out,file_wish) = if shortcut.is_none() && !shortcut_words && !session.starts.fired() && !demo && !heard && mode == session::Mode::Run && place.is_none() && open_question.is_none() && early.is_empty() {
         let mut fw = platform::file_step::undo::wish(&text);
         if matches!(fw, Some(platform::file_step::undo::Wish::UndoMaybe)) {
             let has = session.last_text_edit.is_none() && session.history.change.is_none()
@@ -247,7 +258,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
         (crate::keep_out::wish(&text), fw)
     } else { (None,None) };
-    let mut text = agent::early::tidy(&text, &session).to_string();
+    let mut text = if shortcut.is_some() || shortcut_words { text } else { agent::early::tidy(&text, &session).to_string() };
     if text.is_empty() {
         return Err("Enter a request.".into());
     }
@@ -373,7 +384,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     }
     session.show.status("Thinking");
     #[cfg(feature = "realtime")]
-    if !bg_requested && crate::browser::background::is_background_request(&text) {
+    if !bg_requested && crate::browser::background::is_background_request(shortcut.as_ref().map_or(text.as_str(), |s| &s.target)) {
         bg_requested = true;
     }
     if bg_requested && !demo && mode == session::Mode::Run {
@@ -385,9 +396,6 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
     }
     if !loaded && !session.starts.fired() && !session.background { session.history = agent::Conversation::load(demo); }
-    if !demo { session.memory = agent::memory::Memory::load(); }
-    #[cfg(target_os = "android")]
-    { session.memory.off = true; }
     session.spoken = also.is_some();
     if !demo && !session.starts.fired() && (session.starts.on() || session.spoken) { session.later = agent::later::Later::unopened(); }
     session.hearings = also.unwrap_or_default();
@@ -397,16 +405,43 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     agent::diary::begin(&session, session.memory.off, how.trim_end(), &text, heard && open_question.is_none());
     if let Some((task, question)) = &open_question { agent::diary::add(&format!("answers “{question}”, asked about “{task}”")); }
     for step in &early { agent::diary::add(&format!("begun while they spoke: {}", step.describe())); }
-    session.keep_progress = !demo && mode == session::Mode::Run && !session.starts.fired() && !heard;
+    session.keep_progress = !demo && mode == session::Mode::Run && !session.starts.fired() && !heard && !shortcut_words && shortcut.as_ref().is_none_or(|s| s.workflow.is_none());
+    let mut shortcut = shortcut;
     let outcome = loop {
+        let shortcut = shortcut.take();
+        let shortcut_words = shortcut_allowed && agent::memory::shortcut_command(&text);
         let said = text.clone();
         session.user_request = text.clone();
         let showing = session.show_only() || session.coaching();
-        if !session.starts.fired() && open_question.is_none() && early.is_empty() && !showing { put_right(&mut session, &mut text); }
+        if shortcut.is_none() && !shortcut_words && !session.starts.fired() && open_question.is_none() && early.is_empty() && !showing { put_right(&mut session, &mut text); }
         if said != text { agent::diary::add(&format!("put right: {text}")); }
         let there = place.take().filter(|_| !showing && !agent::guard::show_only(&text));
         if there.is_some() { session.claim()?; }
-        let mut outcome = agent::with_history(&mut session, &text, |s| {
+        let request = shortcut.as_ref().map_or(text.as_str(), |s| s.target.as_str());
+        let mut outcome = agent::with_history(&mut session, request, |s| {
+            if !s.private_task && !s.private_place() {
+                if shortcut_words {
+                    gate.settle()?;
+                    if let Some(message) = s.memory.shortcut_command_with_ticket(&text, &mut s.ticket)? {
+                        s.private_answer = true;
+                        s.finish(&message);
+                        return Ok(agent::Outcome { message, ok: true });
+                    }
+                }
+                if let Some(shortcut) = shortcut.as_ref() {
+                    gate.settle()?;
+                    if gate.waiting() { return Err("The request changed.".into()); }
+                    s.user_request = request.to_string();
+                    s.hearings.clear();
+                    if let Some(name) = &shortcut.workflow {
+                        let outcome = crate::cli::workflow::run_saved(s, gate.as_ref(), name, &[])?;
+                        s.finish(&outcome.message);
+                        return Ok(outcome);
+                    }
+                }
+            } else if shortcut.is_some() {
+                return Err("Shortcut unavailable in private work.".into());
+            }
             if let Some(file) = arrival.take() {
                 return agent::later::arrival(s, gate.as_ref(), file, &text);
             }
@@ -419,7 +454,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
                 }
             }
             if let Some(place) = there { s.user_request = text.clone(); agent::later::go_back(s, gate.as_ref(), place)?; }
-            route(s, gate.as_ref(), &text, warm.take(), &provider, &early, open_question.as_ref(), heard)
+            route(s, gate.as_ref(), request, warm.take(), &provider, &early, open_question.as_ref(), heard)
         }).or_else(|e| declined(&mut session, e));
         if let Err(e) = gate.hear_out() { if outcome.is_ok() { outcome = Err(e); } }
         // It was another sentence, or it went on after what it was started on was done.
@@ -1083,7 +1118,7 @@ mod tests {
 
 // Local wishes bypass the agent. A pause must never settle which wish it was.
 fn needs_final(text: &str, automatic: bool) -> bool {
-    automatic && agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
+    agent::memory::shortcut_command(text) || automatic && agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
 }
 
 #[test]

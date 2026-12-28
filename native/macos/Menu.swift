@@ -170,6 +170,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   }
   @objc func toggleMemory(_ item: NSMenuItem) {
     engine(["memory", item.state == .on ? "off" : "on"])
+    if listening { refreshVoiceShortcuts() }
     show(item.state == .on ? "Memory is off, and the log is empty" : "Memory is on. It stays on this Mac.")
   }
   @objc func toggleExtension(_ item: NSMenuItem) {
@@ -246,13 +247,55 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     guard !path.isEmpty else { return }
     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
   }
-  @objc func showMemory() {
+  @objc func setSpendingLimit() {
     let alert = NSAlert()
-    alert.messageText = "What Openfall remembers"
-    alert.informativeText = String(engine(["memory","show"]).prefix(3000))
-    alert.addButton(withTitle: "Close")
-    alert.addButton(withTitle: "Forget Everything")
-    if alert.runModal() == .alertSecondButtonReturn { engine(["memory","forget"]); show("Forgotten.") }
+    alert.messageText = "Daily API spending limit"
+    alert.informativeText = "In US dollars, or “off”. Counts what your API keys cost today, not sign-ins like Codex or Claude Code."
+    let amount = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+    amount.placeholderString = "5.00"
+    alert.accessoryView = amount
+    alert.addButton(withTitle: "Save")
+    alert.addButton(withTitle: "Cancel")
+    alert.window.initialFirstResponder = amount
+    if alert.runModal() == .alertFirstButtonReturn {
+      let value = amount.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let result = engine(["spending", value])
+      show(result.isEmpty ? "Enter a positive dollar amount or “off”." : result)
+    }
+  }
+  @objc func showMemory() {
+    while true {
+      let alert = NSAlert()
+      alert.messageText = "What Openfall remembers"
+      alert.accessoryView = Self.page(engine(["memory", "show"]))
+      alert.addButton(withTitle: "Close")
+      alert.addButton(withTitle: "Forget Everything")
+      let data = Data(engine(["memory", "shortcuts"]).utf8)
+      let entries = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
+      let phrases = entries.compactMap { $0["phrase"] as? String }
+      if !phrases.isEmpty { alert.addButton(withTitle: "Forget a Shortcut…") }
+      switch alert.runModal() {
+      case .alertSecondButtonReturn:
+        engine(["memory", "forget"])
+        if listening { refreshVoiceShortcuts() }
+        show("Forgotten.")
+        return
+      case .alertThirdButtonReturn:
+        let pick = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 380, height: 26))
+        pick.addItems(withTitles: phrases)
+        let remove = NSAlert()
+        remove.messageText = "Forget a shortcut"
+        remove.accessoryView = pick
+        remove.addButton(withTitle: "Forget")
+        remove.addButton(withTitle: "Cancel")
+        if remove.runModal() == .alertFirstButtonReturn, let phrase = pick.titleOfSelectedItem {
+          let out = engine(["memory", "forget-shortcut"], input: phrase + "\n")
+          if out.isEmpty { show("Could not forget that shortcut.") }
+          if listening { refreshVoiceShortcuts() }
+        }
+      default: return
+      }
+    }
   }
   /// What it did for the last tasks, the newest at the end: to read, to copy, or to throw away.
   @objc func showLog() {
@@ -515,6 +558,11 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     add(memory,"What Openfall remembers…",#selector(showMemory))
     add(memory,"What Openfall did lately…",#selector(showLog)).isEnabled = remembers
     row("Memory","brain").submenu = memory
+    setting("API spending today", engine(["spending"]), "dollarsign.circle").submenu = {
+      let menu = NSMenu()
+      add(menu, "Change daily limit…", #selector(setSpendingLimit))
+      return menu
+    }()
     let ext = NSMenu()
     ext.autoenablesItems = false
     let extStatus = engine(["extension","status"])

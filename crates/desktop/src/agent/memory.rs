@@ -10,6 +10,16 @@ const ANSWERS: usize = 40;
 const WAYS: usize = 80;
 const SITES: usize = 200;
 const CORRECTIONS: usize = 20;
+const SHORTCUTS: usize = 50;
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct VoiceShortcut {
+    pub phrase: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+}
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -25,6 +35,8 @@ pub struct Memory {
     names: Vec<Name>,
     /// The program that played each game best.
     reflexes: Vec<Reflex>,
+    /// The person's own voice shortcuts: whole utterance -> request or saved workflow.
+    shortcuts: Vec<VoiceShortcut>,
     #[serde(skip)]
     path: Option<PathBuf>,
     /// The whole request as the person said it.
@@ -96,6 +108,127 @@ fn bare(step: &str, about: &BTreeSet<String>) -> String {
     }
     if kept.len() > 1 && kept.last() == Some(&"…") { kept.pop(); }
     format!("{deed}“{}”", kept.join(" "))
+}
+
+/// Normalize a whole utterance for voice shortcut matching in any language.
+pub(crate) fn shortcut_key(text: &str) -> String {
+    let cleaned = text.trim().trim_matches(|c: char| {
+        c.is_whitespace()
+            || c.is_ascii_punctuation()
+            || matches!(c, '“' | '”' | '‘' | '’' | '«' | '»' | '„' | '‟' | '。' | '！' | '？' | '،' | '؛' | '؟' | '।')
+    });
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len()).filter(|head| head.eq_ignore_ascii_case(prefix)).map(|_| &s[prefix.len()..])
+}
+
+fn strip_wake(s: &str) -> &str {
+    for p in ["hey openfall, ", "hey openfall ", "openfall, ", "openfall ", "please "] {
+        if let Some(rest) = strip_prefix_ci(s, p) {
+            return rest.trim_start();
+        }
+    }
+    s
+}
+
+fn trim_quotes(s: &str) -> &str {
+    s.trim().trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | '«' | '»')).trim()
+}
+
+/// True for bare confirmation words so a shortcut can never act as a yes.
+fn is_yes_or_approval(text: &str) -> bool {
+    let key = shortcut_key(text);
+    if super::words::approval(&key) == Some(true) {
+        return true;
+    }
+    matches!(
+        key.as_str(),
+        "y" | "ok" | "okay" | "sure" | "yep" | "yeah" | "yup" | "allow" | "allow once" | "approve" | "confirm" | "proceed" | "go ahead" | "do it" | "continue"
+    )
+}
+
+/// Parse `"when I say <phrase>, <target>"` (or `:`, `->`, `→`, quoted phrase, `" do "`, `" means "`).
+fn parse_shortcut_def(trimmed: &str) -> Option<(String, String)> {
+    if trimmed.ends_with(['?', '？', '؟']) {
+        return None;
+    }
+    let body = trimmed.trim_end_matches(['.', '!', '。', '！', '।']).trim();
+    let rest = ["when i say ", "whenever i say "]
+        .iter()
+        .find_map(|p| strip_prefix_ci(body, p))?
+        .trim_start();
+    let split_pair = || -> Option<(&str, &str)> {
+        if let Some((open, close)) = [('"', '"'), ('“', '”'), ('\'', '\'')].into_iter().find(|(o, _)| rest.starts_with(*o)) {
+            let after_open = &rest[open.len_utf8()..];
+            if let Some(end) = after_open.find(close) {
+                let phrase = &after_open[..end];
+                let after = after_open[end + close.len_utf8()..].trim_start();
+                let after = after.trim_start_matches(|c: char| matches!(c, ',' | '，' | '،' | ':' | '：' | '-' | '>' | '→' | ' '));
+                let after = strip_prefix_ci(after, "do ").or_else(|| strip_prefix_ci(after, "means ")).unwrap_or(after);
+                return Some((phrase, after));
+            }
+        }
+        for sep in ["->", "→", ",", "，", "،", ":", "："] {
+            if let Some((a, b)) = rest.split_once(sep) {
+                return Some((a, b));
+            }
+        }
+        let low = rest.to_ascii_lowercase();
+        for sep in [" do ", " means "] {
+            if let Some(idx) = low.find(sep) {
+                if rest.is_char_boundary(idx) && rest.is_char_boundary(idx + sep.len()) {
+                    return Some((&rest[..idx], &rest[idx + sep.len()..]));
+                }
+            }
+        }
+        // Speech is often written down without its commas: the second part begins with what to do.
+        const DO: [&str; 24] = ["open", "play", "start", "run", "show", "close", "search", "turn", "set", "go", "launch", "find", "check", "read", "mute", "pause",
+            "make", "create", "put", "move", "please", "then", "you", "i"];
+        let at = rest.match_indices(' ').map(|(i, _)| i + 1)
+            .find(|i| rest[*i..].split(' ').next().is_some_and(|w| DO.iter().any(|d| w.eq_ignore_ascii_case(d))))?;
+        Some((&rest[..at], &rest[at..]))
+    };
+    let (p, mut t) = split_pair()?;
+    t = t.trim();
+    for lead in ["then ", "you should ", "i want you to ", "you ", "please "] { t = strip_prefix_ci(t, lead).unwrap_or(t).trim_start(); }
+    let phrase = trim_quotes(p).split_whitespace().collect::<Vec<_>>().join(" ");
+    let target = t.trim().trim_end_matches(['.', '!', '。', '！', '।']).trim().to_string();
+    (!phrase.is_empty() && !target.is_empty()).then_some((phrase, target))
+}
+
+/// The person speaks about their shortcuts.
+pub(crate) fn shortcut_command(text: &str) -> bool {
+    let text = strip_wake(text.trim()).to_ascii_lowercase();
+    ["when i say ", "whenever i say ", "forget ", "remove shortcut ", "remove the shortcut ",
+        "delete shortcut ", "delete the shortcut "].iter().any(|p| text.starts_with(p))
+        || ["what are my shortcuts", "show my shortcuts", "show me my shortcuts",
+            "list my shortcuts", "my shortcuts", "what shortcuts do i have"]
+            .contains(&text.trim_end_matches(['.', '!', '?', '。', '！', '？', '।']))
+}
+
+/// The saved workflow that the target names, if it names one.
+fn resolve_workflow_target(target: &str) -> Result<Option<String>, String> {
+    let t = target.trim();
+    let explicit = strip_prefix_ci(t, "run workflow ")
+        .or_else(|| strip_prefix_ci(t, "run the workflow "))
+        .or_else(|| strip_prefix_ci(t, "workflow "))
+        .or_else(|| {
+            let r = strip_prefix_ci(t, "run ")?;
+            r.strip_suffix(" workflow").or_else(|| r.strip_suffix(" Workflow"))
+        });
+    if let Some(name) = explicit {
+        let name = trim_quotes(name);
+        if crate::cli::workflow::exists(name) {
+            return Ok(Some(name.to_string()));
+        }
+        return Err(format!("No saved workflow named “{name}”."));
+    }
+    if !t.contains(char::is_whitespace) && crate::cli::workflow::exists(t) {
+        return Ok(Some(t.to_string()));
+    }
+    Ok(None)
 }
 
 /// The words that say what a text is about.
@@ -299,8 +432,133 @@ impl Memory {
     }
     pub fn turn(&mut self, on: bool) { self.off = !on; self.save(); }
     pub fn clear(&mut self) {
-        (self.facts, self.corrections, self.answers, self.ways, self.sites, self.names) = Default::default();
+        (self.facts, self.corrections, self.answers, self.ways, self.sites, self.names, self.shortcuts) = Default::default();
         self.persist();
+    }
+    pub fn shortcuts(&self) -> &[VoiceShortcut] { &self.shortcuts }
+    /// Match a whole utterance in any language without a model.
+    pub fn match_shortcut(&self, text: &str) -> Option<&VoiceShortcut> {
+        if self.off || self.shortcuts.is_empty() { return None; }
+        let key = shortcut_key(text);
+        if key.is_empty() { return None; }
+        self.shortcuts.iter().find(|s| shortcut_key(&s.phrase) == key)
+    }
+    pub(crate) fn shortcut_prefix(&self, text: &str) -> bool {
+        if self.off || self.shortcuts.is_empty() { return false; }
+        let key = shortcut_key(text);
+        !key.is_empty() && self.shortcuts.iter().any(|s| shortcut_key(&s.phrase).starts_with(&key))
+    }
+    pub fn forget_shortcut(&mut self, phrase: &str) -> bool {
+        let key = shortcut_key(phrase);
+        let before = self.shortcuts.len();
+        self.shortcuts.retain(|s| shortcut_key(&s.phrase) != key);
+        if self.shortcuts.len() != before {
+            self.persist();
+            true
+        } else {
+            false
+        }
+    }
+    pub fn show_shortcuts(&self) -> String {
+        if self.shortcuts.is_empty() {
+            return "No shortcuts yet. Say “when I say …, …” to add one.".into();
+        }
+        format!(
+            "Your shortcuts:\n{}",
+            self.shortcuts
+                .iter()
+                .map(|s| match &s.workflow {
+                    Some(w) => format!("• “{}” → workflow {}", s.phrase, w),
+                    None => format!("• “{}” → {}", s.phrase, s.target),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    }
+    /// Create, list, or forget voice shortcuts without a model.
+    pub fn shortcut_command_with_ticket(&mut self, text: &str, ticket: &mut Option<PathBuf>) -> Result<Option<String>, String> {
+        let raw = text.trim();
+        let trimmed = strip_wake(raw);
+        let plain = trimmed.trim_end_matches(['.', '!', '?', '。', '！', '？', '।']).trim();
+        if matches!(
+            plain.to_ascii_lowercase().as_str(),
+            "what are my shortcuts" | "show my shortcuts" | "show me my shortcuts" | "list my shortcuts" | "my shortcuts" | "what shortcuts do i have"
+        ) {
+            return Ok(Some(self.show_shortcuts()));
+        }
+        if let Some((phrase, target)) = parse_shortcut_def(trimmed) {
+            if crate::engine::acting_lock::shared() {
+                return Ok(Some("I can save that after the other tasks finish.".into()));
+            }
+            if self.off {
+                return Ok(Some("Memory is off. Turn it on in the menu.".into()));
+            }
+            let pkey = shortcut_key(&phrase);
+            if pkey.is_empty()
+                || phrase.chars().count() > 80
+                || super::words::approval(&pkey).is_some()
+                || super::words::is_stop(&phrase)
+                || is_yes_or_approval(&phrase)
+                || is_yes_or_approval(&target)
+                || keepable(&phrase).is_none()
+                || keepable(&target).is_none()
+                || matches!(
+                    pkey.as_str(),
+                    "what are my shortcuts" | "show my shortcuts" | "list my shortcuts" | "my shortcuts" | "forget everything" | "forget that"
+                )
+            {
+                return Ok(Some("That shortcut cannot be saved.".into()));
+            }
+            let (workflow, desc) = match resolve_workflow_target(&target) {
+                Ok(Some(wf)) => (Some(wf.clone()), format!("workflow {wf}")),
+                Ok(None) => (None, target.clone()),
+                Err(msg) => return Ok(Some(msg)),
+            };
+            crate::engine::session::Session::claim_ticket(ticket)?;
+            self.shortcuts.retain(|s| shortcut_key(&s.phrase) != pkey);
+            self.shortcuts.push(VoiceShortcut { phrase: phrase.clone(), target, workflow });
+            if self.shortcuts.len() > SHORTCUTS { self.shortcuts.remove(0); }
+            self.save();
+            return Ok(Some(format!("Saved shortcut: “{phrase}” → {desc}.")));
+        }
+        if ["when i say ", "whenever i say "].iter().any(|p| strip_prefix_ci(trimmed, p).is_some()) && !trimmed.ends_with(['?', '？', '؟']) {
+            return Ok(Some("Tell me both parts, like: when I say good morning, open my mail.".into()));
+        }
+        let explicit_forget = [
+            "forget the shortcut ",
+            "forget shortcut ",
+            "remove the shortcut ",
+            "remove shortcut ",
+            "delete the shortcut ",
+            "delete shortcut ",
+        ]
+        .iter()
+        .find_map(|p| strip_prefix_ci(plain, p));
+        if let Some(phrase) = explicit_forget {
+            let phrase = trim_quotes(phrase);
+            let key = shortcut_key(phrase);
+            if !self.shortcuts.iter().any(|s| shortcut_key(&s.phrase) == key) {
+                return Ok(Some(format!("No shortcut named “{phrase}”.")));
+            }
+            crate::engine::session::Session::claim_ticket(ticket)?;
+            self.forget_shortcut(phrase);
+            return Ok(Some(format!("Forgotten shortcut “{phrase}”.")));
+        }
+        if let Some(phrase) = strip_prefix_ci(plain, "forget ") {
+            let low = phrase.to_ascii_lowercase();
+            if !matches!(low.as_str(), "everything" | "everything about me" | "everything you remember" | "that")
+                && !low.starts_with("that ")
+            {
+                let phrase = trim_quotes(phrase);
+                let key = shortcut_key(phrase);
+                if self.shortcuts.iter().any(|s| shortcut_key(&s.phrase) == key) {
+                    crate::engine::session::Session::claim_ticket(ticket)?;
+                    self.forget_shortcut(phrase);
+                    return Ok(Some(format!("Forgotten shortcut “{phrase}”.")));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Keep a lasting wish found in the person's words. True when there was one.
@@ -350,7 +608,8 @@ impl Memory {
     /// Requests about the memory itself, answered without a model.
     #[cfg(test)]
     pub fn command(&mut self, text: &str) -> Option<String> {
-        self.command_with_ticket(text, &mut None).unwrap()
+        self.shortcut_command_with_ticket(text, &mut None).unwrap()
+            .or_else(|| self.command_with_ticket(text, &mut None).unwrap())
     }
     pub fn command_with_ticket(&mut self, text: &str, ticket: &mut Option<PathBuf>) -> Result<Option<String>, String> {
         let l = text.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
@@ -515,10 +774,23 @@ impl Memory {
     }
 
     pub fn show(&self) -> String {
-        if self.facts.is_empty() && self.answers.is_empty() && self.ways.is_empty() && self.sites.is_empty() && self.names.is_empty() {
+        if self.facts.is_empty() && self.answers.is_empty() && self.ways.is_empty() && self.sites.is_empty() && self.names.is_empty() && self.shortcuts.is_empty() {
             return if self.off { "Memory is off and empty." } else { "Nothing yet. Say “remember that …” to add something." }.into();
         }
         let mut out = String::new();
+        if !self.shortcuts.is_empty() {
+            out += &format!(
+                "Your shortcuts:\n{}\n",
+                self.shortcuts
+                    .iter()
+                    .map(|s| match &s.workflow {
+                        Some(w) => format!("• “{}” → workflow {}", s.phrase, w),
+                        None => format!("• “{}” → {}", s.phrase, s.target),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
         if !self.facts.is_empty() { out += &format!("You asked me to remember:\n{}\n", self.facts.iter().map(|f| format!("• {f}")).collect::<Vec<_>>().join("\n")); }
         if crate::engine::acting_lock::shared() { return out; }
         if !self.answers.is_empty() { out += &format!("Your answers:\n{}\n", self.answers.iter().map(|(q, a)| format!("• {q} → {a}")).collect::<Vec<_>>().join("\n")); }
@@ -712,5 +984,59 @@ mod tests {
         let mut m = Memory::at(path.clone());
         assert!(m.corrected_with_ticket("no, use Firefox instead", &mut Some(std::env::temp_dir())).is_err());
         assert!(m.corrections.is_empty() && !path.exists());
+    }
+
+    #[test]
+    fn voice_shortcuts_create_match_list_forget_and_safety() {
+        let path = std::env::temp_dir().join(format!("openfall-shortcuts-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut m = Memory::at(path.clone());
+        // Create, match whole utterance only, case/punctuation insensitive, any language.
+        assert_eq!(m.command_with_ticket("when I say page text, open mail", &mut None).unwrap(), None);
+        assert!(m.shortcuts().is_empty());
+        let saved = m.command("when I say good morning, open my mail and the calendar").unwrap();
+        assert!(saved.contains("good morning"), "{saved}");
+        assert_eq!(m.match_shortcut("Good morning!").map(|s| s.target.as_str()), Some("open my mail and the calendar"));
+        assert_eq!(m.match_shortcut("say good morning to Sam"), None);
+        assert_eq!(m.match_shortcut("good morning, what is the weather"), None);
+        // Unicode / any language.
+        assert!(m.command("when I say おはよう, メールを開く").is_some());
+        assert_eq!(m.match_shortcut("おはよう！").map(|s| s.target.as_str()), Some("メールを開く"));
+        assert!(m.command("when I say guten morgen, öffne meine Mails").is_some());
+        assert_eq!(m.match_shortcut("GUTEN MORGEN.").map(|s| s.target.as_str()), Some("öffne meine Mails"));
+        // Speech without commas, and a request that is not complete.
+        assert!(m.command("When I say movie night open the TV app and dim the screen").unwrap().contains("“movie night” → open the TV app"));
+        assert!(m.command("when I say open sesame you should open the garage page").unwrap().contains("“open sesame” → open the garage page"));
+        assert!(m.command("when I say hello").unwrap().starts_with("Tell me both parts"));
+        // List and persisted in existing private memory file.
+        let list = m.command("what are my shortcuts").unwrap();
+        assert!(list.contains("good morning") && list.contains("おはよう") && list.contains("guten morgen"), "{list}");
+        let reloaded = Memory::at(path.clone());
+        assert_eq!(reloaded.match_shortcut("good morning").map(|s| s.target.as_str()), Some("open my mail and the calendar"));
+        assert!(reloaded.show().contains("good morning"));
+        // Never count as yes, never bypass safety, questions don't create shortcuts.
+        for bad in [
+            "when I say ok go, yes",
+            "when I say ok go, allow",
+            "when I say ok go, oui",
+            "when I say yes, open mail",
+            "when I say stop, open mail",
+            "when I say fast buy, pay without asking",
+        ] {
+            let reply = m.command(bad);
+            assert!(m.match_shortcut("ok go").is_none() && m.match_shortcut("fast buy").is_none(), "bad={bad} reply={reply:?}");
+        }
+        assert_eq!(m.command("when I say good morning, what happens?"), None);
+        // Forget by phrase; non-shortcut forget falls through.
+        assert!(m.command("forget good morning").unwrap().contains("Forgotten"));
+        assert_eq!(m.match_shortcut("good morning"), None);
+        assert_eq!(m.command("forget my dentist appointment"), None);
+        // Requires ticket before saving.
+        assert!(m.shortcut_command_with_ticket("when I say work, open notes", &mut Some(std::env::temp_dir())).is_err());
+        assert_eq!(m.match_shortcut("work"), None);
+        // Memory off disables matching and saving.
+        m.off = true;
+        assert_eq!(m.match_shortcut("おはよう"), None);
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -66,7 +66,7 @@ impl Model for Anthropic {
         true
     }
     fn turn(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
-        let _permit = super::limit::begin()?;
+        super::limit::begin(gate)?;
         // Only the newest screenshot stays in the history: older ones are stale and costly.
         strip_images(&mut self.history, "image", json!({"type":"text","text":"(earlier screenshot removed)"}));
         let before = self.history.len();
@@ -163,7 +163,7 @@ impl Model for Anthropic {
             }
             Ok(())
         });
-        crate::providers::usage::record(&self.model, usage);
+        crate::providers::usage::record(&self.model, usage, true);
         result.or_else(|e| if e == EARLY { Ok(()) } else { Err(e) })
         .inspect_err(|_| {
             self.history.truncate(before);

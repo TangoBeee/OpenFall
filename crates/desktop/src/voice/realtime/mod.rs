@@ -143,7 +143,7 @@ impl Realtime {
         Self::connect(model, true, gate)
     }
     fn connect(model: &str, voice: bool, gate: &dyn Gate) -> Result<Self> {
-        crate::providers::limit::check()?;
+        if voice { crate::providers::limit::begin(gate)?; }
         let model = if model.is_empty() { DEFAULT_MODEL } else { model }.to_owned();
         let mut req = format!("wss://api.openai.com/v1/realtime?model={model}")
             .into_client_request()
@@ -258,7 +258,8 @@ impl Realtime {
         Ok(number)
     }
 
-    fn start_spoken_reply(&mut self) -> Result<()> {
+    fn start_spoken_reply(&mut self, gate: &dyn Gate) -> Result<()> {
+        crate::providers::limit::begin(gate)?;
         self.spoken_reply = Some(self.start_reply()?);
         Ok(())
     }
@@ -312,7 +313,7 @@ fn reader(ws: Shared, tx: mpsc::Sender<Value>, interruptions: Arc<live::Interrup
             "response.done" => {
                 let mut usage = crate::providers::usage::Request::default();
                 usage.observe(&ev);
-                crate::providers::usage::record(&model, usage);
+                crate::providers::usage::record(&model, usage, true);
             }
             "input_audio_buffer.speech_started" => {
                 speech.store(true, SeqCst);
@@ -342,17 +343,10 @@ fn reader(ws: Shared, tx: mpsc::Sender<Value>, interruptions: Arc<live::Interrup
                 if ev["usage"].is_object() {
                     let mut usage = crate::providers::usage::Request::default();
                     usage.observe(&ev);
-                    crate::providers::usage::record(TRANSCRIPTION_MODEL, usage);
+                    crate::providers::usage::record(TRANSCRIPTION_MODEL, usage, true);
                 }
             }
             _ => {}
-        }
-        if matches!(ev["type"].as_str(), Some("response.done" | "conversation.item.input_audio_transcription.completed")) {
-            if let Err(why) = crate::providers::limit::check() {
-                if let Ok(mut w) = ws.lock() { let _ = w.close(None); }
-                let _ = tx.send(json!({"type":"openfall.closed","why":why}));
-                return;
-            }
         }
         if forward && tx.send(ev).is_err() {
             return;
@@ -398,7 +392,7 @@ impl Model for Realtime {
         Ok(())
     }
     fn turn_steps(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str, Option<&mut dyn Model>) -> bool) -> Result<String> {
-        let _permit = crate::providers::limit::begin()?;
+        if self.spoken_reply.is_none() { crate::providers::limit::begin(gate)?; }
         let number = if let Some(number) = self.spoken_reply.take() {
             self.image = None;
             // Live voice: the reply to the person's speech is already streaming,

@@ -210,7 +210,6 @@ pub(super) fn finish(s: &mut Session, gate: Arc<mcp::Control>, provider: String,
     let g = gate.clone();
     let reply = wait(&*gate, until, move || {
         Quiet(&*g, until).check().ok()?;
-        providers::limit::check().ok()?;
         let quiet = Quiet(&*g, until);
         let mut m = providers::brief(&provider, &model, SYSTEM, &quiet).ok()?;
         quiet.check().ok()?;

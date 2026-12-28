@@ -2099,13 +2099,15 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
 
 fn wait_for_provider(session: &mut Session, gate: &dyn Gate, f: &crate::providers::failure::Failure, notified: &mut bool) -> Result<Duration> {
     let seconds = f.wait();
-    if f.busy() && !*notified {
-        *notified = true;
+    if f.busy() {
         let when = chrono::Duration::from_std(Duration::from_secs(seconds)).ok()
             .and_then(|d| chrono::Local::now().checked_add_signed(d)).ok_or("Invalid provider reset time.")?;
-        let line = format!("Provider limit. I'll try again at {}.", when.format("%H:%M:%S"));
-        session.show.status(&line);
-        session.show.say(&line);
+        if !*notified {
+            *notified = true;
+            let line = format!("Provider limit. I'll try again at {}.", when.format("%H:%M:%S"));
+            session.show.status(&line);
+            session.show.say(&line);
+        }
     }
     let start = Instant::now();
     gate.sleep(Duration::from_secs(seconds))?;
@@ -2376,4 +2378,11 @@ fn long_task_context() {
     }
     eprintln!("Tokens at 10 and 500: {counts:?}");
     assert!(counts[0].abs_diff(counts[1]) * 5 <= counts[0]);
+}
+
+#[test]
+fn long_task_invalid_second_wait() {
+    let mut s = Session::new(Box::<crate::platform::Notes>::default(), true);
+    let f = crate::providers::failure::Failure { status: Some(429), retry_after: Some(u64::MAX), ..Default::default() };
+    assert!(wait_for_provider(&mut s, &crate::mcp::Control::default(), &f, &mut true).is_err());
 }

@@ -32,6 +32,23 @@ final class Session {
 
     private Session(Context c) { app = c; voice = new Voice(this,c); }
 
+    boolean saving;
+    Boolean saved;
+    void save(String value) {
+        saving = true;
+        new Thread(() -> {
+            boolean ok;
+            try { new Vault(app).save(value); ok = true; }
+            catch (Exception failed) { ok = false; }
+            boolean result = ok;
+            ui.post(() -> {
+                saving = false;
+                saved = result;
+                if (screen != null) screen.saved();
+            });
+        }).start();
+    }
+
     boolean running() { return job != null; }
     boolean locked() {
         return !app.getSystemService(PowerManager.class).isInteractive()
@@ -166,7 +183,7 @@ final class Session {
             cancelled = true;
             lines.offer("");
             java.lang.Process p = child;
-            if (p != null) p.destroyForcibly();
+            if (p != null && p.isAlive()) new Thread(p::destroyForcibly).start();
             Bridge b = bridge;
             if (b != null) b.close();
         }
@@ -202,6 +219,7 @@ final class Session {
                 ProcessBuilder builder = new ProcessBuilder(app.getApplicationInfo().nativeLibraryDir + "/libopenfall.so",
                     "run","--provider",link.online ? "openai" : "local").directory(home);
                 Map<String,String> env = builder.environment();
+                env.put("OPENFALL_PARENT",Integer.toString(android.os.Process.myPid()));
                 env.put("OPENFALL_SOCKET",link.name);
                 env.put("OPENFALL_WORD",link.word);
                 env.put("OPENFALL_ASKS","voice");

@@ -43,7 +43,12 @@ final class Island {
 
     void show(String status, String message) {
         if (status.isEmpty() && message.isEmpty()) {
-            if (column.getParent() != null) windows.removeViewImmediate(column);
+            step.setText("");
+            reply.setText("");
+            if (column.getParent() != null) {
+                try { windows.removeViewImmediate(column); }
+                catch (IllegalArgumentException detached) { }
+            }
             return;
         }
         step.setText(status);
@@ -56,7 +61,7 @@ final class Island {
                 PixelFormat.TRANSLUCENT);
             params.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
             try { windows.addView(column, params); }
-            catch (WindowManager.BadTokenException disconnected) { }
+            catch (WindowManager.BadTokenException | WindowManager.InvalidDisplayException | SecurityException disconnected) { }
         }
     }
 }

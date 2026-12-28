@@ -30,7 +30,11 @@ final class Vault {
     }
 
     void save(String value) throws Exception {
-        if (value.isEmpty()) { file.delete(); return; }
+        if (value.isEmpty()) {
+            file.delete();
+            if (enabled()) throw new IOException();
+            return;
+        }
         if (!value.matches("[!-~]{1,1024}")) throw new IllegalArgumentException();
         byte[] sealed = Envelope.seal(key(true),value.getBytes(StandardCharsets.UTF_8));
         FileOutputStream out = file.startWrite();

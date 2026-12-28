@@ -54,7 +54,7 @@ final class Voice {
                 public void onEvent(int type, Bundle b) {}
                 private String first(Bundle b) {
                     List<String> list = b == null ? null : b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-                    return list == null || list.isEmpty() ? "" : list.get(0);
+                    return list == null || list.isEmpty() || list.get(0) == null ? "" : list.get(0);
                 }
                 public void onPartialResults(Bundle b) {
                     if (owner.turn.accept(id) && Turn.stop(first(b))) owner.stop();

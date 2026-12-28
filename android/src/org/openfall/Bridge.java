@@ -91,11 +91,14 @@ final class Bridge implements Closeable {
         if (online) new Thread(this::completions).start();
         try {
             while (!closed) {
-                try (LocalSocket socket = server.accept()) {
+                LocalSocket next = server.accept();
+                boolean claimed = false;
+                try (LocalSocket socket = next) {
                     client = socket;
                     BufferedInputStream in = new BufferedInputStream(socket.getInputStream());
                     OutputStream out = socket.getOutputStream();
                     if (!authorized(socket,in)) continue;
+                    claimed = true;
                     server.close();
                     socket.setSoTimeout(0);
                     send(out, new JSONObject().put("ok", true));
@@ -107,7 +110,10 @@ final class Bridge implements Closeable {
                         catch (Exception unavailable) { reply = new JSONObject(); }
                         send(out, reply);
                     }
-                }
+                } catch (Exception rejected) {
+                    // Only the authenticated runner can end the session.
+                    if (claimed) break;
+                } finally { client = null; }
             }
         } catch (Exception disconnected) {
             // EOF ends the only session. Never log requests or exception text.

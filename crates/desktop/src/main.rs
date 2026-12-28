@@ -46,6 +46,14 @@ const USAGE: &str = concat!("Openfall ", env!("CARGO_PKG_VERSION"), " — let yo
   openfall agents                        list agents and models found on this computer");
 
 fn main() {
+    #[cfg(target_os = "android")]
+    if let Ok(parent) = std::env::var("OPENFALL_PARENT") {
+        // Check after arming the signal in case the service died during startup.
+        unsafe {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0
+                || parent.parse().ok() != Some(libc::getppid()) { std::process::exit(1); }
+        }
+    }
     #[cfg(target_os = "macos")]
     platform::load_layout();
     if let Err(e) = run() {

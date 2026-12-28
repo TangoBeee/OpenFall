@@ -15,6 +15,27 @@ public class PersonTest {
         return false;
     }
     public static void main(String[] args) throws Exception {
+        String main = source("Main"), bridge = source("Bridge"), session = source("Session");
+        java.util.List<String> failures = new java.util.ArrayList<>();
+        if (!main.contains("getComponent()") || !read("android/AndroidManifest.xml").contains("android:name=\".Listen\" android:exported=\"false\""))
+            failures.add("external launch starts mic");
+        if (!bridge.contains("catch (Exception rejected)") || !bridge.contains("if (claimed) break"))
+            failures.add("bad handshake closes listener");
+        if (!session.contains("new Vault(app).save") || !session.contains("new Thread(() ->"))
+            failures.add("main thread keystore");
+        if (!source("Island").contains("InvalidDisplayException") || !source("Island").contains("catch (IllegalArgumentException"))
+            failures.add("detached overlay");
+        if (!main.contains("ActivityNotFoundException")) failures.add("missing settings");
+        if (!read("crates/desktop/src/main.rs").contains("PR_SET_PDEATHSIG") || !session.contains("OPENFALL_PARENT"))
+            failures.add("orphan after parent death");
+        if (!session.contains("new Thread(p::destroyForcibly)")) failures.add("blocking process shutdown");
+        if (source("Work").contains("session.step")) failures.add("task text in notification");
+        if (!source("Vault").contains("if (enabled()) throw")) failures.add("silent key removal failure");
+        if (!source("Voice").contains("list.get(0) == null")) failures.add("null recognition result");
+        assert failures.isEmpty() : failures;
+        assert bridge.contains("getPeerCredentials().getUid() != Process.myUid()") && bridge.contains("MessageDigest.isEqual");
+        assert read("android/res/xml/accessibility.xml").contains("android:canRetrieveWindowContent=\"false\"");
+        assert !source("Hands").contains("getSource(") && !source("Hands").contains("getText(");
         Turn t = new Turn();
         assert Turn.stop(" Stop! ") && !Turn.stop("stop later");
         assert Turn.more("再来", true).equals("\001perhaps 再来");

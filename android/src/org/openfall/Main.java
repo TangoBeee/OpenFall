@@ -23,7 +23,11 @@ public final class Main extends Activity {
     private String draft = "";
 
     static Intent listen(Context c) {
-        return new Intent(c,Main.class).setAction("org.openfall.LISTEN").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        return new Intent().setClassName(c, c.getPackageName() + ".Listen").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    }
+
+    private boolean fromButton(Intent intent) {
+        return new ComponentName(this,getPackageName() + ".Listen").equals(intent.getComponent());
     }
 
     @Override public void onCreate(Bundle state) {
@@ -31,10 +35,10 @@ public final class Main extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         session = Session.get(this);
         prefs = getSharedPreferences("setup",MODE_PRIVATE);
-        listen = state == null && !"org.openfall.VIEW".equals(getIntent().getAction());
+        listen = state == null && fromButton(getIntent());
         page = prefs.getBoolean("ready",false) ? 4 : 0;
         if (state != null) page = state.getInt("page",page);
-        show(page);
+        show(session.saving || session.saved != null ? 3 : page);
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
@@ -44,13 +48,14 @@ public final class Main extends Activity {
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        listen = !"org.openfall.VIEW".equals(intent.getAction());
+        listen = fromButton(intent);
         if (page == 4 && hasWindowFocus()) begin();
     }
 
     @Override protected void onResume() {
         super.onResume();
         session.screen = this;
+        saved();
         session.draw();
     }
 
@@ -123,7 +128,10 @@ public final class Main extends Activity {
                 break;
             case 1:
                 label("Accessibility lets Openfall notice app changes, show progress and navigate for you. It can’t read page contents.",18);
-                button("Open Android Accessibility", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                button("Open Android Accessibility", () -> {
+                    try { startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
+                    catch (ActivityNotFoundException | SecurityException unavailable) { label("Open Accessibility in Settings.",16); }
+                });
                 button("Continue", () -> show(2));
                 break;
             case 2:
@@ -132,6 +140,7 @@ public final class Main extends Activity {
                 button("Type instead", () -> show(3));
                 break;
             case 3:
+                if (session.saving) { label("Saving…",18); break; }
                 label("Use simple commands offline, or send requests and task context to OpenAI with your own API key. Usage may cost money.",18);
                 EditText key = field("OpenAI API key");
                 key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -183,10 +192,18 @@ public final class Main extends Activity {
     }
 
     private void save(String value) {
-        try { new Vault(this).save(value); }
-        catch (Exception failed) { label("Couldn’t save that choice.",16); return; }
+        if (session.saving) return;
+        session.save(value);
+        show(3);
+    }
+
+    void saved() {
+        if (session.saved == null) return;
+        boolean ok = session.saved;
+        session.saved = null;
+        if (!ok) { show(3); label("Couldn’t save that choice.",16); return; }
         prefs.edit().putBoolean("ready",true).apply();
-        listen = true;
+        listen = false;
         if (Build.VERSION.SDK_INT >= 33 && !getSystemService(android.app.NotificationManager.class).areNotificationsEnabled())
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},3);
         else show(4);

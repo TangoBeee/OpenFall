@@ -37,7 +37,8 @@ Choose offline in Setup to remove it. Computer pairing is unavailable.
 
 Add the tile in Quick Settings, long press the launcher icon and drag **Ask Openfall**
 to Home, assign the Accessibility shortcut, or choose the assistant role where offered.
-With microphone access, opening starts listening. Type to interrupt. Android speech
+With microphone access, the tile and Accessibility button start listening.
+For launcher, shortcut and assistant launches, tap Listen. Type to interrupt. Android speech
 recognition may use the network when on-device recognition is unavailable, even
 with the offline agent. During voice tasks, say “stop” or add a detail. Recognition
 quality and languages depend on the phone. Stop and spoken yes/no use English.

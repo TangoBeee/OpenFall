@@ -28,6 +28,7 @@
             </intent-filter>
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
         </activity>
+        <activity-alias android:name=".Listen" android:exported="false" android:targetActivity=".Main"/>
         <service android:name=".Tile" android:exported="true" android:icon="@android:drawable/ic_btn_speak_now"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE"/></intent-filter>

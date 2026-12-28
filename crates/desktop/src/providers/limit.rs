@@ -14,9 +14,13 @@ pub fn notice() -> Option<&'static str> { NOTICE.lock().ok()?.take() }
 
 fn amount(s: &str) -> Option<f64> {
     if s == "off" { return Some(0.); }
+    dollars(s).filter(|v| *v > 0.)
+}
+
+fn dollars(s: &str) -> Option<f64> {
     let s = s.strip_suffix(" dollars").unwrap_or(s).trim_start_matches('$');
     if !s.chars().all(|c| c.is_ascii_digit() || c == '.') { return None; }
-    s.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.)
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 pub(crate) fn parse(words: &str) -> Option<f64> {
@@ -166,17 +170,21 @@ impl Budget {
         let seconds = ["at most ", "no more than ", "time limit "].iter()
             .find_map(|p| crate::agent::later::task_seconds(low.rsplit_once(p)?.1));
         // A price for something on the screen is never an API budget.
-        let dollars = low.rsplit_once("api budget ").map(|(_, s)| s)
+        let price = low.rsplit_once("api budget ").map(|(_, s)| s)
             .or_else(|| low.strip_suffix(" on api calls")?.rsplit_once("spend at most ").map(|(_, s)| s));
         Self {
             until: seconds.and_then(|s| now.checked_add(Duration::from_secs(s))),
-            remaining: dollars.and_then(amount).filter(|n| *n > 0.),
+            remaining: price.and_then(dollars),
             unknown: false,
         }
     }
     pub(super) fn charge(&mut self, cost: Option<f64>) {
         if let Some(left) = &mut self.remaining {
-            if let Some(n) = cost.filter(|n| n.is_finite() && *n >= 0.) { *left -= n; }
+            if let Some(n) = cost.filter(|n| n.is_finite() && *n >= 0.) {
+                *left -= n;
+                // Decimal charges can leave a fraction of a cent from rounding alone.
+                if *left <= n * 1e-10 { *left = 0.; }
+            }
             else { self.unknown = true; }
         }
     }
@@ -201,4 +209,20 @@ pub(crate) fn task(request: &str) -> Task {
 
 pub(crate) fn task_check() -> Result<()> {
     crate::agent::private_flag().budget.lock().unwrap().check(Instant::now())
+}
+
+#[test]
+fn long_task_decimal_budget() {
+    let now = Instant::now();
+    let mut b = Budget::new("Sort rows, API budget $1", now);
+    for _ in 0..10 { b.charge(Some(0.10)); }
+    assert!(b.check(now).is_err());
+}
+
+#[test]
+fn long_task_zero_budget() {
+    let now = Instant::now();
+    for request in ["Sort rows, API budget $0.00", "Sort rows, spend at most 0 dollars on API calls"] {
+        assert!(Budget::new(request, now).check(now).is_err());
+    }
 }

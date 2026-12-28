@@ -47,7 +47,7 @@ public final class Work extends Service {
             .setOngoing(true).setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_SECRET)
             .setContentTitle("Openfall")
-            .setContentText(session.locked() ? "Waiting for unlock" : session.step)
+            .setContentText(session.locked() ? "Waiting for unlock" : session.turn.pending != 0 ? "Waiting for approval" : "Working…")
             .setContentIntent(PendingIntent.getActivity(this,2,view,PendingIntent.FLAG_IMMUTABLE))
             .addAction(new Notification.Action.Builder((android.graphics.drawable.Icon)null,"Stop",
                 PendingIntent.getService(this,3,stop,PendingIntent.FLAG_IMMUTABLE)).build())

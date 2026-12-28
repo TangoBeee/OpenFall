@@ -115,12 +115,18 @@ fn soon(m: &str) -> Option<u64> {
         let end = r.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(r.len());
         let n: f64 = r[..end].parse().ok()?;
         let unit = r[end..].trim_start();
-        let (scale, len) = if unit.starts_with("ms") { (0.001, 2) }
-            else if unit.starts_with('h') { (3600., 1) } else if unit.starts_with('m') { (60., 1) }
-            else if unit.starts_with('d') { (86400., 1) } else { (1., 0) };
+        let len = unit.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let scale = match &unit[..len] {
+            "ms" | "millisecond" | "milliseconds" => 0.001,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1.,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600.,
+            "d" | "day" | "days" => 86400.,
+            _ => return Some((seconds + n).ceil() as u64),
+        };
         seconds += n * scale;
         r = unit[len..].trim_start();
-        if len == 0 || !r.starts_with(|c: char| c.is_ascii_digit()) { return Some(seconds.ceil() as u64); }
+        if !r.starts_with(|c: char| c.is_ascii_digit()) { return Some(seconds.ceil() as u64); }
     }
 }
 
@@ -235,4 +241,11 @@ fn waits_for_the_reset() {
     assert_eq!(limited("Rate limit reached, retry in 2m15s").unwrap().wait(), 135);
     assert_eq!(limited("Limit until 5:17").unwrap().status, Some(429));
     assert!(!limited("Rate limit: configured spend limit until 5:17").unwrap().transient());
+}
+
+#[test]
+fn long_task_mixed_wait() {
+    assert_eq!(soon("retry in 1 hour 30 minutes 5 seconds"), Some(5405));
+    assert_eq!(soon("retry in 2 seconds 300 milliseconds"), Some(3));
+    assert_eq!(soon("retry in 1 millisecond"), Some(1));
 }

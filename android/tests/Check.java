@@ -42,14 +42,22 @@ public final class Check extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
         PendingResult result = goAsync();
         String screen = intent.getStringExtra("screen");
+        String label = screen != null && screen.matches("list|form|password|secure|dialog|toast|clock|number|back|settings|engine") ? screen : "unknown";
         new Thread(() -> {
             long start = SystemClock.uptimeMillis();
             try {
                 run(context.getApplicationContext(), screen);
-                Log.i(TAG, "CASE " + screen + " PASS " + (SystemClock.uptimeMillis() - start) + " ms");
+                Log.i(TAG, "CASE " + label + " PASS " + (SystemClock.uptimeMillis() - start) + " ms");
                 result.setResultCode(71);
             } catch (Exception failed) {
-                Log.e(TAG, "CASE " + screen + " FAIL " + (SystemClock.uptimeMillis() - start) + " ms: " + failed.getMessage(), failed);
+                int line = -1;
+                for (StackTraceElement frame : failed.getStackTrace()) {
+                    if (frame.getClassName().equals(Check.class.getName()) && !frame.getMethodName().equals("need")) {
+                        line = frame.getLineNumber();
+                        break;
+                    }
+                }
+                Log.e(TAG, "CASE " + label + " FAIL " + (SystemClock.uptimeMillis() - start) + " ms at Check.java:" + line);
                 result.setResultCode(72);
             } finally { result.finish(); }
         }).start();
@@ -62,7 +70,7 @@ public final class Check extends BroadcastReceiver {
     private static JSONObject call(JSONObject q) throws Exception {
         long t = System.nanoTime();
         JSONObject a = Hands.handle(q, () -> false);
-        Log.i(TAG, q.getString("op") + " " + (System.nanoTime() - t) / 1000000 + " ms " + (a.optBoolean("ok") ? "ok" : a.toString()));
+        Log.i(TAG, q.getString("op") + " " + (System.nanoTime() - t) / 1000000 + " ms " + (a.optBoolean("ok") ? "ok" : "failed"));
         return a;
     }
 
@@ -139,7 +147,7 @@ public final class Check extends BroadcastReceiver {
             read();
             int count = tree.getJSONArray("nodes").length();
             need(count > 3, "Settings list too small: " + count + " in " + pkg);
-            Log.i(TAG, "settings read-only ok: pkg=" + pkg + " nodes=" + count);
+            Log.i(TAG, "settings read-only ok: nodes=" + count);
             return;
         }
         attach(FIXTURE);
@@ -444,16 +452,13 @@ public final class Check extends BroadcastReceiver {
                                 stdin.write(((allowConfirm ? "\001yes " : "\001no ") + n + "\n").getBytes(StandardCharsets.UTF_8));
                                 stdin.flush();
                             }
-                        } else if (!line.startsWith("\001")) {
-                            Log.i(TAG, "engine stderr: " + line);
                         }
                     }
                 } catch (Exception ignored) { }
             });
             Thread stdout = new Thread(() -> {
                 try (BufferedReader out = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = out.readLine()) != null) Log.i(TAG, "engine stdout: " + line);
+                    while (out.readLine() != null) { }
                 } catch (Exception ignored) { }
             });
             stderr.start();

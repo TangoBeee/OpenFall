@@ -218,11 +218,12 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     };
     drop(input);
     if !demo { session.memory = agent::memory::Memory::load(); }
+    let linked = agent::memory::shared::wish(&text).is_some();
     #[cfg(target_os = "android")]
-    { session.memory.off = true; }
+    if !linked { session.memory.off = true; }
     let shortcut_allowed = mode == session::Mode::Run && !heard && !session.starts.fired() && open_question.is_none() && place.is_none() && early.is_empty();
-    let shortcut = shortcut_allowed.then(|| session.memory.match_shortcut(&text).cloned()).flatten();
-    let shortcut_words = shortcut_allowed && agent::memory::shortcut_command(&text);
+    let shortcut = (shortcut_allowed && !linked).then(|| session.memory.match_shortcut(&text).cloned()).flatten();
+    let shortcut_words = linked || shortcut_allowed && agent::memory::shortcut_command(&text);
     if shortcut.is_none() && !shortcut_words && early_live && !agent::later::mentions(&text) && !needs_final(&text, session.starts.on()) {
         let can_arrange = !demo && session.approve == session::Approve::Risky && !session.consent_per_app;
         let open = if can_arrange { session.open_apps() } else { vec![] };
@@ -366,6 +367,17 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
         watcher.closed.store(true, SeqCst);
     });
+    // Only the final, direct request can share. Keep the reply out of model history.
+    if linked {
+        gate.hear_out()?;
+        gate.check()?;
+        if !shortcut_allowed || !direct_request(heard,&gate) || demo || session.private_task || session.private_place() || crate::engine::acting_lock::shared() {
+            return Err("Linked memory needs a direct, non-private request.".into());
+        }
+        session.claim()?;
+        println!("{}", session.memory.linked(agent::memory::shared::wish(&text).unwrap()));
+        return Ok(());
+    }
     if let Some(request) = mini_request {
         gate.hear_out()?;
         gate.check()?;
@@ -1159,7 +1171,7 @@ mod tests {
 
 // Local wishes bypass the agent. A pause must never settle which wish it was.
 fn needs_final(text: &str, automatic: bool) -> bool {
-    mini::wait_for_words(text) || agent::memory::shortcut_command(text) || automatic && agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
+    text.trim_start().get(..8).is_some_and(|w| w.eq_ignore_ascii_case("remember")) || agent::memory::shared::wish(text).is_some() || mini::wait_for_words(text) || agent::memory::shortcut_command(text) || automatic && agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
 }
 
 #[test]

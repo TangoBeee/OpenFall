@@ -1,6 +1,6 @@
 [workspace]
 resolver="2"
-members=["crates/desktop","native/runner"]
+members=["crates/link","crates/desktop","native/runner"]
 
 # On a Mac every build with debug information leaves it behind in files of its own, thousands each time.
 # Who needs it for a debugger: CARGO_PROFILE_DEV_DEBUG=2.

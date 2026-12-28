@@ -31,7 +31,8 @@ final class Screen {
     private String verdict;
     private long ticket;
     private List<Item> seen;
-    private boolean clean, complete, seenComplete;
+    volatile long scrollChanges;
+    private boolean clean, complete, seenComplete, afterScroll;
     private Rect area;
     private long deadline;
     private int count;
@@ -82,7 +83,10 @@ final class Screen {
     private void picture(CompletableFuture<Object> answer, boolean model, int retries) {
         if (answer.isDone()) return;
         try {
-            check();
+            if (!WindowRead.readyForPicture(model, this::check)) {
+                answer.complete("stale");
+                return;
+            }
             AccessibilityService.TakeScreenshotCallback callback = new AccessibilityService.TakeScreenshotCallback() {
                 @Override public void onFailure(int code) {
                     if (code == AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
@@ -298,10 +302,13 @@ final class Screen {
         if (op.equals("tree")) {
             seen = null;
             long end = SystemClock.uptimeMillis() + 1000;
-            boolean settlingWindow = verdict == null || SystemClock.uptimeMillis() - service.lastWindowChangeMs < 150;
+            // Scroll events can arrive while the rows are still moving in the same window.
+            boolean settlingWindow = WindowRead.needsStableTree(afterScroll, verdict == null,
+                SystemClock.uptimeMillis() - service.lastWindowChangeMs);
             List<Item> items = null;
             List<Item> prev = null;
             Rect prevArea = null;
+            long previous = -1;
             IllegalStateException last = null;
             while (!stopped.getAsBoolean()) {
                 try {
@@ -315,6 +322,7 @@ final class Screen {
                     area = current();
                     if (verdict == null) {
                         String v = (String) picture(false);
+                        require(!"stale".equals(v));
                         if ("public".equals(v) || "secure".equals(v)) verdict = v;
                         else {
                             WindowRead.check(this, service.front);
@@ -323,11 +331,13 @@ final class Screen {
                     }
                     if (!"public".equals(verdict)) return error(verdict);
                     clean = true;
-                    long wc = service.windowChanges;
+                    long revision = service.windowChanges + scrollChanges;
                     items = scan(null);
                     if (!items.isEmpty()) {
-                        boolean stable = wc == service.windowChanges
-                            && (!settlingWindow || (prev != null && area.equals(prevArea) && sameItems(prev, items)));
+                        boolean matches = settlingWindow && prev != null && area.equals(prevArea) && sameItems(prev, items);
+                        boolean stable = WindowRead.stableScan(revision, service.windowChanges + scrollChanges,
+                            settlingWindow, previous, matches);
+                        previous = revision;
                         if (stable || SystemClock.uptimeMillis() >= end) break;
                         prev = items;
                         prevArea = new Rect(area);
@@ -353,6 +363,7 @@ final class Screen {
             ticket = Hands.serial.incrementAndGet();
             seen = items;
             seenComplete = complete;
+            afterScroll = false;
             return ok(new JSONObject().put("public", true).put("clean", clean).put("package", owner).put("window", window)
                 .put("ticket", ticket).put("nodes", nodes));
         }
@@ -492,6 +503,7 @@ final class Screen {
             }
         }
         if (!sent) return error("failed");
+        afterScroll = action.equals("scroll");
         return ok(service.changed(before, stopped));
     }
 

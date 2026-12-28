@@ -3,6 +3,7 @@ mod capture;
 mod cli;
 mod engine;
 mod keep_out;
+mod link;
 mod mcp;
 mod net;
 mod platform;
@@ -45,6 +46,8 @@ const USAGE: &str = concat!("Openfall ", env!("CARGO_PKG_VERSION"), " — let yo
   openfall usage                         daily token totals and estimated costs
   openfall key anthropic|openai|openrouter|gemini|NAME   store an API key (read from stdin)
   openfall doctor                        check permissions and agents
+  openfall relay PORT DATABASE           serve one encrypted vault on loopback
+  openfall link                           pair devices and manage shared memory
   openfall agents                        list agents and models found on this computer");
 
 fn main() {
@@ -57,7 +60,7 @@ fn main() {
         }
     }
     #[cfg(target_os = "macos")]
-    platform::load_layout();
+    if !matches!(env::args().nth(1).as_deref(),Some("relay" | "link")) { platform::load_layout(); }
     if let Err(e) = run() {
         eprintln!("{e}");
         std::process::exit(1)
@@ -75,6 +78,8 @@ fn run() -> Result<(), String> {
     }
     let demo = args.iter().any(|s| s == "--demo");
     match args.first().map(String::as_str) {
+        Some("relay") => link::serve(&args[1..])?,
+        Some("link") => link::command(&args[1..])?,
         Some("agents") => cli::agents::command(),
         Some("timing") => agent::times::print()?,
         Some("usage") => usage::print()?,

@@ -125,7 +125,10 @@ public final class Hands extends AccessibilityService {
 
     @Override public synchronized void onAccessibilityEvent(AccessibilityEvent event) {
         int type = event.getEventType();
-        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+        if (type == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            Screen screen = front;
+            if (screen != null && screen.window == event.getWindowId()) screen.scrollChanges++;
+        } else if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             CharSequence pkg = event.getPackageName();
             CharSequence cls = event.getClassName();
             int id = event.getWindowId();

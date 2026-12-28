@@ -48,7 +48,39 @@ public class ControlTest {
         } catch (WindowRead.Changed expected) { assert attempts[0] == 1; }
     }
 
+    static void resizeDuringProbe() {
+        int[] width = {300};
+        Runnable check = () -> {
+            if (width[0] != 400) throw new IllegalStateException();
+        };
+        assert !WindowRead.readyForPicture(false, check);
+        try {
+            WindowRead.readyForPicture(true, check);
+            throw new AssertionError();
+        } catch (IllegalStateException expected) { }
+        width[0] = 400;
+        assert WindowRead.readyForPicture(false, check);
+        try {
+            WindowRead.readyForPicture(false, () -> { throw new SecurityException(); });
+            throw new AssertionError();
+        } catch (SecurityException expected) { }
+    }
+
+    static void scrollInSameWindow() {
+        assert WindowRead.stableScan(4, 4, false, -1, false);
+        assert WindowRead.stableScan(4, 4, true, 4, true);
+        assert !WindowRead.stableScan(4, 5, true, 4, true);
+        // A movement between two matching samples also invalidates the pair.
+        assert !WindowRead.stableScan(5, 5, true, 4, true);
+        assert !WindowRead.needsStableTree(false, false, 500);
+        assert WindowRead.needsStableTree(true, false, 500);
+        assert WindowRead.needsStableTree(false, true, 500);
+        assert WindowRead.needsStableTree(false, false, 149);
+    }
+
     public static void main(String[] args) throws Exception {
+        resizeDuringProbe();
+        scrollInSameWindow();
         dialogClosed();
         Row save = new Row(7,"0.1","Apply","",200);
         Row field = new Row(7,"0.0","Amount","1",100);

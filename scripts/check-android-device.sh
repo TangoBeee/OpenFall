@@ -45,6 +45,7 @@ setting put accessibility_enabled 1
 sleep 1
 device logcat -c
 failed=0
+failures=
 for page in list form password secure dialog toast clock number back settings engine; do
     p0=$(date +%s)
     if [ "$page" != settings ]; then
@@ -56,9 +57,16 @@ for page in list form password secure dialog toast clock number back settings en
     dt=$(( $(date +%s) - p0 ))
     case "$result" in
         *'result=71'*) echo "$page passed (${dt}s)" ;;
-        *) echo "$page failed (${dt}s)" >&2; failed=1 ;;
+        *) echo "$page failed (${dt}s)" >&2; failed=1; failures="$failures $page" ;;
     esac
 done
 echo "total $(( $(date +%s) - t0 ))s"
-device logcat -d -s OpenfallCheck:* AndroidRuntime:E | tail -200
+device logcat -d -s 'OpenfallCheck:*' AndroidRuntime:E | awk '
+    /OpenfallCheck: CASE [a-z]+ FAIL [0-9]+ ms at Check[.]java:-?[0-9]+$/ { failures[++count] = $0; next }
+    { logline[++lines % 200] = $0 }
+    END {
+        for (i = lines > 200 ? lines - 199 : 1; i <= lines; i++) print logline[i % 200]
+        for (i = 1; i <= count; i++) print failures[i]
+    }'
+if [ "$failed" = 1 ]; then echo "Failed cases:$failures" >&2; fi
 exit $failed

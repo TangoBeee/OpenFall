@@ -3,6 +3,25 @@ package org.openfall;
 import java.util.function.BooleanSupplier;
 
 final class WindowRead {
+    static boolean needsStableTree(boolean afterScroll, boolean firstRead, long sinceWindowChange) {
+        return afterScroll || firstRead || sinceWindowChange < 150;
+    }
+
+    static boolean stableScan(long before, long after, boolean settling, long previous, boolean matches) {
+        return before == after && (!settling || (previous == before && matches));
+    }
+
+    static boolean readyForPicture(boolean model, Runnable check) {
+        try {
+            check.run();
+            return true;
+        } catch (IllegalStateException moved) {
+            // Only a tree probe can start over with new bounds.
+            if (model) throw moved;
+            return false;
+        }
+    }
+
     static final class Changed extends Exception {
         private static final long serialVersionUID = 1L;
     }

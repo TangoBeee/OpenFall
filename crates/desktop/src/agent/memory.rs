@@ -5,6 +5,9 @@
 use crate::{engine::{disclosure::Disclosure, session::clip}, net::{navigation, results}, providers::redact::scrub};
 use std::{collections::BTreeSet, path::PathBuf};
 
+#[path = "shared.rs"]
+pub mod shared;
+
 const FACTS: usize = 50;
 const ANSWERS: usize = 40;
 const WAYS: usize = 80;
@@ -272,6 +275,7 @@ fn keepable(text: &str) -> Option<String> {
 
 /// "Remember that …", "from now on …", "always …", "never …", "call me …", "my shop is …".
 fn lasting(text: &str) -> Option<&str> {
+    if shared::wish(text).is_some() { return None; }
     let raw = text.trim();
     if raw.ends_with('?') { return None; }
     let t = raw.trim_end_matches(['.', '!']);
@@ -425,20 +429,19 @@ impl Memory {
     fn save(&self) {
         if !crate::engine::acting_lock::shared() { self.persist(); }
     }
-    fn persist(&self) {
+    fn persist(&self) { let _ = self.try_persist(); }
+    fn try_persist(&self) -> std::io::Result<()> {
         use std::io::Write;
-        let Some(path) = &self.path else { return };
-        let _ = (|| -> std::io::Result<()> {
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            // Written beside and moved over, so a crash never leaves half a file.
-            let next = path.with_extension(format!("{}.new", std::process::id()));
-            let mut open = std::fs::OpenOptions::new();
-            open.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-            open.open(&next)?.write_all(&serde_json::to_vec_pretty(self)?)?;
-            std::fs::rename(next, path)
-        })();
+        let Some(path) = &self.path else { return Ok(()) };
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        // Written beside and moved over, so a crash never leaves half a file.
+        let next = path.with_extension(format!("{}.new", std::process::id()));
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        open.open(&next)?.write_all(&serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(next, path)
     }
     pub fn turn(&mut self, on: bool) { self.off = !on; self.save(); }
     pub fn clear(&mut self) {
@@ -801,7 +804,7 @@ impl Memory {
                     .join("\n")
             );
         }
-        if !self.facts.is_empty() { out += &format!("You asked me to remember:\n{}\n", self.facts.iter().map(|f| format!("• {f}")).collect::<Vec<_>>().join("\n")); }
+        if !self.facts.is_empty() { out += &format!("You asked me to remember (only here):\n{}\n", self.facts.iter().map(|f| format!("• {f}")).collect::<Vec<_>>().join("\n")); }
         if crate::engine::acting_lock::shared() { return out; }
         if !self.answers.is_empty() { out += &format!("Your answers:\n{}\n", self.answers.iter().map(|(q, a)| format!("• {q} → {a}")).collect::<Vec<_>>().join("\n")); }
         if !self.ways.is_empty() { out += &format!("Tasks that worked:\n{}\n", self.ways.iter().map(|w| format!("• {} ({} steps)", w.request, w.steps.len())).collect::<Vec<_>>().join("\n")); }
@@ -1060,4 +1063,11 @@ mod tests {
         assert_eq!(m.match_shortcut("おはよう"), None);
         let _ = std::fs::remove_file(path);
     }
+}
+
+#[test]
+fn link_explicit_only() {
+    let mut m=Memory::default();
+    assert!(!m.notice("remember that I like tea on all my devices"));
+    assert!(m.facts().is_empty());
 }

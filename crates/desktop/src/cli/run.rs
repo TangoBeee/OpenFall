@@ -413,9 +413,19 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
                     "Openfall’s bar is needed for a mini-app window."
                 }.into());
             }
+            // Nothing on the screen is needed for it, so other tasks go on meanwhile.
+            let found = match request.to_find() {
+                Some(what) => {
+                    let (text, sites) = session.research(what, gate.as_ref())?;
+                    gate.check()?;
+                    session.show.status("Making the app");
+                    Some(mini::Found { text, sites })
+                }
+                None => None,
+            };
             session.claim()?;
             let _privacy = agent::Privacy::enter(&session.private, true);
-            let message = mini::run(request, &mini_text, &provider, &model, gate.as_ref(), &mini_replies.unwrap(), session.approve == session::Approve::All)?;
+            let message = mini::run(request, &mini_text, found.as_ref(), &provider, &model, gate.as_ref(), &mini_replies.unwrap(), session.approve == session::Approve::All)?;
             println!("{message}");
             return Ok(());
         }

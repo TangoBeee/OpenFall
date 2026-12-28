@@ -88,6 +88,20 @@ impl Session {
         Ok(out)
     }
 
+    /// Looked up for something that is made of it: the text, and the sites it was read from.
+    #[cfg(any(not(target_os = "android"), test))]
+    pub fn research(&mut self, what: &str, gate: &dyn Gate) -> Result<(String, Vec<String>)> {
+        if let Some(known) = self.live_answer(what, gate)? { return Ok((format!("{}\n{}", known.say, known.more), if known.from.is_empty() { vec![] } else { vec![known.from.to_string()] })); }
+        self.found = Found::default();
+        let text = self.look_up(what, true, gate)?;
+        // The search itself is noted first, then each page that was read.
+        let pages = self.found.read.get(self.found.hits.len()..).unwrap_or_default();
+        let mut sites: Vec<String> = if pages.is_empty() { self.found.hits.iter().take(3).map(|h| search::site(&h.url).to_string()).collect() } else { pages.iter().map(|p| p.0.clone()).collect() };
+        let mut seen = std::collections::HashSet::new();
+        sites.retain(|s| seen.insert(s.clone()));
+        Ok((crate::providers::redact::scrub(self.disclosure.mask(&text)), sites))
+    }
+
     pub fn has_found(&self) -> bool { !self.found.hits.is_empty() }
     /// The site that an answer is from: the one that says most of what the question did not, its numbers
     /// first. None where none says half of it.
@@ -197,6 +211,13 @@ mod tests {
         let deep = s.look_up("last race winner", true, &Yes(Default::default())).unwrap();
         assert!(deep.contains("4. About d.site.com") && deep.contains("From page 2 (b.site.com):\nBea") && !deep.contains("From page 1"), "{deep}");
         assert!(run(&mut s, "9").unwrap_err().contains("no such number"));
+    }
+    #[test]
+    fn what_is_made_of_it_names_the_pages_that_were_read() {
+        let (mut s, _) = session(vec![("html.duckduckgo.com", found(&["a.site.com", "b.site.com", "c.site.com"])), ("b.site.com", page("Bea"))]);
+        let (text, sites) = s.research("last race winner", &Yes(Default::default())).unwrap();
+        assert!(text.contains("The race was won by Bea.") && sites == ["b.site.com"], "{sites:?} {text}");
+        assert!(session(vec![]).0.research("last race winner", &Yes(Default::default())).is_err());
     }
     #[test]
     fn the_encyclopedia_and_then_nothing() {

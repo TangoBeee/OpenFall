@@ -1,5 +1,5 @@
 use super::*;
-use crate::{agent, engine::session::{Desktop, Op, Session}, keep_out, platform::{self, Identity, Pick}};
+use crate::{agent, engine::session::{Desktop, Session}, keep_out, platform::{self, Identity, Pick}};
 use std::{io::BufReader, os::unix::net::UnixStream, sync::{Mutex, OnceLock}, time::Duration};
 
 type Link = BufReader<UnixStream>;
@@ -109,6 +109,7 @@ fn front() -> Result<(App,i32)> {
 pub struct Native {
     pub(in crate::platform) bound: Option<Identity>,
     label:String,
+    screen:Option<screen::Screen>,
 }
 
 impl Native {
@@ -119,6 +120,7 @@ impl Native {
 }
 impl Desktop for Native {
     fn attach(&mut self, app:Option<&str>) -> Result<()> {
+        self.screen = None;
         self.bound = None;
         let (now,window) = front()?;
         if let Some(name) = app {
@@ -133,10 +135,36 @@ impl Desktop for Native {
         let bound = self.bound.as_ref().ok_or(BLOCK)?;
         let package = bound.executable.to_str().ok_or(BLOCK)?;
         let window:i32 = bound.window.parse().map_err(|_| BLOCK)?;
-        let tree = call(json!({"op":"tree","package":package,"window":window}))?;
-        convert(serde_json::from_value(tree).map_err(|_| BLOCK)?,package,window)
+        self.screen = None;
+        let screen = screen::Screen::read(package,window,call)?;
+        let nodes = screen.nodes();
+        self.screen = Some(screen);
+        Ok(nodes)
     }
-    fn perform(&mut self,_:Option<usize>,_:&Op) -> Result<()> { Err(BLOCK.into()) }
+    fn instance(&self) -> Result<Option<Identity>> { self.identity().map(Some) }
+    fn in_front(&self) -> bool { self.bound.is_some() && self.identity().ok() == self.bound }
+    fn rebind(&mut self) -> Result<()> {
+        let now = self.identity()?;
+        if !self.bound.as_ref().is_some_and(|b| b.same_process(&now)) { return Err(BLOCK.into()); }
+        self.screen = None;
+        self.bound = Some(now);
+        Ok(())
+    }
+    fn perform(&mut self,index:Option<usize>,op:&Op) -> Result<()> {
+        call(self.screen.take().ok_or(BLOCK)?.action(index,op)?).map(drop)
+    }
+    fn capture(&mut self,full:bool) -> Result<crate::capture::shot::Shot> {
+        self.screen.as_ref().ok_or(BLOCK)?.picture(call,full)
+    }
+    fn hit(&mut self,x:f64,y:f64) -> Option<Node> { self.screen.as_ref()?.hit((x,y)).cloned() }
+    fn own_mouse(&self) -> Option<bool> { Some(true) }
+    fn click_at(&mut self,x:f64,y:f64,_:bool) -> Result<()> {
+        call(self.screen.take().ok_or(BLOCK)?.gesture(None,(x,y),None)?).map(drop)
+    }
+    fn gesture(&mut self,kind:crate::engine::risk::Gesture,from:(f64,f64),to:Option<(f64,f64)>,gate:&dyn Gate) -> Result<()> {
+        gate.check()?;
+        call(self.screen.take().ok_or(BLOCK)?.gesture(Some(kind),from,to)?).map(drop)
+    }
     fn open(&mut self,name:&str) -> Result<()> {
         let app = launcher(name)?;
         call(json!({"op":"open","package":app.package}))?;

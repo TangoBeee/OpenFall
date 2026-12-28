@@ -23,6 +23,8 @@ case $(uname -s) in
     *) echo "Build on macOS or Linux." >&2; exit 1 ;;
 esac
 bin=$ndk/toolchains/llvm/prebuilt/$host/bin
+export CC_aarch64_linux_android=$bin/aarch64-linux-android30-clang
+export AR_aarch64_linux_android=$bin/llvm-ar
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android30-clang
 [ -x "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER" ] || { echo "NDK 27 missing." >&2; exit 1; }
 umask 077
@@ -33,13 +35,37 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page
 cargo build --offline --locked --release --no-default-features -p openfall --target aarch64-linux-android
 "$bin/llvm-strip" -o "$work/lib/arm64-v8a/libopenfall.so" "${CARGO_TARGET_DIR:-target}/aarch64-linux-android/release/openfall"
 "$tools/aapt2" compile --dir android/res -o "$work/res.zip"
-"$tools/aapt2" link -I "$jar" --manifest android/AndroidManifest.xml -o "$work/raw.apk" "$work/res.zip"
-javac --release 11 -encoding UTF-8 -classpath "$jar" -d "$work/classes" android/src/org/openfall/*.java
+manifest=android/AndroidManifest.xml
+out=build/openfall.apk
+set -- android/src/org/openfall/*.java
+if [ "${OPENFALL_DEVICE_TEST:-}" = 1 ]; then
+    manifest=$work/AndroidManifest.xml
+    sed '/<\/application>/i\
+        <receiver android:name=".Check" android:exported="true" android:permission="android.permission.DUMP"/>
+' android/AndroidManifest.xml > "$manifest"
+    set -- "$@" android/tests/Check.java
+    out=build/openfall-check.apk
+fi
+"$tools/aapt2" link -I "$jar" --manifest "$manifest" -o "$work/raw.apk" "$work/res.zip"
+compile() {
+    javac --release 17 -proc:none -encoding UTF-8 -classpath "$jar" -d "$work/classes" "$@"
+}
+compile "$@"
 "$tools/d8" --lib "$jar" --min-api 30 --output "$work" "$work"/classes/org/openfall/*.class
 (cd "$work" && zip -q -0 raw.apk classes.dex lib/arm64-v8a/libopenfall.so)
 "$tools/zipalign" -f 4 "$work/raw.apk" "$work/aligned.apk"
 keytool -genkeypair -keystore "$work/debug.p12" -alias debug -storepass android -keypass android \
     -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Openfall Debug"
-"$tools/apksigner" sign --ks "$work/debug.p12" --ks-pass pass:android --out build/openfall.apk "$work/aligned.apk"
-"$tools/apksigner" verify build/openfall.apk
-echo "build/openfall.apk"
+"$tools/apksigner" sign --ks "$work/debug.p12" --ks-pass pass:android --out "$out" "$work/aligned.apk"
+"$tools/apksigner" verify "$out"
+echo "$out"
+if [ "${OPENFALL_DEVICE_TEST:-}" = 1 ]; then
+    mkdir "$work/fixture"
+    compile android/tests/fixture/Page.java
+    "$tools/aapt2" link -I "$jar" --manifest android/tests/fixture/AndroidManifest.xml -o "$work/fixture/raw.apk"
+    "$tools/d8" --lib "$jar" --min-api 30 --output "$work/fixture" "$work"/classes/org/openfall/fixture/*.class
+    (cd "$work/fixture" && zip -q -0 raw.apk classes.dex)
+    "$tools/zipalign" -f 4 "$work/fixture/raw.apk" "$work/fixture/aligned.apk"
+    "$tools/apksigner" sign --ks "$work/debug.p12" --ks-pass pass:android --out build/fixture.apk "$work/fixture/aligned.apk"
+    "$tools/apksigner" verify build/fixture.apk
+fi

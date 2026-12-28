@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+refuse() { echo "Use a fresh, unlocked ARM64 Android emulator (API 34+) with no accessibility services enabled." >&2; exit 1; }
+[ "$#" = 1 ] || refuse
+serial=$1
+printf '%s\n' "$serial" | grep -Eq '^emulator-[0-9]+$' || refuse
+device() { adb -s "$serial" "$@"; }
+verify() {
+    [ "$(device get-state)" = device ] || refuse
+    [ "$(device shell getprop ro.boot.qemu)" = 1 ] || refuse
+    device emu avd name | grep -q '^OK' || refuse
+    [ "$(device shell getprop ro.build.version.sdk)" -ge 34 ] || refuse
+    [ "$(device shell getprop ro.product.cpu.abi)" = arm64-v8a ] || refuse
+    [ "$(device shell am get-current-user)" = 0 ] || refuse
+}
+verify
+OPENFALL_DEVICE_TEST=1 sh scripts/package-android.sh
+verify
+packages=$(device shell pm list packages)
+if printf '%s\n' "$packages" | grep -Eq '^package:org\.openfall(\.fixture)?$'; then refuse; fi
+setting() { device shell settings --user 0 "$1" secure "$2" "${3:-}"; }
+old=$(device shell settings --user 0 get secure enabled_accessibility_services)
+enabled=$(device shell settings --user 0 get secure accessibility_enabled)
+case $old in null|'') ;; *) refuse ;; esac
+case $enabled in null|0) ;; *) refuse ;; esac
+restore() {
+    if [ "$2" = null ]; then device shell settings --user 0 delete secure "$1" >/dev/null
+    else device shell "settings --user 0 put secure $1 '$2'"; fi
+}
+cleanup() {
+    verify
+    restore enabled_accessibility_services "$old"
+    restore accessibility_enabled "$enabled"
+    device uninstall org.openfall.fixture >/dev/null || :
+    device uninstall org.openfall >/dev/null || :
+}
+device install build/openfall-check.apk
+trap cleanup EXIT
+device install build/fixture.apk
+setting put enabled_accessibility_services org.openfall/org.openfall.Hands
+setting put accessibility_enabled 1
+sleep 1
+for page in list form password secure; do
+    activity=org.openfall.fixture/.Page
+    if [ "$page" = secure ]; then activity='org.openfall.fixture/.Page\$Locked'; fi
+    device shell am start -W -S -n "$activity" --es screen "$page" >/dev/null
+    result=$(device shell am broadcast -n org.openfall/.Check --es screen "$page")
+    case "$result" in
+        *'result=71'*) echo "$page passed" ;;
+        *) echo "$page failed" >&2; exit 1 ;;
+    esac
+done

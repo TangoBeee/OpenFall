@@ -1,1 +1,4 @@
-<resources><string name="listen">Ask Openfall</string></resources>
+<resources>
+    <string name="listen">Ask Openfall</string>
+    <string name="service_description">Openfall reads controls and text in the active app to do tasks you request. It can tap, type, scroll, and navigate. It checks window protection with a temporary screenshot. With an online model, task context can include app text and, when controls are insufficient, a separate window image. Stop from the notification or disable this service here.</string>
+</resources>

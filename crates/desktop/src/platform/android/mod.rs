@@ -1,5 +1,5 @@
 use super::{Node, Result};
-use crate::engine::session::{Approve, Gate};
+use crate::engine::session::{Approve, Gate, Op};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -19,6 +19,9 @@ fn exchange(io: &mut std::io::BufReader<impl std::io::Read + Write>, request: Va
     let mut reply: Value = serde_json::from_slice(&data).map_err(|_| LOST)?;
     if reply["ok"] != true { return Err(match reply["error"].as_str() {
         Some("protected") => BLOCK,
+        Some("unknown") => "Android could not verify window protection. Access blocked.",
+        Some("secure") => "Android protects this secure window. Access blocked.",
+        Some("stale") => "The Android window or control changed. Observe again.",
         Some("service") => "Enable Openfall in Accessibility settings.",
         _ => "Android could not do that.",
     }.into()); }
@@ -30,6 +33,8 @@ struct Tree { window: i32, package: String, public: bool, nodes: Vec<Element> }
 
 #[derive(Deserialize)]
 struct Element {
+    #[serde(default)] label: String,
+    #[serde(default)] scroll: bool,
     id: String, role: String, name: String, value: String, bounds: [i32;4],
     enabled: bool, focused: bool, selected: bool, click: bool, edit: bool, sensitive: bool,
 }
@@ -47,11 +52,25 @@ fn convert(tree: Tree, package: &str, window: i32) -> Result<Vec<Node>> {
         let node = Node { key: format!("{window}/{}",e.id), role:e.role, name:e.name, value:e.value,
             rect:Some([x,y,r-x,b-y]), enabled:e.enabled, selected:e.selected, focused:e.focused,
             click:e.click, edit:e.edit, ..Node::default() };
-        if crate::engine::risk::orders(&node) { return Err(BLOCK.into()); }
+        if node.edit && (crate::engine::risk::secret(&node) || crate::engine::risk::secret(&Node::new("", "textfield", &split_words(&e.label), ""))) {
+            return Err(BLOCK.into());
+        }
         Ok(node)
     }).collect()
 }
 
+fn split_words(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut prev = false;
+    for c in s.chars() {
+        if c.is_uppercase() && prev { out.push(' '); }
+        out.push(c);
+        prev = c.is_lowercase() || c.is_ascii_digit();
+    }
+    out
+}
+
+mod screen;
 #[cfg(target_os = "android")]
 mod native;
 #[cfg(target_os = "android")]
@@ -91,9 +110,13 @@ mod tests {
             fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
         }
         let mut io = std::io::BufReader::new(Pipe {
-            replies: b"{\"ok\":true,\"data\":4}\n{\"ok\":false,\"error\":\"private\"}\n{\"ok\":true}",
+            replies: b"{\"error\":\"secure\"}\n{\"error\":\"unknown\"}\n{\"error\":\"stale\"}\n{\"ok\":true,\"data\":4}\n{\"ok\":false,\"error\":\"private\"}\n{\"ok\":true}",
             sent: vec![],
         });
+        for reason in ["secure","verify","changed"] {
+            assert!(exchange(&mut io,json!({})).unwrap_err().contains(reason));
+        }
+        io.get_mut().sent.clear();
         assert_eq!(exchange(&mut io,json!({"text":"a\nb"})).unwrap(),4);
         assert_eq!(exchange(&mut io,json!({})).unwrap_err(),"Android could not do that.");
         assert_eq!(exchange(&mut io,json!({})).unwrap_err(),LOST);

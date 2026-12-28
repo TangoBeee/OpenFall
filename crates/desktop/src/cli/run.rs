@@ -414,15 +414,17 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
                 }.into());
             }
             // Nothing on the screen is needed for it, so other tasks go on meanwhile.
+            let mini_gate = mini::MiniGate(gate.as_ref());
             let found = match request.to_find() {
                 Some(what) => {
-                    let (text, sites) = session.research(what, gate.as_ref())?;
-                    gate.check()?;
+                    let (text, sites) = session.research(what, &mini_gate)?;
+                    mini_gate.check()?;
                     session.show.status("Making the app");
                     Some(mini::Found { text, sites })
                 }
                 None => None,
             };
+            mini_gate.check()?;
             session.claim()?;
             let _privacy = agent::Privacy::enter(&session.private, true);
             let message = mini::run(request, &mini_text, found.as_ref(), &provider, &model, gate.as_ref(), &mini_replies.unwrap(), session.approve == session::Approve::All)?;
@@ -1232,6 +1234,14 @@ fn direct_request(heard: bool, gate: &mcp::Control) -> bool {
     // end() counts a continuation before the watcher queues it.
     let speech = gate.speech.lock().unwrap();
     speech.on.is_none() && speech.changed.is_none() && speech.own == 0
+}
+
+#[test]
+fn mini_spoken_in_parts_waits_for_the_final_words() {
+    for part in ["could you look up", "could you look up the tallest mountains",
+        "could you look up the tallest mountains and make me", "could you look up the tallest mountains and make me a small app"] {
+        assert!(needs_final(part, false), "{part}");
+    }
 }
 
 #[test]

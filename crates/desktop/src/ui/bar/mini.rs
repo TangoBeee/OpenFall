@@ -43,6 +43,8 @@ const ALLOWED_TAGS: &[&str] = &[
 pub(crate) struct MiniPage {
     pub(crate) name: String,
     pub(crate) html: String,
+    #[serde(default)]
+    pub(crate) sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -618,12 +620,6 @@ fn read_notes(path: &Path) -> Option<String> {
 
 fn save_notes(path: &Path, notes: &str) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| io::Error::other("No notes folder"))?;
-    let mut dir_builder = std::fs::DirBuilder::new();
-    dir_builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut dir_builder, 0o700);
-    dir_builder.create(parent)?;
-
     let mut nonce = [0u8; 12];
     getrandom::fill(&mut nonce).map_err(|_| io::Error::other("No entropy"))?;
     let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
@@ -808,7 +804,7 @@ struct MiniApp {
     status: String,
     live: bool,
     failed: bool,
-    busy: bool,
+    in_flight: Option<serde_json::Map<String, serde_json::Value>>,
     deadline: Option<Instant>,
     next_tick: Option<Instant>,
     delay_ms: Option<i64>,
@@ -827,38 +823,38 @@ impl MiniApp {
     ) -> Self {
         let notes = read_notes(&notes_path).unwrap_or_default();
         let last_saved = notes.clone();
-        let mut texts = HashMap::new();
-        let mut checks = HashMap::new();
-        for (id, kind) in &markup.input_types {
-            let initial = markup.initial_values.get(id).cloned().unwrap_or_default();
-            match kind {
-                InputType::Checkbox => {
-                    checks.insert(id.clone(), initial == "true");
-                }
-                InputType::Text | InputType::Number => {
-                    texts.insert(id.clone(), truncate_utf8(&initial, NOTES_LIMIT));
-                }
-            }
-        }
-        Self {
+        let mut app = Self {
             page,
             markup,
             notes_path,
             notes,
             last_saved,
-            texts,
-            checks,
+            texts: HashMap::new(),
+            checks: HashMap::new(),
             outputs: HashMap::new(),
             status: String::new(),
             live: false,
             failed: false,
-            busy: false,
+            in_flight: None,
             deadline: None,
             next_tick: None,
             delay_ms: None,
             queue: VecDeque::new(),
             worker: Some(worker),
             ready: Some(ready),
+        };
+        app.reset_fields();
+        app
+    }
+
+    fn reset_fields(&mut self) {
+        self.outputs.clear();
+        for (id, kind) in &self.markup.input_types {
+            let initial = self.markup.initial_values.get(id).map(String::as_str).unwrap_or_default();
+            match kind {
+                InputType::Checkbox => { self.checks.insert(id.clone(), initial == "true"); }
+                InputType::Text | InputType::Number => { self.texts.insert(id.clone(), truncate_utf8(initial, NOTES_LIMIT)); }
+            }
         }
     }
 
@@ -904,7 +900,7 @@ impl MiniApp {
     }
 
     fn dispatch_next(&mut self, now: Instant) {
-        if self.failed || self.busy {
+        if self.failed || self.in_flight.is_some() {
             return;
         }
         let Some((event, fields)) = self.queue.pop_front() else { return };
@@ -914,7 +910,8 @@ impl MiniApp {
             return;
         };
         if self.worker.as_ref().is_some_and(|w| w.send(line)) {
-            self.busy = true;
+            self.in_flight = Some(fields);
+            self.next_tick = None;
             self.deadline = Some(now + PARENT_STEP_TIMEOUT);
         } else {
             self.fail();
@@ -925,13 +922,13 @@ impl MiniApp {
         let first = !self.live;
         self.live = true;
         if first {
-            if let Some(saved) = read_notes(&self.notes_path) {
-                if saved != self.last_saved {
-                    self.notes = saved.clone();
-                    self.last_saved = saved;
-                    self.trigger("start", now);
-                    return;
-                }
+            let saved = read_notes(&self.notes_path).unwrap_or_default();
+            if saved != self.last_saved {
+                self.notes = saved.clone();
+                self.last_saved = saved;
+                self.reset_fields();
+                self.trigger("start", now);
+                return;
             }
             self.persist_notes();
             self.schedule_tick(now);
@@ -964,7 +961,7 @@ impl MiniApp {
 
     fn stop(&mut self) {
         self.failed = true;
-        self.busy = false;
+        self.in_flight = None;
         self.deadline = None;
         self.next_tick = None;
         if let Some(w) = self.worker.take() {
@@ -1000,11 +997,14 @@ impl MiniApp {
         }
         for reply in replies {
             match reply {
-                WorkerReply::Result(res) if self.busy => {
+                WorkerReply::Result(res) if self.in_flight.is_some() => {
+                    let sent = self.in_flight.take().unwrap();
+                    let current = self.current_fields();
                     for (id, text) in res.shown(&self.markup) {
                         self.outputs.insert(id, text);
                     }
                     for (id, value) in res.filled(&self.markup) {
+                        if sent.get(&id) != current.get(&id) { continue; }
                         match self.markup.input_types.get(&id) {
                             Some(InputType::Checkbox) => {
                                 self.checks.insert(id, value.as_bool());
@@ -1024,7 +1024,6 @@ impl MiniApp {
                     self.finish(true);
                     self.delay_ms = res.after;
                     self.schedule_tick(now);
-                    self.busy = false;
                     self.deadline = None;
                     self.dispatch_next(now);
                 }
@@ -1034,7 +1033,7 @@ impl MiniApp {
                 }
             }
         }
-        if self.busy && self.deadline.is_some_and(|d| now >= d) {
+        if self.deadline.is_some_and(|d| now >= d) {
             self.fail();
             return None;
         }
@@ -1116,11 +1115,7 @@ impl MiniWindows {
         }
         let id = wire.id;
         match wire.kind.as_str() {
-            "delete" => {
-                if let Some(mut app) = self.shown.remove(&id) {
-                    app.stop();
-                }
-            }
+            "delete" => self.close(&id),
             "show" => {
                 let Some(seq) = wire.seq else { return };
                 let matches = match self.pending.get(task_id) {
@@ -1178,6 +1173,12 @@ impl MiniWindows {
 
     pub(crate) fn end(&mut self, task_id: &str) {
         if let Some(Pending::New { mut app, .. }) = self.pending.remove(task_id) {
+            app.stop();
+        }
+    }
+
+    fn close(&mut self, id: &str) {
+        if let Some(mut app) = self.shown.remove(id) {
             app.stop();
         }
     }
@@ -1254,6 +1255,10 @@ impl MiniWindows {
                                 &mut events,
                             );
                         });
+                        if !app.page.sources.is_empty() {
+                            ui.separator();
+                            ui.small(format!("Web sources consulted: {}", app.page.sources.join(", ")));
+                        }
                         if !app.status.is_empty() {
                             ui.add_space(8.0);
                             ui.separator();
@@ -1275,9 +1280,7 @@ impl MiniWindows {
             }
         }
         for id in closed {
-            if let Some(mut app) = self.shown.remove(&id) {
-                app.stop();
-            }
+            self.close(&id);
         }
     }
 }
@@ -1699,10 +1702,65 @@ mod tests {
     }
 
     #[test]
+    fn mini_slow_result_preserves_newer_typing_and_checkboxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = page(r#"<input id="entry"/><input type="checkbox" id="marked"/>"#,
+            "function step() { return {}; }");
+        let page = serde_json::from_value(serde_json::json!({"name": "Practice", "html": html})).unwrap();
+        let markup = MiniMarkup::parse(&html).unwrap();
+        let (req_tx, req_rx) = mpsc::channel();
+        let (rep_tx, rep_rx) = mpsc::channel();
+        let mut app = MiniApp::new(page, markup, dir.path().join("notes"), WorkerHandle { req_tx, rep_rx }, Box::new(|_| {}));
+        let now = Instant::now();
+        app.trigger("start", now);
+        assert!(matches!(req_rx.try_recv().unwrap(), WorkerReq::Line(_)));
+        app.texts.insert("entry".into(), "new words".into());
+        app.checks.insert("marked".into(), true);
+        app.trigger("input", now);
+        let old = MiniResult::decode(br#"{"fields":{"entry":"old words","marked":false}}"#).unwrap();
+        assert!(rep_tx.send(WorkerReply::Result(old)).is_ok());
+        app.poll(now);
+        assert_eq!(app.texts["entry"], "new words");
+        assert!(app.checks["marked"]);
+    }
+
+    #[test]
+    fn mini_notes_do_not_recreate_a_deleted_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        assert!(save_notes(&gone.join("notes"), "new words").is_err());
+        assert!(!gone.exists());
+    }
+
+    #[test]
+    fn mini_open_uses_empty_notes_if_preview_notes_were_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes");
+        std::fs::write(&notes, "old words").unwrap();
+        let html = page(r#"<input id="entry"/>"#, "function step() { return {}; }");
+        let page = serde_json::from_value(serde_json::json!({"name": "Practice", "html": html})).unwrap();
+        let markup = MiniMarkup::parse(&html).unwrap();
+        let (req_tx, req_rx) = mpsc::channel();
+        let (_rep_tx, rep_rx) = mpsc::channel();
+        let mut app = MiniApp::new(page, markup, notes.clone(), WorkerHandle { req_tx, rep_rx }, Box::new(|_| {}));
+        app.notes = "preview of old words".into();
+        app.texts.insert("entry".into(), "old words".into());
+        std::fs::remove_file(&notes).unwrap();
+        app.show(Instant::now());
+        let WorkerReq::Line(line) = req_rx.try_recv().unwrap() else { panic!("expected start") };
+        let call: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(call["event"], "start");
+        assert_eq!(call["notes"], "");
+        assert_eq!(call["fields"]["entry"], "");
+        assert!(!notes.exists());
+    }
+
+    #[test]
     fn mini_windows_preview_show_input_notes_reopen_and_delete() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let id = "7469702063616c63756c61746f72"; // "tip calculator"
+        std::fs::create_dir(root.join(id)).unwrap();
         let html = page(
             r#"<h1>Tip</h1><input id="bill" type="number" /><button id="clear">Clear</button><output id="amount" />"#,
             r#"
@@ -1790,6 +1848,27 @@ mod tests {
         );
         assert_eq!(rx.try_recv().unwrap(), (2, true));
 
+        // A second window has its own state. Closing and opening the first reads its notes.
+        let second = preview_line.replace(id, "6162");
+        let second_show = show_line.replace(id, "6162");
+        let send = |windows: &mut MiniWindows, line: &str, task: &str| {
+            let reply = tx.clone();
+            windows.wire_with(line, task, Instant::now(), |k| Some(root.join(k).join("notes")),
+                |code| WorkerHandle::spawn_in_process(code, wake.clone()),
+                move |seq, ok| { let _ = reply.send((seq, ok)); });
+        };
+        send(&mut windows, &second, "second-window");
+        assert_eq!(wait_reply(&rx, &mut windows), (1, true));
+        send(&mut windows, &second_show, "second-window");
+        assert_eq!(windows.shown["6162"].notes, "");
+        windows.close(id);
+        assert_eq!(windows.shown.len(), 1);
+        send(&mut windows, &preview_line, "open-again");
+        assert_eq!(wait_reply(&rx, &mut windows), (1, true));
+        send(&mut windows, &show_line, "open-again");
+        assert_eq!(windows.shown[id].texts["bill"], "40");
+        assert_eq!(windows.shown.len(), 2);
+
         // Delete closes the window.
         let del_line = format!("\u{1}mini {}", serde_json::json!({"kind":"delete","id":id}));
         let root_c = root.clone();
@@ -1873,6 +1952,15 @@ mod tests {
         );
         let wait = windows.poll_at(Instant::now());
         assert!(wait.is_some() && wait.unwrap() <= Duration::from_millis(250));
+
+        let due = windows.shown["6364"].next_tick.unwrap();
+        windows.poll_at(due);
+        let until = Instant::now() + Duration::from_secs(2);
+        while windows.shown["6364"].outputs.get("out").map(String::as_str) != Some("2") {
+            assert!(Instant::now() < until, "the timer did not tick");
+            thread::sleep(Duration::from_millis(10));
+            windows.poll_at(due);
+        }
 
         // Trigger crash -> status becomes STOPPED_MESSAGE.
         windows.shown.get_mut("6364").unwrap().trigger("boom", Instant::now());

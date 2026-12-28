@@ -1,4 +1,5 @@
 import Foundation
+import JavaScriptCore
 
 @main
 struct MiniCheck {
@@ -36,11 +37,36 @@ struct MiniCheck {
       <output id="amount" /><p>&lt;img src="https://sealed.invalid/"&gt;</p>
       """, calculator))!
     precondition(doc.inputs == ["bill"] && doc.outputs == ["amount"])
-    let html = String(decoding: doc.document, as: UTF8.self)
+    let html = String(decoding: doc.document(sources: ["results.example", "<lookalike>"]), as: UTF8.self)
+    precondition(html.contains("</main><p>Web sources consulted: results.example, &lt;lookalike&gt;</p>"))
     precondition(!html.contains("function step") && !html.contains("<img"))
+    let checked = MiniMarkup.parse(page(#"<input id="packed" type="checkbox" value="true"/>"#))!
+    precondition(String(decoding: checked.document(), as: UTF8.self).contains(" checked>"))
     let calc = MiniJavaScript(doc.code)!
     precondition(MiniResult.decode(calc.step("input", fields: ["bill": "25"], notes: "")!)?.shown(doc) == ["amount": "5.00"])
     print("mini_calculator_uses_only_form_inputs passed")
+
+    let form = JSContext()!
+    let restored = form.evaluateScript("""
+      const entry = {id: 'entry', type: 'text', value: '', defaultValue: ''};
+      const marked = {id: 'marked', type: 'checkbox', checked: false, defaultChecked: false};
+      const output = {textContent: 'Ready'};
+      let fields;
+      const document = {
+        addEventListener() {},
+        querySelectorAll(selector) { return selector === 'output[id]' ? [output] : [entry, marked]; }
+      };
+      const webkit = {messageHandlers: {mini: {postMessage(message) { fields = message.fields; }}}};
+      \(MiniWindow.bridge)
+      miniSend('start');
+      entry.value = 'stale preview';
+      marked.checked = true;
+      output.textContent = 'stale result';
+      miniSend('start', true);
+      fields.entry === '' && fields.marked === false && output.textContent === 'Ready';
+      """)
+    precondition(restored?.toBool() == true)
+    print("mini_restarting_preview_restores_initial_controls passed")
 
     let bad = [
       #"<img src="https://sealed.invalid/" />"#, #"<img src="file:///sealed" />"#,

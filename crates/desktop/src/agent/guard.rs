@@ -840,7 +840,11 @@ fn talk_and_questions_that_go_on() {
 
 /// Is this about files or the computer itself, and not about what is in front? A command finds that out.
 pub fn of_the_computer(request: &str) -> bool {
-    cfg!(target_os = "macos") && crate::engine::shell::about(request) && !of_the_world(request) && !words(&request.to_lowercase()).any(|w| matches!(w, "page" | "site" | "website" | "screen" | "tab" | "tabs" | "window" | "article" | "browser" | "this" | "cart" | "mail" | "email" | "message" | "messages" | "chat"
+    cfg!(target_os = "macos") && computer_words(request)
+}
+
+pub(crate) fn computer_words(request: &str) -> bool {
+    crate::engine::shell::about(request) && !of_the_world(request) && !words(&request.to_lowercase()).any(|w| matches!(w, "page" | "site" | "website" | "screen" | "tab" | "tabs" | "window" | "article" | "browser" | "this" | "cart" | "mail" | "email" | "message" | "messages" | "chat"
         | "today" | "tomorrow" | "meeting" | "price" | "buy" | "order"))
 }
 #[test]

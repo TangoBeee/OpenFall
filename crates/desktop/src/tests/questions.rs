@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 /// A web of a few pages, and a note of what was asked of it. Without a screen nobody may look at it.
 #[derive(Default)]
-pub(crate) struct Wire { pub seen: Rc<RefCell<Vec<String>>>, pub pages: Vec<(&'static str, String)>, pub screen: Option<Vec<Node>>, pub real: bool }
+pub(crate) struct Wire { pub seen: Rc<RefCell<Vec<String>>>, pub pages: Vec<(&'static str, String)>, pub screen: Option<Vec<Node>>, pub real: bool, pub redirect: Option<(&'static str, &'static str)> }
 impl Desktop for Wire {
     fn attach(&mut self, _: Option<&str>) -> Result<()> { if self.screen.is_some() { Ok(()) } else { Err("No app window to work in".into()) } }
     fn app(&self) -> String { "Notes — List".into() }
@@ -16,7 +16,7 @@ impl Desktop for Wire {
     fn read_web(&mut self, urls: &[String], time: Duration, enough: usize, stop: &dyn Fn() -> bool) -> Vec<Result<Got>> {
         self.seen.borrow_mut().extend(urls.iter().cloned());
         if self.real { return crate::net::fetch::all(urls, time, enough, stop); }
-        urls.iter().map(|u| self.pages.iter().find(|(at, _)| u.contains(at)).map(|(_, body)| Got { url: u.clone(), body: body.clone() }).ok_or_else(|| format!("{} does not let programs read it", search::site(u)))).collect()
+        urls.iter().map(|u| self.pages.iter().find(|(at, _)| u.contains(at)).map(|(_, body)| Got { url: self.redirect.filter(|(from, _)| u.contains(from)).map_or_else(|| u.clone(), |(_, to)| to.into()), body: body.clone() }).ok_or_else(|| format!("{} does not let programs read it", search::site(u)))).collect()
     }
 }
 pub(crate) struct Yes(pub RefCell<Vec<String>>);
@@ -48,7 +48,7 @@ impl Person {
     fn new(pages: Vec<(&'static str, String)>) -> Self { Self::before(pages, None) }
     fn before(pages: Vec<(&'static str, String)>, screen: Option<Vec<Node>>) -> Self {
         let seen = Rc::new(RefCell::new(vec![]));
-        Self { session: Session::new(Box::new(Wire { seen: seen.clone(), pages, screen, real: false }), false), seen, open: None, heard: false }
+        Self { session: Session::new(Box::new(Wire { seen: seen.clone(), pages, screen, ..Default::default() }), false), seen, open: None, heard: false }
     }
     /// What came of it, and what the model was asked. `replies` is None where no model may be needed.
     fn ask(&mut self, text: &str, replies: Option<Vec<&'static str>>) -> (Result<Outcome>, Vec<String>) {

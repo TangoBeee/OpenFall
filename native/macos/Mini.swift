@@ -5,6 +5,7 @@ import WebKit
 struct MiniPage: Decodable, Equatable {
   let name: String
   let html: String
+  let sources: [String]?
 }
 
 final class MiniMarkup: NSObject, XMLParserDelegate {
@@ -67,7 +68,10 @@ final class MiniMarkup: NSObject, XMLParserDelegate {
     if ["input", "button", "output"].contains(tag) {
       guard let id = attributes["id"] else { reject(parser); return }
       switch tag {
-      case "input": inputs.insert(id); html += " maxlength=\"4096\" autocomplete=\"off\""
+      case "input":
+        inputs.insert(id)
+        html += " maxlength=\"4096\" autocomplete=\"off\""
+        if attributes["type"] == "checkbox", attributes["value"] == "true" { html += " checked" }
       case "button": buttons.insert(id); html += " type=\"button\""
       default: outputs.insert(id)
       }
@@ -87,8 +91,9 @@ final class MiniMarkup: NSObject, XMLParserDelegate {
     guard stack.last == "script", let text = String(data: block, encoding: .utf8) else { reject(parser); return }
     code += text
   }
-  var document: Data {
-    Data("""
+  func document(sources: [String] = []) -> Data {
+    let sourceLine = sources.isEmpty ? "" : "<p>Web sources consulted: " + Self.escaped(sources.joined(separator: ", ")) + "</p>"
+    return Data("""
       <!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="\(Self.policy)">
       <style>
       :root{color-scheme:light dark;font:15px -apple-system,BlinkMacSystemFont,sans-serif}
@@ -96,7 +101,7 @@ final class MiniMarkup: NSObject, XMLParserDelegate {
       h1,h2,p{margin:0 0 12px}label{display:inline-block;margin-right:8px}div,section{margin:8px 0}
       input,button{font:inherit;border-radius:7px;padding:5px 8px;margin:3px;max-width:90%}
       output{display:block;white-space:pre-wrap;margin-top:8px}
-      </style></head><body><main>\(markup)</main><p id="_mini_status" role="status"></p></body></html>
+      </style></head><body><main>\(markup)</main>\(sourceLine)<p id="_mini_status" role="status"></p></body></html>
       """.utf8)
   }
 }
@@ -208,11 +213,22 @@ private final class MiniMessage: NSObject, WKScriptMessageHandler {
 
 final class MiniWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
   private static let world = WKContentWorld.world(name: "Openfall mini app")
-  private static let bridge = """
-    globalThis.miniSend = (event) => {
+  static let bridge = """
+    globalThis.fieldValue = (input) => input.type === 'checkbox' ? input.checked : input.value.slice(0, 4096);
+    let initialOutputs;
+    globalThis.miniSend = (event, reset = false) => {
+      if (event === 'start' && !initialOutputs)
+        initialOutputs = Array.from(document.querySelectorAll('output[id]'), output => [output, output.textContent]);
+      if (reset)
+        for (const [output, text] of initialOutputs) output.textContent = text;
       const fields = Object.create(null);
-      for (const input of document.querySelectorAll('input[id]'))
-        fields[input.id] = input.type === 'checkbox' ? input.checked : input.value.slice(0, 4096);
+      for (const input of document.querySelectorAll('input[id]')) {
+        if (reset) {
+          if (input.type === 'checkbox') input.checked = input.defaultChecked;
+          else input.value = input.defaultValue;
+        }
+        fields[input.id] = fieldValue(input);
+      }
       webkit.messageHandlers.mini.postMessage({event, fields});
     };
     document.addEventListener('click', (e) => {
@@ -227,7 +243,7 @@ final class MiniWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDe
   private let child = Process(), input = Pipe(), output = Pipe()
   private let writer = DispatchQueue(label: "org.openfall.mini.input")
   private var pendingData = Data(), notes = "", lastSaved = ""
-  private var events: [(String, [String: Any])] = []
+  private var events: [(String, [String: Any])] = [], sentFields: [String: Any] = [:]
   private var allowedInitial = false, live = false, busy = false, failed = false
   private var deadline: DispatchWorkItem?, tick: DispatchWorkItem?, delay: Int?
   var ready: ((Bool) -> Void)?
@@ -239,7 +255,7 @@ final class MiniWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDe
     config.websiteDataStore = .nonPersistent()
     config.defaultWebpagePreferences.allowsContentJavaScript = false
     config.preferences.isFraudulentWebsiteWarningEnabled = false
-    config.setURLSchemeHandler(MiniScheme(markup.document), forURLScheme: MiniMarkup.url.scheme!)
+    config.setURLSchemeHandler(MiniScheme(markup.document(sources: page.sources ?? [])), forURLScheme: MiniMarkup.url.scheme!)
     config.userContentController.add(rules)
     let proxy = MiniMessage()
     config.userContentController.add(proxy, contentWorld: Self.world, name: "mini")
@@ -273,20 +289,27 @@ final class MiniWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDe
       if data.isEmpty { reader.readabilityHandler = nil }
       else { DispatchQueue.main.async { [weak self] in self?.receive(data) } }
     }
-    do { try child.run() } catch { fail(); return }
     _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-    write(code)
-    guard web.load(URLRequest(url: MiniMarkup.url)) != nil else { fail(); return }
     armTimeout(seconds: 5)
+    writer.async { [weak self, child] in
+      let started = (try? child.run()) != nil
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.failed else { return }
+        guard started else { self.fail(); return }
+        self.write(code)
+        if self.web.load(URLRequest(url: MiniMarkup.url)) == nil { self.fail() }
+      }
+    }
   }
   func show() {
     let first = !live
     live = true
     if first {
       window.center()
-      if let saved = Self.readNotes(notesURL), saved != lastSaved {
+      let saved = Self.readNotes(notesURL) ?? ""
+      if saved != lastSaved {
         notes = saved; lastSaved = saved
-        sendToView("start")
+        sendToView("start", reset: true)
       } else {
         saveNotes()
         scheduleTick()
@@ -300,7 +323,7 @@ final class MiniWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDe
     failed = true
     deadline?.cancel(); tick?.cancel()
     output.fileHandleForReading.readabilityHandler = nil
-    if child.isRunning { child.terminate() }
+    writer.async { [child] in if child.isRunning { child.terminate() } }
   }
   private func fail() {
     guard !failed else { return }
@@ -321,8 +344,8 @@ final class MiniWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDe
     let pipe = input
     writer.async { try? pipe.fileHandleForWriting.write(contentsOf: data + Data([10])) }
   }
-  private func sendToView(_ event: String) {
-    web.callAsyncJavaScript("miniSend(event)", arguments: ["event": event], in: nil, in: Self.world) { [weak self] result in
+  private func sendToView(_ event: String, reset: Bool = false) {
+    web.callAsyncJavaScript("miniSend(event, reset)", arguments: ["event": event, "reset": reset], in: nil, in: Self.world) { [weak self] result in
       if case .failure = result { self?.fail() }
     }
   }
@@ -341,6 +364,8 @@ final class MiniWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDe
     let (event, fields) = events.removeFirst()
     guard let data = try? JSONSerialization.data(withJSONObject: ["event":event, "fields":fields, "notes":notes]) else { fail(); return }
     busy = true
+    tick?.cancel()
+    sentFields = fields
     armTimeout(seconds: 3)
     write(data)
   }
@@ -362,11 +387,12 @@ final class MiniWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDe
       for (const [id, value] of Object.entries(fields)) {
         const input = document.getElementById(id);
         if (!input || input.tagName !== 'INPUT') throw new Error();
+        if (fieldValue(input) !== sent[id]) continue;
         if (input.type === 'checkbox') input.checked = value === true || value === 'true';
         else if (input.value !== String(value)) input.value = String(value).slice(0, 4096);
       }
       """
-    web.callAsyncJavaScript(status, arguments: ["text": result.shown(markup), "fields": result.filled(markup)], in: nil, in: Self.world) { [weak self] reply in
+    web.callAsyncJavaScript(status, arguments: ["text": result.shown(markup), "fields": result.filled(markup), "sent": sentFields], in: nil, in: Self.world) { [weak self] reply in
       guard let self, !self.failed else { return }
       if case .failure = reply { self.fail(); return }
       self.deadline?.cancel()

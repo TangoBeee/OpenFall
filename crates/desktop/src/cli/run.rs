@@ -218,7 +218,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     };
     drop(input);
     if !demo { session.memory = agent::memory::Memory::load(); }
-    let linked = agent::memory::shared::wish(&text).is_some();
+    let linked = session.memory.wish(&text).is_some();
     #[cfg(target_os = "android")]
     if !linked { session.memory.off = true; }
     let shortcut_allowed = mode == session::Mode::Run && !heard && !session.starts.fired() && open_question.is_none() && place.is_none() && early.is_empty();
@@ -375,7 +375,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             return Err("Linked memory needs a direct, non-private request.".into());
         }
         session.claim()?;
-        println!("{}", session.memory.linked(agent::memory::shared::wish(&text).unwrap()));
+        if let Some(wish) = session.memory.wish(&text) { println!("{}", session.memory.linked(wish)); }
         return Ok(());
     }
     if let Some(request) = mini_request {

@@ -46,6 +46,26 @@ impl Local {
         replica.apply(&data)?;
         Ok(Self { db, replica, endpoint, last, dirty })
     }
+    /// The shared facts and the number of devices, only to read: waits for nobody and holds nothing.
+    pub fn peek(path: &Path) -> Result<(Vec<Vec<String>>, usize)> {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| LOCAL)?;
+        db.busy_timeout(std::time::Duration::from_millis(20)).map_err(|_| LOCAL)?;
+        let (settings, data): (Vec<u8>, Vec<u8>) = db
+            .query_row("SELECT settings,record FROM memory WHERE id=1 AND length(record)<=262144 AND length(settings)<32768", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|_| LOCAL)?;
+        let Settings { me, vault, .. } = serde_json::from_slice(&settings).map_err(|_| LOCAL)?;
+        let mut replica = Replica::new(me, vault)?;
+        replica.apply(&data)?;
+        Ok((replica.facts().into_values().collect(), replica.vault().members().len()))
+    }
+    pub fn forget_all(&mut self) -> Result<()> {
+        for id in self.replica.facts().into_keys() {
+            self.replica.delete(&id)?;
+        }
+        self.last = None;
+        self.dirty = true;
+        self.save()
+    }
     pub fn remember(&mut self, text: &str) -> Result<()> {
         let existing = self.replica.facts().into_iter().find(|(_, v)| v.len() == 1 && v[0] == text);
         self.last = Some(if let Some((id, _)) = existing { id } else { self.replica.add(text)? });
@@ -64,7 +84,7 @@ impl Local {
                 .replica
                 .facts()
                 .into_iter()
-                .filter(|(_, v)| v.len() == 1 && v[0].eq_ignore_ascii_case(t))
+                .filter(|(_, v)| v.iter().any(|s| s.eq_ignore_ascii_case(t)))
                 .collect();
             if matches.len() != 1 {
                 return Err("I couldn't identify one shared fact.");

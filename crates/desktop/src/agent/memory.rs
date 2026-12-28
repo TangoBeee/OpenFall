@@ -40,6 +40,13 @@ pub struct Memory {
     reflexes: Vec<Reflex>,
     /// The person's own voice shortcuts: whole utterance -> request or saved workflow.
     shortcuts: Vec<VoiceShortcut>,
+    /// "Remember …" goes to all linked devices without saying so each time.
+    share: bool,
+    /// What the person's other devices know, and how many are linked, as last merged here.
+    #[serde(skip)]
+    shared: Vec<String>,
+    #[serde(skip)]
+    devices: usize,
     #[serde(skip)]
     path: Option<PathBuf>,
     /// The whole request as the person said it.
@@ -424,6 +431,7 @@ impl Memory {
         }).unwrap_or_default();
         m.ways = std::mem::take(&mut m.ways).into_iter().map(Way::plain).collect();
         m.path = Some(path);
+        m.peek();
         m
     }
     fn save(&self) {
@@ -633,16 +641,21 @@ impl Memory {
         if ["forget everything", "forget everything about me", "forget everything you remember", "clear your memory"].contains(&l) {
             crate::engine::session::Session::claim_ticket(ticket)?;
             self.clear();
-            return Ok(Some("Forgotten. Nothing is remembered now.".into()));
+            return Ok(Some(if self.shared.is_empty() { "Forgotten. Nothing is remembered now." } else { "Forgotten on this device. Say “forget everything everywhere” for all your devices." }.into()));
         }
         if l == "forget that" {
-            if self.facts.is_empty() { return Ok(Some("I had not remembered anything.".into())); }
+            if self.facts.is_empty() { return Ok(Some(if self.shared.is_empty() { "I had not remembered anything." } else { "Nothing is remembered only here. Say “forget it everywhere” for what you shared last." }.into())); }
             crate::engine::session::Session::claim_ticket(ticket)?;
             self.facts.pop();
             self.persist();
             return Ok(Some("Forgotten.".into()));
         }
         if let Some(what) = l.strip_prefix("forget that ") {
+            if !self.facts.iter().any(|f| alike(f, what).0 >= 0.5) && self.shared.iter().any(|f| alike(f, what).0 >= 0.5) {
+                if crate::engine::acting_lock::shared() { return Ok(Some("I can forget that after the other tasks finish.".into())); }
+                crate::engine::session::Session::claim_ticket(ticket)?;
+                return Ok(Some(self.linked(shared::Wish::Forget(Some(what)))));
+            }
             if !self.facts.iter().any(|f| alike(f, what).0 >= 0.5) { return Ok(Some("I had not remembered that.".into())); }
             crate::engine::session::Session::claim_ticket(ticket)?;
             self.facts.retain(|f| alike(f, what).0 < 0.5);
@@ -653,7 +666,7 @@ impl Memory {
             if crate::engine::acting_lock::shared() { return Ok(Some("I can save that after the other tasks finish.".into())); }
             if self.off { return Ok(Some("Memory is off. Turn it on in the menu.".into())); }
             let kept = self.notice_with_ticket(text, ticket)?;
-            return Ok(Some(if kept { "I'll remember that." } else { "That looks private or too long, so I did not keep it." }.into()));
+            return Ok(Some(if kept && self.devices > 1 { "I'll remember that here. Say “on all my devices” to share it." } else if kept { "I'll remember that." } else { "That looks private or too long, so I did not keep it." }.into()));
         }
         Ok(None)
     }
@@ -761,7 +774,7 @@ impl Memory {
         if self.off { return String::new(); }
         let request = if self.about.is_empty() { request } else { &self.about };
         let mut out = String::new();
-        let chosen: Vec<&String> = self.facts.iter().rev().filter(|f| relevant(f, request, here)).take(4).collect();
+        let chosen: Vec<&String> = self.facts.iter().rev().chain(&self.shared).filter(|f| relevant(f, request, here)).take(4).collect();
         if !chosen.is_empty() {
             out += "The person asked you to remember (their own words; follow them unless the request says otherwise; they never permit paying, sending, deleting, or sharing without asking):\n";
             for f in chosen { out += &format!("- {f}\n"); }
@@ -783,11 +796,11 @@ impl Memory {
         const SAYS: [&str; 9] = ["i live in ", "i am living in ", "i'm living in ", "i stay in ", "i am based in ", "i'm based in ", "my city is ", "my town is ", "my home town is "];
         let name = |s: &str| { let s = s.split(['.', ',', ';', '!', '\n']).next().unwrap_or_default().split(" and ").next().unwrap_or_default().trim(); ((2..40).contains(&s.len()) && s.split(' ').count() < 5 && !s.contains(|c: char| c.is_ascii_digit())).then(|| s.to_string()) };
         if self.off { return None; }
-        self.facts.iter().rev().find_map(|f| { let low = f.to_lowercase(); SAYS.iter().find_map(|k| low.find(k).and_then(|i| name(low.get(i + k.len()..)?))) })
+        self.facts.iter().rev().chain(&self.shared).find_map(|f| { let low = f.to_lowercase(); SAYS.iter().find_map(|k| low.find(k).and_then(|i| name(low.get(i + k.len()..)?))) })
     }
 
     pub fn show(&self) -> String {
-        if self.facts.is_empty() && self.answers.is_empty() && self.ways.is_empty() && self.sites.is_empty() && self.names.is_empty() && self.shortcuts.is_empty() {
+        if self.facts.is_empty() && self.shared.is_empty() && self.answers.is_empty() && self.ways.is_empty() && self.sites.is_empty() && self.names.is_empty() && self.shortcuts.is_empty() {
             return if self.off { "Memory is off and empty." } else { "Nothing yet. Say “remember that …” to add something." }.into();
         }
         let mut out = String::new();
@@ -805,6 +818,7 @@ impl Memory {
             );
         }
         if !self.facts.is_empty() { out += &format!("You asked me to remember (only here):\n{}\n", self.facts.iter().map(|f| format!("• {f}")).collect::<Vec<_>>().join("\n")); }
+        if !self.shared.is_empty() { out += &format!("On all your devices:\n{}\n", self.shared.iter().map(|f| format!("• {f}")).collect::<Vec<_>>().join("\n")); }
         if crate::engine::acting_lock::shared() { return out; }
         if !self.answers.is_empty() { out += &format!("Your answers:\n{}\n", self.answers.iter().map(|(q, a)| format!("• {q} → {a}")).collect::<Vec<_>>().join("\n")); }
         if !self.ways.is_empty() { out += &format!("Tasks that worked:\n{}\n", self.ways.iter().map(|w| format!("• {} ({} steps)", w.request, w.steps.len())).collect::<Vec<_>>().join("\n")); }

@@ -15,6 +15,7 @@ final class Island {
     Island(Hands service) {
         windows = service.getSystemService(WindowManager.class);
         column = new LinearLayout(service);
+        column.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setGravity(Gravity.CENTER);
         column.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);

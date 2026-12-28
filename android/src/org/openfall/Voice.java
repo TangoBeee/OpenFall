@@ -24,12 +24,12 @@ final class Voice {
         if (mic != null) {
             SpeechRecognizer old = mic;
             mic = null;
-            old.cancel();
-            old.destroy();
+            try { old.cancel(); } catch (RuntimeException disconnected) {}
+            try { old.destroy(); } catch (RuntimeException disconnected) {}
         }
         if (speaker != null) {
-            speaker.stop();
-            speaker.shutdown();
+            try { speaker.stop(); } catch (RuntimeException disconnected) {}
+            try { speaker.shutdown(); } catch (RuntimeException disconnected) {}
             speaker = null;
         }
         state = "";
@@ -97,14 +97,16 @@ final class Voice {
         };
         try { speaker = new TextToSpeech(context, status -> ui.post(() -> {
             if (!owner.turn.accept(id)) return;
-            if (status != TextToSpeech.SUCCESS || speaker.getVoice() == null ||
-                    speaker.getVoice().isNetworkConnectionRequired()) { done.run(); return; }
-            speaker.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                public void onStart(String s) {}
-                public void onDone(String s) { ui.post(done); }
-                public void onError(String s) { ui.post(done); }
-            });
-            if (speaker.speak(text, TextToSpeech.QUEUE_FLUSH, null, "ask") == TextToSpeech.ERROR) done.run();
+            try {
+                android.speech.tts.Voice voice = status == TextToSpeech.SUCCESS ? speaker.getVoice() : null;
+                if (voice == null || voice.isNetworkConnectionRequired()) { done.run(); return; }
+                speaker.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    public void onStart(String s) {}
+                    public void onDone(String s) { ui.post(done); }
+                    public void onError(String s) { ui.post(done); }
+                });
+                if (speaker.speak(text, TextToSpeech.QUEUE_FLUSH, null, "ask") == TextToSpeech.ERROR) done.run();
+            } catch (RuntimeException disconnected) { done.run(); }
         })); } catch (RuntimeException unavailable) { done.run(); }
     }
 }

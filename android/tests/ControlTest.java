@@ -16,7 +16,40 @@ public class ControlTest {
         }
     }
 
-    public static void main(String[] args) {
+    static void dialogClosed() throws Exception {
+        int[] attempts = {0};
+        Object[] front = {new Object()};
+        Object result = WindowRead.run("tree", () -> false, () -> {
+            Object screen = front[0];
+            if (++attempts[0] == 1) front[0] = new Object();
+            WindowRead.check(screen, front[0]);
+            return screen;
+        });
+        assert result == front[0] && attempts[0] == 2;
+        for (String op : List.of("tree", "click", "fill", "picture")) {
+            attempts[0] = 0;
+            try {
+                WindowRead.run(op, () -> false, () -> {
+                    attempts[0]++;
+                    throw new WindowRead.Changed();
+                });
+                throw new AssertionError();
+            } catch (WindowRead.Changed expected) {
+                assert attempts[0] == (op.equals("tree") ? 2 : 1);
+            }
+        }
+        attempts[0] = 0;
+        try {
+            WindowRead.run("tree", () -> attempts[0] > 0, () -> {
+                attempts[0]++;
+                throw new WindowRead.Changed();
+            });
+            throw new AssertionError();
+        } catch (WindowRead.Changed expected) { assert attempts[0] == 1; }
+    }
+
+    public static void main(String[] args) throws Exception {
+        dialogClosed();
         Row save = new Row(7,"0.1","Apply","",200);
         Row field = new Row(7,"0.0","Amount","1",100);
         Row changed = new Row(7,"0.0","Amount","42",100);

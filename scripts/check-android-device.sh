@@ -16,7 +16,7 @@ verify() {
 }
 verify
 t0=$(date +%s)
-OPENFALL_DEVICE_TEST=1 sh scripts/package-android.sh
+sh scripts/package-android.sh --device-test
 verify
 packages=$(device shell pm list packages)
 if printf '%s\n' "$packages" | grep -Eq '^package:org\.openfall(\.fixture)?$'; then refuse; fi

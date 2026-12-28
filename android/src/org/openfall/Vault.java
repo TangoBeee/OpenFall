@@ -44,10 +44,14 @@ final class Vault {
         } catch (Exception failed) { file.failWrite(out); throw failed; }
     }
 
-    void stream(byte[] body, OutputStream out, Bridge bridge) throws Exception {
-        byte[] secret = Envelope.open(key(false),file.readFully());
+    void stream(byte[] body, OutputStream out, Bridge.Completion call) throws Exception {
+        byte[] sealed;
+        try (FileInputStream in = file.openRead()) {
+            sealed = Envelope.read(in,in.getChannel().size());
+        }
+        byte[] secret = Envelope.open(key(false),sealed);
         HttpsURLConnection c = (HttpsURLConnection)new URL("https://api.openai.com/v1/chat/completions").openConnection();
-        bridge.connection = c;
+        call.connection = c;
         try {
             c.setInstanceFollowRedirects(false);
             c.setUseCaches(false);
@@ -58,18 +62,18 @@ final class Vault {
             c.setFixedLengthStreamingMode(body.length);
             c.setRequestProperty("Content-Type","application/json");
             c.setRequestProperty("Authorization","Bearer " + new String(secret,StandardCharsets.UTF_8));
-            if (bridge.closed) return;
+            if (call.closed()) return;
             try (OutputStream request = c.getOutputStream()) { request.write(body); }
             if (c.getResponseCode() != 200) return;
             try (InputStream in = c.getInputStream()) {
                 byte[] buffer = new byte[8192];
                 int count;
-                while (!bridge.closed && (count = in.read(buffer)) != -1) out.write(buffer,0,count);
+                while (!call.closed() && (count = in.read(buffer)) != -1) out.write(buffer,0,count);
             }
         } finally {
             Arrays.fill(secret,(byte)0);
             c.disconnect();
-            bridge.connection = null;
+            call.connection = null;
         }
     }
 }

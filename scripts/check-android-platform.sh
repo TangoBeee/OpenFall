@@ -38,3 +38,24 @@ result=$(PATH="$fixture/bin:$PATH" ANDROID_HOME="$sdk35" ANDROID_NDK_HOME="$ndk"
 for staging in "$fixture"/build/android.*; do
     [ ! -d "$staging" ] || { echo "Android staging directory was left behind." >&2; exit 1; }
 done
+
+# Stop at resource linking and inspect the selected manifest without signing or installing.
+cp -R android "$fixture/"
+printf '#!/bin/sh\nexit 0\n' > "$fixture/bin/cargo"
+cp "$fixture/bin/cargo" "$bin/llvm-strip"
+cat > "$sdk35/build-tools/35/aapt2" <<'TOOL'
+#!/bin/sh
+[ "$1" = link ] || exit 0
+while [ "$1" != --manifest ]; do shift; done
+if grep -q 'android:name=".Check"' "$2"; then echo diagnostic; else echo normal; fi
+exit 43
+TOOL
+variant() {
+    expected=$1
+    shift
+    status=0
+    result=$(PATH="$fixture/bin:$PATH" ANDROID_HOME="$sdk35" ANDROID_NDK_HOME="$ndk" OPENFALL_DEVICE_TEST=1 sh "$fixture/scripts/package-android.sh" "$@" 2>&1) || status=$?
+    [ "$status" -eq 43 ] && [ "$result" = "$expected" ] || { echo "Expected $expected, got $result" >&2; exit 1; }
+}
+variant normal
+variant diagnostic --device-test

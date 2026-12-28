@@ -28,7 +28,17 @@ final class Session {
     String step = "", reply = "", question = "";
     boolean spoken, typing;
     private boolean bubble;
-    private final Runnable hide = () -> { bubble = false; draw(); };
+    private final Runnable hide = () -> { dismiss(); draw(); };
+    private final BroadcastReceiver screenOff = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent intent) { hide.run(); }
+    };
+
+    private void dismiss() {
+        if (!bubble) return;
+        bubble = false;
+        ui.removeCallbacks(hide);
+        app.unregisterReceiver(screenOff);
+    }
 
     private Session(Context c) { app = c; voice = new Voice(this,c); }
 
@@ -99,8 +109,7 @@ final class Session {
             spoken = speech;
             step = "Starting…";
             reply = "";
-            bubble = false;
-            ui.removeCallbacks(hide);
+            dismiss();
             job = new Job(text.trim());
             try { app.startForegroundService(new Intent(app,Work.class)); }
             catch (RuntimeException denied) { finish("Couldn’t start. Try again."); return; }
@@ -160,8 +169,13 @@ final class Session {
         question = step = "";
         spoken = false;
         reply = message;
-        bubble = old != null && screen == null && !locked();
-        if (bubble) ui.postDelayed(hide, 5500);
+        dismiss();
+        Hands.idle();
+        if (old != null && screen == null && !locked()) {
+            app.registerReceiver(screenOff,new IntentFilter(Intent.ACTION_SCREEN_OFF));
+            bubble = true;
+            ui.postDelayed(hide,5500);
+        }
         if (work != null) work.end();
         draw();
     }

@@ -1,11 +1,20 @@
 package org.openfall;
 
+import java.io.*;
 import java.nio.ByteBuffer;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 final class Envelope {
+    static byte[] read(InputStream in, long size) throws IOException {
+        // Twelve bytes of IV, one to 1024 key bytes and a sixteen-byte tag.
+        if (size < 29 || size > 1052) throw new IOException();
+        byte[] sealed = new byte[(int)size];
+        new DataInputStream(in).readFully(sealed);
+        return sealed;
+    }
+
     static byte[] seal(SecretKey key, byte[] bytes) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE,key);

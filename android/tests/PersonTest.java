@@ -45,6 +45,34 @@ public class PersonTest {
         if (!screen.contains("OutOfMemoryError")) failures.add("screenshot allocation failure");
         if (!work.contains("session.spoken && session.mic()") || !session.contains("if (spoken && !locked()"))
             failures.add("typed work activates microphone");
+        if (!main.contains("IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS")
+                || !source("Island").contains("IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS"))
+            failures.add("task views exposed to content capture");
+        if (!session.contains("ACTION_SCREEN_OFF") || !session.contains("unregisterReceiver"))
+            failures.add("reply remains over lock screen after Work ends");
+        if (!hands.contains("front = null;") || !session.contains("Hands.idle()"))
+            failures.add("last screen retained after work");
+        if (!read("android/AndroidManifest.xml").contains("android:dataExtractionRules="))
+            failures.add("no explicit device transfer exclusions");
+        if (!main.contains("FLAG_WINDOW_IS_PARTIALLY_OBSCURED")) failures.add("partial overlay can disguise approval");
+        if (!main.contains("getLastNonConfigurationInstance()") || !main.contains("onRetainNonConfigurationInstance()"))
+            failures.add("rotation loses draft and leaves typing active");
+        if (source("Voice").split("speaker.getVoice", -1).length > 2 || !source("Voice").contains("catch (RuntimeException disconnected)"))
+            failures.add("speech service lost during async setup");
+        if (!bridge.contains("new Thread(call).start()") || !bridge.contains("call.socket.close()"))
+            failures.add("stalled model stream blocks next handshake");
+        if (source("Vault").contains("file.readFully()")) failures.add("unbounded provider file");
+        if (read("android/res/xml/accessibility.xml").contains("typeWindowContentChanged")
+                || !hands.contains("TYPE_WINDOW_CONTENT_CHANGED") || !hands.contains("setServiceInfo("))
+            failures.add("idle service receives content changes");
+        if (!hands.contains("AccessibilityEvent.WINDOWS_CHANGE_REMOVED")) failures.add("closed window state retained");
+        if (!source("Tile").contains("catch (") || !hands.contains("catch (RuntimeException denied)"))
+            failures.add("shortcut launch denial crashes service");
+        if (read("scripts/package-android.sh").contains("OPENFALL_DEVICE_TEST")
+                || !read("scripts/check-android-device.sh").contains("package-android.sh --device-test"))
+            failures.add("inherited test flag selects receiver build");
+        if (!bridge.contains("if (!started) {") || !bridge.contains("calls.remove(call)"))
+            failures.add("peer error can end model listener");
         assert failures.isEmpty() : failures;
         assert bridge.contains("getPeerCredentials().getUid() != Process.myUid()") && bridge.contains("MessageDigest.isEqual");
         assert read("android/res/xml/accessibility.xml").contains("android:canRetrieveWindowContent=\"true\"");
@@ -90,6 +118,17 @@ public class PersonTest {
         byte[] sealed = Envelope.seal(key,sample);
         assert !java.util.Arrays.equals(sealed,Envelope.seal(key,sample));
         assert java.util.Arrays.equals(sample,Envelope.open(key,sealed));
+        for (int n : new int[]{0,28,29,1052,1053}) {
+            byte[] data = new byte[n];
+            try {
+                assert Envelope.read(new java.io.ByteArrayInputStream(data),n).length == n;
+                assert n == 29 || n == 1052;
+            } catch (java.io.IOException bad) { assert n < 29 || n > 1052; }
+        }
+        try {
+            Envelope.read(new java.io.ByteArrayInputStream(new byte[28]),29);
+            throw new AssertionError("short provider file accepted");
+        } catch (java.io.EOFException expected) {}
         assert source("Vault").contains("setInstanceFollowRedirects(false)");
         System.out.println("setup");
         assert has("service",".Work") && source("Work").contains("startForeground(")
@@ -97,6 +136,8 @@ public class PersonTest {
         System.out.println("lifetime");
         String doc = read("docs/android.md");
         assert doc.contains("adb install") && doc.contains("Accessibility") && doc.contains("package-android.sh");
+        assert doc.contains("target SDK 35") && doc.contains("specialUse") && doc.contains("Google Play")
+            && doc.contains("--device-test") && doc.contains("notification shade") : "Android platform and distribution limits";
         System.out.println("docs");
     }
 }

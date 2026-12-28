@@ -71,7 +71,8 @@ public final class Hands extends AccessibilityService {
     private final AccessibilityButtonController.AccessibilityButtonCallback button =
         new AccessibilityButtonController.AccessibilityButtonCallback() {
             @Override public void onClicked(AccessibilityButtonController controller) {
-                startActivity(Main.listen(Hands.this));
+                try { startActivity(Main.listen(Hands.this)); }
+                catch (RuntimeException denied) { }
             }
         };
 
@@ -80,6 +81,29 @@ public final class Hands extends AccessibilityService {
         island = new Island(this);
         getAccessibilityButtonController().registerAccessibilityButtonCallback(button);
         Session.get(this).draw();
+    }
+
+    private volatile boolean watching;
+    private synchronized void watch(boolean active) {
+        if (watching == active) return;
+        try {
+            android.accessibilityservice.AccessibilityServiceInfo info = getServiceInfo();
+            if (info == null) return;
+            info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED | AccessibilityEvent.TYPE_WINDOWS_CHANGED;
+            if (active) info.eventTypes |= AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                | AccessibilityEvent.TYPE_VIEW_SCROLLED | AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+                | AccessibilityEvent.TYPE_VIEW_CLICKED | AccessibilityEvent.TYPE_VIEW_FOCUSED;
+            setServiceInfo(info);
+            watching = active;
+        } catch (RuntimeException disconnected) { }
+    }
+
+    static void idle() {
+        Hands service = current;
+        if (service != null) synchronized (service) {
+            service.front = null;
+            service.watch(false);
+        }
     }
 
     static void show(String step, String reply) {
@@ -120,6 +144,11 @@ public final class Hands extends AccessibilityService {
             windowChanges++;
             lastWindowChangeMs = android.os.SystemClock.uptimeMillis();
         } else if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            if ((event.getWindowChanges() & AccessibilityEvent.WINDOWS_CHANGE_REMOVED) != 0) {
+                int id = event.getWindowId();
+                activities.remove(id);
+                if (front != null && front.window == id) front = null;
+            }
             windowChanges++;
             lastWindowChangeMs = android.os.SystemClock.uptimeMillis();
         }
@@ -265,6 +294,7 @@ public final class Hands extends AccessibilityService {
                 int id = w.getId();
                 if (pkg != null && id >= 0) {
                     synchronized (this) {
+                        if (stopped.getAsBoolean()) return null;
                         String act = activities.getOrDefault(id, "");
                         if (front == null || front.window != id || !front.owner.equals(pkg) || !front.activity.equals(act)) {
                             front = new Screen(this, pkg, id, act);
@@ -304,6 +334,9 @@ public final class Hands extends AccessibilityService {
     static JSONObject handle(JSONObject q, BooleanSupplier stopped) throws Exception {
         Hands service = current;
         if (service == null) return new JSONObject().put("error", "service");
+        if (!service.watching) synchronized (service) {
+            if (!stopped.getAsBoolean()) service.watch(true);
+        }
         return service.dispatch(q,stopped);
     }
 
@@ -365,10 +398,15 @@ public final class Hands extends AccessibilityService {
             case "recents": return global(GLOBAL_ACTION_RECENTS, before, stopped);
             case "notifications": return global(GLOBAL_ACTION_NOTIFICATIONS, before, stopped);
             default: {
-                Screen screen = resolveFront(stopped);
-                if (screen == null || !allowed(screen.owner, screen.activity, null))
-                    return new JSONObject().put("error", "protected");
-                try { return screen.request(q, () -> blocked(stopped)); }
+                BooleanSupplier stop = () -> blocked(stopped);
+                try {
+                    return WindowRead.run(q.getString("op"), stop, () -> {
+                        Screen screen = resolveFront(stopped);
+                        if (screen == null || !allowed(screen.owner, screen.activity, null))
+                            return new JSONObject().put("error", "protected");
+                        return screen.request(q, stop);
+                    });
+                }
                 catch (SecurityException blocked) { return new JSONObject().put("error", "protected"); }
                 catch (Exception stale) { return new JSONObject().put("error", "stale"); }
             }

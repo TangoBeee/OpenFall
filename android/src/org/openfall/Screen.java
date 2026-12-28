@@ -316,7 +316,10 @@ final class Screen {
                     if (verdict == null) {
                         String v = (String) picture(false);
                         if ("public".equals(v) || "secure".equals(v)) verdict = v;
-                        else return error(v);
+                        else {
+                            WindowRead.check(this, service.front);
+                            return error(v);
+                        }
                     }
                     if (!"public".equals(verdict)) return error(verdict);
                     clean = true;
@@ -330,6 +333,9 @@ final class Screen {
                         prevArea = new Rect(area);
                     }
                 } catch (IllegalStateException settling) {
+                    // A late activity event retires this screen permanently.
+                    WindowRead.check(this, service.front);
+                    items = null;
                     last = settling;
                     prev = null;
                     prevArea = null;
@@ -340,6 +346,7 @@ final class Screen {
                 service.settle(settlingWindow && prev != null ? 60 : 120, Math.min(300, left), stopped);
             }
             require(!stopped.getAsBoolean());
+            WindowRead.check(this, service.front);
             if (items == null) throw last != null ? last : new IllegalStateException();
             JSONArray nodes = new JSONArray();
             for (Item item : items) nodes.put(item.data);

@@ -19,12 +19,11 @@ final class Bridge implements Closeable {
     private final LocalServerSocket server;
     private volatile LocalSocket client;
     volatile boolean closed;
-    volatile javax.net.ssl.HttpsURLConnection connection;
     private final Session session;
     private final Vault vault;
     final boolean online;
     private final LocalServerSocket model;
-    private volatile LocalSocket stream;
+    private final java.util.Set<Completion> calls = new java.util.HashSet<>();
 
     Bridge(Session session) throws IOException {
         this.session = session;
@@ -52,22 +51,52 @@ final class Bridge implements Closeable {
     // One separate socket per completion. Early answers can close it without losing the desktop.
     private void completions() {
         while (!closed) {
-            try (LocalSocket socket = model.accept()) {
-                stream = socket;
-                BufferedInputStream in = new BufferedInputStream(socket.getInputStream());
-                if (!authorized(socket,in)) continue;
-                OutputStream out = socket.getOutputStream();
+            LocalSocket socket;
+            try { socket = model.accept(); }
+            catch (IOException stopped) { return; }
+            Completion call = new Completion(socket);
+            boolean started = false;
+            try {
+                if (socket.getPeerCredentials().getUid() != Process.myUid()) continue;
+                synchronized (this) {
+                    if (closed || calls.size() >= 4) continue;
+                    calls.add(call);
+                }
+                new Thread(call).start();
+                started = true;
+            } catch (Exception | OutOfMemoryError rejected) {
+                // A failed peer cannot end the listener.
+            } finally {
+                if (!started) {
+                    synchronized (this) { calls.remove(call); }
+                    try { socket.close(); } catch (IOException ignored) {}
+                }
+            }
+        }
+    }
+
+    final class Completion implements Runnable {
+        final LocalSocket socket;
+        volatile javax.net.ssl.HttpsURLConnection connection;
+        Completion(LocalSocket socket) { this.socket = socket; }
+        boolean closed() { return Bridge.this.closed; }
+
+        @Override public void run() {
+            try (LocalSocket client = socket) {
+                BufferedInputStream in = new BufferedInputStream(client.getInputStream());
+                if (!authorized(client,in)) return;
+                OutputStream out = client.getOutputStream();
                 send(out, new JSONObject().put("ok",true));
                 java.io.DataInputStream input = new java.io.DataInputStream(in);
                 int size = input.readInt();
-                if (size <= 0 || size > 4194304) continue;
+                if (size <= 0 || size > 4194304) return;
                 byte[] body = new byte[size];
                 input.readFully(body);
                 unlocked();
                 vault.stream(body,out,this);
-            } catch (Exception failed) {
+            } catch (Exception | OutOfMemoryError failed) {
                 // EOF before the final event is an error to the engine.
-            } finally { stream = null; }
+            } finally { synchronized (Bridge.this) { calls.remove(this); } }
         }
     }
 
@@ -123,10 +152,13 @@ final class Bridge implements Closeable {
     @Override public void close() {
         synchronized (this) { if (closed) return; closed = true; notifyAll(); }
         if (model != null) try { model.close(); } catch (IOException ignored) {}
-        LocalSocket active = stream;
-        if (active != null) try { active.close(); } catch (IOException ignored) {}
-        javax.net.ssl.HttpsURLConnection c = connection;
-        if (c != null) new Thread(c::disconnect).start();
+        Completion[] active;
+        synchronized (this) { active = calls.toArray(new Completion[0]); }
+        for (Completion call : active) {
+            try { call.socket.close(); } catch (IOException ignored) {}
+            javax.net.ssl.HttpsURLConnection c = call.connection;
+            if (c != null) new Thread(c::disconnect).start();
+        }
         try { server.close(); } catch (IOException ignored) {}
         LocalSocket socket = client;
         if (socket != null) try { socket.close(); } catch (IOException ignored) {}

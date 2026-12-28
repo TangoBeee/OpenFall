@@ -37,8 +37,23 @@ public final class Main extends Activity {
         prefs = getSharedPreferences("setup",MODE_PRIVATE);
         listen = state == null && fromButton(getIntent());
         page = prefs.getBoolean("ready",false) ? 4 : 0;
+        if (getLastNonConfigurationInstance() instanceof String retained) draft = retained;
+        else if (session.screen == null && !session.running()) session.typing = false;
         if (state != null) page = state.getInt("page",page);
         show(session.saving || session.saved != null ? 3 : page);
+    }
+
+    @Override public Object onRetainNonConfigurationInstance() { return draft; }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if ((event.getFlags() & MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0) {
+            MotionEvent cancel = MotionEvent.obtain(event);
+            cancel.setAction(MotionEvent.ACTION_CANCEL);
+            super.dispatchTouchEvent(cancel);
+            cancel.recycle();
+            return true;
+        }
+        return super.dispatchTouchEvent(event);
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
@@ -115,6 +130,7 @@ public final class Main extends Activity {
         page = next;
         ScrollView scroll = new ScrollView(this);
         column = new LinearLayout(this);
+        column.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
         column.setOrientation(LinearLayout.VERTICAL);
         int p = (int)(22 * getResources().getDisplayMetrics().density);
         column.setPadding(p,p*2,p,p*2);

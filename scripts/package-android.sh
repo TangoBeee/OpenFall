@@ -38,8 +38,10 @@ cargo build --offline --locked --release --no-default-features -p openfall --tar
 "$tools/aapt2" compile --dir android/res -o "$work/res.zip"
 manifest=android/AndroidManifest.xml
 out=build/openfall.apk
+variant=${1:-normal}
+case "$variant" in normal|--device-test) ;; *) exit 2 ;; esac
 set -- android/src/org/openfall/*.java
-if [ "${OPENFALL_DEVICE_TEST:-}" = 1 ]; then
+if [ "$variant" = --device-test ]; then
     manifest=$work/AndroidManifest.xml
     sed '/<\/application>/i\
         <receiver android:name=".Check" android:exported="true" android:permission="android.permission.DUMP"/>
@@ -61,7 +63,7 @@ keytool -genkeypair -keystore "$work/debug.p12" -alias debug -storepass android 
 "$tools/apksigner" sign --ks "$work/debug.p12" --ks-pass pass:android --out "$out" "$work/aligned.apk"
 "$tools/apksigner" verify "$out"
 echo "$out"
-if [ "${OPENFALL_DEVICE_TEST:-}" = 1 ]; then
+if [ "$variant" = --device-test ]; then
     mkdir "$work/fixture"
     compile android/tests/fixture/Page.java
     "$tools/aapt2" link -I "$jar" --manifest android/tests/fixture/AndroidManifest.xml -o "$work/fixture/raw.apk"

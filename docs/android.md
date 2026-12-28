@@ -19,11 +19,30 @@ adb install build/openfall.apk
 The script makes a new debug signing key on each build. A differently signed
 build cannot replace the installed copy. Uninstalling erases local settings and the saved key.
 
+## Platform and distribution limits
+
+The manifest uses target SDK 35 even when built with a newer SDK. Test background
+launches on Android 16 and 17 before release. A foreground service alone gives
+no right to open activities. Notification and tile taps use explicit, immutable
+pending intents. Openfall does not delegate its own background launch privileges.
+Android 17 also requires sender opt-in for background launches through
+[IntentSender.sendIntent](https://developer.android.com/guide/components/activities/secure-bal).
+
+Work declares [specialUse and microphone](https://developer.android.com/develop/background-work/services/fgs/service-types).
+Start a voice task with Openfall visible and microphone permission granted.
+Android can reject a background microphone start even with permission.
+Typed tasks use only specialUse on Android 14 and later.
+
+This build is for manual installation. [Google Play’s accessibility policy](https://support.google.com/googleplay/android-developer/answer/10964491)
+prohibits general autonomous planning and execution through accessibility.
+The general agent falls outside the narrow deterministic automation exception.
+Do not claim accessibility-tool status for this build.
+
 ## Try it
 
 Open Openfall and follow setup. Accessibility is powerful. This service can
 notice which app changed windows, list launchable apps, open apps and pages,
-read controls and text (including web content) in the active non-system app,
+read controls and text (including web content) in the active window,
 tap, long press, type, set text, press Enter, scroll, swipe, drag, show progress
 over apps, go Home or Back and show notifications or recent apps. Turn it off
 in Android Accessibility to revoke access.
@@ -34,9 +53,11 @@ window is protected (using `takeScreenshotOfWindow` on Android 14+ or a display
 check on Android 11–13). That check image is dropped immediately and never saved
 or sent. Secure windows and any window whose protection cannot be verified are
 blocked. Password fields (`isPassword`, `accessibilityDataSensitive` on 14+),
-card number, code and PIN fields, the lock screen, system apps and dialogs
-(permissions, installers, Settings/Accessibility, device-admin), Openfall itself
-and apps on the keep-out list are never read, pressed or typed into.
+card number, code and PIN fields, the lock screen, permission and installer dialogs,
+Accessibility, device administration and credential pages, Openfall itself
+and apps on the keep-out list are excluded. Ordinary Settings pages and the notification shade remain usable.
+While idle, the service listens for window changes so it can identify protected
+activities. It subscribes to content, scroll and input changes during work.
 
 Every press and text entry goes through the same consent rules as on desktop
 (paying, sending, deleting, calling and buying ask first). Controls that move,
@@ -61,6 +82,8 @@ unlocked ARM64 Android 14+ emulator without a model or network:
 sh scripts/check-android-device.sh emulator-5554
 ```
 
+Only the explicit `package-android.sh --device-test` build includes the diagnostic receiver
+and fixture. It writes `openfall-check.apk` separately from `openfall.apk`.
 The script refuses anything that is not a clean emulator, installs debug test
 builds, runs the checks, and restores settings and removes both APKs on exit.
 

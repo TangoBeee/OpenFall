@@ -1,6 +1,6 @@
 # Linked memory
 
-Open **Linked devices** on the computer and choose **Link a device**. Leave the address blank to use your local network, or enter the address and access key for your relay. On the other device choose **Join a computer** and paste the invitation. Confirm only when both screens show the same code and the expected device name. Each device chooses whether “remember” usually means sharing or keeping a fact on that device.
+Open **Linked devices** on the computer and choose **Link a device**. Leave the address blank to use your local network, or enter the address and access key for your relay. On the other device scan the code, or choose **Join a computer** and paste the invitation. The one line holds everything, also the relay’s access key, so show it only to your own device. Confirm only when both screens show the same code and the expected device name. Each device chooses whether “remember” usually means sharing or keeping a fact on that device.
 
 ## Sharing and removal
 

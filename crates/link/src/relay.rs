@@ -77,10 +77,12 @@ pub struct Endpoint {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct: bool,
 }
+/// Only while developing: a relay on this computer, without TLS.
+fn trial(url: &str) -> bool { cfg!(debug_assertions) && url.starts_with("ws://127.0.0.1:") }
 impl Endpoint {
     pub fn relay(url: &str, access: Key) -> Result<Self> {
         let req = url.into_client_request().map_err(|_| DOWN)?;
-        if req.uri().scheme_str() != Some("wss") || req.uri().host().is_none()
+        if req.uri().scheme_str() != Some("wss") && !trial(url) || req.uri().host().is_none()
             || url.len() > 1024 || req.uri().authority().is_some_and(|a| a.as_str().contains('@'))
         {
             return Err("Enter a wss:// relay address.");
@@ -101,6 +103,11 @@ impl Endpoint {
     fn open_socket(&self, route: &str) -> Result<Socket> {
         if let Some(url) = &self.url {
             let req = url.as_str().into_client_request().map_err(|_| DOWN)?;
+            if trial(url) {
+                let at = req.uri().authority().and_then(|a| a.as_str().parse::<SocketAddr>().ok()).ok_or(DOWN)?;
+                let tcp = socket(TcpStream::connect_timeout(&at, TIME).map_err(|_| DOWN)?)?;
+                return tungstenite::client::client_with_config(req, MaybeTlsStream::Plain(tcp), Some(config())).map(|(ws, _)| ws).map_err(|_| DOWN);
+            }
             if req.uri().scheme_str() != Some("wss") { return Err(DOWN); }
             let host = req.uri().host().ok_or(DOWN)?.trim_matches(['[', ']']);
             let addresses = (host, req.uri().port_u16().unwrap_or(443)).to_socket_addrs().map_err(|_| DOWN)?;
@@ -251,7 +258,8 @@ fn schema(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS snapshots (vault BLOB REFERENCES vaults(id) ON DELETE CASCADE,
             writer BLOB, body BLOB NOT NULL, PRIMARY KEY(vault,writer));").map_err(|_| DOWN)
 }
-fn access_id(access: &Key) -> Key {
+/// What a relay may know of the secret: enough to recognise it, not to use it.
+pub fn access_id(access: &Key) -> Key {
     Sha256::digest(access).into()
 }
 pub fn provision(path: &Path, access: Key, enabled: bool) -> Result<()> {

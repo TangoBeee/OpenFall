@@ -399,7 +399,11 @@ pub(crate) fn get_models(url: &str, headers: &[String]) -> Result<Vec<u8>> {
 /// A question with a short answer, within so many seconds. The error is the status it was refused
 /// with, or None when nobody answered.
 fn short(url: &str, headers: &[String], body: Option<&Value>, seconds: &str) -> std::result::Result<Vec<u8>, Option<u16>> {
+    asked(None, url, headers, body, seconds)
+}
+fn asked(method: Option<&str>, url: &str, headers: &[String], body: Option<&Value>, seconds: &str) -> std::result::Result<Vec<u8>, Option<u16>> {
     let mut config = format!("url = {}\n", cfg(url));
+    if let Some(m) = method { config.push_str(&format!("request = {}\n", cfg(m))); }
     if let Some(body) = body {
         config.push_str(&format!("header = \"content-type: application/json\"\ndata-binary = {}\n", cfg(&body.to_string())));
     }

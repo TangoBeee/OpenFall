@@ -26,6 +26,24 @@ pub(super) fn connect(system: &str) -> Result<OpenAi> {
     Ok(OpenAi::build(NAME, &base, NAME, headers()?, system))
 }
 
+/// The way between the devices of one plan, reached from anywhere.
+pub(crate) enum Way { Open(String), Taken, Off }
+
+/// Opens it for the devices that know a secret, of which the service hears only the fingerprint.
+/// Said again now and then: the devices do not show the licence when they connect.
+pub(crate) fn link(id: &str, instead: bool) -> Result<Way> {
+    let base = address().ok_or("This build has no hosted service.")?;
+    let (at, headers) = (format!("{base}/link"), headers()?);
+    const AWAY: &str = "Openfall's service cannot be reached right now.";
+    if instead { asked(Some("DELETE"), &at, &headers, None, "10").map_err(|_| AWAY)?; }
+    match short(&at, &headers, Some(&json!({"id":id})), "10") {
+        Ok(_) => Ok(Way::Open(format!("{}/link/{id}", base.replacen("http", "ws", 1)))),
+        Err(Some(409)) => Ok(Way::Taken),
+        Err(Some(401 | 403)) => Ok(Way::Off),
+        Err(_) => Err(AWAY.into()),
+    }
+}
+
 /// How much of the plan is used, in a line.
 pub(crate) fn status() -> Result<String> {
     let base = address().ok_or("This build has no hosted service.")?;

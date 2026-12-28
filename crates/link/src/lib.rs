@@ -151,7 +151,7 @@ impl Vault {
     pub fn add(&mut self, me: &Identity, m: Member) -> Result<()> {
         if me.member.sign != self.admin
             || self.members.len() >= 5
-            || self.members.iter().any(|x| x.sign == m.sign || x.transport == m.transport || x.name == m.name)
+            || self.members.iter().any(|x| x.sign == m.sign || x.transport == m.transport)
         {
             return Err(BAD);
         }

@@ -58,9 +58,9 @@ public final class Main extends Activity {
 
     private void route(Intent intent) {
         String url = intent.getDataString();
-        if (Intent.ACTION_VIEW.equals(intent.getAction()) && !linking && url != null && url.length() < 96
-                && url.matches("openfall://pair/[0-9]{1,3}(?:[.][0-9]{1,3}){3}:[0-9]{1,5}/[0-9a-f]{16}")) {
-            invitation = url.substring("openfall://pair/".length()).replace('/', ' ');
+        if (Intent.ACTION_VIEW.equals(intent.getAction()) && !linking && url != null && url.length() < 500
+                && url.matches("openfall://pair/(?:[0-9]{1,3}(?:[.][0-9]{1,3}){3}:[0-9]{1,5}/[0-9a-f]{16}|[0-9a-f]{128}/[A-Za-z0-9.:/_-]{4,300})")) {
+            invitation = url;
             intent.setData(null);
             linkForm = 2;
             show(7);

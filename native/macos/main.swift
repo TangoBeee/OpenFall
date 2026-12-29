@@ -159,6 +159,12 @@ final class Composer: NSObject, NSTextFieldDelegate {
   }
   /// The open microphone; closed for a while when nobody is there.
   var ear: Ear?
+  #if CHECK_UI
+  var voicePrint: VoicePrint?
+  #else
+  lazy var voicePrint = VoicePrint.load()
+  #endif
+  var voiceEnrollment: [[Float]]?
   var tender: Timer?
   /// Why nothing can be heard just now.
   var trouble: String?
@@ -1170,8 +1176,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
     // start before the sentence ends. Live voice only hears a request once it is over.
     if agent == "realtime" && selection == nil && browserTarget == nil && written.isEmpty && voiceMode
       && UserDefaults.standard.bool(forKey:"openfall.liveVoice") {
-      startLive()
-      return
+      if voicePrint == nil { startLive(); return }
+      show(VoicePrint.unavailable)
     }
     if voiceMode && selection == nil && written.isEmpty { prewarm() }
     let current = UUID()
@@ -1227,14 +1233,16 @@ final class Composer: NSObject, NSTextFieldDelegate {
       return
     }
     audio = request
+    let capture = voicePrint == nil ? nil : VoicePrintCapture(format)
     node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+      capture?.add(buffer)
       request.append(buffer)
     }
     speech = recognizer.recognitionTask(with: request) { partial, error in
       DispatchQueue.main.async {
         guard self.token == current else { return }
         self.receiveSpeech(partial?.bestTranscription.formattedString,
-                           final:partial?.isFinal == true, failed:error != nil, current:current)
+                           final:partial?.isFinal == true, failed:error != nil, current:current, capture:capture)
       }
     }
     do { try engine.start() } catch {
@@ -1250,17 +1258,25 @@ final class Composer: NSObject, NSTextFieldDelegate {
     }
   }
   /// Dictation into the field: the words are shown for the person to check and send.
-  func receiveSpeech(_ text:String?, final:Bool, failed:Bool, current:UUID) {
+  func receiveSpeech(_ text:String?, final:Bool, failed:Bool, current:UUID, capture:VoicePrintCapture? = nil) {
     guard recording, current == token else {return}
     if let text, !text.isEmpty { dropCheck(); lastTranscript = text }
     guard failed || final else {return}
+    var unsure = false
     if final && !failed && !lastTranscript.isEmpty {
+      if let voicePrint {
+        let (bands, frames) = capture?.features() ?? ([Float](repeating: 0, count: 8), 0)
+        let match = voicePrint.match(bands, frames)
+        if match < 0 { endSpeech(); show(VoicePrint.different); return }
+        unsure = match == 0
+      }
       field.stringValue = (base.isEmpty ? "" : base + " ") + lastTranscript
     }
     endSpeech()
     if field.stringValue == base { show("No speech recognized. Try again."); return }
     // With the cursor in it, so that Return sends it.
     startTyping()
+    if unsure { show(VoicePrint.uncertain) }
     Bubble.announce("Check the text and press Return.")
   }
 

@@ -97,6 +97,7 @@ final class Session {
     }
 
     void pause() {
+        voice.abandonEnrollment();
         listening = typing = false;
         voice.quiet();
         draw();
@@ -122,6 +123,7 @@ final class Session {
     }
 
     void end() {
+        voice.abandonEnrollment();
         boolean was = active;
         active = listening = typing = false;
         lifetime++;
@@ -179,6 +181,7 @@ final class Session {
             return;
         }
         typing = true;
+        voice.abandonEnrollment();
         voice.quiet();
         draw();
     }
@@ -247,11 +250,12 @@ final class Session {
         java.lang.Process child = engine(args).redirectError(new File("/dev/null")).start();
         try {
             child.getOutputStream().close();
+            int limit = args.length > 0 && "log".equals(args[0]) ? 30 * (48 * 1024 + 1) + 1 : 131072;
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             try (InputStream in = child.getInputStream()) {
                 byte[] part = new byte[4096];
                 for (int n; (n = in.read(part)) != -1;) {
-                    if (bytes.size()+n > 131072) throw new IOException("Engine output too long");
+                    if (bytes.size()+n > limit) throw new IOException("Engine output too long");
                     bytes.write(part,0,n);
                 }
             }

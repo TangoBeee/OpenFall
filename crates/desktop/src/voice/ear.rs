@@ -111,6 +111,12 @@ impl Watchdog {
 #[derive(Clone, Debug, PartialEq)]
 pub enum EarEvent {
     SpeechStarted,
+    UnverifiedSpeech(u64),
+    CheckedSpeech(u64, String),
+    #[cfg(all(feature = "mic", not(any(target_os = "macos", target_os = "android"))))]
+    VoiceSample(super::print::Sample, i32),
+    #[cfg(all(feature = "mic", not(any(target_os = "macos", target_os = "android"))))]
+    VoiceNotice(&'static str),
     Level(f32),
     Partial(String),
     Final(String),
@@ -160,6 +166,7 @@ pub struct Listener {
     held: bool,
     /// The question that was open when the present words began.
     spoke_to: Option<(String, usize)>,
+    checked_question: Option<(u64, Option<(String, usize)>)>,
     fed_warm: bool,
     pub trouble: Option<String>,
     #[allow(dead_code)]
@@ -177,6 +184,7 @@ impl Default for Listener {
             talk: Vec::new(),
             held: false,
             spoke_to: None,
+            checked_question: None,
             fed_warm: false,
             trouble: None,
             level: 0.0,
@@ -188,6 +196,7 @@ impl Default for Listener {
 impl Listener {
     pub fn turn_on(&mut self, now: f64) -> Vec<BarVoiceAction> {
         self.active = true;
+        self.checked_question = None;
         self.clicked_at = now;
         self.called_at = -1000.0;
         self.held = false;
@@ -243,6 +252,10 @@ impl Listener {
             return Vec::new();
         }
         match event {
+            #[cfg(all(feature = "mic", not(any(target_os = "macos", target_os = "android"))))]
+            EarEvent::VoiceNotice(msg) => vec![BarVoiceAction::Status(msg.into())],
+            #[cfg(all(feature = "mic", not(any(target_os = "macos", target_os = "android"))))]
+            EarEvent::VoiceSample(..) => Vec::new(),
             EarEvent::Level(l) => {
                 self.level = l;
                 Vec::new()
@@ -253,13 +266,18 @@ impl Listener {
                 self.status = msg.clone();
                 vec![BarVoiceAction::Status(msg)]
             }
-            EarEvent::SpeechStarted => {
-                self.spoke_to = ctx.asking.as_ref().map(|(id, n, _)| (id.clone(), *n));
+            EarEvent::SpeechStarted | EarEvent::UnverifiedSpeech(_) => {
+                let question = ctx.asking.as_ref().map(|(id, n, _)| (id.clone(), *n));
+                if let EarEvent::UnverifiedSpeech(number) = event {
+                    self.checked_question = Some((number, question));
+                } else {
+                    self.spoke_to = question;
+                }
                 let moment = self.moment(now, ctx);
                 let mut out = Vec::new();
                 if ctx.running_count == 0 && (moment.together() || moment.first) {
                     out.push(BarVoiceAction::Prewarm);
-                } else if ctx.running_count == 1 && !self.held && now - self.last_exchange < 3.0 {
+                } else if matches!(event, EarEvent::SpeechStarted) && ctx.running_count == 1 && !self.held && now - self.last_exchange < 3.0 {
                     self.held = true;
                     out.push(BarVoiceAction::Hold);
                 }
@@ -267,6 +285,11 @@ impl Listener {
             }
             EarEvent::Partial(text) => self.on_partial(&text, now, ctx),
             EarEvent::Final(text) => self.on_final(&text, now, ctx),
+            EarEvent::CheckedSpeech(number, text) => {
+                self.spoke_to = self.checked_question.as_ref()
+                    .filter(|(started, _)| *started == number).and_then(|(_, question)| question.clone());
+                self.on_final(&text, now, ctx)
+            }
         }
     }
 
@@ -497,6 +520,8 @@ impl Worker {
         cli: std::path::PathBuf,
         model: std::path::PathBuf,
         silero: Option<std::path::PathBuf>,
+        profile: Option<super::print::Profile>,
+        enrolling: bool,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         use super::vad::{Gate, GateEvent};
@@ -508,7 +533,7 @@ impl Worker {
         let stop = Arc::new(AtomicBool::new(false));
         let (ev_tx, ev_rx) = mpsc::channel::<EarEvent>();
         let (audio_tx, audio_rx) = mpsc::channel::<Vec<i16>>();
-        let (job_tx, job_rx) = mpsc::channel::<(bool, Vec<i16>)>();
+        let (job_tx, job_rx) = mpsc::channel::<(Option<u64>, bool, Vec<i16>)>();
         let wake = Arc::new(wake);
 
         // Self-healing microphone thread (recovers automatically on unplug / stall).
@@ -529,6 +554,7 @@ impl Worker {
         std::thread::spawn(move || {
             let mut gate = Gate::default();
             let mut last_level = 0.0f32;
+            let mut utterance = 0;
             while !gate_stop.load(Ordering::Relaxed) {
                 match audio_rx.recv_timeout(std::time::Duration::from_millis(100)) {
                     Ok(chunk) => {
@@ -539,15 +565,43 @@ impl Worker {
                         }
                         for ev in events {
                             match ev {
-                                GateEvent::SpeechStarted => {
-                                    let _ = gate_ev.send(EarEvent::SpeechStarted);
+                                GateEvent::SpeechStarted if !enrolling => {
+                                    let event = if profile.is_some() {
+                                        utterance += 1;
+                                        EarEvent::UnverifiedSpeech(utterance)
+                                    } else { EarEvent::SpeechStarted };
+                                    let _ = gate_ev.send(event);
                                     gate_wake();
                                 }
+                                GateEvent::SpeechStarted => {}
+                                GateEvent::Pause(_) if enrolling || profile.is_some() => {}
                                 GateEvent::Pause(samples) => {
-                                    let _ = job_tx.send((false, samples));
+                                    let _ = job_tx.send((None, false, samples));
                                 }
                                 GateEvent::Utterance(samples) => {
-                                    let _ = job_tx.send((true, samples));
+                                    if enrolling || profile.is_some() {
+                                        let (sample, frames) = super::print::features(&samples);
+                                        if enrolling {
+                                            let _ = gate_ev.send(EarEvent::VoiceSample(sample, frames));
+                                            gate_wake();
+                                            continue;
+                                        }
+                                        if let Some(profile) = &profile {
+                                            match super::print::compare(profile, &sample, frames) {
+                                                -1 => {
+                                                    let _ = gate_ev.send(EarEvent::VoiceNotice(super::print::DIFFERENT));
+                                                    gate_wake();
+                                                    continue;
+                                                }
+                                                0 => {
+                                                    let _ = gate_ev.send(EarEvent::VoiceNotice(super::print::UNCERTAIN));
+                                                    gate_wake();
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    let _ = job_tx.send((profile.map(|_| utterance), true, samples));
                                 }
                             }
                         }
@@ -565,10 +619,11 @@ impl Worker {
         std::thread::spawn(move || {
             while !tx_stop.load(Ordering::Relaxed) {
                 match job_rx.recv_timeout(std::time::Duration::from_millis(150)) {
-                    Ok((mut is_final, mut samples)) => {
+                    Ok((mut number, mut is_final, mut samples)) => {
                         // Coalesce queued jobs so a slow CPU never falls behind live speech.
-                        while let Ok((next_final, next_samples)) = job_rx.try_recv() {
+                        while let Ok((next_number, next_final, next_samples)) = job_rx.try_recv() {
                             if !is_final || next_final {
+                                number = next_number;
                                 is_final = next_final;
                                 samples = next_samples;
                             }
@@ -584,7 +639,9 @@ impl Worker {
                             "Openfall",
                         ) {
                             Ok(text) if !text.is_empty() => {
-                                let ev = if is_final {
+                                let ev = if let Some(number) = number {
+                                    EarEvent::CheckedSpeech(number, text)
+                                } else if is_final {
                                     EarEvent::Final(text)
                                 } else {
                                     EarEvent::Partial(text)
@@ -663,6 +720,32 @@ mod tests {
         let back = wd.tick(8.3, Some("Desk Mic"));
         assert!(!back.reopen);
         assert_eq!(back.trouble_changed, Some(None));
+    }
+
+    #[test]
+    fn unverified_voice_prewarms_but_does_not_pause_a_task() {
+        let mut ear = Listener::default();
+        ear.turn_on(10.0);
+        let idle = BarVoiceContext { inside: true, ..Default::default() };
+        assert_eq!(ear.on_event(EarEvent::UnverifiedSpeech(1), 10.5, &idle), vec![BarVoiceAction::Prewarm]);
+        ear.note_exchange(10.5);
+        let busy = BarVoiceContext { running_count: 1, single_running_id: Some("task".into()), ..idle };
+        assert!(ear.on_event(EarEvent::UnverifiedSpeech(2), 11.0, &busy).is_empty());
+        assert_eq!(ear.on_event(EarEvent::SpeechStarted, 11.5, &busy), vec![BarVoiceAction::Hold]);
+    }
+
+    #[test]
+    fn checked_voice_cannot_use_the_next_utterances_approval_context() {
+        let mut ear = Listener::default();
+        ear.turn_on(10.0);
+        let mut ctx = BarVoiceContext { inside: true, running_count: 1, ..Default::default() };
+        ear.on_event(EarEvent::UnverifiedSpeech(1), 11.0, &ctx);
+        ctx.asking = Some(("task".into(), 1, "Send this?".into()));
+        ear.on_event(EarEvent::UnverifiedSpeech(2), 12.0, &ctx);
+        let late = ear.on_event(EarEvent::CheckedSpeech(1, "yes".into()), 13.0, &ctx);
+        assert_eq!(late, vec![BarVoiceAction::AskAgain("Please answer yes or no.".into())]);
+        let current = ear.on_event(EarEvent::CheckedSpeech(2, "yes".into()), 14.0, &ctx);
+        assert!(matches!(current.as_slice(), [BarVoiceAction::Answer { id, n: 1, .. }] if id == "task"));
     }
 
     #[test]

@@ -18,6 +18,63 @@ final class Voice {
     private ParcelFileDescriptor source;
     private int failures;
     private boolean fallback;
+    private final VoicePrint voicePrint;
+    private float[] profile, enrollment;
+    private int sentences;
+
+    boolean printOn() { return profile != null; }
+    boolean enrolling() { return enrollment != null; }
+    boolean canCheckVoice() { return Build.VERSION.SDK_INT >= 33 && !fallback && available(context) && VoicePrint.available(); }
+    String prompt() { return "Say short sentence " + (sentences + 1) + " of 3."; }
+
+    void startVoicePrint() {
+        if (!canCheckVoice() || !owner.mic() || owner.locked() || owner.running()) return;
+        quiet();
+        enrollment = new float[24];
+        sentences = 0;
+        notice(prompt());
+        owner.start(false);
+        listen();
+    }
+    void abandonEnrollment() { enrollment = null; }
+    void cancelVoicePrint() { owner.pause(); }
+    void removeVoicePrint() {
+        if (!voicePrint.remove()) { notice("Could not remove your voice print."); return; }
+        profile = null;
+        quiet();
+        listen();
+        notice("Only my voice is off.");
+    }
+    private void notice(String text) {
+        android.widget.Toast.makeText(context,text,android.widget.Toast.LENGTH_SHORT).show();
+    }
+    private void captured(String words) {
+        float[] bands = new float[8];
+        VoicePrint.Capture capture = audio == null ? null : audio.samples();
+        int frames = capture == null ? 0 : capture.read(bands);
+        reset(100);
+        if (enrollment != null) {
+            if (frames < 7) { notice("Could not hear enough of that sentence. Try again."); return; }
+            System.arraycopy(bands,0,enrollment,sentences++ * bands.length,bands.length);
+            if (!VoicePrint.consistent(enrollment,sentences)) {
+                sentences = 0;
+                notice(VoicePrint.RETRY);
+                return;
+            }
+            if (sentences < 3) { notice(prompt()); return; }
+            if (voicePrint.save(enrollment)) {
+                profile = enrollment;
+                notice("Only my voice is on.");
+            } else notice("Could not save your voice print.");
+            cancelVoicePrint();
+            return;
+        }
+        if (words.isEmpty()) return;
+        int match = VoicePrint.compare(profile,bands,frames);
+        if (match < 0) { notice(VoicePrint.OTHER); return; }
+        if (match == 0) notice(VoicePrint.UNSURE);
+        owner.heard(words);
+    }
 
     boolean live() { return audio != null ? audio.capturing : mic != null; }
     void capture(Audio from) {
@@ -37,7 +94,12 @@ final class Voice {
         ui.post(() -> { if (audio == from && from.capturing && owner.canListen()) recognize(); });
     }
 
-    Voice(Session owner, Context context) { this.owner = owner; this.context = context; }
+    Voice(Session owner, Context context) {
+        this.owner = owner;
+        this.context = context;
+        voicePrint = new VoicePrint(context);
+        profile = voicePrint.load();
+    }
 
     void quiet() {
         if (audio != null) {
@@ -77,6 +139,14 @@ final class Voice {
 
     void listen() {
         if (!owner.canListen() || mic != null || speaker != null || audio != null) return;
+        if ((profile != null || enrollment != null) && !canCheckVoice()) {
+            enrollment = null;
+            owner.listening = false;
+            owner.reply = VoicePrint.UNAVAILABLE;
+            notice(owner.reply);
+            owner.draw();
+            return;
+        }
         if (!available(context)) {
             noSpeech();
             return;
@@ -104,7 +174,7 @@ final class Voice {
                     return list == null || list.isEmpty() || list.get(0) == null ? "" : list.get(0);
                 }
                 public void onPartialResults(Bundle b) {
-                    if (!owner.turn.accept(id)) return;
+                    if (!owner.turn.accept(id) || profile != null || enrollment != null) return;
                     String said = first(b);
                     if (Turn.stop(said) && owner.running()) owner.stop();
                     else if (owner.first() && !said.isEmpty()) { owner.words = said; owner.draw(); }
@@ -113,8 +183,11 @@ final class Voice {
                     if (!owner.turn.accept(id)) return;
                     String words = first(b);
                     failures = 0;
-                    reset(100);
-                    owner.heard(words);
+                    if (profile != null || enrollment != null) captured(words);
+                    else {
+                        reset(100);
+                        owner.heard(words);
+                    }
                     listen();
                     owner.draw();
                 }
@@ -122,7 +195,8 @@ final class Voice {
                     if (!owner.turn.accept(id)) return;
                     if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                         failures = 0;
-                        reset(120);
+                        if (enrollment != null) captured("");
+                        else reset(120);
                         if (audio == null) ui.postDelayed(Voice.this::listen,120);
                         owner.draw();
                     } else if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
@@ -139,7 +213,7 @@ final class Voice {
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS,true)
                 .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE,true);
             if (audio != null && Build.VERSION.SDK_INT >= 33) {
-                source = audio.source();
+                source = audio.source(profile != null || enrollment != null);
                 intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE,source)
                     .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE,16000)
                     .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT,1)
@@ -153,6 +227,7 @@ final class Voice {
 
     private void noSpeech() {
         quiet();
+        enrollment = null;
         owner.listening = false;
         owner.reply = "On-device speech is unavailable. Hold the island to type.";
         owner.draw();

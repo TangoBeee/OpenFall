@@ -32,7 +32,7 @@ if [ "${1:-}" = mini ] && [ "$#" -eq 1 ]; then
 fi
 app="$dir/Check.app/Contents"
 mkdir -p "$dir/src" "$app/MacOS" "$app/Resources"
-for f in main Mini Shortcut Menu PermissionDrag Welcome CursorOverlay Listening Answer Ear Meaning Meant Mic Hearing Turn Tasks BackgroundCard Island Motion Bubble Later Automatic Auto Watch Checks; do
+for f in main Mini Shortcut Menu PermissionDrag Welcome CursorOverlay Listening Answer Ear VoicePrint Meaning Meant Mic Hearing Turn Tasks BackgroundCard Island Motion Bubble Later Automatic Auto Watch Checks; do
   # The same code, with windows that stay invisible and no icon in the Dock.
   sed -e 's/setActivationPolicy(\.regular)/setActivationPolicy(.accessory)/g' -e 's/activationPolicy() == \.regular/activationPolicy() == .accessory/g' \
     -e 's/\.orderFrontRegardless()/.unseenFront()/g' -e 's/\.makeKeyAndOrderFront(nil)/.unseenFront()/g' -e 's/alphaValue = 1/alphaValue = 0/g' "native/macos/$f.swift" > "$dir/src/$f.swift"
@@ -50,7 +50,8 @@ cp native/macos/meant/meant.bin "$app/Resources/"
 sed -e 's/org\.openfall\.composer/org.openfall.uicheck/' native/macos/Info.plist > "$app/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :LSUIElement bool true' "$app/Info.plist" 2>/dev/null || true
 grep -q org.openfall.uicheck "$app/Info.plist"
-swiftc -suppress-warnings -D CHECK_UI -module-cache-path "$PWD/build/swift-cache" -target "${MAC_ARCH:-$(uname -m)}-apple-macos14.0" "$dir"/src/*.swift -o "$app/MacOS/OpenfallUI"
+xcrun clang -arch "${MAC_ARCH:-$(uname -m)}" -O2 -mmacosx-version-min=14.0 -c native/voice/print.c -o "$dir/voice-print.o"
+swiftc -import-objc-header native/voice/print.h -suppress-warnings -D CHECK_UI -module-cache-path "$PWD/build/swift-cache" -target "${MAC_ARCH:-$(uname -m)}-apple-macos14.0" "$dir"/src/*.swift "$dir/voice-print.o" -o "$app/MacOS/OpenfallUI"
 codesign --force --sign - "$dir/Check.app" 2>/dev/null
 failed=0
 # In this order: "resume" and "finished" go on from what "save" left.

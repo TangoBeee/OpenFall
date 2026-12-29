@@ -76,6 +76,7 @@ extension Composer {
   func listenOff(_ why: String) {
     guard listening else { return }
     leaveOffer()
+    voiceEnrollment = nil
     if shortcutListening { setupDefaults.set(false, forKey: ShortcutAgent.microphone) }
     shortcutListening = false
     listening = false
@@ -180,6 +181,14 @@ extension Composer {
   private func openEar() {
     let ear = Ear()
     self.ear = ear
+    ear.voicePrint = voicePrint
+    ear.enrolling = voiceEnrollment != nil
+    ear.onVoiceSample = { [weak self] in self?.enrollVoice($0, $1) }
+    ear.onVoiceNotice = { [weak self] in self?.show($0) }
+    ear.onVoiceStart = { [weak self] in
+      guard let self, self.run == nil, self.warm == nil, self.moment.together else { return }
+      self.prewarm()
+    }
     // To look for the voice takes a moment, which nobody should wait for later.
     DispatchQueue.global(qos: .utility).async { _ = Speaker.best }
     ear.onWords = { [weak self] in self?.heardSoFar($0) }
@@ -281,6 +290,7 @@ extension Composer {
     if !aside { told = "" }
     let ready = !shortcutListening || ear?.receivedSound == true
     placeholder(!listening ? Self.idle : ShortcutVoice.status(ready: ready, trouble: trouble, active: aside ? Self.byName : Self.hearing))
+    if let samples = voiceEnrollment { placeholder("Say short sentence \(samples.count + 1) of 3.") }
     mic.turn(listening ? .hears : .mic, listening ? "Stop listening" : "Dictate on this Mac")
     // A call can be long: it is enough to be told once.
     if aside, told.isEmpty {

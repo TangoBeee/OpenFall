@@ -44,6 +44,13 @@ done
 cp -R android "$fixture/"
 printf '#!/bin/sh\nexit 0\n' > "$fixture/bin/cargo"
 cp "$fixture/bin/cargo" "$bin/llvm-strip"
+cat > "$bin/aarch64-linux-android30-clang" <<'TOOL'
+#!/bin/sh
+case "$*" in
+    *native/voice/print.c*native/voice/android.c*libopenfall_voice.so) exit 0 ;;
+    *) exit 44 ;;
+esac
+TOOL
 cat > "$sdk35/build-tools/35/aapt2" <<'TOOL'
 #!/bin/sh
 [ "$1" = link ] || exit 0

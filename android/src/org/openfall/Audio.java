@@ -12,6 +12,8 @@ final class Audio implements Runnable {
     volatile long resume;
     private volatile OutputStream pipe;
     private volatile boolean pending;
+    private volatile VoicePrint.Capture samples;
+    VoicePrint.Capture samples() { return samples; }
 
     Audio(Voice voice) { this.voice = voice; }
 
@@ -19,11 +21,13 @@ final class Audio implements Runnable {
         resume = android.os.SystemClock.elapsedRealtime()+delay;
         OutputStream old = pipe;
         pipe = null;
+        samples = null;
         pending = false;
         if (old != null) try { old.close(); } catch (IOException ignored) {}
     }
 
-    ParcelFileDescriptor source() throws IOException {
+    ParcelFileDescriptor source(boolean checkVoice) throws IOException {
+        samples = checkVoice ? new VoicePrint.Capture() : null;
         ParcelFileDescriptor[] pair = ParcelFileDescriptor.createPipe();
         pipe = new ParcelFileDescriptor.AutoCloseOutputStream(pair[1]);
         return pair[0];
@@ -77,7 +81,12 @@ final class Audio implements Runnable {
                 OutputStream out = pipe;
                 if (out != null) {
                     try {
-                        while (!recent.isEmpty() && out == pipe) out.write(recent.remove());
+                        VoicePrint.Capture capture = samples;
+                        while (!recent.isEmpty() && out == pipe) {
+                            byte[] next = recent.remove();
+                            if (capture != null) capture.add(next);
+                            out.write(next);
+                        }
                         if (quiet > 45 && out == pipe) { out.close(); pipe = null; }
                     } catch (IOException ended) { if (pipe == out) pipe = null; }
                 }

@@ -5,7 +5,7 @@
 //! It is off when the memory is off, and "forget" empties it too.
 use super::*;
 use crate::engine::disclosure::Disclosure;
-use std::{cell::RefCell, fs, io::Write, path::{Path, PathBuf}};
+use std::{cell::RefCell, fs, io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}};
 
 /// So many tasks are kept, for so many days, and so much of each.
 const TASKS: usize = 100;
@@ -252,8 +252,19 @@ fn tidy(dir: &Path) {
 pub(crate) fn show(last: usize) -> String { dir().map(|d| show_in(&d, last)).unwrap_or_default() }
 fn show_in(dir: &Path, last: usize) -> String {
     let all = files(dir);
-    let text = all[all.len().saturating_sub(last)..].iter().filter_map(|f| fs::read_to_string(f).ok()).collect::<Vec<_>>().join("\n");
+    let text = all[all.len().saturating_sub(last)..].iter().filter_map(|f| tail(f).ok()).collect::<Vec<_>>().join("\n");
     if text.is_empty() { "Nothing yet.".into() } else { text.trim_end().to_string() }
+}
+fn tail(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let end = file.metadata()?.len();
+    let start = end.saturating_sub(MOST as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(end - start).read_to_end(&mut bytes)?;
+    let mut lines = bytes.split_inclusive(|&b| b == b'\n');
+    if start > 0 { lines.next(); }
+    Ok(lines.filter(|line| line.ends_with(b"\n")).filter_map(|line| std::str::from_utf8(line).ok()).collect())
 }
 pub(crate) fn clear() { if let Some(dir) = dir() { clear_in(&dir); } }
 fn clear_in(dir: &Path) { for f in files(dir) { let _ = fs::remove_file(f); } }
@@ -267,6 +278,19 @@ mod tests {
     use serde_json::json;
     fn place(name: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("openfall-diary-{name}-{}", std::process::id())); let _ = fs::remove_dir_all(&d); d }
     fn fine(t: &str) -> Result<Outcome> { Ok(Outcome { message: t.into(), ok: true }) }
+
+    #[test]
+    fn diary_reads_complete_lines_from_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("20000101-000000-1.txt");
+        let mut data = b"old text\n".repeat(MOST);
+        data.extend_from_slice(b"\nvalid step\n\xffbroken line\nEND complete\nunfinished");
+        fs::write(path, data).unwrap();
+        let log = show_in(dir.path(), 1);
+        assert!(log.ends_with("valid step\nEND complete"), "{log}");
+        assert!(!log.contains("broken line") && !log.contains("unfinished"));
+        assert!(log.len() <= MOST);
+    }
 
     #[test]
     fn later_log_keeps_only_the_outcome() {

@@ -107,6 +107,8 @@ public final class Main extends Activity {
     }
 
     @Override protected void onPause() {
+        if (session.voice.enrolling()) session.voice.cancelVoicePrint();
+        if (page == 11) settingText = "";
         if (session.screen == this) session.screen = null;
         session.draw();
         super.onPause();
@@ -323,7 +325,7 @@ public final class Main extends Activity {
             at.topMargin = dp(16);
             column.addView(mark,at);
         }
-        TextView title = text(new String[]{"Openfall","Let it use the screen","Talk to it","Choose your AI","Openfall","Settings",maker.title,"Linked devices","Memory","API spending","Scheduled tasks"}[page],28,ink);
+        TextView title = text(new String[]{"Openfall","Let it use the screen","Talk to it","Choose your AI","Openfall","Settings",maker.title,"Linked devices","Memory","API spending","Scheduled tasks","What Openfall did lately"}[page],28,ink);
         title.setAccessibilityHeading(true);
         add(title,page == 5 ? 8 : 16);
         switch (page) {
@@ -353,12 +355,13 @@ public final class Main extends Activity {
             case 7:
                 linkedPage();
                 break;
-            case 8: case 9: case 10:
+            case 8: case 9: case 10: case 11:
                 enginePage();
                 break;
             default:
                 options();
         }
+        if (page == 11 && !settingText.isEmpty()) scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
         if (changed && android.animation.ValueAnimator.areAnimatorsEnabled()) {
             column.setAlpha(0);
             column.setTranslationX(dp(back ? -16 : 16));
@@ -550,6 +553,7 @@ public final class Main extends Activity {
         row(first,"Memory","→",() -> openEnginePage(8));
         row(first,"API spending","→",() -> openEnginePage(9));
         row(first,"Scheduled tasks","→",() -> openEnginePage(10));
+        row(first,"What Openfall did lately…","→",() -> openEnginePage(11));
         LinearLayout island = group();
         boolean dot = prefs.getBoolean("dot",true);
         row(island,"Dot at the edge",dot,() -> {
@@ -572,6 +576,21 @@ public final class Main extends Activity {
             away = true;
             if (session.mic()) app();
             else requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},4);
+        });
+        Voice voice = session.voice;
+        String print = voice.enrolling() ? voice.prompt() : voice.printOn() ? "On" : voice.canCheckVoice() ? "Off" : "Unavailable";
+        row(phone,"Only my voice",print,() -> {
+            android.app.AlertDialog.Builder dialog = new android.app.AlertDialog.Builder(this).setTitle("Only my voice");
+            if (voice.enrolling()) dialog.setMessage(voice.prompt())
+                .setPositiveButton("Cancel setup",(d,w) -> { voice.cancelVoicePrint(); show(5); });
+            else if (voice.printOn()) dialog.setMessage("Your voice print stays on this device.")
+                .setPositiveButton("Remove voice print",(d,w) -> { voice.removeVoicePrint(); show(5); });
+            else if (!voice.canCheckVoice()) dialog.setMessage(VoicePrint.UNAVAILABLE);
+            else if (!session.mic()) dialog.setMessage("Allow the microphone to set up Only my voice.");
+            else if (session.running()) dialog.setMessage("Finish the current task first.");
+            else dialog.setMessage("Say three short sentences. Your voice print stays on this device.")
+                .setPositiveButton("Set up",(d,w) -> { voice.startVoicePrint(); show(5); });
+            dialog.setNegativeButton("Close",null).show();
         });
         boolean free = getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
         row(phone,"Battery",free ? "Always ready" : "Limited",() -> { away = true; settings(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS); });
@@ -597,9 +616,9 @@ public final class Main extends Activity {
         new Thread(() -> {
             String content, state = "";
             try {
-                String command = current == 8 ? "memory" : current == 9 ? "spending" : "later";
+                String command = current == 8 ? "memory" : current == 9 ? "spending" : current == 10 ? "later" : "log";
                 if (change != null) session.setting(command,change);
-                content = session.setting(command);
+                content = current == 11 ? session.setting(command,"30") : session.setting(command);
                 if (current == 8) state = session.setting("memory","state");
             } catch (Exception failed) {
                 content = "Could not read or update this setting.";
@@ -652,10 +671,20 @@ public final class Main extends Activity {
                 loadEnginePage(value);
             });
             row(actions,"Turn off daily limit","→",() -> loadEnginePage("off"));
+        } else if (page == 11) {
+            label("Your last tasks, their steps, and what happened. This log stays on this device.");
+            LinearLayout actions = group();
+            row(actions,"Copy","→",() -> getSystemService(ClipboardManager.class)
+                .setPrimaryClip(ClipData.newPlainText("What Openfall did lately",settingText)));
+            row(actions,"Clear","→",() -> loadEnginePage("clear"));
         } else {
             label("Tasks and reminders run during an unlocked Openfall session. Say “what is scheduled” or “cancel the reminder”.");
         }
-        if (!settingText.isEmpty()) add(text(settingText,16,ink),12);
+        if (!settingText.isEmpty()) {
+            TextView contents = text(settingText,16,ink);
+            if (page == 11) contents.setTextIsSelectable(true);
+            add(contents,12);
+        }
     }
 
     void openLinks() {
@@ -863,7 +892,10 @@ public final class Main extends Activity {
         if (page == 7) {
             if (linkForm != 0 && !linking) { linkForm = 0; show(7); } else show(5);
         } else if (page >= 8) show(5);
-        else if (page == 5) show(4);
+        else if (page == 5) {
+            if (session.voice.enrolling()) session.voice.cancelVoicePrint();
+            show(4);
+        }
         else if (page == 6) show(3);
         else if (page == 3 && prefs.getBoolean("ready",false)) show(5);
         else if (page > 0 && page < 4) show(page-1);

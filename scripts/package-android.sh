@@ -37,6 +37,7 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page
 export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 cargo build --offline --locked --release --no-default-features -p openfall --target aarch64-linux-android
 "$bin/llvm-strip" -o "$work/lib/arm64-v8a/libopenfall.so" "${CARGO_TARGET_DIR:-target}/aarch64-linux-android/release/openfall"
+"$CC_aarch64_linux_android" -O2 -shared -Wl,-z,max-page-size=16384 native/voice/print.c native/voice/android.c -lm -o "$work/lib/arm64-v8a/libopenfall_voice.so"
 "$tools/aapt2" compile --dir android/res -o "$work/res.zip"
 manifest=android/AndroidManifest.xml
 out=build/openfall.apk
@@ -67,7 +68,7 @@ cp THIRD-PARTY.md "$work/"
 mkdir -p "$work/assets"
 cp native/macos/meant/meant.bin "$work/assets/"
 cp native/macos/meant/NOTICE "$work/assets/speech-NOTICE"
-(cd "$work" && zip -q -0 raw.apk THIRD-PARTY.md assets/meant.bin assets/speech-NOTICE classes.dex lib/arm64-v8a/libopenfall.so)
+(cd "$work" && zip -q -0 raw.apk THIRD-PARTY.md assets/meant.bin assets/speech-NOTICE classes.dex lib/arm64-v8a/libopenfall.so lib/arm64-v8a/libopenfall_voice.so)
 "$tools/zipalign" -f 4 "$work/raw.apk" "$work/aligned.apk"
 # Android updates an installed app only with the same key. Give the permanent one for releases, with
 # its password in a file; without it a debug key is made once and kept in the build folder.

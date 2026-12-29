@@ -152,6 +152,13 @@ struct Bar {
     #[cfg(feature = "mic")]
     ear_worker: Option<crate::voice::ear::Worker>,
     voice_consent: bool,
+    diary: Option<String>,
+    #[cfg(feature = "mic")]
+    voice_print: Option<crate::voice::print::Profile>,
+    #[cfg(feature = "mic")]
+    voice_enrollment: Option<Vec<crate::voice::print::Sample>>,
+    #[cfg(feature = "mic")]
+    voice_notice: Option<(&'static str, Instant)>,
     voice_download: Option<mpsc::Receiver<Result<(), String>>>,
     place_bar: bool,
 }
@@ -799,11 +806,12 @@ impl Bar {
                 };
                 let silero = crate::voice::whisper::find_silero_model();
                 let wake_ctx = ctx.clone();
-                self.ear_worker = Some(crate::voice::ear::Worker::start(cli, model, silero, move || {
+                self.ear_worker = Some(crate::voice::ear::Worker::start(cli, model, silero,
+                    self.voice_print, self.voice_enrollment.is_some(), move || {
                     wake_ctx.request_repaint();
                 }));
                 let actions = self.ear.turn_on(self.started.elapsed().as_secs_f64());
-                self.apply_voice_actions(actions, ctx);
+                if self.voice_enrollment.is_none() { self.apply_voice_actions(actions, ctx); }
             }
         }
     }
@@ -811,6 +819,7 @@ impl Bar {
         #[cfg(feature = "mic")]
         {
             self.ear_worker = None;
+            self.voice_enrollment = None;
         }
         let actions = self.ear.turn_off();
         for action in actions {
@@ -860,6 +869,38 @@ impl Bar {
                 }
             }
             for ev in events {
+                use crate::voice::ear::EarEvent;
+                if !self.is_listening() { break; }
+                match ev {
+                    EarEvent::VoiceSample(sample, frames) => {
+                        let Some(samples) = &mut self.voice_enrollment else { continue };
+                        if frames < 7 {
+                            self.result = "Could not hear enough of that sentence. Try again.".into();
+                            continue;
+                        }
+                        samples.push(sample);
+                        if !crate::voice::print::consistent(samples) {
+                            samples.clear();
+                            self.result = crate::voice::print::RETRY.into();
+                            continue;
+                        }
+                        self.result.clear();
+                        if samples.len() < 3 { continue; }
+                        let profile = [samples[0], samples[1], samples[2]];
+                        self.stop_listening();
+                        let saved = crate::providers::config_dir()
+                            .is_some_and(|d| crate::voice::print::save(&d, &profile).is_ok());
+                        if saved { self.voice_print = Some(profile); }
+                        self.result = if saved { "Only my voice is on." } else { "Could not save your voice print." }.into();
+                        continue;
+                    }
+                    EarEvent::VoiceNotice(msg) => {
+                        self.voice_notice = Some((msg, Instant::now()));
+                        ctx.request_repaint_after(Duration::from_secs(4));
+                        continue;
+                    }
+                    _ => {}
+                }
                 let vctx = self.voice_context();
                 let now = self.started.elapsed().as_secs_f64();
                 let actions = self.ear.on_event(ev, now, &vctx);
@@ -1240,6 +1281,13 @@ impl Bar {
         }
         changed
     }
+    fn use_live_voice(&self) -> bool {
+        #[cfg(feature = "mic")]
+        { self.provider == "realtime" && self.voice_print.is_none() }
+        #[cfg(not(feature = "mic"))]
+        { false }
+    }
+
     fn on_summon(&mut self, ctx: &egui::Context) {
         self.linked.ready(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -1248,14 +1296,14 @@ impl Bar {
             self.stop_listening();
             return;
         }
-        if !(cfg!(feature = "mic") && self.provider == "realtime")
-            && crate::voice::whisper::model_status() == crate::voice::whisper::ModelStatus::NeedsConsent
+        let use_live = self.use_live_voice();
+        if !use_live && crate::voice::whisper::model_status() == crate::voice::whisper::ModelStatus::NeedsConsent
         {
             self.voice_consent = true;
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
             return;
         }
-        let voice_ready = (cfg!(feature = "mic") && self.provider == "realtime") || super::shortcut::whisper_ready();
+        let voice_ready = use_live || super::shortcut::whisper_ready();
         match super::shortcut::summon_mode(
             cfg!(feature = "mic"),
             super::shortcut::mic_available(),
@@ -1263,7 +1311,7 @@ impl Bar {
             voice_ready,
         ) {
             super::shortcut::SummonMode::Listen => {
-                if cfg!(feature = "mic") && self.provider == "realtime" {
+                if use_live {
                     if self.live.is_none() {
                         match Live::start(&self.model) {
                             Ok(live) => {
@@ -1428,7 +1476,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 card_pictures: HashMap::new(),
                 procs: HashMap::new(),
                 checking: None,
-                checks: !review && dir.is_some_and(|d| !d.join("checks-off").exists()),
+                checks: !review && dir.as_ref().is_some_and(|d| !d.join("checks-off").exists()),
                 #[cfg(feature = "realtime")]
                 ext: crate::browser::bridge::state_dir().ok().is_some_and(|d| crate::browser::bridge::status(&d) != crate::browser::bridge::Status::Off),
                 warm: None,
@@ -1438,6 +1486,13 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 #[cfg(feature = "mic")]
                 ear_worker: None,
                 voice_consent: false,
+                diary: None,
+                #[cfg(feature = "mic")]
+                voice_print: if review { None } else { dir.as_deref().and_then(crate::voice::print::load) },
+                #[cfg(feature = "mic")]
+                voice_enrollment: None,
+                #[cfg(feature = "mic")]
+                voice_notice: None,
                 voice_download: None,
                 place_bar: !review,
             }))

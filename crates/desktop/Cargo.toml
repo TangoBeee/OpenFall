@@ -52,3 +52,6 @@ futures-lite = "2"
 [dev-dependencies]
 tempfile = "3"
 rquickjs = { version = "0.15", default-features = false }
+
+[build-dependencies]
+cc = "1"

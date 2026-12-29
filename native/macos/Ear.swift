@@ -15,6 +15,14 @@ protocol Writer: AnyObject {
 /// finished, or when speech recognition has to start again.
 final class Ear {
   /// Words so far in the current sentence, each time they change.
+  var voicePrint: VoicePrint?
+  var enrolling = false
+  var onVoiceSample: ([Float], Int32) -> Void = { _, _ in }
+  var onVoiceNotice: (String) -> Void = { _ in }
+  var onVoiceStart: () -> Void = {}
+  private var voiceAudio: [Float] = []
+  private var checksVoice: Bool { voicePrint != nil || enrolling }
+
   var onWords: (String) -> Void = { _ in }
   /// What the second engine heard at a pause, which for one short word is sooner than the first, and
   /// how sure it was.
@@ -192,6 +200,7 @@ final class Ear {
     turn = UUID()
     let current = turn
     text = ""; head = ""; latest = ""; opened = ""; judged = ("", nil); closing = false; began = now; wordsAt = now; retryAt = 0
+    voiceAudio = []
     others = []; pause = (0, "", "", nil, 0); spokeAt = 0; spoken = 0; working = false; waiting = false
     lock.lock()
     let last = [writing, ending]
@@ -199,6 +208,11 @@ final class Ear {
     lock.unlock()
     ending = nil
     last.forEach { $0?.cancel() }
+    if enrolling {
+      lock.lock(); sound.forget(before: from); lock.unlock()
+      schedule()
+      return
+    }
     let next = writer(Vocabulary.hints(names), fresh) { [weak self] words, others, final, failed in
       guard let self, self.turn == current else { return }
       self.others = others
@@ -254,7 +268,7 @@ final class Ear {
       owed = false
       doubt = 8
       schedule()
-      if !closing && !final { onWords(words) }
+      if !closing && !final && !checksVoice { onWords(words) }
     }
     guard final || failed else { return }
     if text.isEmpty || failed && !final && !closing && !repeated { repeated = !text.isEmpty; retry() }
@@ -277,7 +291,20 @@ final class Ear {
     let whole = !pause.heard.isEmpty && (closing ? voiceEnd : voiceAt) - pause.upTo <= 0.25
     let said = whole ? pause.heard : first, sure = whole ? pause.sure : nil
     let also = Self.different(said, [pause.heard, pause.plain, first].filter { !$0.isEmpty } + others)
-    if closing { begin() } else { drop() }
+    if checksVoice {
+      let sound = closing ? voiceAudio : sentence(from: voiceFrom)
+      let (bands, frames) = VoicePrint.features(sound)
+      if closing { begin() } else { drop() }
+      if enrolling { onVoiceSample(bands, frames); return }
+      if let match = voicePrint?.match(bands, frames), !said.isEmpty {
+        if match < 0 { onVoiceNotice(VoicePrint.different); return }
+        if match == 0 {
+          onSaid(said, also, sure)
+          onVoiceNotice(VoicePrint.uncertain)
+          return
+        }
+      }
+    } else if closing { begin() } else { drop() }
     if !said.isEmpty { onSaid(said, also, sure) }
   }
   /// The voice paused or the sentence is over: the second engine hears it from its start.
@@ -295,7 +322,7 @@ final class Ear {
       self.pause.heard = Vocabulary.mended(heard, told: self.text, names: known)
       self.pause.plain = heard.text
       self.pause.sure = heard.sure
-      if self.waiting { self.deliver() } else if !self.closing, !heard.text.isEmpty { self.onPause(self.pause.heard, heard.sure) }
+      if self.waiting { self.deliver() } else if !self.closing, !self.checksVoice, !heard.text.isEmpty { self.onPause(self.pause.heard, heard.sure) }
     }
   }
   /// Follow the room's quiet level down at once and up slowly, an eighth in a second; a voice
@@ -314,6 +341,7 @@ final class Ear {
       spokeAt = now
       // The voice began a little before it was loud.
       if !owed { lock.lock(); voiceFrom = sound.end - Int(0.8 * Sound.rate); lock.unlock() }
+      if voicePrint != nil, !enrolling { onVoiceStart() }
       schedule()
     }
   }
@@ -336,6 +364,10 @@ final class Ear {
     if closing {
       // The final words are late: use what was heard.
       if now - closedAt > (waiting ? 0.5 : wordsAt < voiceEnd + 0.15 ? 2 : 0.7) { deliver() }
+      return
+    }
+    if enrolling {
+      if spokeAt > 0, now - voiceAt >= 0.7 || now - spokeAt >= 8 { deliver() }
       return
     }
     // The voice paused. Words follow it by a moment, which is time enough for a second hearing.
@@ -368,7 +400,7 @@ final class Ear {
     let quiet = now - wordsAt
     if quiet >= 0.35, opened != text, Self.bareOpen(text), !Self.unfinished(text), nothingFollows(quiet) {
       opened = text
-      onOpening(text.trimmingCharacters(in: CharacterSet(charactersIn: ".?! ")))
+      if !checksVoice { onOpening(text.trimmingCharacters(in: CharacterSet(charactersIn: ".?! "))) }
     }
     if quiet >= 0.2, now - voiceAt >= 0.2, judged.text != text {
       judged = (text, finished(sentence()))
@@ -395,6 +427,7 @@ final class Ear {
     closedAt = now
     voiceEnd = voiceAt
     schedule()
+    if checksVoice { voiceAudio = sentence(from: voiceFrom) }
     lock.lock()
     from = sound.end
     ending = writing

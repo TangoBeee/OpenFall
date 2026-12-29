@@ -8,3 +8,6 @@ pub(crate) mod audio;
 pub(crate) mod mic;
 #[cfg(feature = "realtime")]
 pub(crate) mod realtime;
+#[cfg(all(feature = "mic", not(target_os = "android"), any(test, not(target_os = "macos"))))]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) mod print;

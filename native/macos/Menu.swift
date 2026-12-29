@@ -793,6 +793,14 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     voice.isEnabled = !locked && selection == nil
     voice.state = voiceMode ? .on : .off
     voice.toolTip = "With the microphone on, keep talking. Say “stop listening” to end. Speech becomes text on this Mac, and only requests go to the selected agent."
+    let printMenu = NSMenu()
+    let printing = setting("Only my voice", voiceEnrollment != nil ? "Setting up" : voicePrint == nil ? "Off" : "On", "waveform")
+    printing.submenu = printMenu
+    printing.isEnabled = !locked && !settingUp
+    if voiceEnrollment != nil { add(printMenu,"Cancel",#selector(cancelVoicePrint)) }
+    else if voicePrint != nil { add(printMenu,"Remove voice print",#selector(removeVoicePrint)) }
+    else { add(printMenu,"Set up",#selector(setupVoicePrint)) }
+    printing.toolTip = "Your voice print stays on this device."
     let automaticRow = row("Automatic tasks", "clock.arrow.circlepath", #selector(toggleAutomatic))
     automaticRow.state = automatic ? .on : .off
     automaticRow.isEnabled = automatic || warmable.contains(agent)

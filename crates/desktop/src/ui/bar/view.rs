@@ -148,8 +148,8 @@ impl eframe::App for Bar {
                                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., if self.expanded { 260. } else { 160. })));
                             }
                         }
-                        // Realtime agent uses Live; every other agent uses continuous local listening.
-                        if cfg!(feature = "mic") && self.provider == "realtime" {
+                        // Only on-device listening can check a speaker before forwarding the request.
+                        if self.live.is_some() || (!self.is_listening() && self.use_live_voice()) {
                             let label = if self.live.is_some() { "■" } else { "🎤" };
                             let hint = if self.live.is_some() { "Stop listening" } else { "Talk to Openfall" };
                             if ui.button(label).on_hover_text(hint).clicked() {
@@ -190,6 +190,17 @@ impl eframe::App for Bar {
                         close()
                     }
                 });
+                #[cfg(feature = "mic")]
+                if let Some(samples) = &self.voice_enrollment {
+                    ui.label(format!("Say short sentence {} of 3.", samples.len() + 1));
+                    if self.expanded && !self.result.is_empty() { ui.label(&self.result); }
+                }
+                #[cfg(feature = "mic")]
+                if let Some((notice, at)) = self.voice_notice.filter(|(_, at)| at.elapsed() < Duration::from_secs(4)) {
+                    ui.small(notice);
+                    ctx.request_repaint_after(Duration::from_secs(4).saturating_sub(at.elapsed()));
+                    if !self.expanded { ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.))); }
+                }
                 if self.expanded {
                     egui::ScrollArea::vertical()
                         .max_height(180.)
@@ -226,6 +237,10 @@ impl eframe::App for Bar {
                             if self.procs.is_empty() && self.live.is_none() && !self.is_listening() {
                                 self.tools(ui);
                                 if self.practice.is_some() || self.preview.is_some() || self.pulling { return; }
+                            }
+                            self.voice_setting(ui);
+                            if ui.button("What Openfall did lately…").clicked() {
+                                self.diary = Some(crate::agent::diary::show(30));
                             }
                             let previous = self.shortcut;
                             egui::ComboBox::from_label("Summon shortcut")
@@ -389,6 +404,7 @@ impl eframe::App for Bar {
             }
         });
         self.linked.show(ctx);
+        self.show_diary(ctx);
         self.show_background_cards(ctx);
         self.minis.show(ctx);
     }
@@ -403,6 +419,85 @@ fn picture(jpeg: &[u8]) -> Option<egui::ColorImage> {
 }
 
 impl Bar {
+    fn voice_setting(&mut self, ui: &mut egui::Ui) {
+        #[cfg(not(feature = "mic"))]
+        ui.label("Only my voice is unavailable in this build.");
+        #[cfg(feature = "mic")]
+        ui.menu_button("Only my voice", |ui| {
+            if let Some(samples) = &self.voice_enrollment {
+                ui.label(format!("Say short sentence {} of 3.", samples.len() + 1));
+                if ui.button("Cancel").clicked() {
+                    self.stop_listening();
+                    self.voice_consent = false;
+                    self.result.clear();
+                    ui.close_menu();
+                }
+            } else if self.voice_print.is_some() {
+                ui.label("On · Your voice print stays on this device.");
+                if self.provider == "realtime" { ui.label(crate::voice::print::UNAVAILABLE); }
+                if ui.button("Remove voice print").clicked() {
+                    let removed = crate::providers::config_dir().is_some_and(|d| {
+                        std::fs::remove_file(d.join(crate::voice::print::FILE))
+                            .map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |_| true)
+                    });
+                    if removed {
+                        let listening = self.is_listening();
+                        self.stop_listening();
+                        self.voice_print = None;
+                        if listening { self.start_listening(ui.ctx()); }
+                    } else { self.result = "Could not remove your voice print.".into(); }
+                    ui.close_menu();
+                }
+            } else {
+                ui.label("Off · Your voice print stays on this device.");
+                if ui.add_enabled(self.procs.is_empty() && self.live.is_none(), egui::Button::new("Set up")).clicked() {
+                    self.stop_listening();
+                    if crate::voice::whisper::model_status() == crate::voice::whisper::ModelStatus::Ready {
+                        self.voice_enrollment = Some(Vec::new());
+                        self.start_listening(ui.ctx());
+                        if self.is_listening() { self.result.clear(); }
+                        else { self.voice_enrollment = None; }
+                    } else {
+                        self.result = "Only my voice needs on-device speech. Set up local speech first.".into();
+                    }
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+
+    fn show_diary(&mut self, ctx: &egui::Context) {
+        let Some(text) = self.diary.as_deref() else { return };
+        let mut close = false;
+        let mut clear = false;
+        let builder = egui::ViewportBuilder::default()
+            .with_title("What Openfall did lately").with_inner_size([680., 450.]);
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("task-log"), builder, |ctx, kind| {
+            close |= ctx.input(|i| i.viewport().close_requested());
+            let show = |ui: &mut egui::Ui| {
+                ui.label("Your last tasks, their steps, and what happened. This log stays on this device.");
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() { close = true; }
+                    if ui.button("Copy").clicked() { ctx.copy_text(text.to_owned()); }
+                    if ui.button("Clear").clicked() { clear = true; }
+                });
+                egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(drawable(ctx, text)).monospace()).selectable(true));
+                });
+            };
+            if kind == egui::ViewportClass::Embedded {
+                egui::Window::new("What Openfall did lately").show(ctx, show);
+            } else {
+                egui::CentralPanel::default().show(ctx, show);
+            }
+        });
+        if clear {
+            crate::agent::diary::clear();
+            self.diary = Some(crate::agent::diary::show(30));
+        }
+        if close { self.diary = None; }
+    }
+
     /// Draw stacked non-focusing live preview cards in the lower-right corner of the screen.
     fn show_background_cards(&mut self, ctx: &egui::Context) {
         if self.cards.cards.is_empty() {

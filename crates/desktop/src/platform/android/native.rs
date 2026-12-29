@@ -124,6 +124,14 @@ impl Native {
     }
 }
 impl Desktop for Native {
+    fn document_url(&self) -> Option<String> {
+        if !platform::is_browser(&self.label) { return None; }
+        let bound = self.bound.as_ref()?;
+        let package = bound.executable.to_str()?;
+        let window: i32 = bound.window.parse().ok()?;
+        let v = call(json!({"op":"url","package":package,"window":window})).ok()?;
+        crate::platform::clean_page_url(v.as_str()?)
+    }
     fn attach(&mut self, app:Option<&str>) -> Result<()> {
         self.screen = None;
         self.bound = None;

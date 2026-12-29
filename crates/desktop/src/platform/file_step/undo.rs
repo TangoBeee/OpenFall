@@ -264,7 +264,62 @@ fn trash(path: &Path,_home: &Path) -> io::Result<()> {
     if status.success() { Ok(()) } else { denied() }
 }
 
-#[cfg(all(not(test),any(windows, target_os = "android")))]
+#[cfg(any(windows, test))]
+fn windows_trash_path(raw: &str) -> Option<Vec<u16>> {
+    if raw.is_empty() || raw.contains('\0') { return None; }
+    let plain = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    if plain.is_empty() { return None; }
+    Some(plain.encode_utf16().chain([0, 0]).collect())
+}
+
+#[cfg(all(not(test),windows))]
+fn trash(path: &Path,_home: &Path) -> io::Result<()> {
+    #[repr(C)]
+    struct ShFileOpW {
+        hwnd: isize,
+        func: u32,
+        from: *const u16,
+        to: *const u16,
+        flags: u16,
+        aborted: i32,
+        mappings: *mut std::ffi::c_void,
+        title: *const u16,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHFileOperationW(op: *mut ShFileOpW) -> i32;
+    }
+    const FO_DELETE: u32 = 0x0003;
+    const FOF_SILENT: u16 = 0x0004;
+    const FOF_NOCONFIRMATION: u16 = 0x0010;
+    const FOF_ALLOWUNDO: u16 = 0x0040;
+    const FOF_NOERRORUI: u16 = 0x0400;
+    let raw = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    let from = windows_trash_path(raw).ok_or(io::ErrorKind::InvalidInput)?;
+    let mut op = ShFileOpW {
+        hwnd: 0,
+        func: FO_DELETE,
+        from: from.as_ptr(),
+        to: std::ptr::null(),
+        flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT,
+        aborted: 0,
+        mappings: std::ptr::null_mut(),
+        title: std::ptr::null(),
+    };
+    if unsafe { SHFileOperationW(&mut op) } == 0 && op.aborted == 0 {
+        Ok(())
+    } else {
+        denied()
+    }
+}
+
+#[cfg(all(not(test), target_os = "android"))]
 fn trash(_path: &Path,_home: &Path) -> io::Result<()> { denied() }
 
 pub(crate) fn has_recent(home: &Path) -> bool {
@@ -709,5 +764,18 @@ mod tests {
         say(&h, "undo what you did");
         assert!(h.join("a.txt").exists() && !h.join("b.txt").exists());
         fs::remove_dir_all(h).unwrap();
+    }
+
+    #[test]
+    fn windows_trash_path_strips_verbatim_prefix_and_double_terminates() {
+        let decode = |v: Vec<u16>| {
+            assert!(v.ends_with(&[0, 0]));
+            String::from_utf16_lossy(&v[..v.len() - 2])
+        };
+        assert_eq!(decode(windows_trash_path(r"\\?\C:\Users\alice\copy.txt").unwrap()), r"C:\Users\alice\copy.txt");
+        assert_eq!(decode(windows_trash_path(r"\\?\UNC\server\share\doc.txt").unwrap()), r"\\server\share\doc.txt");
+        assert_eq!(decode(windows_trash_path(r"C:\Temp\folder").unwrap()), r"C:\Temp\folder");
+        assert!(windows_trash_path("").is_none());
+        assert!(windows_trash_path("a\0b").is_none());
     }
 }

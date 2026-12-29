@@ -52,10 +52,10 @@ pub(super) fn apps(bus: &Connection) -> Result<Vec<(Id, String)>> {
 }
 /// A window, the app it belongs to, and what both are called.
 pub(super) struct Found {
-    app: Id,
-    win: Id,
-    name: String,
-    title: String,
+    pub(super) app: Id,
+    pub(super) win: Id,
+    pub(super) name: String,
+    pub(super) title: String,
 }
 pub(crate) fn front_app() -> Option<String> {
     window(&connect().ok()?, |_, _, s| s & ACTIVE != 0).ok()?.map(|w| w.name)
@@ -209,6 +209,7 @@ impl Native {
         self.remote = None;
         self.secure = SecureFields::default();
         self.handles.clear();
+        self.doc.borrow_mut().take();
         Ok(())
     }
     pub(super) fn dec(&self) -> Result<Proxy<'_>> {
@@ -246,6 +247,7 @@ impl Native {
         self.title = w.title;
         self.secure = SecureFields::default();
         self.handles.clear();
+        self.doc.borrow_mut().take();
         self.bus = Some(bus);
         self.follow()
     }
@@ -263,7 +265,22 @@ impl Native {
     }
     pub(super) fn pid(&self) -> Result<u32> {
         let win = self.win.as_ref().ok_or("Attach first")?;
-        let dbus = plain(self.bus()?, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")?;
-        dbus.call("GetConnectionUnixProcessID", &(win.0.as_str(),)).map_err(e)
+        pid_of(self.bus()?, &win.0)
     }
+}
+
+pub(super) fn pid_of(bus: &Connection, owner: &str) -> Result<u32> {
+    let dbus = plain(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")?;
+    dbus.call("GetConnectionUnixProcessID", &(owner,)).map_err(e)
+}
+
+pub(super) fn close_action(bus: &Connection, id: &Id) -> bool {
+    let Ok(p) = proxy(bus, id, ACTION) else { return false };
+    let Ok(n) = p.get_property::<i32>("NActions") else { return false };
+    for i in 0..n.clamp(0, 16) {
+        if p.call::<_, _, String>("GetName", &(i,)).is_ok_and(|s| s.eq_ignore_ascii_case("close")) {
+            return p.call::<_, _, bool>("DoAction", &(i,)).unwrap_or(false);
+        }
+    }
+    false
 }

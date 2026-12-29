@@ -108,7 +108,7 @@ impl Place {
     }
 
     /// Target frame in `area` ([x, y, w, h] of visible screen).
-    #[cfg(target_os = "macos")]
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn frame(self, [x, y, w, h]: [f64; 4]) -> [f64; 4] {
         let hw = (w / 2.).floor();
         let hh = (h / 2.).floor();

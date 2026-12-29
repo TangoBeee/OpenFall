@@ -31,6 +31,70 @@ impl Native {
 }
 
 impl Desktop for Native {
+    fn document_url(&self) -> Option<String> {
+        if !crate::platform::is_browser(&self.app) { return None; }
+        let bus = self.bus().ok()?;
+        let win = self.win.as_ref()?.clone();
+        let read_doc = |id: &Id| -> Option<String> {
+            let p = proxy(bus, id, ACCESS).ok()?;
+            if state(&p) & SHOWING == 0 { return None; }
+            let doc = proxy(bus, id, DOCUMENT).ok()?;
+            if let Ok(attrs) = doc.call::<_, _, std::collections::HashMap<String, String>>("GetAttributes", &()) {
+                for key in ["DocURL", "URI", "docurl", "uri"] {
+                    if let Some(url) = attrs.get(key).and_then(|v| crate::platform::clean_page_url(v)) {
+                        return Some(url);
+                    }
+                }
+            }
+            for key in ["DocURL", "URI"] {
+                if let Ok(val) = doc.call::<_, _, String>("GetAttributeValue", &(key,)) {
+                    if let Some(url) = crate::platform::clean_page_url(&val) {
+                        return Some(url);
+                    }
+                }
+            }
+            None
+        };
+        if let Some((cached_win, doc_id)) = self.doc.borrow().as_ref() {
+            if *cached_win == win {
+                if let Some(url) = read_doc(doc_id) { return Some(url); }
+            }
+        }
+        *self.doc.borrow_mut() = None;
+        let mut queue = std::collections::VecDeque::from([(win.clone(), 0u8)]);
+        let mut seen = 0usize;
+        let mut address_bar = None;
+        while let Some((id, depth)) = queue.pop_front() {
+            seen += 1;
+            if seen > 120 { break; }
+            let Ok(p) = proxy(bus, &id, ACCESS) else { continue };
+            let kind = role(&p);
+            if matches!(kind.as_str(), "document web" | "document frame" | "document") {
+                if let Some(url) = read_doc(&id) {
+                    drop(p);
+                    *self.doc.borrow_mut() = Some((win, id));
+                    return Some(url);
+                }
+                continue;
+            }
+            if address_bar.is_none() && matches!(kind.as_str(), "entry" | "text" | "combo box") {
+                let bits = state(&p);
+                if bits & SHOWING != 0 {
+                    let focused = bits & FOCUSED != 0;
+                    if let Ok(t) = proxy(bus, &id, TEXT) {
+                        if let Ok(val) = t.call::<_, _, String>("GetText", &(0i32, 512i32)) {
+                            address_bar = crate::platform::address_bar_url(&val, focused);
+                        }
+                    }
+                }
+            }
+            if depth >= 8 { continue; }
+            for child in children(&p).into_iter().take(40) {
+                queue.push_back((child, depth + 1));
+            }
+        }
+        address_bar
+    }
     fn gecko(&self) -> bool { self.toolkit.eq_ignore_ascii_case("Gecko") }
     fn in_front(&self) -> bool { self.win.as_ref().and_then(|w| proxy(self.bus().ok()?,w,ACCESS).ok()).is_some_and(|p| state(&p) & ACTIVE != 0) }
     fn commands(&mut self, fresh: bool) -> Option<Vec<Choice>> {
@@ -65,6 +129,7 @@ impl Desktop for Native {
     fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { crate::platform::facts::answer(_fact, _stop) }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { crate::platform::files::by_hand(want, stop) }
     fn settings(&self, words: &str) -> Option<(String, bool)> { crate::platform::pages::pick(&crate::platform::pages::gnome(), words) }
+    fn arrange(&mut self, words: &str, gate: &dyn Gate, adjust: Option<(arrange::Placement, f64)>) -> Option<Result<(String, Option<arrange::Placement>)>> { arrange::run(self, words, gate, adjust) }
     fn show(&mut self, what: &str) -> Result<()> { show(what) }
     fn instance(&self) -> Result<Option<crate::platform::Identity>> { self.identity().map(Some) }
     fn truncation(&self) -> Truncation { self.left_out }
@@ -88,8 +153,36 @@ impl Desktop for Native {
             format!("{} — {}", self.app, self.title)
         }
     }
+    fn open_apps(&self) -> Vec<String> {
+        let mut seen = Vec::new();
+        for (app, _) in self.open_windows() {
+            if !app.is_empty() && !seen.iter().any(|s: &String| s.eq_ignore_ascii_case(&app)) {
+                seen.push(app);
+            }
+        }
+        seen
+    }
     fn open_windows(&self) -> Vec<(String, String)> {
         connect().map(|bus| all_windows(&bus)).unwrap_or_default()
+    }
+    fn running(&self, name: &str) -> Option<String> {
+        let bus = connect().ok()?;
+        find(&bus, name, &also_called(name)).ok()?.map(|w| w.name)
+    }
+    fn quit(&mut self, name: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
+        let bus = connect()?;
+        let others = also_called(name);
+        let target = find(&bus, name, &others)?.ok_or("It is not open")?;
+        crate::keep_out::rules().app(&target.name)?;
+        let pid = pid_of(&bus, &target.win.0)?;
+        let sent = (!wayland() && x11::close_pid(pid).is_some()) || close_action(&bus, &target.win);
+        if !sent { return Err("It did not take that".into()); }
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_millis(2000) && !stop() {
+            if running(pid).is_none() { return Ok(true); }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(running(pid).is_none() || find(&bus, &target.name, &others).ok().flatten().is_none())
     }
     fn read(&mut self) -> Result<Vec<Node>> {
         self.confirm_identity()?;

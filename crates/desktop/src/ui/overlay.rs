@@ -5,7 +5,7 @@
 //! excluded from screen capture so models never see it.
 //!
 //! Reads the JSON-lines protocol from `show.rs` on stdin; prints `stop` when
-//! the person presses Escape twice (Windows; elsewhere use the bar's Stop).
+//! the person presses Escape twice (Windows and Linux X11; elsewhere use the bar's Stop).
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, ViewportCommand};
 use serde_json::Value;
 use std::{
@@ -50,10 +50,64 @@ struct Overlay {
     reduce_motion: bool,
     base_flight: Duration,
     flight: Duration,
-    #[cfg(windows)]
     esc: (bool, Option<Instant>),
+    #[cfg(target_os = "linux")]
+    x11_esc: Option<(x11rb::rust_connection::RustConnection, u8)>,
     #[cfg(windows)]
     hidden: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn init_x11_escape() -> Option<(x11rb::rust_connection::RustConnection, u8)> {
+    use x11rb::{connection::Connection as _, protocol::xproto::ConnectionExt as _};
+    if cfg!(test) || crate::platform::wayland() { return None; }
+    let (c, _) = x11rb::connect(None).ok()?;
+    let setup = c.setup();
+    let first = setup.min_keycode;
+    let keys = c.get_keyboard_mapping(first, setup.max_keycode - first + 1).ok()?.reply().ok()?;
+    let each = keys.keysyms_per_keycode.max(1) as usize;
+    let offset = keys.keysyms.chunks(each).position(|row| row[0] == 0xff1b)?;
+    let code = first.checked_add(u8::try_from(offset).ok()?)?;
+    Some((c, code))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_gsettings_reduce_motion(output: &str) -> bool {
+    output.trim().eq_ignore_ascii_case("false")
+}
+
+fn system_reduce_motion() -> bool {
+    if let Ok(v) = std::env::var("OPENFALL_REDUCE_MOTION") {
+        if v == "1" { return true; }
+        if v == "0" { return false; }
+    }
+    if cfg!(test) { return false; }
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn SystemParametersInfoW(action: u32, param: u32, out: *mut i32, win_ini: u32) -> i32;
+        }
+        const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+        let mut enabled: i32 = 1;
+        if unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut enabled, 0) } != 0 {
+            return enabled == 0;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                return parse_gsettings_reduce_motion(&String::from_utf8_lossy(&out.stdout));
+            }
+        }
+    }
+    false
 }
 
 impl Overlay {
@@ -82,11 +136,12 @@ impl Overlay {
             scale: 0.,
             badges: vec![],
             numbered: Instant::now(),
-            reduce_motion: std::env::var("OPENFALL_REDUCE_MOTION").as_deref() == Ok("1"),
+            reduce_motion: system_reduce_motion(),
             base_flight: flight,
             flight,
-            #[cfg(windows)]
             esc: (false, None),
+            #[cfg(target_os = "linux")]
+            x11_esc: init_x11_escape(),
             #[cfg(windows)]
             hidden: false,
         }
@@ -259,24 +314,46 @@ impl Overlay {
             None => 1.,
         }
     }
-    #[cfg(windows)]
-    fn watch_escape(&mut self) {
-        #[link(name = "user32")]
-        extern "system" {
-            fn GetAsyncKeyState(key: i32) -> i16;
-        }
-        let down = unsafe { GetAsyncKeyState(0x1B) } as u16 & 0x8000 != 0;
+    fn step_escape(&mut self, down: bool, now: Instant) -> bool {
+        let mut triggered = false;
         if down && !self.esc.0 {
-            if self.esc.1.is_some_and(|t| t.elapsed() < Duration::from_millis(800)) {
-                println!("stop");
-                let _ = io::Write::flush(&mut io::stdout());
-                self.status = "Stopping…".into();
+            if self.esc.1.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(800)) {
+                triggered = true;
                 self.esc.1 = None;
             } else {
-                self.esc.1 = Some(Instant::now());
+                self.esc.1 = Some(now);
             }
         }
         self.esc.0 = down;
+        triggered
+    }
+    fn escape_down(&self) -> bool {
+        #[cfg(windows)]
+        {
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetAsyncKeyState(key: i32) -> i16;
+            }
+            (unsafe { GetAsyncKeyState(0x1B) }) as u16 & 0x8000 != 0
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use x11rb::protocol::xproto::ConnectionExt as _;
+            let Some((c, code)) = &self.x11_esc else { return false };
+            let Ok(cookie) = c.query_keymap() else { return false };
+            let Ok(reply) = cookie.reply() else { return false };
+            let byte = (*code / 8) as usize;
+            let bit = *code % 8;
+            reply.keys.get(byte).is_some_and(|b| (b & (1 << bit)) != 0)
+        }
+    }
+    fn watch_escape(&mut self) {
+        let down = self.escape_down();
+        if self.step_escape(down, Instant::now()) {
+            println!("stop");
+            let _ = io::Write::flush(&mut io::stdout());
+            self.status = "Stopping…".into();
+        }
     }
     #[cfg(windows)]
     fn hide_from_capture(&mut self) {
@@ -330,6 +407,10 @@ impl Overlay {
         }
         #[cfg(windows)]
         need(Duration::from_millis(120));
+        #[cfg(target_os = "linux")]
+        if self.x11_esc.is_some() {
+            need(Duration::from_millis(120));
+        }
         wake
     }
 }
@@ -348,10 +429,8 @@ impl eframe::App for Overlay {
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         #[cfg(windows)]
-        {
-            self.hide_from_capture();
-            self.watch_escape();
-        }
+        self.hide_from_capture();
+        self.watch_escape();
         if self.scale != ctx.pixels_per_point() {
             self.place(ctx);
         }
@@ -430,7 +509,13 @@ impl eframe::App for Overlay {
                 let text: String = s.text.chars().take(40).collect();
                 painter.text(card.min + vec2(32., y), Align2::LEFT_TOP, text, FontId::proportional(12.5), fade(INK, 0.9));
             }
-            let hint = if cfg!(windows) { "esc esc to stop" } else { "Stop in the Openfall bar" };
+            let has_esc = {
+                #[cfg(windows)]
+                { true }
+                #[cfg(target_os = "linux")]
+                { self.x11_esc.is_some() }
+            };
+            let hint = if has_esc { "esc esc to stop" } else { "Stop in the Openfall bar" };
             painter.text(card.left_bottom() + vec2(14., -18.), Align2::LEFT_TOP, hint, FontId::proportional(11.), fade(Color32::from_gray(150), 1.));
         }
         if self.numbered.elapsed() < Duration::from_secs(20) {
@@ -720,4 +805,30 @@ fn calm_speed_never_delays_aim_with_landing_time() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
     o.apply(&ctx, serde_json::json!({"ev":"aim","rect":[300.,300.,40.,20.],"text":"Click","land":now + 0.40}));
     assert!(o.way() < Duration::from_millis(250), "fast may arrive earlier: {:?}", o.way());
+}
+
+#[test]
+fn double_escape_triggers_only_on_two_quick_presses() {
+    let mut o = Overlay::new(mpsc::channel().1, Duration::from_millis(120));
+    let t0 = Instant::now();
+    // Holding Escape down counts as one press, never two.
+    assert!(!o.step_escape(true, t0));
+    assert!(!o.step_escape(true, t0 + Duration::from_millis(100)));
+    assert!(!o.step_escape(false, t0 + Duration::from_millis(150)));
+    // Second press within 800ms triggers stop.
+    assert!(o.step_escape(true, t0 + Duration::from_millis(300)));
+    assert!(!o.step_escape(false, t0 + Duration::from_millis(350)));
+    // Too slow (>800ms) does not trigger.
+    let t1 = t0 + Duration::from_secs(2);
+    assert!(!o.step_escape(true, t1));
+    assert!(!o.step_escape(false, t1 + Duration::from_millis(50)));
+    assert!(!o.step_escape(true, t1 + Duration::from_millis(900)));
+}
+
+#[test]
+fn gsettings_reduce_motion_parses_enable_animations() {
+    assert!(parse_gsettings_reduce_motion("false\n"));
+    assert!(parse_gsettings_reduce_motion(" false "));
+    assert!(!parse_gsettings_reduce_motion("true\n"));
+    assert!(!parse_gsettings_reduce_motion(""));
 }

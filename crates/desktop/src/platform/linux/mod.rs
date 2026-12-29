@@ -31,6 +31,7 @@ const ACTION: &str = "org.a11y.atspi.Action";
 const EDIT: &str = "org.a11y.atspi.EditableText";
 const VALUE: &str = "org.a11y.atspi.Value";
 const COMPONENT: &str = "org.a11y.atspi.Component";
+const DOCUMENT: &str = "org.a11y.atspi.Document";
 
 pub(crate) fn wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
@@ -71,6 +72,8 @@ pub struct Native {
     page: Option<Area>,
     left_out: Truncation,
     handles: Vec<Handle>,
+    /// Cached visible Document id for the currently attached window (address is never cached).
+    doc: std::cell::RefCell<Option<(Id, Id)>>,
 }
 
 /// Who started a process, when, and the program file it runs.
@@ -116,6 +119,8 @@ mod apps;
 pub use apps::*;
 
 mod desktop;
+
+mod arrange;
 
 mod hands;
 

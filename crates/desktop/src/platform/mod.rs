@@ -1,4 +1,5 @@
 mod menu;
+pub(crate) mod arrange;
 pub(crate) mod portable;
 use crate::engine::session::{Desktop, Node, Op, Result};
 mod appmatch;
@@ -77,6 +78,70 @@ fn a_switch_says_in_a_word_how_it_stands() {
     assert_eq!([says("switch", "1"), says("checkbox", "0"), says("checkbox", "2"), says("tab", "1"), says("radio", "0")], ["on", "off", "partly on", "selected", ""]);
     // Anything else keeps what it says itself.
     assert_eq!([says("slider", "1"), says("textfield", "0"), says("switch", "Ein"), says("popup", "2")], ["1", "0", "Ein", "2"]);
+}
+
+/// Normalize a browser document URL or address-bar string for keep-out checks.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn clean_page_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 4096 || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if let Some((scheme, rest)) = s.split_once("://") {
+        if !scheme.is_empty() && !rest.is_empty()
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return Some(s.to_owned());
+        }
+        return None;
+    }
+    if s.starts_with("about:") || s.starts_with("file:") {
+        return Some(s.to_owned());
+    }
+    let authority = s.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default().split(':').next().unwrap_or_default();
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(format!("https://{s}"));
+    }
+    let ipv4 = host.split('.').count() == 4 && host.split('.').all(|p| !p.is_empty() && p.parse::<u8>().is_ok());
+    let domain = host.contains('.')
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        && host.rsplit('.').next().is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()));
+    (ipv4 || domain).then(|| format!("https://{s}"))
+}
+
+/// An address field is only trusted when it does not have keyboard focus.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn address_bar_url(raw: &str, focused: bool) -> Option<String> {
+    if focused { return None; }
+    clean_page_url(raw)
+}
+
+#[test]
+fn clean_page_url_accepts_urls_and_rejects_plain_text() {
+    assert_eq!(clean_page_url("https://en.wikipedia.org/wiki/Rust").as_deref(), Some("https://en.wikipedia.org/wiki/Rust"));
+    assert_eq!(clean_page_url("en.wikipedia.org/wiki/Rust").as_deref(), Some("https://en.wikipedia.org/wiki/Rust"));
+    assert_eq!(clean_page_url("bank.com").as_deref(), Some("https://bank.com"));
+    assert_eq!(clean_page_url("localhost:3000/app").as_deref(), Some("https://localhost:3000/app"));
+    assert_eq!(clean_page_url("127.0.0.1:8080/test").as_deref(), Some("https://127.0.0.1:8080/test"));
+    assert_eq!(clean_page_url("file:///tmp/page.html").as_deref(), Some("file:///tmp/page.html"));
+    assert_eq!(clean_page_url("about:blank").as_deref(), Some("about:blank"));
+    for bad in ["", "   ", "Search or type web address", "NewTab", "v1.2", "foo..bar.com", ".example.com", "example.com."] {
+        assert_eq!(clean_page_url(bad), None, "{bad:?}");
+    }
+    // Keep-out integration: readable URL lets non-blocked sites through and blocks listed sites.
+    let rules = crate::keep_out::Rules::parse("bank.com");
+    assert!(rules.document("Chrome", clean_page_url("en.wikipedia.org/wiki/Rust")).is_ok());
+    assert!(rules.document("Chrome", clean_page_url("bank.com/login")).is_err());
+    assert!(rules.document("Chrome", clean_page_url("Search or type web address")).is_err());
+    // Focused address field is never trusted while being typed into; unfocused is accepted.
+    assert_eq!(address_bar_url("public.example/page", true), None);
+    assert!(rules.document("Chrome", address_bar_url("public.example/page", true)).is_err());
+    assert_eq!(address_bar_url("public.example/page", false).as_deref(), Some("https://public.example/page"));
+    assert!(rules.document("Chrome", address_bar_url("public.example/page", false)).is_ok());
 }
 
 /// In-memory practice app for demos, tests and trying an agent safely.
@@ -363,11 +428,11 @@ fn live_hands_here() {
 }
 
 pub(crate) mod facts;
-pub(crate) fn layout_requested(_said: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    return mac::arrange::recognizes(_said);
-    #[cfg(not(target_os = "macos"))]
-    false
+pub(crate) fn layout_requested(said: &str) -> bool {
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    return arrange::recognizes(said);
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    { let _ = said; false }
 }
 
 #[cfg(any(test, target_os = "android"))]

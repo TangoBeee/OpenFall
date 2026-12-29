@@ -1,4 +1,4 @@
-use super::{same_place, Result, Rgb};
+use super::{on_workspace, poll_until_fits, same_place, Result, Rgb};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -68,6 +68,30 @@ pub fn raise(pid: u32, title: &str) -> Option<()> {
     let ask = ClientMessageEvent::new(32, id, active, [2u32, 0, 0, 0, 0]);
     let sent = c.send_event(false, root, Mask::SUBSTRUCTURE_REDIRECT | Mask::SUBSTRUCTURE_NOTIFY, ask).ok()?.check();
     sent.ok()
+}
+
+/// Ask the window manager to close every top-level X11 window belonging to `pid`.
+/// Never kills the process; apps with unsaved work stay open with their prompt.
+pub fn close_pid(pid: u32) -> Option<usize> {
+    if pid == 0 { return None; }
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let root = c.setup().roots[screen].root;
+    let list = c.intern_atom(true, b"_NET_CLIENT_LIST").ok()?.reply().ok()?.atom;
+    let wm_pid = c.intern_atom(true, b"_NET_WM_PID").ok()?.reply().ok()?.atom;
+    let close = c.intern_atom(true, b"_NET_CLOSE_WINDOW").ok()?.reply().ok()?.atom;
+    if list == 0 || wm_pid == 0 || close == 0 { return None; }
+    let clients = c.get_property(false, root, list, AtomEnum::WINDOW, 0, 4096).ok()?.reply().ok()?;
+    let mut sent = 0usize;
+    for id in clients.value32()? {
+        if id == root { continue; }
+        let Some(p) = c.get_property(false, id, wm_pid, AtomEnum::CARDINAL, 0, 1).ok().and_then(|q| q.reply().ok()) else { continue };
+        if p.value32().and_then(|mut v| v.next()) != Some(pid) { continue; }
+        let ask = ClientMessageEvent::new(32, id, close, [0u32, 2, 0, 0, 0]);
+        if c.send_event(false, root, Mask::SUBSTRUCTURE_REDIRECT | Mask::SUBSTRUCTURE_NOTIFY, ask).ok().and_then(|q| q.check().ok()).is_some() {
+            sent += 1;
+        }
+    }
+    (sent > 0).then_some(sent)
 }
 
 /// Where on the screen the window of a process with this title is.
@@ -301,4 +325,195 @@ pub fn pointer_position() -> Option<(i32, i32)> {
     let (c, screen) = x11rb::connect(None).ok()?;
     let p = c.query_pointer(c.setup().roots[screen].root).ok()?.reply().ok()?;
     p.same_screen.then_some((p.root_x.into(), p.root_y.into()))
+}
+
+fn frame_extents(c: &impl Connection, id: u32, atom: u32) -> [f64; 4] {
+    if atom == 0 { return [0.; 4]; }
+    c.get_property(false, id, atom, AtomEnum::CARDINAL, 0, 4).ok()
+        .and_then(|q| q.reply().ok())
+        .and_then(|p| p.value32()?.map(f64::from).collect::<Vec<_>>().try_into().ok())
+        .unwrap_or([0.; 4])
+}
+
+fn outer_rect_with(c: &impl Connection, root: u32, id: u32, extents: u32) -> Option<[f64; 4]> {
+    let g = c.get_geometry(id).ok()?.reply().ok()?;
+    let at = c.translate_coordinates(id, root, 0, 0).ok()?.reply().ok()?;
+    let [left, right, top, bottom] = frame_extents(c, id, extents);
+    let (w, h) = (g.width as f64 + left + right, g.height as f64 + top + bottom);
+    (w > 0. && h > 0.).then_some([at.dst_x as f64 - left, at.dst_y as f64 - top, w, h])
+}
+
+/// Monitor work areas on X11, excluding panels/docks via `_NET_WORKAREA`.
+pub fn work_areas() -> Option<Vec<[f64; 4]>> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let root = c.setup().roots[screen].root;
+    let atom = c.intern_atom(true, b"_NET_WORKAREA").ok()?.reply().ok()?.atom;
+    let work: Option<[f64; 4]> = (atom != 0)
+        .then(|| c.get_property(false, root, atom, AtomEnum::CARDINAL, 0, 4).ok()?.reply().ok())
+        .flatten()
+        .and_then(|p| p.value32()?.map(f64::from).collect::<Vec<_>>().try_into().ok());
+    let screens: Vec<[f64; 4]> = crate::platform::displays().into_iter().map(|(_, r)| r).collect();
+    let out: Vec<[f64; 4]> = match (screens.is_empty(), work) {
+        (true, Some(w)) => vec![w],
+        (true, None) => return None,
+        (false, None) => screens,
+        (false, Some([wx, wy, ww, wh])) => screens.into_iter().map(|[x, y, w, h]| {
+            let l = x.max(wx);
+            let t = y.max(wy);
+            let r = (x + w).min(wx + ww);
+            let b = (y + h).min(wy + wh);
+            if r > l && b > t { [l, t, r - l, b - t] } else { [x, y, w, h] }
+        }).collect(),
+    };
+    (!out.is_empty()).then_some(out)
+}
+
+fn window_pid(c: &impl Connection, id: u32, wm_pid: u32) -> u32 {
+    (wm_pid != 0)
+        .then(|| c.get_property(false, id, wm_pid, AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok())
+        .flatten()
+        .and_then(|p| p.value32()?.next())
+        .unwrap_or(0)
+}
+
+fn window_app_name(c: &impl Connection, id: u32) -> String {
+    let class_raw = c.get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok()
+        .and_then(|q| q.reply().ok())
+        .map(|p| p.value)
+        .unwrap_or_default();
+    let mut parts = class_raw.split(|&b| b == 0).filter(|s| !s.is_empty());
+    let inst = parts.next().map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default();
+    let cls = parts.next().map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default();
+    if !cls.is_empty() { cls } else { inst }
+}
+
+/// Visible top-level X11 windows on the current workspace, front-to-back:
+/// `(xid, pid, app_name, title, outer_rect)`.
+pub fn arrange_windows() -> Option<(Option<u32>, Vec<(u32, u32, String, String, [f64; 4])>)> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let root = c.setup().roots[screen].root;
+    let atom = |name: &[u8]| c.intern_atom(true, name).ok().and_then(|q| q.reply().ok()).map(|r| r.atom).unwrap_or(0);
+    let stacking = atom(b"_NET_CLIENT_LIST_STACKING");
+    let list_atom = if stacking != 0 { stacking } else { atom(b"_NET_CLIENT_LIST") };
+    if list_atom == 0 { return None; }
+    let wm_pid = atom(b"_NET_WM_PID");
+    let wm_name = atom(b"_NET_WM_NAME");
+    let utf8 = atom(b"UTF8_STRING");
+    let extents = atom(b"_NET_FRAME_EXTENTS");
+    let wm_type = atom(b"_NET_WM_WINDOW_TYPE");
+    let type_normal = atom(b"_NET_WM_WINDOW_TYPE_NORMAL");
+    let wm_state = atom(b"_NET_WM_STATE");
+    let state_hidden = atom(b"_NET_WM_STATE_HIDDEN");
+    let active_atom = atom(b"_NET_ACTIVE_WINDOW");
+    let current_desktop_atom = atom(b"_NET_CURRENT_DESKTOP");
+    let wm_desktop_atom = atom(b"_NET_WM_DESKTOP");
+    let current_desktop = (current_desktop_atom != 0)
+        .then(|| c.get_property(false, root, current_desktop_atom, AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok())
+        .flatten()
+        .and_then(|p| p.value32()?.next());
+    let mut active = (active_atom != 0)
+        .then(|| c.get_property(false, root, active_atom, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok())
+        .flatten()
+        .and_then(|p| p.value32()?.next());
+    let clients = c.get_property(false, root, list_atom, AtomEnum::WINDOW, 0, 4096).ok()?.reply().ok()?;
+    let mut ids: Vec<u32> = clients.value32()?.collect();
+    if stacking != 0 { ids.reverse(); }
+    let me = std::process::id();
+    let is_openfall = |id: u32| {
+        let pid = window_pid(&c, id, wm_pid);
+        pid == me || window_app_name(&c, id).to_lowercase().starts_with("openfall")
+    };
+    let mut out = vec![];
+    for id in ids {
+        if id == root { continue; }
+        let pid = window_pid(&c, id, wm_pid);
+        if pid == 0 || pid == me { continue; }
+        let win_desktop = (wm_desktop_atom != 0)
+            .then(|| c.get_property(false, id, wm_desktop_atom, AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok())
+            .flatten()
+            .and_then(|p| p.value32()?.next());
+        if !on_workspace(win_desktop, current_desktop) { continue; }
+        if wm_type != 0 && type_normal != 0 {
+            if let Some(types) = c.get_property(false, id, wm_type, AtomEnum::ATOM, 0, 16).ok().and_then(|q| q.reply().ok()) {
+                let vals: Vec<u32> = types.value32().map(|v| v.collect()).unwrap_or_default();
+                if !vals.is_empty() && !vals.contains(&type_normal) { continue; }
+            }
+        }
+        if wm_state != 0 && state_hidden != 0 {
+            if let Some(st) = c.get_property(false, id, wm_state, AtomEnum::ATOM, 0, 16).ok().and_then(|q| q.reply().ok()) {
+                if st.value32().is_some_and(|mut v| v.any(|a| a == state_hidden)) { continue; }
+            }
+        }
+        let title = (wm_name != 0 && utf8 != 0)
+            .then(|| c.get_property(false, id, wm_name, utf8, 0, 4096).ok()?.reply().ok())
+            .flatten()
+            .map(|p| String::from_utf8_lossy(&p.value).into_owned())
+            .unwrap_or_default();
+        let app_name = window_app_name(&c, id);
+        if app_name.is_empty() || app_name.to_lowercase().starts_with("openfall") { continue; }
+        let Some(rect) = outer_rect_with(&c, root, id, extents) else { continue };
+        out.push((id, pid, app_name, title, rect));
+    }
+    // When Openfall's own bar is the active window, the first other window in front is meant.
+    if active.is_some_and(|id| id != root && is_openfall(id)) {
+        active = out.first().map(|w| w.0);
+    }
+    Some((active, out))
+}
+
+/// One X11 connection with its atoms interned once for placing a batch of windows.
+pub struct Mover {
+    c: RustConnection,
+    root: u32,
+    extents: u32,
+    move_resize: u32,
+    wm_state: u32,
+    max_v: u32,
+    max_h: u32,
+}
+
+impl Mover {
+    pub fn new() -> Option<Self> {
+        let (c, screen) = x11rb::connect(None).ok()?;
+        let root = c.setup().roots[screen].root;
+        let atom = |name: &[u8]| c.intern_atom(true, name).ok().and_then(|q| q.reply().ok()).map(|r| r.atom).unwrap_or(0);
+        let move_resize = atom(b"_NET_MOVERESIZE_WINDOW");
+        if move_resize == 0 { return None; }
+        let extents = atom(b"_NET_FRAME_EXTENTS");
+        let wm_state = atom(b"_NET_WM_STATE");
+        let max_v = atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let max_h = atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        Some(Self { c, root, extents, move_resize, wm_state, max_v, max_h })
+    }
+
+    pub fn outer_rect(&self, id: u32) -> Option<[f64; 4]> {
+        outer_rect_with(&self.c, self.root, id, self.extents)
+    }
+
+    /// Move and resize an X11 window to outer rect `[x, y, w, h]` via `_NET_MOVERESIZE_WINDOW`,
+    /// polling every 20 ms until it fits or 600 ms have passed.
+    pub fn move_resize(&self, id: u32, target: [f64; 4]) -> Option<[f64; 4]> {
+        let [x, y, w, h] = target;
+        if self.wm_state != 0 && (self.max_v != 0 || self.max_h != 0) {
+            let unmax = ClientMessageEvent::new(32, id, self.wm_state, [0u32, self.max_v, self.max_h, 2, 0]);
+            let _ = self.c.send_event(false, self.root, Mask::SUBSTRUCTURE_REDIRECT | Mask::SUBSTRUCTURE_NOTIFY, unmax);
+        }
+        let [left, right, top, bottom] = frame_extents(&self.c, id, self.extents);
+        let inner_w = (w - left - right).max(1.).round() as u32;
+        let inner_h = (h - top - bottom).max(1.).round() as u32;
+        // NorthWestGravity (1), x/y/w/h bits (8..=11), source = 2 (pager/tool).
+        let flags: u32 = 1 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (2 << 12);
+        let ask = ClientMessageEvent::new(32, id, self.move_resize, [flags, x.round() as i32 as u32, y.round() as i32 as u32, inner_w, inner_h]);
+        self.c.send_event(false, self.root, Mask::SUBSTRUCTURE_REDIRECT | Mask::SUBSTRUCTURE_NOTIFY, ask).ok()?.check().ok()?;
+        let _ = self.c.flush();
+        let begun = Instant::now();
+        poll_until_fits(
+            target,
+            || outer_rect_with(&self.c, self.root, id, self.extents),
+            || {
+                std::thread::sleep(Duration::from_millis(20));
+                begun.elapsed() >= Duration::from_millis(600)
+            },
+        )
+    }
 }

@@ -243,6 +243,38 @@ impl Desktop for Guard<'_> {
     fn watch_shot(&mut self, window_id: u64) -> Option<crate::capture::shot::Shot> {
         self.inner.watch_shot(window_id)
     }
+    fn until_change(&mut self, d: Duration, gate: &dyn Gate) -> Result<()> { self.here()?; self.inner.until_change(d, gate) }
+    fn landmarks(&self, area: Area) -> Result<Vec<Node>> { self.here()?; self.inner.landmarks(area) }
+    fn can_play(&self) -> bool { self.here().is_ok() && self.inner.can_play() }
+    fn hands(&mut self) -> Result<Box<dyn Hands>> { self.here()?; self.inner.hands() }
+    fn local_fact(&self, fact: crate::platform::facts::Fact, stop: &dyn Fn() -> bool) -> Option<String> { self.inner.local_fact(fact, stop) }
+    fn let_in(&mut self, app: &str) -> bool { self.rules.app(app).is_ok() && self.inner.let_in(app) }
+    fn install(&mut self, file: &std::path::Path, stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> {
+        if let Some(stem) = file.file_stem().and_then(|s| s.to_str()) { self.rules.app(stem)?; }
+        self.inner.install(file, stop)
+    }
+    fn arrange(&mut self, words: &str, gate: &dyn Gate, adjust: Option<(repeat::Placement, f64)>) -> Option<Result<(String, Option<repeat::Placement>)>> {
+        if self.rules.unreadable { return Some(Err(BLOCKED.into())); }
+        let low = words.trim().trim_end_matches('.').to_lowercase();
+        let named = crate::platform::arrange::named_apps(&low);
+        if !named.is_empty() {
+            for app in named {
+                if let Err(e) = self.rules.app(app) { return Some(Err(e)); }
+                if let Some(owner) = self.inner.running(app) {
+                    if let Err(e) = self.rules.app(&owner) { return Some(Err(e)); }
+                }
+            }
+        } else if !self.inner.app().is_empty() {
+            if let Err(e) = self.here() { return Some(Err(e)); }
+        }
+        self.inner.arrange(words, gate, adjust)
+    }
+    fn open_apps(&self) -> Vec<String> {
+        self.inner.open_apps().into_iter().filter(|app| self.rules.app(app).is_ok()).collect()
+    }
+    fn person_busy(&self) -> bool { self.inner.person_busy() }
+    fn portable_shell(&self) -> Option<crate::platform::portable::Shell> { self.inner.portable_shell() }
+    fn private_focus(&self) -> Result<Option<Box<dyn std::any::Any>>> { self.here()?; self.inner.private_focus() }
     fn open_windows(&self) -> Vec<(String, String)> {
         self.inner.open_windows().into_iter().filter(|(app, _)| self.rules.app(app).is_ok()).collect()
     }
@@ -373,4 +405,124 @@ fn keep_out_blocks_watch_window() {
     // Allowed normal window returns Picture.
     let mut g = Guard { inner: Box::new(Mock { title: "Leaf — Export".into(), sample: pic }), rules: &rules };
     assert!(matches!(g.watch_window(None), WatchSample::Picture { id: 9, .. }));
+}
+
+#[test]
+fn keep_out_forwards_arrange_and_blocks_excluded_app() {
+    struct Mock { arranged: bool }
+    impl Desktop for Mock {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { String::new() }
+        fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn arrange(&mut self, _: &str, _: &dyn Gate, _: Option<(repeat::Placement, f64)>) -> Option<Result<(String, Option<repeat::Placement>)>> {
+            self.arranged = true;
+            Some(Ok(("Window placed.".into(), None)))
+        }
+    }
+    struct Allow;
+    impl Gate for Allow {
+        fn check(&self) -> Result<()> { Ok(()) }
+        fn ask(&self, _: &str, _: &str) -> Result<()> { Ok(()) }
+    }
+    let rules = Rules::parse("Bank");
+    let mut g = Guard { inner: Box::new(Mock { arranged: false }), rules: &rules };
+    assert_eq!(g.arrange("put Notes on the left", &Allow, None).unwrap().unwrap().0, "Window placed.");
+    assert_eq!(g.arrange("put Bank on the left", &Allow, None).unwrap().unwrap_err(), BLOCKED);
+    assert_eq!(g.arrange("put Notes left and Bank right", &Allow, None).unwrap().unwrap_err(), BLOCKED);
+}
+
+#[test]
+fn guard_forwards_every_desktop_method() {
+    fn methods(src: &str, header: &str) -> std::collections::BTreeSet<String> {
+        let start = src.find(header).expect(header);
+        let body = &src[start..];
+        let mut depth = 0i32;
+        let mut out = std::collections::BTreeSet::new();
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if depth == 1 && trimmed.starts_with("fn ") {
+                if let Some(name) = trimmed.strip_prefix("fn ").and_then(|s| s.split(['(', '<']).next()) {
+                    out.insert(name.trim().to_owned());
+                }
+            }
+            for ch in line.chars() {
+                if ch == '{' { depth += 1; } else if ch == '}' { depth -= 1; }
+            }
+            if depth == 0 && line.contains('}') { break; }
+        }
+        out
+    }
+    let trait_src = include_str!("engine/session/mod.rs");
+    let guard_src = include_str!("keep_out.rs");
+    let expected = methods(trait_src, "pub trait Desktop {");
+    let forwarded = methods(guard_src, "impl Desktop for Guard<'_> {");
+    let missing: Vec<_> = expected.difference(&forwarded).collect();
+    assert!(missing.is_empty(), "Guard in keep_out.rs is missing Desktop methods: {missing:?}");
+}
+
+#[test]
+fn keep_out_asks_for_the_address_every_time() {
+    use std::{cell::Cell, rc::Rc};
+    struct Counting { title: &'static str, url: Rc<Cell<Option<&'static str>>>, asks: Rc<Cell<usize>> }
+    impl Desktop for Counting {
+        fn app(&self) -> String { self.title.into() }
+        fn document_url(&self) -> Option<String> {
+            self.asks.set(self.asks.get() + 1);
+            self.url.get().map(str::to_owned)
+        }
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
+    }
+    let rules = Rules::parse("vault.example");
+    // Another app that shows a page counts too, wherever the system names its address.
+    let asks = Rc::new(Cell::new(0));
+    let url = Rc::new(Cell::new(Some("https://vault.example/")));
+    let mut note = Guard { inner: Box::new(Counting { title: "Notes — Draft", url: url.clone(), asks: asks.clone() }), rules: &rules };
+    assert_eq!(note.attach(None).unwrap_err(), BLOCKED);
+    url.set(None);
+    note.read().unwrap();
+
+    // Browser: document_url is asked on every call and never cached across calls.
+    let asks = Rc::new(Cell::new(0));
+    let url = Rc::new(Cell::new(Some("https://public.example/")));
+    let mut web = Guard { inner: Box::new(Counting { title: "Firefox — Public", url: url.clone(), asks: asks.clone() }), rules: &rules };
+    web.attach(None).unwrap();
+    web.read().unwrap();
+    web.perform(None, &Op::Click).unwrap();
+    assert_eq!(asks.get(), 3);
+    url.set(Some("https://vault.example/"));
+    assert_eq!(web.read().unwrap_err(), BLOCKED);
+    assert_eq!(asks.get(), 4);
+    // Focused address bar returns None -> blocked while a site rule is active.
+    url.set(None);
+    assert_eq!(web.read().unwrap_err(), BLOCKED);
+    assert_eq!(asks.get(), 5);
+}
+
+#[test]
+fn keep_out_forwards_landmarks_when_allowed_and_blocks_excluded() {
+    struct Mock { title: &'static str, url: Option<&'static str> }
+    impl Desktop for Mock {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { self.title.into() }
+        fn document_url(&self) -> Option<String> { self.url.map(str::to_owned) }
+        fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn landmarks(&self, _: Area) -> Result<Vec<Node>> { Ok(vec![Node::new("ok", "button", "Save", "")]) }
+    }
+    let rules = Rules::parse("Paper\nvault.example");
+    let area = Area::Screen;
+    let allowed = Guard { inner: Box::new(Mock { title: "Notes — Draft", url: None }), rules: &rules };
+    assert_eq!(allowed.landmarks(area).unwrap().len(), 1);
+    let blocked_app = Guard { inner: Box::new(Mock { title: "Paper — Draft", url: None }), rules: &rules };
+    assert_eq!(blocked_app.landmarks(area).unwrap_err(), BLOCKED);
+    let allowed_site = Guard { inner: Box::new(Mock { title: "Firefox — Docs", url: Some("https://docs.example/") }), rules: &rules };
+    assert_eq!(allowed_site.landmarks(area).unwrap().len(), 1);
+    let blocked_site = Guard { inner: Box::new(Mock { title: "Firefox — Vault", url: Some("https://vault.example/") }), rules: &rules };
+    assert_eq!(blocked_site.landmarks(area).unwrap_err(), BLOCKED);
 }

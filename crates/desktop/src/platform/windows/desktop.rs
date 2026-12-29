@@ -32,6 +32,59 @@ impl Native {
 }
 
 impl Desktop for Native {
+    fn document_url(&self) -> Option<String> {
+        if self.hwnd == 0 || !crate::platform::is_browser(&self.name) { return None; }
+        let read_doc = |doc: &UIElement| -> Option<String> {
+            if doc.is_offscreen().unwrap_or(true) { return None; }
+            doc.get_pattern::<UIValuePattern>().ok()
+                .and_then(|p| p.get_value().ok())
+                .and_then(|v| crate::platform::clean_page_url(&v))
+        };
+        if let Some((hwnd, doc)) = self.doc.borrow().as_ref() {
+            if *hwnd == self.hwnd {
+                if let Some(url) = read_doc(doc) { return Some(url); }
+            }
+        }
+        *self.doc.borrow_mut() = None;
+        let ui = self.ui().ok()?;
+        let root = self.root().ok()?;
+        if let Ok(cond) = ui.create_property_condition(UIProperty::ControlType, (ControlType::Document as i32).into(), None) {
+            if let Ok(docs) = root.find_all(uiautomation::types::TreeScope::Descendants, &cond) {
+                for doc in docs {
+                    if let Some(url) = read_doc(&doc) {
+                        *self.doc.borrow_mut() = Some((self.hwnd, doc));
+                        return Some(url);
+                    }
+                }
+            }
+        }
+        let walker = ui.get_control_view_walker().ok()?;
+        let mut queue = std::collections::VecDeque::from([(root, 0u8)]);
+        let mut seen = 0usize;
+        while let Some((el, depth)) = queue.pop_front() {
+            seen += 1;
+            if seen > 80 { break; }
+            let kind = el.get_control_type().ok();
+            if kind == Some(ControlType::Document) { continue; }
+            if matches!(kind, Some(ControlType::Edit | ControlType::ComboBox)) {
+                if el.is_offscreen().unwrap_or(true) { continue; }
+                let focused = el.has_keyboard_focus().unwrap_or(true);
+                if let Some(url) = el.get_pattern::<UIValuePattern>().ok()
+                    .and_then(|p| p.get_value().ok())
+                    .and_then(|v| crate::platform::address_bar_url(&v, focused))
+                {
+                    return Some(url);
+                }
+            }
+            if depth >= 8 { continue; }
+            let mut child = walker.get_first_child(&el).ok();
+            while let Some(c) = child {
+                child = walker.get_next_sibling(&c).ok();
+                queue.push_back((c, depth + 1));
+            }
+        }
+        None
+    }
     fn gecko(&self) -> bool { self.gecko }
     fn in_front(&self) -> bool { (unsafe { GetForegroundWindow() }) == self.hwnd }
     fn commands(&mut self, fresh: bool) -> Option<Vec<Choice>> {
@@ -62,6 +115,7 @@ impl Desktop for Native {
     fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { crate::platform::facts::answer(_fact, _stop) }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { crate::platform::files::by_hand(want, stop) }
     fn settings(&self, words: &str) -> Option<(String, bool)> { crate::platform::pages::pick(&crate::platform::pages::windows(), words) }
+    fn arrange(&mut self, words: &str, gate: &dyn Gate, adjust: Option<(arrange::Placement, f64)>) -> Option<Result<(String, Option<arrange::Placement>)>> { arrange::run(self, words, gate, adjust) }
     fn show(&mut self, what: &str) -> Result<()> { show(what) }
     fn truncation(&self) -> Truncation { self.left_out }
     fn instance(&self) -> Result<Option<crate::platform::Identity>> { self.identity().map(Some) }
@@ -87,12 +141,57 @@ impl Desktop for Native {
     fn app(&self) -> String {
         if self.title.is_empty() || self.title == self.name { self.name.clone() } else { format!("{} — {}", self.name, self.title) }
     }
+    fn open_apps(&self) -> Vec<String> {
+        let Ok(ui) = api() else { return vec![] };
+        let mut seen = Vec::new();
+        for w in windows(&ui, false) {
+            if !w.name.is_empty() && !seen.iter().any(|s: &String| s.eq_ignore_ascii_case(&w.name)) {
+                seen.push(w.name);
+            }
+        }
+        seen
+    }
     fn open_windows(&self) -> Vec<(String, String)> {
         let Ok(ui) = api() else { return vec![] };
         windows(&ui, false).into_iter().map(|w| {
             let full = if w.title.is_empty() || w.title == w.name { w.name.clone() } else { format!("{} — {}", w.name, w.title) };
             (w.name, full)
         }).collect()
+    }
+    fn running(&self, name: &str) -> Option<String> {
+        let ui = api().ok()?;
+        find(&ui, name, true).map(|w| w.name)
+    }
+    fn quit(&mut self, name: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
+        const WM_CLOSE: u32 = 0x0010;
+        let ui = api()?;
+        let target = find(&ui, name, true).ok_or("It is not open")?;
+        crate::keep_out::rules().app(&target.name)?;
+        let shared = target.exe.eq_ignore_ascii_case("explorer") || target.exe.eq_ignore_ascii_case("applicationframehost");
+        let hwnds: Vec<isize> = if shared {
+            vec![target.hwnd]
+        } else {
+            let mut list: Vec<isize> = windows(&ui, true).into_iter().filter(|w| w.pid == target.pid).map(|w| w.hwnd).collect();
+            if list.is_empty() { list.push(target.hwnd); }
+            list
+        };
+        let mut sent = false;
+        for &hwnd in &hwnds {
+            if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+                sent = true;
+            }
+        }
+        if !sent { return Err("It did not take that".into()); }
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_millis(2000) && !stop() {
+            if shared {
+                if unsafe { IsWindow(target.hwnd) } == 0 { return Ok(true); }
+            } else if process(target.pid).is_err() {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(if shared { unsafe { IsWindow(target.hwnd) == 0 } } else { process(target.pid).is_err() || find(&ui, &target.name, true).is_none() })
     }
     fn read(&mut self) -> Result<Vec<Node>> {
         self.confirm_identity()?;

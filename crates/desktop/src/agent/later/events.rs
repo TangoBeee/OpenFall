@@ -402,25 +402,56 @@ fn simple(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', ':']) && !name.contains(char::is_control)
 }
 
-#[cfg(unix)]
+/// Deterministic file ID matching `ui/later.rs`: inode on Unix, FNV-1a of name + creation time on Windows.
+pub(crate) fn file_arrival_id(name: &str, meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        let _ = name;
+        std::os::unix::fs::MetadataExt::ino(meta)
+    }
+    #[cfg(not(unix))]
+    {
+        let created = meta.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
+        stable_file_id(name, created)
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn stable_file_id(name: &str, created_nanos: Option<u128>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if let Some(ns) = created_nanos {
+        for b in ns.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h.max(1)
+}
+
 fn file_step(home: &std::path::Path, [source, ext, id]: [String; 3], action: &str) -> Option<crate::engine::session::Step> {
     use crate::platform::file_step::checked;
-    use std::os::unix::fs::MetadataExt;
     let dest = destination(action)?;
     if !simple(&source) || source.eq_ignore_ascii_case(dest) { return None; }
-    let folder = home.join(source);
+    let folder = home.join(&source);
     let target = home.join(dest);
     if !checked(&folder, home).ok()? || !checked(&target, home).ok()? { return None; }
-    let ino = id.parse::<u64>().ok()?;
+    let want_id = id.parse::<u64>().ok()?;
     for entry in std::fs::read_dir(folder).ok()?.flatten() {
         let path = entry.path();
         let Ok(info) = path.symlink_metadata() else { continue };
-        if info.ino() != ino || !info.is_file() || info.nlink() != 1 { continue; }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        if file_arrival_id(&name, &info) != want_id || !info.is_file() { continue; }
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&info) != 1 { continue; }
         if !ext.is_empty() && !path.extension()?.to_str()?.eq_ignore_ascii_case(&ext) { return None; }
         if checked(&path, home).ok()? { return None; }
-        let to = target.join(entry.file_name());
+        let to = target.join(&name);
         if to.try_exists().ok()? { return None; }
-        let args = serde_json::json!({"move":[path.to_str()?,to.to_str()?]});
+        let args = serde_json::json!({"move": [format!("{source}/{name}"), format!("{dest}/{name}")]});
         crate::platform::file_step::Action::parse(&args.to_string()).ok()?;
         return Some(crate::engine::session::Step::Run { line: format!("files {args}") });
     }
@@ -429,7 +460,6 @@ fn file_step(home: &std::path::Path, [source, ext, id]: [String; 3], action: &st
 
 // An arrival is identified by a number. Its name never goes into a prompt.
 pub fn arrival(s: &mut Session, gate: &dyn crate::engine::session::Gate, file: [String; 3], action: &str) -> Result<crate::agent::Outcome, String> {
-    #[cfg(unix)]
     if !crate::keep_out::rules().active() {
         if let Some(step) = crate::platform::folder_path("Home").and_then(|home| file_step(&home, file, action)) {
             s.claim()?;
@@ -437,8 +467,6 @@ pub fn arrival(s: &mut Session, gate: &dyn crate::engine::session::Gate, file: [
             return Ok(crate::agent::Outcome { ok, message: if ok { "Moved the new file." } else { "I left the new file in place." }.into() });
         }
     }
-    #[cfg(not(unix))]
-    let _ = (s, gate, file, action);
     Err("I couldn’t safely move the new file.".into())
 }
 
@@ -593,5 +621,27 @@ mod tests {
         assert!(l.claim_due(now, Some(repeat_id)).is_some());
         assert!(l.all().iter().any(|t| t.id == repeat_id), "repeated window watch must stay on claim");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn file_arrival_move_step_uses_relative_paths_and_stable_id() {
+        let home = std::env::temp_dir().join(format!("arrival-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("Downloads")).unwrap();
+        std::fs::create_dir_all(home.join("Bills")).unwrap();
+        let home = home.canonicalize().unwrap();
+        let file = home.join("Downloads").join("statement.pdf");
+        std::fs::write(&file, b"pdf").unwrap();
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        let id = file_arrival_id("statement.pdf", &meta);
+        let step = file_step(&home, ["Downloads".into(), "pdf".into(), id.to_string()], "move it to Bills").unwrap();
+        let crate::engine::session::Step::Run { line } = step else { panic!("expected Step::Run") };
+        assert_eq!(line, r#"files {"move":["Downloads/statement.pdf","Bills/statement.pdf"]}"#);
+        let ran = crate::platform::file_step::run(&line, &home, &|| false).unwrap();
+        assert_eq!(ran.code, Some(0));
+        assert!(!file.exists() && home.join("Bills").join("statement.pdf").exists());
+        assert_eq!(stable_file_id("statement.pdf", Some(42)), stable_file_id("statement.pdf", Some(42)));
+        assert_ne!(stable_file_id("statement.pdf", Some(42)), stable_file_id("other.pdf", Some(42)));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

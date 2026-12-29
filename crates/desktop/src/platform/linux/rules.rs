@@ -129,6 +129,69 @@ pub(super) fn other_names(id: &str, exec: &str) -> Vec<String> {
     out
 }
 
+/// Is a window on the current workspace? `0xFFFFFFFF` means every workspace;
+/// a missing property on either side lets the window stay.
+pub(super) fn on_workspace(window: Option<u32>, current: Option<u32>) -> bool {
+    match (window, current) {
+        (Some(0xFFFF_FFFF), _) | (None, _) | (_, None) => true,
+        (Some(w), Some(c)) => w == c,
+    }
+}
+
+pub(super) fn rect_fits(actual: [f64; 4], target: [f64; 4]) -> bool {
+    actual.into_iter().zip(target).all(|(x, y)| (x - y).abs() <= 24.)
+}
+
+/// Poll a window's rectangle until it fits `target` or `wait` says time is up.
+pub(super) fn poll_until_fits(
+    target: [f64; 4],
+    mut read: impl FnMut() -> Option<[f64; 4]>,
+    mut wait: impl FnMut() -> bool,
+) -> Option<[f64; 4]> {
+    let mut last = None;
+    loop {
+        let done = wait();
+        if let Some(rect) = read() {
+            if rect_fits(rect, target) { return Some(rect); }
+            last = Some(rect);
+        }
+        if done { return last; }
+    }
+}
+
+#[test]
+fn workspace_filter_and_move_resize_polling() {
+    assert!(on_workspace(Some(0), Some(0)));
+    assert!(!on_workspace(Some(1), Some(0)));
+    assert!(on_workspace(Some(0xFFFF_FFFF), Some(0)));
+    assert!(on_workspace(None, Some(0)));
+    assert!(on_workspace(Some(2), None));
+
+    let target = [0., 0., 960., 1040.];
+    assert!(rect_fits([10., 0., 950., 1040.], target));
+    assert!(!rect_fits([30., 0., 960., 1040.], target));
+
+    // Stops early as soon as the window manager finishes placing the window.
+    let tries = std::cell::Cell::new(0usize);
+    let placed = poll_until_fits(
+        target,
+        || Some(if tries.get() >= 3 { [2., 0., 958., 1040.] } else { [200., 200., 600., 400.] }),
+        || { tries.set(tries.get() + 1); tries.get() >= 30 },
+    );
+    assert_eq!(tries.get(), 3);
+    assert_eq!(placed, Some([2., 0., 958., 1040.]));
+
+    // Gives up at the deadline and returns the last seen rectangle.
+    let mut tries = 0usize;
+    let stuck = poll_until_fits(
+        target,
+        || Some([200., 200., 600., 400.]),
+        || { tries += 1; tries >= 5 },
+    );
+    assert_eq!(tries, 5);
+    assert_eq!(stuck, Some([200., 200., 600., 400.]));
+}
+
 #[test]
 fn states_are_the_right_bits() {
     assert_eq!([ACTIVE, CHECKED, EDITABLE, FOCUSED, MODAL, MULTI_LINE, SELECTED, SHOWING], [2, 0x10, 0x80, 0x1000, 0x1_0000, 0x2_0000, 0x80_0000, 0x200_0000]);

@@ -200,6 +200,7 @@ impl Native {
         self.wait = (class.starts_with("Chrome_WidgetWin") || class == "MozillaWindowClass").then(Instant::now);
         self.secure = SecureFields::default();
         self.handles.clear();
+        self.doc.borrow_mut().take();
         self.api = Some(ui);
         self.follow();
     }

@@ -495,16 +495,7 @@ impl SystemProbe for NativeProbe {
             let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
             if !meta.file_type().is_file() { continue; }
             let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
-            #[cfg(unix)]
-            let file_id = std::os::unix::fs::MetadataExt::ino(&meta);
-            #[cfg(windows)]
-            let file_id = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                file_name.hash(&mut h);
-                meta.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).hash(&mut h);
-                h.finish().max(1)
-            };
+            let file_id = crate::agent::later::file_arrival_id(&file_name, &meta);
             out.insert(file_id, Stamp { size: meta.len(), secs: mtime.as_secs() as i64, nanos: mtime.subsec_nanos() });
         }
         Some(out)

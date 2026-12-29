@@ -150,7 +150,15 @@ impl Session {
             return Ok(json!({"verified": true, "closed": app}));
         }
         // What it asks has to be seen.
-        let mut v = if self.desk.running(&app).is_some() { self.open_any(&app, text, gate)? } else { json!({}) };
+        let mut v = if self.desk.running(&app).is_some() {
+            match self.open_any(&app, text, gate) {
+                Ok(v) => v,
+                Err(e) if crate::agent::over(&e) => return Err(e),
+                Err(_) => json!({}),
+            }
+        } else {
+            json!({})
+        };
         let app = clip(&app, 60);
         v["verified"] = json!(false);
         v["note"] = json!(format!("{app} is still open. It may be asking what to do with unsaved work, and that is for the person to decide."));

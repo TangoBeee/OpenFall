@@ -232,6 +232,8 @@ pub struct Native {
     page: Option<Area>,
     left_out: Truncation,
     handles: Vec<UIElement>,
+    /// Cached visible Document element for the currently attached window (address is never cached).
+    doc: std::cell::RefCell<Option<(isize, UIElement)>>,
 }
 
 impl Native {
@@ -261,6 +263,7 @@ impl Native {
         self.title = self.root().ok().and_then(|r| r.get_name().ok()).map(|t| clean(&t)).unwrap_or_default();
         self.secure = SecureFields::default();
         self.handles.clear();
+        self.doc.borrow_mut().take();
     }
     pub fn identity(&self) -> Result<super::Identity> {
         let hwnd = self.live();
@@ -320,6 +323,8 @@ mod apps;
 pub use apps::*;
 
 mod desktop;
+
+mod arrange;
 
 mod hands;
 

@@ -327,9 +327,59 @@ final class Screen {
         return true;
     }
 
+    private String findUrl(AccessibilityNodeInfo root) {
+        java.util.ArrayDeque<AccessibilityNodeInfo> queue = new java.util.ArrayDeque<>();
+        queue.add(root);
+        int seen = 0;
+        while (!queue.isEmpty() && ++seen <= 120) {
+            AccessibilityNodeInfo n = queue.poll();
+            if (n == null || n.getWindowId() != window || !owner.contentEquals(text(n.getPackageName())) || hidden(n)) continue;
+            String cls = text(n.getClassName());
+            if (cls.endsWith("WebView")) continue;
+            if (n.isVisibleToUser() && !n.isShowingHintText()) {
+                String res = text(n.getViewIdResourceName()).toLowerCase(java.util.Locale.ROOT);
+                boolean bar = n.isEditable() || cls.endsWith("EditText")
+                    || res.contains("url") || res.contains("address") || res.contains("location");
+                if (bar) {
+                    if (n.isFocused()) continue;
+                    String val = text(n.getText()).trim();
+                    if (looksLikeUrl(val)) return val;
+                }
+            }
+            int children = Math.min(n.getChildCount(), 32);
+            for (int i = 0; i < children; ++i) {
+                AccessibilityNodeInfo child = n.getChild(i);
+                if (child != null) queue.add(child);
+            }
+        }
+        return null;
+    }
+
+    private static boolean looksLikeUrl(String s) {
+        if (s.isEmpty() || s.length() > 4096) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isWhitespace(c) || Character.isISOControl(c)) return false;
+        }
+        if (s.contains("://") || s.startsWith("about:") || s.startsWith("file:")) return true;
+        int slash = s.indexOf('/');
+        String authority = slash >= 0 ? s.substring(0, slash) : s;
+        int colon = authority.indexOf(':');
+        String host = colon >= 0 ? authority.substring(0, colon) : authority;
+        return host.equalsIgnoreCase("localhost")
+            || (host.contains(".") && !host.startsWith(".") && !host.endsWith("."));
+    }
+
     synchronized JSONObject request(JSONObject q, BooleanSupplier stopped) throws Exception {
         require(owner.equals(q.getString("package")) && window == q.getInt("window") && !stopped.getAsBoolean());
         String op = q.getString("op");
+        if (op.equals("url")) {
+            AccessibilityWindowInfo w = activeWindow();
+            AccessibilityNodeInfo root = w.getRoot();
+            if (root == null || !root.refresh()) return ok(JSONObject.NULL);
+            String url = findUrl(root);
+            return ok(url != null ? url : JSONObject.NULL);
+        }
         if (op.equals("tree")) {
             seen = null;
             long end = SystemClock.uptimeMillis() + 1000;

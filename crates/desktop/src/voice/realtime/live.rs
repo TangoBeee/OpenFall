@@ -46,7 +46,7 @@ pub(super) struct Interruptions(Mutex<Interruption>, std::sync::Condvar);
 impl Interruptions {
     pub(super) fn active(&self) -> bool { self.0.lock().unwrap().active }
 
-    fn working(&self, active: bool) {
+    pub(super) fn working(&self, active: bool) {
         let mut state = self.0.lock().unwrap();
         *state = Interruption { active, task: state.task + u64::from(active), ..Default::default() };
     }
@@ -66,7 +66,7 @@ impl Interruptions {
         self.1.notify_all();
     }
 
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         if self.0.lock().unwrap().stopped { Err("Interrupted".into()) } else { Ok(()) }
     }
 

@@ -24,6 +24,8 @@ pub const DEFAULT_MODEL: &str = "gemini-live-1";
 
 const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const REJECT_NOTE: &str = "not for you, nothing was done";
+const ROOM_TALK_NOTE: &str = "those words were not for you; go on with the task";
+const ROOM_TALK_MAX_RETRIES: u8 = 2;
 const DEFERRED_NOTE: &str = "See the results message that follows.";
 const RECONNECT_LIMIT: usize = 3;
 const RECONNECT_WINDOW: Duration = Duration::from_secs(60);
@@ -44,8 +46,21 @@ pub(crate) struct Step {
     pub events: Vec<Value>,
     /// Gemini wire messages to write back to the WebSocket.
     pub wire: Vec<Value>,
-    /// Server asked to reconnect soon.
-    pub go_away: bool,
+    /// Server asked to reconnect within this duration (already minus 1 s safety margin).
+    pub go_away: Option<Duration>,
+}
+
+fn parse_time_left(ga: &Value) -> Duration {
+    let Some(s) = ga["timeLeft"].as_str() else {
+        return Duration::ZERO;
+    };
+    let secs = s
+        .trim()
+        .strip_suffix('s')
+        .and_then(|n| n.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .unwrap_or(0.0);
+    Duration::from_secs_f64((secs - 1.0).max(0.0))
 }
 
 /// Remove JSON Schema keywords that Gemini's functionDeclarations reject.
@@ -147,6 +162,14 @@ pub(crate) struct Translator {
     post_finish: bool,
     requested_reply: Option<String>,
     active_response: Option<String>,
+    reply_had_call: bool,
+    last_reply_text: Option<String>,
+    note_pending_create: bool,
+    /// The loop's message, kept back until it asks for the reply: the service answers at once, and
+    /// an answer in between could not be told from one to words in the room.
+    pending_note: Vec<Value>,
+    saw_room_talk_in_reply: bool,
+    room_talk_retries: u8,
     held_calls: Vec<HeldCall>,
     held_done: bool,
     turn_cancelled: bool,
@@ -177,6 +200,12 @@ impl Default for Translator {
             post_finish: false,
             requested_reply: None,
             active_response: None,
+            reply_had_call: false,
+            last_reply_text: None,
+            note_pending_create: false,
+            pending_note: vec![],
+            saw_room_talk_in_reply: false,
+            room_talk_retries: 0,
             held_calls: vec![],
             held_done: false,
             turn_cancelled: false,
@@ -266,6 +295,7 @@ impl Translator {
     }
 
     fn emit_call(&mut self, resp_id: &str, call: &HeldCall, events: &mut Vec<Value>) {
+        self.reply_had_call = true;
         events.push(json!({
             "type": "response.output_item.added",
             "response_id": resp_id,
@@ -283,11 +313,55 @@ impl Translator {
     fn finish_active_response(&mut self, status: &str, events: &mut Vec<Value>) {
         if let Some(resp_id) = self.active_response.take() {
             self.requested_reply = None;
+            self.reply_had_call = false;
+            self.saw_room_talk_in_reply = false;
+            self.room_talk_retries = 0;
+            self.last_reply_text = None;
             events.push(json!({
                 "type": "response.done",
                 "response": {"id": resp_id, "status": status}
             }));
         }
+    }
+
+    /// True when no reply or call bookkeeping is open, so reconnecting is seamless.
+    pub(crate) fn quiet_for_reconnect(&self) -> bool {
+        self.active_response.is_none()
+            && self.requested_reply.is_none()
+            && !self.note_pending_create
+            && self.held_calls.is_empty()
+            && self.deferred_responses.is_empty()
+    }
+
+    /// Reset connection-bound call ids and recover any open reply after a disconnect.
+    pub(crate) fn on_reconnect(&mut self, text_in_outbox: bool) -> Step {
+        let mut out = Step::default();
+        self.real_call_names.clear();
+        self.deferred_responses.clear();
+        self.held_calls.clear();
+        self.held_done = false;
+        self.cancelled_call_ids.clear();
+        self.output_transcript.clear();
+        self.post_finish = false;
+        self.turn_cancelled = false;
+        self.saw_room_talk_in_reply = false;
+        self.room_talk_retries = 0;
+        if self.active_response.is_some() || self.requested_reply.is_some() {
+            if self.reply_had_call {
+                self.finish_active_response("completed", &mut out.events);
+            } else if !text_in_outbox {
+                if let Some(text) = &self.last_reply_text {
+                    if !text.is_empty() {
+                        out.wire.push(json!({"realtimeInput": {"text": text}}));
+                    }
+                }
+            }
+        } else if self.note_pending_create {
+            // Not sent yet: it goes out with the request for the reply, as plain text, because the
+            // new connection does not know the old calls.
+            self.pending_note = self.last_reply_text.iter().map(|text| json!({"realtimeInput": {"text": text}})).collect();
+        }
+        out
     }
 
     fn finalize_transcript(&mut self, allow_empty_fail: bool, events: &mut Vec<Value>) {
@@ -328,6 +402,9 @@ impl Translator {
         if text.is_empty() {
             events.push(json!({"type": "conversation.item.input_audio_transcription.failed", "item_id": id}));
         } else {
+            if self.requested_reply.is_none() {
+                self.last_reply_text = Some(text.clone());
+            }
             events.push(json!({
                 "type": "conversation.item.input_audio_transcription.completed",
                 "item_id": id,
@@ -437,15 +514,22 @@ impl Translator {
                             self.turn_cancelled = false;
                             self.held_done = false;
                             self.output_transcript.clear();
-                            if !self.flush_deferred(&text, &mut out.wire) && !text.is_empty() {
-                                out.wire.push(json!({"realtimeInput": {"text": text}}));
+                            if !text.is_empty() {
+                                self.last_reply_text = Some(text.clone());
+                                self.note_pending_create = true;
                             }
+                            let mut note = vec![];
+                            if !self.flush_deferred(&text, &mut note) && !text.is_empty() {
+                                note.push(json!({"realtimeInput": {"text": text}}));
+                            }
+                            self.pending_note.append(&mut note);
                         }
                     }
                     _ => {}
                 }
             }
             "response.create" => {
+                out.wire.append(&mut self.pending_note);
                 self.flush_deferred(DEFERRED_NOTE, &mut out.wire);
                 let num = msg["response"]["metadata"]["openfall"]
                     .as_str()
@@ -453,6 +537,10 @@ impl Translator {
                     .to_owned();
                 self.requested_reply = Some(num.clone());
                 self.turn_cancelled = false;
+                self.reply_had_call = false;
+                self.note_pending_create = false;
+                self.saw_room_talk_in_reply = false;
+                self.room_talk_retries = 0;
                 let resp_id = self.emit_response_created(&num, &mut out.events);
                 let held = std::mem::take(&mut self.held_calls);
                 for call in &held {
@@ -466,9 +554,15 @@ impl Translator {
             "response.cancel" => {
                 self.turn_cancelled = true;
                 self.held_done = false;
+                self.note_pending_create = false;
+                self.pending_note.clear();
                 self.reject_held(&mut out.wire);
                 self.finish_active_response("cancelled", &mut out.events);
                 self.requested_reply = None;
+                self.reply_had_call = false;
+                self.saw_room_talk_in_reply = false;
+                self.room_talk_retries = 0;
+                self.last_reply_text = None;
             }
             _ => {}
         }
@@ -499,8 +593,8 @@ impl Translator {
                 }
             }
         }
-        if raw.get("goAway").is_some() {
-            out.go_away = true;
+        if let Some(ga) = raw.get("goAway") {
+            out.go_away = Some(parse_time_left(ga));
         }
         if let Some(cancel) = raw.get("toolCallCancellation") {
             if let Some(ids) = cancel["ids"].as_array() {
@@ -545,6 +639,9 @@ impl Translator {
                         out.events.push(json!({"type": "input_audio_buffer.speech_started", "item_id": id}));
                     }
                     self.input_transcript.push_str(piece);
+                    if self.requested_reply.is_some() && !self.reply_had_call && !self.input_transcript.trim().is_empty() {
+                        self.saw_room_talk_in_reply = true;
+                    }
                     // Late transcript arriving after the tool call already committed the turn.
                     if self.committed && !self.transcript_done && self.had_tool_call && !self.input_transcript.trim().is_empty() {
                         let id = self.ensure_item_id();
@@ -567,6 +664,25 @@ impl Translator {
             let gen_done = sc["generationComplete"].as_bool() == Some(true);
             let turn_done = sc["turnComplete"].as_bool() == Some(true);
             if gen_done || turn_done {
+                if self.requested_reply.is_some()
+                    && !self.reply_had_call
+                    && self.saw_room_talk_in_reply
+                    && self.room_talk_retries < ROOM_TALK_MAX_RETRIES
+                {
+                    self.finalize_transcript(true, &mut out.events);
+                    if turn_done {
+                        self.output_transcript.clear();
+                        self.saw_room_talk_in_reply = false;
+                        self.room_talk_retries += 1;
+                        self.typed_turn = false;
+                        if let Some(text) = &self.last_reply_text {
+                            if !text.is_empty() {
+                                out.wire.push(json!({"realtimeInput": {"text": text}}));
+                            }
+                        }
+                    }
+                    return out;
+                }
                 if self.post_finish && !self.saw_input_transcription && self.requested_reply.is_none() {
                     self.post_finish = false;
                     self.output_transcript.clear();
@@ -624,6 +740,34 @@ impl Translator {
                     }
                     return out;
                 }
+                if self.requested_reply.is_some()
+                    && !self.reply_had_call
+                    && self.saw_room_talk_in_reply
+                    && self.room_talk_retries < ROOM_TALK_MAX_RETRIES
+                {
+                    self.finalize_transcript(false, &mut out.events);
+                    self.saw_room_talk_in_reply = false;
+                    self.room_talk_retries += 1;
+                    let mut responses = vec![];
+                    for (id, name, _) in calls {
+                        if !self.cancelled_call_ids.remove(&id) {
+                            responses.push(json!({
+                                "id": id,
+                                "name": name,
+                                "response": {"result": ROOM_TALK_NOTE}
+                            }));
+                        }
+                    }
+                    if !responses.is_empty() {
+                        out.wire.push(json!({"toolResponse": {"functionResponses": responses}}));
+                    }
+                    if let Some(text) = &self.last_reply_text {
+                        if !text.is_empty() {
+                            out.wire.push(json!({"realtimeInput": {"text": text}}));
+                        }
+                    }
+                    return out;
+                }
                 self.had_tool_call = true;
                 self.finalize_transcript(false, &mut out.events);
                 let mut accepted = vec![];
@@ -658,6 +802,8 @@ pub(crate) struct Session {
     ws: Option<Socket>,
     translator: Translator,
     tx: mpsc::Sender<Value>,
+    outbox: VecDeque<Value>,
+    text_queued: bool,
     url: String,
     model: String,
     thinking: bool,
@@ -786,6 +932,8 @@ pub(crate) fn connect_url(
         ws: Some(ws),
         translator: Translator::default(),
         tx: tx.clone(),
+        outbox: VecDeque::new(),
+        text_queued: false,
         url: url.to_owned(),
         model: model.clone(),
         thinking,
@@ -797,20 +945,47 @@ pub(crate) fn connect_url(
     Ok((session, events, model))
 }
 
+fn queue_wire(s: &mut Session, w: Value, note_text: Option<&str>) {
+    if w.get("toolResponse").is_some() {
+        // Old call ids are unknown after reconnect; preserve any deferred user text instead.
+        if let Some(text) = note_text.filter(|t| !t.is_empty()) {
+            s.outbox.push_back(json!({"realtimeInput": {"text": text}}));
+            s.text_queued = true;
+        }
+        return;
+    }
+    s.outbox.push_back(w);
+    if note_text.is_some() {
+        s.text_queued = true;
+    }
+}
+
 pub(crate) fn send_out(session: &SharedGemini, msg: Value) -> Result<()> {
     let mut s = session.lock().map_err(|_| "Gemini Live connection lost".to_string())?;
     if s.closed {
         return Err("Gemini Live connection lost".into());
     }
-    let step = s.translator.translate_out(&msg, Instant::now());
-    for w in step.wire {
-        if let Some(ws) = s.ws.as_mut() {
-            ws.send(Message::text(w.to_string()))
-                .map_err(|e| crate::providers::redact::scrub(format!("Gemini Live connection lost: {e}")))?;
-        }
+    if msg["type"] == "response.cancel" {
+        s.outbox.clear();
+        s.text_queued = false;
     }
+    // What the loop said for this reply, should it have to wait for a new connection.
+    let note_text = (msg["type"] == "response.create" && s.translator.note_pending_create)
+        .then(|| s.translator.last_reply_text.clone()).flatten();
+    let step = s.translator.translate_out(&msg, Instant::now());
     for ev in step.events {
         let _ = s.tx.send(ev);
+    }
+    for w in step.wire {
+        if let Some(ws) = s.ws.as_mut() {
+            if ws.send(Message::text(w.to_string())).is_err() {
+                // Socket died before reader noticed: drop it so reader reconnects and flushes outbox.
+                s.ws = None;
+                queue_wire(&mut s, w, note_text.as_deref());
+            }
+        } else {
+            queue_wire(&mut s, w, note_text.as_deref());
+        }
     }
     Ok(())
 }
@@ -834,10 +1009,26 @@ pub(crate) fn send_audio(session: &SharedGemini, pcm16: &str) -> Result<()> {
     Ok(())
 }
 
-struct ReconnectGate;
-impl Gate for ReconnectGate {
-    fn check(&self) -> Result<()> { Ok(()) }
+struct ReconnectGate<'a>(&'a SharedGemini);
+impl Gate for ReconnectGate<'_> {
+    fn check(&self) -> Result<()> {
+        if Arc::strong_count(self.0) == 1 {
+            Err("Session closed.".into())
+        } else {
+            Ok(())
+        }
+    }
     fn ask(&self, _: &str, _: &str) -> Result<()> { Ok(()) }
+}
+
+fn close_session(session: &SharedGemini, tx: &mpsc::Sender<Value>, why: String) {
+    if let Ok(mut s) = session.lock() {
+        s.closed = true;
+        s.ws = None;
+        s.outbox.clear();
+        s.text_queued = false;
+    }
+    let _ = tx.send(json!({"type": "openfall.closed", "why": why}));
 }
 
 fn try_reconnect(session: &SharedGemini, attempts: &mut VecDeque<Instant>) -> Result<()> {
@@ -852,13 +1043,34 @@ fn try_reconnect(session: &SharedGemini, attempts: &mut VecDeque<Instant>) -> Re
     let (url, model, handle, thinking) = {
         let mut s = session.lock().map_err(|_| "Gemini Live connection lost".to_string())?;
         s.ws = None;
+        s.outbox.retain(|w| w.get("toolResponse").is_none());
+        let text_queued = s.text_queued;
+        let step = s.translator.on_reconnect(text_queued);
+        for ev in step.events {
+            let _ = s.tx.send(ev);
+        }
+        for w in step.wire {
+            s.outbox.push_back(w);
+            s.text_queued = true;
+        }
         (s.url.clone(), s.model.clone(), s.translator.resumption_handle.clone(), s.thinking)
     };
-    match handshake(&url, &model, handle.as_deref(), thinking, &ReconnectGate) {
+    let gate = ReconnectGate(session);
+    match handshake(&url, &model, handle.as_deref(), thinking, &gate) {
         Ok((ws, new_thinking)) => {
-            if let Ok(mut s) = session.lock() {
-                s.ws = Some(ws);
-                s.thinking = new_thinking;
+            let mut s = session.lock().map_err(|_| "Gemini Live connection lost".to_string())?;
+            if s.closed {
+                return Err("Gemini Live connection lost".into());
+            }
+            s.ws = Some(ws);
+            s.thinking = new_thinking;
+            s.text_queued = false;
+            while let Some(w) = s.outbox.pop_front() {
+                if let Err(e) = s.ws.as_mut().unwrap().send(Message::text(w.to_string())) {
+                    s.outbox.push_front(w);
+                    s.ws = None;
+                    return Err(crate::providers::redact::scrub(format!("Gemini Live connection lost: {e}")));
+                }
             }
             Ok(())
         }
@@ -875,7 +1087,7 @@ fn reader(
 ) {
     let mut aside = HashMap::new();
     let mut reconnects = VecDeque::new();
-    let mut go_away_pending = false;
+    let mut go_away_deadline: Option<Instant> = None;
     loop {
         // Nobody uses this session any more: close it, or it would stay open and even reconnect.
         if Arc::strong_count(&session) == 1 {
@@ -884,41 +1096,56 @@ fn reader(
             }
             return;
         }
-        if go_away_pending && !interruptions.active() {
-            go_away_pending = false;
-            if let Err(why) = try_reconnect(&session, &mut reconnects) {
-                if let Ok(mut s) = session.lock() { s.closed = true; }
-                let _ = tx.send(json!({"type": "openfall.closed", "why": why}));
-                return;
+        if let Some(deadline) = go_away_deadline {
+            let quiet = session.lock().is_ok_and(|s| s.translator.quiet_for_reconnect());
+            if quiet || Instant::now() >= deadline {
+                go_away_deadline = None;
+                if let Err(why) = try_reconnect(&session, &mut reconnects) {
+                    close_session(&session, &tx, why);
+                    return;
+                }
+                continue;
             }
-            continue;
         }
         let got = {
             let Ok(mut s) = session.lock() else { return };
-            if let Some(end_msg) = s.translator.check_audio_pause(Instant::now()) {
-                if let Some(ws) = s.ws.as_mut() {
-                    let _ = ws.send(Message::text(end_msg.to_string()));
+            if s.closed {
+                return;
+            }
+            if s.ws.is_none() {
+                None
+            } else {
+                if let Some(end_msg) = s.translator.check_audio_pause(Instant::now()) {
+                    if let Some(ws) = s.ws.as_mut() {
+                        let _ = ws.send(Message::text(end_msg.to_string()));
+                    }
                 }
+                Some(s.ws.as_mut().unwrap().read())
             }
-            match s.ws.as_mut() {
-                Some(ws) => ws.read(),
-                None => return,
+        };
+        let Some(got) = got else {
+            go_away_deadline = None;
+            if let Err(why) = try_reconnect(&session, &mut reconnects) {
+                close_session(&session, &tx, why);
+                return;
             }
+            continue;
         };
         let raw: Value = match got {
             Ok(Message::Close(frame)) => {
                 let code = frame.as_ref().map_or(CloseCode::Normal, |f| f.code);
                 let why = frame.as_ref().map_or("", |f| f.reason.as_str());
-                if !interruptions.active() && u16::from(code) != 1007 {
-                    if try_reconnect(&session, &mut reconnects).is_ok() {
-                        continue;
+                if u16::from(code) != 1007 {
+                    go_away_deadline = None;
+                    match try_reconnect(&session, &mut reconnects) {
+                        Ok(()) => continue,
+                        Err(why) => {
+                            close_session(&session, &tx, why);
+                            return;
+                        }
                     }
-                    if let Ok(mut s) = session.lock() { s.closed = true; }
-                    let _ = tx.send(json!({"type": "openfall.closed", "why": "Gemini Live disconnected and could not reconnect."}));
-                    return;
                 }
-                if let Ok(mut s) = session.lock() { s.closed = true; }
-                let _ = tx.send(json!({"type": "openfall.closed", "why": close_reason(code, why, false)}));
+                close_session(&session, &tx, close_reason(code, why, false));
                 return;
             }
             Ok(msg) => match parse_frame(msg) {
@@ -929,14 +1156,15 @@ fn reader(
                 thread::sleep(Duration::from_millis(1));
                 continue;
             }
-            Err(e) => {
-                if !interruptions.active() && try_reconnect(&session, &mut reconnects).is_ok() {
-                    continue;
+            Err(_) => {
+                go_away_deadline = None;
+                match try_reconnect(&session, &mut reconnects) {
+                    Ok(()) => continue,
+                    Err(why) => {
+                        close_session(&session, &tx, why);
+                        return;
+                    }
                 }
-                if let Ok(mut s) = session.lock() { s.closed = true; }
-                let why = crate::providers::redact::scrub(format!("Gemini Live connection lost: {e}"));
-                let _ = tx.send(json!({"type": "openfall.closed", "why": why}));
-                return;
             }
         };
         if raw["usageMetadata"].is_object() {
@@ -954,8 +1182,9 @@ fn reader(
             }
             step
         };
-        if step.go_away {
-            go_away_pending = true;
+        if let Some(wait) = step.go_away {
+            let deadline = Instant::now() + wait;
+            go_away_deadline = Some(go_away_deadline.map_or(deadline, |d| d.min(deadline)));
         }
         for ev in step.events {
             let id = ev["item_id"].as_str().unwrap_or_default();
@@ -1346,5 +1575,310 @@ mod tests {
         u.observe(&json!({"usageMetadata":{"promptTokenCount":120,"responseTokenCount":45,"thoughtsTokenCount":5,"cachedContentTokenCount":30}}));
         let v = serde_json::to_value(&u).unwrap();
         assert_eq!((&v["input"], &v["output"], &v["cached"]), (&json!(120), &json!(50), &json!(30)));
+    }
+
+    fn accept_bounded(listener: &TcpListener) -> tungstenite::WebSocket<std::net::TcpStream> {
+        let (stream, _) = listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+        tungstenite::accept(stream).unwrap()
+    }
+
+    #[test]
+    fn go_away_during_task_between_two_replies() {
+        let (url, server) = spawn_server(|listener| {
+            // Connection 1: answer turn 1, send resumption handle + goAway while task is active.
+            let mut ws1 = accept_bounded(&listener);
+            let _ = read_json(&mut ws1);
+            ws1.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+            let req1 = read_json(&mut ws1);
+            assert_eq!(req1["realtimeInput"]["text"], "step 1");
+            ws1.send(Message::text(r#"{"sessionResumptionUpdate":{"newHandle":"task-tok-1","resumable":true}}"#)).unwrap();
+            ws1.send(Message::text(r#"{"goAway":{"timeLeft":"5s"}}"#)).unwrap();
+            ws1.send(Message::text(r#"{"toolCall":{"functionCalls":[{"id":"old_1","name":"act","args":{"steps":[{"op":"click","id":1}]}}]}}"#)).unwrap();
+
+            // Connection 2: must carry resumption handle and receive step 2 as realtimeInput.text (no old toolResponse).
+            let mut ws2 = accept_bounded(&listener);
+            let setup2 = read_json(&mut ws2);
+            assert_eq!(setup2["setup"]["sessionResumption"]["handle"], "task-tok-1");
+            ws2.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+            let req2 = read_json(&mut ws2);
+            assert!(req2.get("toolResponse").is_none(), "old toolResponse leaked: {req2}");
+            assert_eq!(req2["realtimeInput"]["text"], "step 2");
+            ws2.send(Message::text(r#"{"toolCall":{"functionCalls":[{"id":"new_2","name":"act","args":{"steps":[{"op":"click","id":2}],"done":"Done"}}]}}"#)).unwrap();
+            let _ = ws2.read();
+        });
+        let mut rt = super::super::Realtime::connect_gemini_url(&url, "", false, &Open).unwrap();
+        rt.interruptions.working(true);
+        let mut lines1 = vec![];
+        rt.turn("step 1", &Open, &mut |l| { lines1.push(l.to_owned()); true }).unwrap();
+        assert_eq!(lines1, vec!["click 1\n"]);
+        // Pause briefly between replies so reader sees quiet_for_reconnect() and swaps connections.
+        thread::sleep(Duration::from_millis(60));
+        let mut lines2 = vec![];
+        rt.turn("step 2", &Open, &mut |l| { lines2.push(l.to_owned()); true }).unwrap();
+        assert_eq!(lines2, vec!["click 2\n", "done \"Done\"\n"]);
+        drop(rt);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn close_while_reply_open_without_call_asks_again_and_runs_once() {
+        let (url, server) = spawn_server(|listener| {
+            // Connection 1: receive prompt, close abruptly before sending any toolCall.
+            let mut ws1 = accept_bounded(&listener);
+            let _ = read_json(&mut ws1);
+            ws1.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+            let req1 = read_json(&mut ws1);
+            assert_eq!(req1["realtimeInput"]["text"], "click blue");
+            let _ = ws1.close(None);
+            let _ = ws1.flush();
+
+            // Connection 2: client re-sends the same prompt once, server answers with one call.
+            let mut ws2 = accept_bounded(&listener);
+            let _ = read_json(&mut ws2);
+            ws2.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+            let req2 = read_json(&mut ws2);
+            assert_eq!(req2["realtimeInput"]["text"], "click blue");
+            ws2.send(Message::text(r#"{"toolCall":{"functionCalls":[{"id":"retry_1","name":"act","args":{"steps":[{"op":"click","id":7}],"done":"Clicked"}}]}}"#)).unwrap();
+            let _ = ws2.read();
+        });
+        let mut rt = super::super::Realtime::connect_gemini_url(&url, "", false, &Open).unwrap();
+        rt.interruptions.working(true);
+        let mut lines = vec![];
+        rt.turn("click blue", &Open, &mut |l| { lines.push(l.to_owned()); true }).unwrap();
+        assert_eq!(lines, vec!["click 7\n", "done \"Clicked\"\n"]);
+        drop(rt);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn close_after_call_ran_does_not_run_twice() {
+        // 1) Pure Translator: if a call already arrived on an open response, on_reconnect finishes it without re-asking.
+        let mut tr = Translator::default();
+        let now = Instant::now();
+        let _ = tr.translate_out(&json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"do once"}]}}), now);
+        // Nothing leaves before the reply is asked for: an answer in between could be one to room talk.
+        assert_eq!(tr.pending_note.len(), 1);
+        assert_eq!(tr.translate_out(&json!({"type":"response.create","response":{"metadata":{"openfall":"1"}}}), now).wire.len(), 1);
+        tr.reply_had_call = true;
+        let rec = tr.on_reconnect(false);
+        assert!(rec.wire.is_empty(), "must not re-ask after a call ran: {:?}", rec.wire);
+        assert!(rec.events.iter().any(|e| e["type"] == "response.done" && e["response"]["status"] == "completed"));
+
+        // 2) Over a real local socket: close right after toolCall finishes; turn 1 runs once, turn 2 proceeds cleanly.
+        let (url, server) = spawn_server(|listener| {
+            let mut ws1 = accept_bounded(&listener);
+            let _ = read_json(&mut ws1);
+            ws1.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+            let req1 = read_json(&mut ws1);
+            assert_eq!(req1["realtimeInput"]["text"], "first step");
+            ws1.send(Message::text(r#"{"toolCall":{"functionCalls":[{"id":"once_1","name":"act","args":{"steps":[{"op":"click","id":3}]}}]}}"#)).unwrap();
+            let _ = ws1.close(None);
+            let _ = ws1.flush();
+
+            // Connection 2: must NOT receive "first step" again; only "second step".
+            let mut ws2 = accept_bounded(&listener);
+            let _ = read_json(&mut ws2);
+            ws2.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+            let req2 = read_json(&mut ws2);
+            assert_eq!(req2["realtimeInput"]["text"], "second step");
+            ws2.send(Message::text(r#"{"toolCall":{"functionCalls":[{"id":"twice_2","name":"act","args":{"steps":[{"op":"click","id":4}],"done":"All set"}}]}}"#)).unwrap();
+            let _ = ws2.read();
+        });
+        let mut rt = super::super::Realtime::connect_gemini_url(&url, "", false, &Open).unwrap();
+        rt.interruptions.working(true);
+        let mut lines1 = vec![];
+        rt.turn("first step", &Open, &mut |l| { lines1.push(l.to_owned()); true }).unwrap();
+        assert_eq!(lines1, vec!["click 3\n"]);
+        thread::sleep(Duration::from_millis(60));
+        let mut lines2 = vec![];
+        rt.turn("second step", &Open, &mut |l| { lines2.push(l.to_owned()); true }).unwrap();
+        assert_eq!(lines2, vec!["click 4\n", "done \"All set\"\n"]);
+        drop(rt);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn no_tool_response_with_old_id_after_reconnect() {
+        let (url, server) = spawn_server(|listener| {
+            let mut ws1 = accept_bounded(&listener);
+            let _ = read_json(&mut ws1);
+            ws1.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+            let _ = read_json(&mut ws1);
+            ws1.send(Message::text(r#"{"toolCall":{"functionCalls":[{"id":"stale_99","name":"act","args":{"steps":[{"op":"click","id":1}]}}]}}"#)).unwrap();
+            let _ = ws1.close(None);
+            let _ = ws1.flush();
+
+            // Connection 2: first frame after setup must be realtimeInput.text, never toolResponse for stale_99.
+            let mut ws2 = accept_bounded(&listener);
+            let _ = read_json(&mut ws2);
+            ws2.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+            let msg = read_json(&mut ws2);
+            assert!(msg.get("toolResponse").is_none(), "unexpected toolResponse: {msg}");
+            assert_eq!(msg["realtimeInput"]["text"], "fresh after reconnect");
+            let _ = ws2.read();
+        });
+        let mut rt = super::super::Realtime::connect_gemini_url(&url, "", false, &Open).unwrap();
+        rt.turn("start", &Open, &mut |_| true).unwrap();
+        // Wait for reconnect to complete, then close_pending (for stale_99) + note.
+        thread::sleep(Duration::from_millis(80));
+        rt.close_pending("Finished.").unwrap();
+        rt.note("fresh after reconnect").unwrap();
+        rt.start_reply().unwrap();
+        thread::sleep(Duration::from_millis(40));
+        drop(rt);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn message_sent_while_away_arrives() {
+        let (tx_away, rx_away) = mpsc::channel();
+        let (url, server) = spawn_server(move |listener| {
+            let mut ws1 = accept_bounded(&listener);
+            let _ = read_json(&mut ws1);
+            ws1.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+            let _ = ws1.close(None);
+            let _ = ws1.flush();
+
+            // Connection 2: accept and read setup, signal client to send while setupComplete is still pending.
+            let mut ws2 = accept_bounded(&listener);
+            let _ = read_json(&mut ws2);
+            let _ = tx_away.send(());
+            thread::sleep(Duration::from_millis(60));
+            ws2.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+            let msg = read_json(&mut ws2);
+            assert_eq!(msg["realtimeInput"]["text"], "sent while away");
+            let _ = ws2.read();
+        });
+        let mut rt = super::super::Realtime::connect_gemini_url(&url, "", false, &Open).unwrap();
+        rx_away.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Socket is None right now during handshake; message must be queued and delivered after setup.
+        rt.note("sent while away").unwrap();
+        rt.start_reply().unwrap();
+        thread::sleep(Duration::from_millis(120));
+        drop(rt);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn room_talk_before_call_is_rejected_and_stop_still_interrupts() {
+        let (url, server) = spawn_server(|listener| {
+            let mut ws = accept_bounded(&listener);
+            let _ = read_json(&mut ws);
+            ws.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+
+            // Turn 1: room talk twice, then real tool call.
+            let req = read_json(&mut ws);
+            assert_eq!(req["realtimeInput"]["text"], "click row 1");
+            // Room talk #1
+            ws.send(Message::text(r#"{"serverContent":{"inputTranscription":{"text":"pass the salt"}}}"#)).unwrap();
+            ws.send(Message::text(r#"{"toolCall":{"functionCalls":[{"id":"bogus_1","name":"act","args":{"steps":[{"op":"click","id":99}]}}]}}"#)).unwrap();
+            let resp1 = read_json(&mut ws);
+            assert_eq!(resp1["toolResponse"]["functionResponses"][0]["id"], "bogus_1");
+            assert_eq!(resp1["toolResponse"]["functionResponses"][0]["response"]["result"], ROOM_TALK_NOTE);
+            let reask1 = read_json(&mut ws);
+            assert_eq!(reask1["realtimeInput"]["text"], "click row 1");
+
+            // Room talk #2
+            ws.send(Message::text(r#"{"serverContent":{"inputTranscription":{"text":"thanks"}}}"#)).unwrap();
+            ws.send(Message::text(r#"{"toolCall":{"functionCalls":[{"id":"bogus_2","name":"act","args":{"steps":[{"op":"click","id":88}]}}]}}"#)).unwrap();
+            let resp2 = read_json(&mut ws);
+            assert_eq!(resp2["toolResponse"]["functionResponses"][0]["id"], "bogus_2");
+            assert_eq!(resp2["toolResponse"]["functionResponses"][0]["response"]["result"], ROOM_TALK_NOTE);
+            let reask2 = read_json(&mut ws);
+            assert_eq!(reask2["realtimeInput"]["text"], "click row 1");
+
+            // Real tool call for turn 1
+            ws.send(Message::text(r#"{"toolCall":{"functionCalls":[{"id":"real_1","name":"act","args":{"steps":[{"op":"click","id":1}]}}]}}"#)).unwrap();
+
+            // Turn 2: 3rd room talk hits the 2-retry cap and is taken as-is.
+            let _ = read_json(&mut ws); // toolResponse for real_1 with "click row 2"
+            for i in 1..=2 {
+                ws.send(Message::text(r#"{"serverContent":{"inputTranscription":{"text":"chatter"}}}"#)).unwrap();
+                ws.send(Message::text(format!(r#"{{"toolCall":{{"functionCalls":[{{"id":"cap_{i}","name":"act","args":{{"steps":[{{"op":"click","id":77}}]}}}}]}}}}"#))).unwrap();
+                let r = read_json(&mut ws);
+                assert_eq!(r["toolResponse"]["functionResponses"][0]["response"]["result"], ROOM_TALK_NOTE);
+                let _ = read_json(&mut ws); // re-asked text
+            }
+            // 3rd time in the same reply: passes through!
+            ws.send(Message::text(r#"{"serverContent":{"inputTranscription":{"text":"chatter again"}}}"#)).unwrap();
+            ws.send(Message::text(r#"{"toolCall":{"functionCalls":[{"id":"cap_3","name":"act","args":{"steps":[{"op":"click","id":2}]}}]}}"#)).unwrap();
+
+            // Finally send "stop" while task is active to prove interruptions.onset/understood still work.
+            ws.send(Message::text(r#"{"serverContent":{"inputTranscription":{"text":"stop"},"turnComplete":true}}"#)).unwrap();
+            let _ = ws.read();
+        });
+        let mut rt = super::super::Realtime::connect_gemini_url(&url, "", false, &Open).unwrap();
+        rt.interruptions.working(true);
+        let mut lines1 = vec![];
+        rt.turn("click row 1", &Open, &mut |l| { lines1.push(l.to_owned()); true }).unwrap();
+        assert_eq!(lines1, vec!["click 1\n"]);
+        assert!(rt.interruptions.check().is_ok(), "room talk must not stop the task");
+
+        let mut lines2 = vec![];
+        rt.turn("click row 2", &Open, &mut |l| { lines2.push(l.to_owned()); true }).unwrap();
+        assert_eq!(lines2, vec!["click 2\n"]);
+
+        // Wait up to 1 s for "stop" to reach interruptions.understood.
+        let begun = Instant::now();
+        while rt.interruptions.check().is_ok() && begun.elapsed() < Duration::from_secs(1) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rt.interruptions.check().is_err(), "\"stop\" did not reach interruptions.understood");
+        drop(rt);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fourth_reconnect_within_minute_ends_with_plain_sentence() {
+        let (url, server) = spawn_server(|listener| {
+            // Initial connection + 3 allowed reconnects = 4 connections, each closed right after setup.
+            for _ in 0..4 {
+                let mut ws = accept_bounded(&listener);
+                let _ = read_json(&mut ws);
+                ws.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+                let _ = ws.close(None);
+                let _ = ws.flush();
+            }
+        });
+        let mut rt = super::super::Realtime::connect_gemini_url(&url, "", false, &Open).unwrap();
+        let err = rt.next(&Open).unwrap_err();
+        assert_eq!(err, "Gemini Live disconnected and could not reconnect.");
+        drop(rt);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn go_away_time_left_forces_reconnect_before_expiry() {
+        assert_eq!(parse_time_left(&json!({"timeLeft": "5s"})), Duration::from_secs(4));
+        assert_eq!(parse_time_left(&json!({"timeLeft": "9.5s"})), Duration::from_millis(8500));
+        assert_eq!(parse_time_left(&json!({"timeLeft": "0.5s"})), Duration::ZERO);
+        assert_eq!(parse_time_left(&json!({})), Duration::ZERO);
+
+        let (url, server) = spawn_server(|listener| {
+            let mut ws1 = accept_bounded(&listener);
+            let _ = read_json(&mut ws1);
+            ws1.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+            let req1 = read_json(&mut ws1);
+            assert_eq!(req1["realtimeInput"]["text"], "wait for deadline");
+            // Open reply with no tool call; goAway timeLeft is 1.05s -> 50ms until forced reconnect.
+            ws1.send(Message::text(r#"{"goAway":{"timeLeft":"1.05s"}}"#)).unwrap();
+
+            let mut ws2 = accept_bounded(&listener);
+            let _ = read_json(&mut ws2);
+            ws2.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
+            let req2 = read_json(&mut ws2);
+            assert_eq!(req2["realtimeInput"]["text"], "wait for deadline");
+            ws2.send(Message::text(r#"{"toolCall":{"functionCalls":[{"id":"after_dl","name":"act","args":{"steps":[{"op":"click","id":5}]}}]}}"#)).unwrap();
+            let _ = ws2.read();
+        });
+        let mut rt = super::super::Realtime::connect_gemini_url(&url, "", false, &Open).unwrap();
+        rt.interruptions.working(true);
+        let mut lines = vec![];
+        rt.turn("wait for deadline", &Open, &mut |l| { lines.push(l.to_owned()); true }).unwrap();
+        assert_eq!(lines, vec!["click 5\n"]);
+        drop(rt);
+        server.join().unwrap();
     }
 }

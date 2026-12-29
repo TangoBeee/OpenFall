@@ -15,6 +15,8 @@ pub fn later(args: &[String]) -> Result<()> {
         (Some("event"), Some(id)) => if let Some(t) = l.claim_due(now, Some(id.parse().map_err(|_| "Invalid task")?)) { println!("{}", row(&t)) },
         #[cfg(target_os = "android")]
         (Some("phone-due"), _) => println!("{}", phone_due(&mut l, now)),
+        #[cfg(target_os = "android")]
+        (Some("phone-remind"), _) => println!("{}", phone_remind(&mut l, now)),
         (Some("take"), _) => if let Some(t) = l.take(now) { println!("{}", row(&t)) },
         (Some("watch"), Some(id)) => watch_task(id, &args[2..])?,
         (Some("cancel"), Some(id)) => println!("{}", if l.cancel(id.parse().map_err(|_| "later cancel <number>")?) { "Cancelled." } else { "Nothing like that is waiting." }),
@@ -28,13 +30,49 @@ fn phone_due(later: &mut crate::agent::later::Later, now: chrono::DateTime<chron
     use crate::agent::later::{BeginAction, begin_action};
     use serde_json::json;
     let Some(at) = later.next_timed() else { return json!({}); };
-    if at > now.timestamp() { return json!({ "at": at }); }
+    if at > now.timestamp() {
+        let mut out = json!({ "at": at });
+        if let Some(r) = later.next_reminder() { out["remind_at"] = json!(r); }
+        return out;
+    }
     let Some(task) = later.take(now) else { return json!({ "at": now.timestamp() + 2 }); };
-    match begin_action(&task, &task.label(now), now.timestamp().saturating_sub(task.at).max(0), false, true, None) {
+    let mut out = match begin_action(&task, &task.label(now), now.timestamp().saturating_sub(task.at).max(0), false, true, None) {
         BeginAction::Remind(message) | BeginAction::Refuse(message) => json!({ "message": message }),
         BeginAction::AskLate { text, question } => json!({ "text": text, "question": question }),
         BeginAction::Run { text, place, .. } => json!({ "text": text, "place": place }),
-    }
+    };
+    if let Some(r) = later.next_reminder() { out["remind_at"] = json!(r); }
+    out
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn phone_remind(later: &mut crate::agent::later::Later, now: chrono::DateTime<chrono::Local>) -> serde_json::Value {
+    use serde_json::json;
+    let Some(at) = later.next_reminder() else { return json!({}); };
+    if at > now.timestamp() { return json!({ "at": at }); }
+    let Some(task) = later.take_reminder(now) else { return json!({}); };
+    let mut out = json!({ "message": format!("⏰ {}", task.text) });
+    if let Some(next) = later.next_reminder() { out["next"] = json!(next); }
+    out
+}
+
+#[test]
+fn phone_remind_claims_only_due_reminders() {
+    use crate::agent::later::{Later, plan};
+    use chrono::{Duration, Local};
+    let now = Local::now();
+    let dir = tempfile::tempdir().unwrap();
+    let mut later = Later::at(dir.path().join("later.json"));
+    later.keep(plan("in 5 minutes open Slate", now).unwrap(), None, now).unwrap();
+    later.keep(plan("remind me in 5 minutes to drink water", now).unwrap(), None, now).unwrap();
+    let soon = phone_remind(&mut later, now);
+    assert_eq!(soon["at"].as_i64(), Some(now.timestamp() + 300));
+    let due = now + Duration::minutes(5);
+    let fired = phone_remind(&mut later, due);
+    assert_eq!(fired["message"], "⏰ drink water");
+    assert!(fired.get("next").is_none());
+    // The non-reminder action is still waiting for an unlocked session.
+    assert_eq!(phone_due(&mut later, due)["text"], "open Slate");
 }
 
 #[test]

@@ -23,7 +23,9 @@ final class Bridge implements Closeable {
     private final Vault vault;
     final Ai ai;
     private final LocalServerSocket model;
+    private final LocalServerSocket fetch;
     private final java.util.Set<Completion> calls = new java.util.HashSet<>();
+    private final java.util.Set<Fetch> fetches = new java.util.HashSet<>();
 
     Bridge(Session session) throws IOException {
         this.session = session;
@@ -32,6 +34,12 @@ final class Bridge implements Closeable {
         server = new LocalServerSocket(name);
         try { model = ai != null ? new LocalServerSocket(name + ".model") : null; }
         catch (IOException failed) { server.close(); throw failed; }
+        try { fetch = new LocalServerSocket(name + ".fetch"); }
+        catch (IOException failed) {
+            if (model != null) try { model.close(); } catch (IOException ignored) {}
+            server.close();
+            throw failed;
+        }
     }
 
     synchronized void changed() { notifyAll(); }
@@ -97,7 +105,7 @@ final class Bridge implements Closeable {
                 byte[] body = new byte[size];
                 input.readFully(body);
                 unlocked();
-                vault.stream(ai,to.getString("url"),headers,body,out,this);
+                vault.stream(ai,session.customBase(),to.getString("url"),headers,body,out,this);
             } catch (Exception | OutOfMemoryError failed) {
                 // EOF before the final event is an error to the engine.
             } finally { synchronized (Bridge.this) { calls.remove(this); } }
@@ -120,8 +128,59 @@ final class Bridge implements Closeable {
         out.flush();
     }
 
+    // Separate sockets for web page reads so fetching never holds up Hands and Stop disconnects at once.
+    private void fetchLoop() {
+        while (!closed) {
+            LocalSocket socket;
+            try { socket = fetch.accept(); }
+            catch (IOException stopped) { return; }
+            Fetch req = new Fetch(socket);
+            boolean started = false;
+            try {
+                if (socket.getPeerCredentials().getUid() != Process.myUid()) continue;
+                synchronized (this) {
+                    if (closed || fetches.size() >= 6) continue;
+                    fetches.add(req);
+                }
+                new Thread(req).start();
+                started = true;
+            } catch (Exception | OutOfMemoryError rejected) {
+            } finally {
+                if (!started) {
+                    synchronized (this) { fetches.remove(req); }
+                    try { socket.close(); } catch (IOException ignored) {}
+                }
+            }
+        }
+    }
+
+    final class Fetch implements Runnable {
+        final LocalSocket socket;
+        volatile java.net.HttpURLConnection connection;
+        Fetch(LocalSocket socket) { this.socket = socket; }
+
+        @Override public void run() {
+            try (LocalSocket client = socket) {
+                BufferedInputStream in = new BufferedInputStream(client.getInputStream());
+                if (!authorized(client, in)) return;
+                OutputStream out = client.getOutputStream();
+                send(out, new JSONObject().put("ok", true));
+                JSONObject q = read(in);
+                JSONObject reply;
+                try { reply = Hands.fetchPage(q, () -> closed, c -> connection = c); }
+                catch (Exception failed) { reply = new JSONObject().put("error", "failed"); }
+                send(out, reply);
+            } catch (Exception | OutOfMemoryError ignored) {
+            } finally {
+                connection = null;
+                synchronized (Bridge.this) { fetches.remove(this); }
+            }
+        }
+    }
+
     void serve() {
         if (ai != null) new Thread(this::completions).start();
+        new Thread(this::fetchLoop).start();
         try {
             while (!closed) {
                 LocalSocket next = server.accept();
@@ -155,11 +214,21 @@ final class Bridge implements Closeable {
     @Override public void close() {
         synchronized (this) { if (closed) return; closed = true; notifyAll(); }
         if (model != null) try { model.close(); } catch (IOException ignored) {}
+        try { fetch.close(); } catch (IOException ignored) {}
         Completion[] active;
-        synchronized (this) { active = calls.toArray(new Completion[0]); }
+        Fetch[] activeFetches;
+        synchronized (this) {
+            active = calls.toArray(new Completion[0]);
+            activeFetches = fetches.toArray(new Fetch[0]);
+        }
         for (Completion call : active) {
             try { call.socket.close(); } catch (IOException ignored) {}
             java.net.HttpURLConnection c = call.connection;
+            if (c != null) new Thread(c::disconnect).start();
+        }
+        for (Fetch req : activeFetches) {
+            try { req.socket.close(); } catch (IOException ignored) {}
+            java.net.HttpURLConnection c = req.connection;
             if (c != null) new Thread(c::disconnect).start();
         }
         try { server.close(); } catch (IOException ignored) {}

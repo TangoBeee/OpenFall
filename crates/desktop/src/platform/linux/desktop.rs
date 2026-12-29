@@ -126,6 +126,39 @@ impl Desktop for Native {
     fn view(&self) -> Option<[f64; 4]> { self.page }
     fn soft_breaks(&mut self, on: bool) { self.soft = on; }
     fn default_browser(&self) -> Option<String> { default_browser_os() }
+    fn watch_window(&mut self, window_id: Option<u64>) -> crate::agent::later::WatchSample {
+        use crate::agent::later::{Grey, WatchSample, WATCH_WIDTH};
+        if wayland() { return WatchSample::Unsupported; }
+        let id = match window_id.filter(|&id| id > 0) {
+            Some(id) => id as u32,
+            None => {
+                let (Ok(pid), Ok(r)) = (self.pid(), self.extents()) else { return WatchSample::Closed; };
+                let Some(id) = x11::window_id(pid, &self.title, r) else { return WatchSample::Hidden; };
+                id
+            }
+        };
+        let Some((rgb, rect, app_name, title)) = x11::capture_id(id) else { return WatchSample::Hidden; };
+        if crate::keep_out::rules().app(&app_name).is_err() {
+            return WatchSample::Refused("Excluded apps are never watched.".into());
+        }
+        if crate::engine::session::place::private_words(&title) {
+            return WatchSample::Refused("Private windows are never watched.".into());
+        }
+        let Some(grey) = Grey::from_rgb(&rgb, WATCH_WIDTH) else { return WatchSample::Hidden; };
+        WatchSample::Picture { id: id as u64, grey, rect: Some(rect) }
+    }
+    fn watch_shot(&mut self, window_id: u64) -> Option<Shot> {
+        if wayland() || window_id == 0 { return None; }
+        let (mut rgb, rect, app_name, title) = x11::capture_id(window_id as u32)?;
+        if crate::keep_out::rules().app(&app_name).is_err() { return None; }
+        if crate::engine::session::place::private_words(&title) { return None; }
+        if let (Ok(pid), Ok(r)) = (self.pid(), self.extents()) {
+            if x11::window_id(pid, &self.title, r) == Some(window_id as u32) {
+                mask(&mut rgb, rect, self.secure.rects(r).ok()?);
+            }
+        }
+        rgb.fit(crate::agent::later::ASK_WIDTH).shot(rect, true).ok()
+    }
     fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { crate::platform::facts::answer(_fact, _stop) }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { crate::platform::files::by_hand(want, stop) }
     fn settings(&self, words: &str) -> Option<(String, bool)> { crate::platform::pages::pick(&crate::platform::pages::gnome(), words) }
@@ -320,7 +353,17 @@ impl Desktop for Native {
         let _turn = crate::engine::acting_lock::focus(false)?;
         self.confirm_identity()?;
         if wayland() {
-            return Err("Cannot verify window coverage and restore the pointer on Wayland".into());
+            let r = self.extents()?;
+            let inside = |(x, y): Point| -> Result<(f64, f64)> {
+                if x < r[0] || y < r[1] || x >= r[0] + r[2] || y >= r[1] + r[3] {
+                    Err("Outside the window".into())
+                } else {
+                    Ok((x - r[0], y - r[1]))
+                }
+            };
+            let rel_from = inside(from)?;
+            let rel_to = to.map(inside).transpose()?;
+            return self.remote(r)?.gesture(kind, rel_from, rel_to, gate);
         }
         let r = self.extents()?;
         let pid = self.pid()?;

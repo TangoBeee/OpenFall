@@ -44,6 +44,7 @@ extern "system" {
     fn GetLastActivePopup(hwnd: isize) -> isize;
     fn GetShellWindow() -> isize;
     fn GetWindowTextLengthW(hwnd: isize) -> i32;
+    fn GetWindowTextW(hwnd: isize, text: *mut u16, max: i32) -> i32;
     fn GetClassNameW(hwnd: isize, name: *mut u16, max: i32) -> i32;
     fn FindWindowExW(parent: isize, after: isize, class: *const u16, title: *const u16) -> isize;
     fn GetLastInputInfo(info: *mut LastInput) -> i32;
@@ -162,6 +163,11 @@ fn belongs_to(hwnd: isize) -> isize { unsafe { GetWindow(hwnd, 4) } } // GW_OWNE
 fn class(hwnd: isize) -> String {
     let mut name = [0u16; 256];
     let n = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
+    String::from_utf16_lossy(&name[..n.max(0) as usize])
+}
+fn window_title(hwnd: isize) -> String {
+    let mut name = [0u16; 512];
+    let n = unsafe { GetWindowTextW(hwnd, name.as_mut_ptr(), name.len() as i32) };
     String::from_utf16_lossy(&name[..n.max(0) as usize])
 }
 fn frame_of(hwnd: isize) -> Option<[f64; 4]> {

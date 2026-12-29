@@ -46,13 +46,13 @@ sleep 1
 device logcat -c
 failed=0
 failures=
-for page in list form touch password secure dialog toast clock number back settings engine; do
+for page in list form touch password secure dialog toast clock number doubletap emoji back settings facts fetch mini engine; do
     p0=$(date +%s)
-    if [ "$page" != settings ]; then
+    case $page in settings|facts|fetch|mini) ;; *)
         activity=org.openfall.fixture/.Page
         if [ "$page" = secure ]; then activity='org.openfall.fixture/.Page\$Locked'; fi
         device shell am start -W -S -n "$activity" --es screen "$page" >/dev/null
-    fi
+    esac
     result=$(device shell am broadcast -n org.openfall/.Check --es screen "$page")
     dt=$(( $(date +%s) - p0 ))
     case "$result" in
@@ -60,9 +60,11 @@ for page in list form touch password secure dialog toast clock number back setti
         *) echo "$page failed (${dt}s)" >&2; failed=1; failures="$failures $page" ;;
     esac
 done
+look() { device shell am broadcast -n org.openfall/.Check --es screen "$1" | grep -q 'result=71'; }
 island() { device shell am broadcast -n org.openfall/.Check --es island "$1" | grep -q 'result=71'; }
 keypath() {
     for right in POST_NOTIFICATIONS RECORD_AUDIO; do device shell pm grant org.openfall android.permission.$right; done
+    look reminder || { echo "reminder failed" >&2; return 1; }
     keep wrong null || return 1
     for pair in sk-or-pretend:OPENROUTER sk-ant-pretend:ANTHROPIC AIza-pretend:GEMINI; do
         keep "${pair%:*}" "${pair#*:}" && engine && one good || return 1
@@ -70,6 +72,10 @@ keypath() {
         echo "${pair#*:} passed"
     done
     keep sk-pretend OPENAI && engine || return 1
+    # A touch beside the island, by the system and not by Openfall, counts as the person.
+    device shell input tap 540 1500
+    look touched || { echo "touched failed" >&2; return 1; }
+    look idle || { echo "idle failed" >&2; return 1; }
     for test in good 401 403 404 quota 429 500 cut network offline; do one "$test" || return 1; done
     island end
 }

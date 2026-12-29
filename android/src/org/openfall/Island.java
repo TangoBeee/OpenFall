@@ -28,6 +28,7 @@ final class Island {
     private Session.Job asked;
     private int number;
     private ValueAnimator size;
+    private volatile long lastBubbleTouchMs;
     private final Runnable restore = () -> { aside = false; showCurrent(); };
     private int dp(float n) { return Math.round(n*service.getResources().getDisplayMetrics().density); }
     private void showCurrent() { show(s); }
@@ -48,7 +49,8 @@ final class Island {
             setBackground(round(Color.BLACK,lower ? 22 : 100));
             setClipToOutline(true);
             layout = new WindowManager.LayoutParams(WRAP_CONTENT,WRAP_CONTENT,TYPE_ACCESSIBILITY_OVERLAY,
-                FLAG_NOT_TOUCH_MODAL | FLAG_LAYOUT_IN_SCREEN,PixelFormat.TRANSLUCENT);
+                FLAG_NOT_TOUCH_MODAL | FLAG_LAYOUT_IN_SCREEN | (!lower ? FLAG_WATCH_OUTSIDE_TOUCH : 0),
+                PixelFormat.TRANSLUCENT);
             layout.setFitInsetsTypes(0);
             layout.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
             layout.softInputMode = SOFT_INPUT_ADJUST_NOTHING;
@@ -65,12 +67,20 @@ final class Island {
                 }
             });
         }
+        @Override public boolean dispatchTouchEvent(MotionEvent e) {
+            if (lower && e.getActionMasked() != MotionEvent.ACTION_OUTSIDE) {
+                lastBubbleTouchMs = android.os.SystemClock.uptimeMillis();
+            }
+            return super.dispatchTouchEvent(e);
+        }
         @Override public boolean onFilterTouchEventForSecurity(MotionEvent e) {
             return (e.getFlags() & (MotionEvent.FLAG_WINDOW_IS_OBSCURED | MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED)) == 0;
         }
         void place(int w, int h, int y, boolean focus, boolean secure) {
             int x = Math.max(-(width-w)/2,Math.min((width-w)/2,side));
-            int flags = FLAG_NOT_TOUCH_MODAL | FLAG_LAYOUT_IN_SCREEN | (focus ? 0 : FLAG_NOT_FOCUSABLE)
+            int flags = FLAG_NOT_TOUCH_MODAL | FLAG_LAYOUT_IN_SCREEN
+                | (!lower ? FLAG_WATCH_OUTSIDE_TOUCH : 0)
+                | (focus ? 0 : FLAG_NOT_FOCUSABLE)
                 | (secure && !Endpoint.preview() ? FLAG_SECURE : 0);
             boolean add = getParent() == null;
             if (!add && layout.x == x && layout.y == y && layout.width == w && layout.height == h && layout.flags == flags) return;
@@ -229,6 +239,9 @@ final class Island {
             public boolean onTouch(View v, MotionEvent e) {
                 float dx = e.getRawX()-x, dy = e.getRawY()-y;
                 switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_OUTSIDE:
+                        noteOutside();
+                        return false;
                     case MotionEvent.ACTION_DOWN:
                         x = e.getRawX(); y = e.getRawY(); origin = pill.layout.x; moved = false;
                         pill.setAlpha(.72f);
@@ -289,6 +302,28 @@ final class Island {
         if (!live || dot) return;
         wave.volume = value;
         wave.invalidate();
+    }
+    private void noteOutside() {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (bubble.getParent() == null) {
+            service.noteOutsideTouch(now);
+        } else {
+            pill.postDelayed(() -> {
+                if (Math.abs(now - lastBubbleTouchMs) >= 50) service.noteOutsideTouch(now);
+            }, 25);
+        }
+    }
+    boolean hasFocus() {
+        return (pill.getParent() != null && pill.hasWindowFocus())
+            || (bubble.getParent() != null && bubble.hasWindowFocus());
+    }
+    boolean sendOutsideTouchForTest() {
+        if ((pill.layout.flags & FLAG_WATCH_OUTSIDE_TOUCH) == 0) return false;
+        long now = android.os.SystemClock.uptimeMillis();
+        MotionEvent ev = MotionEvent.obtain(now, now, MotionEvent.ACTION_OUTSIDE, 0, 0, 0);
+        try { pill.dispatchTouchEvent(ev); }
+        finally { ev.recycle(); }
+        return true;
     }
     boolean owns(int id) { return id >= 0 && (pill.id == id || bubble.id == id); }
     boolean overlaps(Rect r) { return Rect.intersects(r,pill.bounds) || Rect.intersects(r,bubble.bounds); }
@@ -370,7 +405,10 @@ final class Island {
             input.setSelection(input.length());
             input.post(this::keyboard);
         }
-        showBubble(focus ? "" : s.turn.pending != 0 || "question".equals(s.preview) ? s.question : s.reply,max);
+        String bubbleText = focus ? "" : s.offeringAuto
+            ? "Turn on auto mode?\n\nOpenfall will not ask you anything any more. When you say “order it”, “pay the bill”, “send it” or “delete it”, it does that at once, and some of it cannot be undone.\n\nIt still does only what you asked for. It never types passwords, card numbers or codes, and never pays twice for one request."
+            : s.turn.pending != 0 || "question".equals(s.preview) ? s.question : s.reply;
+        showBubble(bubbleText,max);
     }
 
     private void keyboard() {
@@ -384,7 +422,7 @@ final class Island {
     private void showBubble(String message,int max) {
         int n = s.turn.pending;
         Session.Job job = s.job;
-        String key = message.isEmpty() ? "" : message+s.expanded+s.action+System.identityHashCode(s.picture);
+        String key = message.isEmpty() ? "" : message+s.expanded+s.action+s.offeringAuto+System.identityHashCode(s.picture);
         if (shown.equals(key) && asked == job && number == n) return;
         shown = key;
         asked = job;
@@ -397,7 +435,7 @@ final class Island {
         }
         tick();
         bubble.removeAllViews();
-        boolean question = n != 0 || "question".equals(s.preview);
+        boolean question = n != 0 || s.offeringAuto || "question".equals(s.preview);
         if (s.picture != null) {
             ImageView picture = new ImageView(service);
             picture.setImageBitmap(s.picture);
@@ -420,7 +458,15 @@ final class Island {
         if (question || !s.action.isEmpty() && !"none".equals(s.action)) {
             LinearLayout row = new LinearLayout(service);
             row.setPadding(0,dp(16),0,0);
-            if (question) {
+            if (s.offeringAuto) {
+                TextView on = button("Turn On",() -> s.setAuto(true));
+                TextView cancel = button("Cancel",s::cancelAutoOffer);
+                LinearLayout.LayoutParams a = new LinearLayout.LayoutParams(0,WRAP_CONTENT,1);
+                LinearLayout.LayoutParams b = new LinearLayout.LayoutParams(0,WRAP_CONTENT,1);
+                b.leftMargin = dp(8);
+                row.addView(on,a);
+                row.addView(cancel,b);
+            } else if (question) {
                 for (String value : new String[]{"Yes","No"}) {
                     TextView b = button(value,() -> { if (job != null && s.job == job) s.answer(n,value); });
                     LinearLayout.LayoutParams item = new LinearLayout.LayoutParams(0,WRAP_CONTENT,1);

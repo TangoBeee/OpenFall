@@ -203,6 +203,13 @@ impl Rgb {
         let px = line.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
         Some(Rgb { w, h, px })
     }
+    #[cfg(any(test, target_os = "android"))]
+    pub fn from_jpeg(data: &[u8]) -> Option<Rgb> {
+        let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(data));
+        let px = decoder.decode().ok()?;
+        let (w, h) = decoder.dimensions()?;
+        (w > 0 && h > 0 && px.len() == w.checked_mul(h)?.checked_mul(3)?).then_some(Rgb { w, h, px })
+    }
     /// One part (left, top, width, height) of 32-bit BGRA rows, its longer side at most `most`: cut out
     /// and made smaller in one go, for what is looked at many times a second.
     #[cfg(any(test, windows, target_os = "linux"))]

@@ -191,6 +191,55 @@ impl Remote {
             |state: u32| p.call::<_, _, ()>("NotifyPointerButton", &(&self.path, Options::new(), 0x110i32, state)).map_err(error);
         button(1).and(button(0))
     }
+
+    pub fn gesture(
+        &self,
+        kind: crate::engine::risk::Gesture,
+        from: (f64, f64),
+        to: Option<(f64, f64)>,
+        gate: &dyn crate::engine::session::Gate,
+    ) -> Result<()> {
+        use crate::engine::risk::Gesture;
+        let p = proxy(&self.bus, REMOTE)?;
+        if self.devices & 2 == 0 {
+            return Err("Wayland portal pointer access unavailable".into());
+        }
+        let move_to = |x: f64, y: f64| {
+            p.call::<_, _, ()>("NotifyPointerMotionAbsolute", &(&self.path, Options::new(), self.node, x, y)).map_err(error)
+        };
+        let button = |code: i32, state: u32| {
+            p.call::<_, _, ()>("NotifyPointerButton", &(&self.path, Options::new(), code, state)).map_err(error)
+        };
+        gate.check()?;
+        match kind {
+            Gesture::Hover => move_to(from.0, from.1),
+            Gesture::RightClick => {
+                move_to(from.0, from.1)?;
+                button(0x111, 1).and(button(0x111, 0))
+            }
+            Gesture::DoubleClick => {
+                move_to(from.0, from.1)?;
+                button(0x110, 1).and(button(0x110, 0))?;
+                gate.sleep(Duration::from_millis(50))?;
+                button(0x110, 1).and(button(0x110, 0))
+            }
+            Gesture::Drag => {
+                let dest = to.ok_or("Drag needs a destination")?;
+                move_to(from.0, from.1)?;
+                button(0x110, 1)?;
+                let steps = 10usize;
+                let mut res = Ok(());
+                for i in 1..=steps {
+                    if let Err(e) = gate.sleep(Duration::from_millis(12)) { res = Err(e); break; }
+                    let t = i as f64 / steps as f64;
+                    let x = from.0 + (dest.0 - from.0) * t;
+                    let y = from.1 + (dest.1 - from.1) * t;
+                    if let Err(e) = move_to(x, y) { res = Err(e); break; }
+                }
+                res.and(button(0x110, 0))
+            }
+        }
+    }
 }
 
 pub struct Shortcut(Connection);

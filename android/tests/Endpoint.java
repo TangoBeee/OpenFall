@@ -27,7 +27,7 @@ final class Endpoint {
             BufferedReader in = new BufferedReader(new InputStreamReader(peer.getInputStream(),StandardCharsets.ISO_8859_1));
             String header, first = in.readLine();
             Ai ai = null;
-            for (Ai one : Ai.values()) if (one.shown() && first.contains(" /"+one.base)) ai = one;
+            for (Ai one : Ai.values()) if (!one.base.isEmpty() && first.contains(" /"+one.base)) ai = one;
             boolean fake = false, version = false;
             int length = 0;
             while (!(header = in.readLine()).isEmpty()) {

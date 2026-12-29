@@ -1,16 +1,16 @@
 //! Pure window-watching state machine: free local look first, slow down when quiet,
 //! ask only when something new stands still, and learn meaningless areas (clocks, spinners,
 //! adverts, carets) so they are asked about ever less often.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(not(target_os = "android"), test))]
 use crate::capture::shot::Rgb;
 #[cfg(test)]
 use crate::capture::shot::Shot;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(not(target_os = "android"), test))]
 pub const WATCH_WIDTH: usize = 320;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(not(target_os = "android"), test))]
 pub const ASK_WIDTH: usize = 1280;
 pub const MIN_POLL_MS: u64 = 350;
 pub const MAX_POLL_MS: u64 = 4_000;
@@ -36,7 +36,7 @@ pub struct Grey {
 }
 
 impl Grey {
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(not(target_os = "android"), test))]
     pub fn from_rgb(rgb: &Rgb, max_width: usize) -> Option<Self> {
         if rgb.w == 0 || rgb.h == 0 || rgb.px.len() < rgb.w * rgb.h * 3 {
             return None;

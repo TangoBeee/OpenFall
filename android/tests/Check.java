@@ -56,7 +56,7 @@ public final class Check extends BroadcastReceiver {
         }
         PendingResult result = goAsync();
         String screen = intent.getStringExtra("screen");
-        String label = screen != null && screen.matches("list|form|touch|password|secure|dialog|toast|clock|number|back|settings|engine|pressed") ? screen : "unknown";
+        String label = screen != null && screen.matches("list|form|touch|password|secure|dialog|toast|clock|number|back|settings|engine|pressed|idle|touched|facts|fetch|doubletap|mini|reminder|emoji") ? screen : "unknown";
         new Thread(() -> {
             long start = SystemClock.uptimeMillis();
             try {
@@ -203,6 +203,105 @@ public final class Check extends BroadcastReceiver {
         if ("engine".equals(screen)) {
             waitFront(FIXTURE, -1);
             runEngineFlow(app);
+            return;
+        }
+        if ("idle".equals(screen)) {
+            Island island = Hands.currentIsland();
+            need(island != null, "island unavailable");
+            java.util.concurrent.CompletableFuture<Boolean> sent = new java.util.concurrent.CompletableFuture<>();
+            Session.get(app).ui.post(() -> sent.complete(island.sendOutsideTouchForTest()));
+            need(Boolean.TRUE.equals(sent.get(2, TimeUnit.SECONDS)), "island missing FLAG_WATCH_OUTSIDE_TOUCH");
+            JSONObject idle = call(new JSONObject().put("op", "idle"));
+            need(idle.optBoolean("ok"), "idle failed: " + idle);
+            long ms = idle.getLong("data");
+            need(ms >= 0 && ms < 2000, "idle did not reset after outside touch: " + ms);
+            return;
+        }
+        // The touch came from the system just before this, not from the test itself.
+        if ("touched".equals(screen)) {
+            JSONObject idle = call(new JSONObject().put("op", "idle"));
+            need(idle.optBoolean("ok") && idle.getLong("data") < 2500, "a real touch beside the island was not noticed: " + idle);
+            return;
+        }
+        if ("facts".equals(screen)) {
+            JSONObject bat = call(new JSONObject().put("op", "fact").put("kind", "battery"));
+            need(bat.optBoolean("ok") && bat.getJSONObject("data").has("percent"), "battery fact failed: " + bat);
+            JSONObject disk = call(new JSONObject().put("op", "fact").put("kind", "disk"));
+            need(disk.optBoolean("ok") && disk.getJSONObject("data").getLong("free_kb") > 0, "disk fact failed: " + disk);
+            JSONObject mem = call(new JSONObject().put("op", "fact").put("kind", "memory"));
+            JSONObject md = mem.getJSONObject("data");
+            need(mem.optBoolean("ok") && md.getLong("avail_mb") > 0 && md.getLong("total_mb") >= md.getLong("avail_mb"), "memory fact failed: " + mem);
+            JSONObject clip = call(new JSONObject().put("op", "fact").put("kind", "clipboard"));
+            JSONObject cd = clip.getJSONObject("data");
+            need(clip.optBoolean("ok") && (cd.optBoolean("blocked") || cd.has("text")), "clipboard fact failed: " + clip);
+            return;
+        }
+        if ("fetch".equals(screen)) {
+            for (String bad : new String[]{
+                "https://127.0.0.1/x", "https://10.0.0.1/x", "https://100.64.0.1/x",
+                "https://0.0.0.1/x", "https://[fc00::1]/x", "https://[::ffff:127.0.0.1]/x",
+                "http://example.com/"
+            }) {
+                JSONObject res = call(new JSONObject().put("op", "fetch").put("url", bad).put("time_ms", 2000));
+                need(!res.optBoolean("ok") && "protected".equals(res.optString("error")),
+                    "fetch must refuse " + bad + ", got " + res);
+            }
+            return;
+        }
+        if ("mini".equals(screen)) {
+            String counter = "<html><body><button id=\"inc\" type=\"button\">+1</button><output id=\"out\"></output>"
+                + "<script>function step(ev,f,notes){var n=parseInt(notes||'0',10)+(ev==='inc'?1:0);return {text:{out:String(n)},notes:String(n)};}</script></body></html>";
+            java.util.concurrent.CompletableFuture<String> ok1 = new java.util.concurrent.CompletableFuture<>();
+            MiniApp.preview(app, "636f756e74", counter, "", (ok, err) -> ok1.complete(ok ? "" : "failed " + err));
+            String first = ok1.get(5, TimeUnit.SECONDS);
+            need(first.isEmpty(), "counting mini app preview " + first);
+
+            String hang = "<html><body><output id=\"out\"></output><script>function step(){while(true){}}</script></body></html>";
+            java.util.concurrent.CompletableFuture<Boolean> ok2 = new java.util.concurrent.CompletableFuture<>();
+            MiniApp.preview(app, "68616e67", hang, "", (ok, err) -> ok2.complete(ok));
+            need(Boolean.FALSE.equals(ok2.get(6, TimeUnit.SECONDS)), "infinite-loop mini app must fail preview");
+            return;
+        }
+        if ("reminder".equals(screen)) {
+            File file = new File(app.getFilesDir(), "later.json");
+            byte[] backup = null;
+            if (file.isFile()) {
+                ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+                    byte[] tmp = new byte[4096];
+                    for (int n; (n = in.read(tmp)) != -1;) buf.write(tmp, 0, n);
+                }
+                backup = buf.toByteArray();
+            }
+            try {
+                long past = System.currentTimeMillis() / 1000L - 5L;
+                JSONArray list = new JSONArray().put(new JSONObject()
+                    .put("id", 999001L).put("at", past).put("text", "Check reminder stretch").put("remind", true));
+                try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
+                    out.write(list.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                boolean posted = ReminderAlarm.runNow(app);
+                android.app.NotificationManager nm = app.getSystemService(android.app.NotificationManager.class);
+                need(nm != null, "NotificationManager missing");
+                if (nm.areNotificationsEnabled()) {
+                    need(posted, "due reminder did not post notification");
+                    boolean found = false;
+                    for (android.service.notification.StatusBarNotification sbn : nm.getActiveNotifications()) {
+                        CharSequence txt = sbn.getNotification().extras.getCharSequence(android.app.Notification.EXTRA_TEXT);
+                        if (txt != null && txt.toString().contains("Check reminder stretch")) {
+                            found = true;
+                            nm.cancel(sbn.getId());
+                        }
+                    }
+                    need(found, "reminder notification not found in active notifications");
+                }
+            } finally {
+                if (backup != null) {
+                    try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) { out.write(backup); }
+                } else {
+                    file.delete();
+                }
+            }
             return;
         }
         attach(FIXTURE);
@@ -367,6 +466,39 @@ public final class Check extends BroadcastReceiver {
                 need(save.optBoolean("ok"), "click Save failed: " + save);
                 read();
                 find("Qty 42");
+                break;
+            }
+            case "doubletap": {
+                JSONArray r = find("Ready for touch").getJSONArray("bounds");
+                int x = (r.getInt(0) + r.getInt(2)) / 2;
+                int y = r.getInt(3) + 80;
+                JSONObject dt = call(request("doubletap").put("x", x).put("y", y));
+                need(dt.optBoolean("ok"), "doubletap failed: " + dt);
+                read();
+                find("Double tapped");
+                break;
+            }
+            case "emoji": {
+                JSONObject fill = fillFixtureField("Topic", "Hi\uD83D\uDE00!");
+                need(fill.optBoolean("ok"), "fill Topic with emoji failed: " + fill);
+                read();
+                if (!find("Topic").optBoolean("focused")) {
+                    need(call(action("focus", "Topic")).optBoolean("ok"), "focus Topic failed");
+                    read();
+                }
+                call(request("values"));
+                need(call(action("delete", "Topic")).optBoolean("ok"), "first delete failed");
+                read();
+                String v1 = call(request("values")).getJSONObject("data").getString(find("Topic").getString("id"));
+                need("Hi\uD83D\uDE00".equals(v1), "expected Hi😀 after first delete, got: " + v1);
+                need(call(action("delete", "Topic")).optBoolean("ok"), "emoji delete failed");
+                read();
+                String v2 = call(request("values")).getJSONObject("data").getString(find("Topic").getString("id"));
+                need("Hi".equals(v2), "expected Hi after emoji delete, got: " + v2);
+                need(call(action("type", "Topic").put("text", "?")).optBoolean("ok"), "type after emoji delete failed");
+                read();
+                String v3 = call(request("values")).getJSONObject("data").getString(find("Topic").getString("id"));
+                need("Hi?".equals(v3), "caret misplaced after emoji delete, got: " + v3);
                 break;
             }
             case "back": {

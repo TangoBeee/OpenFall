@@ -22,7 +22,7 @@ final class Vault {
     private byte[] all() throws IOException {
         try (FileInputStream in = file.openRead()) {
             long size = in.getChannel().size();
-            if (size < 29 || size > 1100) throw new IOException();
+            if (size < 28 || size > 1100) throw new IOException();
             byte[] all = new byte[(int)size];
             new DataInputStream(in).readFully(all);
             return all;
@@ -55,13 +55,18 @@ final class Vault {
     }
 
     void save(Ai ai, String value) throws Exception {
-        if (value.isEmpty()) {
+        save(ai, value, false);
+    }
+
+    void save(Ai ai, String value, boolean allowEmpty) throws Exception {
+        if (!allowEmpty && value.isEmpty()) {
             file.delete();
             if (enabled()) throw new IOException();
             return;
         }
         value = value.trim();
-        if (!value.matches("[!-~]{1,1024}")) throw new IllegalArgumentException();
+        if (!(allowEmpty && ai == Ai.CUSTOM && value.isEmpty()) && !value.matches("[!-~]{1,1024}"))
+            throw new IllegalArgumentException();
         byte[] sealed = Envelope.seal(key(NAME+".v2",true),value.getBytes(StandardCharsets.UTF_8));
         FileOutputStream out = file.startWrite();
         try {
@@ -85,8 +90,25 @@ final class Vault {
         return Envelope.open(key(NAME,false),sealed);
     }
 
-    void stream(Ai ai, String url, String[] headers, byte[] body, OutputStream out, Bridge.Completion call) throws Exception {
-        if (!ai.allows(url)) { Provider.status(out,0,"network",0); return; }
+    java.util.List<String> models(Ai ai, String customBase) {
+        String root = ai == Ai.CUSTOM ? Ai.normalizeCustomBase(customBase) : ai.base;
+        if (root.isEmpty()) return java.util.Collections.emptyList();
+        byte[] secret;
+        try { secret = read(ai); }
+        catch (Exception unavailable) { return java.util.Collections.emptyList(); }
+        try {
+            if (ai == Ai.CUSTOM && secret.length == 0 && !Ai.isLocalBase(customBase))
+                return java.util.Collections.emptyList();
+            return Provider.models(Endpoint.open(root + ai.modelsPath()), ai, secret);
+        } catch (Exception unavailable) {
+            return java.util.Collections.emptyList();
+        } finally {
+            Arrays.fill(secret, (byte) 0);
+        }
+    }
+
+    void stream(Ai ai, String customBase, String url, String[] headers, byte[] body, OutputStream out, Bridge.Completion call) throws Exception {
+        if (!ai.allows(url, customBase)) { Provider.status(out,0,"network",0); return; }
         byte[] secret;
         try { secret = read(ai); }
         catch (Exception unavailable) {
@@ -95,6 +117,10 @@ final class Vault {
             catch (Exception failed) { Provider.status(out,0,"vault",0); return; }
         }
         try {
+            if (ai == Ai.CUSTOM && secret.length == 0 && !Ai.isLocalBase(customBase)) {
+                Provider.status(out, 0, "vault", 0);
+                return;
+            }
             HttpURLConnection c = Endpoint.open(url);
             call.connection = c;
             if (call.closed()) { c.disconnect(); return; }

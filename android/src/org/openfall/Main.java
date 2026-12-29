@@ -33,7 +33,7 @@ public final class Main extends Activity {
     private String invitation = "";
     private String settingText = "", settingState = "";
     private String instructionsDraft;
-    private boolean readingSetting, forgetMemory;
+    private boolean readingSetting, forgetMemory, loadingModels;
     private TextView sessionStatus;
 
     static Intent listen(Context c) {
@@ -436,19 +436,87 @@ public final class Main extends Activity {
         label("It does the thinking. You bring a key and pay that service for what you use.");
         LinearLayout card = group();
         for (Ai ai : Ai.values()) if (ai.shown()) row(card,ai.title,ai == used ? "In use" : "→",() -> { maker = ai; show(6); });
+        if (used != null) {
+            String curModel = session.selectedModel(used);
+            row(card,"Model",curModel.isEmpty() ? "Default" : curModel,() -> pickModel(used));
+        }
         space();
-        button(used != null ? "Remove key" : "Go on without AI",false,() -> save(""));
+        button(used != null ? "Remove key" : "Go on without AI",false,this::removeKey);
+    }
+
+    private void pickModel(Ai used) {
+        if (loadingModels) return;
+        loadingModels = true;
+        String base = session.customBase();
+        new Thread(() -> {
+            java.util.List<String> fetched = new Vault(this).models(used, base);
+            runOnUiThread(() -> {
+                loadingModels = false;
+                if (isDestroyed() || isFinishing()) return;
+                String[] choices = new String[1 + fetched.size()];
+                String[] labels = new String[choices.length + 1];
+                choices[0] = "";
+                labels[0] = "Default";
+                for (int i = 0; i < fetched.size(); i++) {
+                    choices[i + 1] = fetched.get(i);
+                    labels[i + 1] = fetched.get(i);
+                }
+                labels[choices.length] = "Custom model…";
+                new android.app.AlertDialog.Builder(this)
+                    .setTitle("Choose model")
+                    .setItems(labels, (d, which) -> {
+                        if (which < choices.length) {
+                            prefs.edit().putString("model_" + used.name(), choices[which]).apply();
+                            show(3);
+                        } else {
+                            EditText input = new EditText(this);
+                            input.setSingleLine(true);
+                            input.setHint("e.g. gpt-4.1 or llama3.2");
+                            input.setText(session.selectedModel(used));
+                            new android.app.AlertDialog.Builder(this)
+                                .setTitle("Custom model")
+                                .setView(input)
+                                .setPositiveButton("Save", (d2, w2) -> {
+                                    String m = input.getText().toString().trim();
+                                    if (m.matches("[A-Za-z0-9_.:/-]{0,120}")) {
+                                        prefs.edit().putString("model_" + used.name(), m).apply();
+                                        show(3);
+                                    }
+                                })
+                                .setNegativeButton("Cancel", null)
+                                .show();
+                        }
+                    })
+                    .setNegativeButton("Close", null)
+                    .show();
+            });
+        }).start();
     }
 
     private void key() {
         if (session.saving) { label("Trying your key…"); return; }
         label("Your requests and what is on the screen go to "+maker.title+".");
+        EditText baseField = null;
+        if (maker == Ai.CUSTOM) {
+            baseField = new EditText(this);
+            baseField.setSingleLine(true);
+            baseField.setHint("https://api.example.com/v1/ or http://127.0.0.1:11434/v1/");
+            baseField.setText(prefs.getString("custom_base", ""));
+            baseField.setTextSize(15);
+            baseField.setTextColor(ink);
+            baseField.setHintTextColor(quiet);
+            baseField.setBackground(shape(soft,16));
+            baseField.setPadding(dp(16),dp(14),dp(16),dp(14));
+            baseField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+            add(baseField,16);
+        }
+        final EditText serverInput = baseField;
         LinearLayout field = new LinearLayout(this);
         field.setGravity(Gravity.CENTER_VERTICAL);
         field.setBackground(shape(soft,16));
         EditText key = new EditText(this);
         key.setSingleLine(true);
-        key.setHint(maker.title+" key");
+        key.setHint(maker == Ai.CUSTOM ? "Key (optional on localhost)" : maker.title+" key");
         key.setTextSize(16);
         key.setTextColor(ink);
         key.setHintTextColor(quiet);
@@ -478,14 +546,23 @@ public final class Main extends Activity {
         wrong.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         space();
         button("Save key",true,() -> {
+            String base = "";
+            if (maker == Ai.CUSTOM) {
+                base = Ai.normalizeCustomBase(serverInput == null ? "" : serverInput.getText().toString());
+                if (base.isEmpty()) {
+                    wrong.setText("Enter an https:// or http://127.0.0.1:... server URL.");
+                    return;
+                }
+            }
             String value = key.getText().toString().trim();
-            if (!value.matches("[!-~]{1,1024}")) {
+            boolean allowEmpty = maker == Ai.CUSTOM && Ai.isLocalBase(base);
+            if (!(allowEmpty && value.isEmpty()) && !value.matches("[!-~]{1,1024}")) {
                 wrong.setText(value.isEmpty() ? "Paste your key first." : "Paste the whole key, without spaces inside.");
                 return;
             }
             key.getText().clear();
-            maker = Ai.of(value,maker);
-            save(value);
+            if (!value.isEmpty()) maker = Ai.of(value,maker);
+            save(value,base);
         });
         if (!maker.site.isEmpty()) button("Get a key",false,() -> {
             try { startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(maker.site))); }
@@ -553,6 +630,20 @@ public final class Main extends Activity {
         LinearLayout first = group();
         Ai ai = new Vault(this).ai();
         row(first,"AI",ai != null ? ai.title : "None",() -> show(3));
+        boolean auto = session.autoMode();
+        row(first,"Auto mode: never ask",auto,() -> {
+            if (auto) {
+                session.setAuto(false);
+                show(5);
+            } else {
+                new android.app.AlertDialog.Builder(this)
+                    .setTitle("Turn on auto mode?")
+                    .setMessage("Openfall will not ask you anything any more. When you say “order it”, “pay the bill”, “send it” or “delete it”, it does that at once, and some of it cannot be undone.\n\nIt still does only what you asked for. It never types passwords, card numbers or codes, and never pays twice for one request.")
+                    .setPositiveButton("Turn On",(d,w) -> { session.setAuto(true); show(5); })
+                    .setNegativeButton("Cancel",null)
+                    .show();
+            }
+        });
         row(first,"Look","→",() -> show(12));
         row(first,"My instructions","→",() -> openEnginePage(13));
         row(first,"Linked devices","→",this::openLinks);
@@ -985,10 +1076,15 @@ public final class Main extends Activity {
         moveTaskToBack(true);
     }
 
-    private void save(String value) {
+    private void save(String value, String base) {
         if (session.saving) return;
-        session.save(maker,value);
-        if (!value.isEmpty()) show(6);
+        session.save(maker,value,base);
+        show(6);
+    }
+
+    private void removeKey() {
+        if (session.saving) return;
+        session.removeKey();
     }
 
     void saved() {

@@ -31,16 +31,18 @@ final class Session {
     Job job;
     String step = "", reply = "", question = "";
     boolean typing;
-    boolean active, listening, expanded, computer;
+    boolean active, listening, expanded, computer, offeringAuto;
     private long addressedUntil, endedAt = -1000000;
     private Meaning meaning;
     private Set<String> shortcuts = new HashSet<>();
     private boolean loadingSpeech;
     private final Runnable due = () -> { laterRequested = true; checkLater(); };
+    private final Runnable expireAutoOffer = () -> { if (offeringAuto) cancelAutoOffer(); };
     private boolean checkingLater, laterRequested;
     private int lifetime;
     private JSONObject waitingDue;
     private long waitingSince;
+    private final java.util.Map<String, JSONObject> miniPending = new java.util.HashMap<>();
     String action = "", retry = "", words = "";
     String preview = "", draft = "";
     android.graphics.Bitmap picture;
@@ -125,9 +127,11 @@ final class Session {
     void end() {
         voice.abandonEnrollment();
         boolean was = active;
-        active = listening = typing = false;
+        active = listening = typing = offeringAuto = false;
         lifetime++;
         ui.removeCallbacks(due);
+        ui.removeCallbacks(expireAutoOffer);
+        ReminderAlarm.sync(app);
         voice.quiet();
         finish("");
         if (work != null) work.end();
@@ -138,17 +142,55 @@ final class Session {
 
     boolean saving;
     String saved;
-    // Tried once with the service: only a clear no keeps a key out, not a missing connection.
-    void save(Ai ai,String value) {
+    String selectedModel(Ai ai) {
+        if (ai == null) return "";
+        return app.getSharedPreferences("setup", 0).getString("model_" + ai.name(), "").trim();
+    }
+    String customBase() { return Ai.normalizeCustomBase(app.getSharedPreferences("setup", 0).getString("custom_base", "")); }
+
+    void removeKey() {
         saving = true;
         new Thread(() -> {
             String result = "";
             try {
-                if (!value.isEmpty() && Provider.wrong(Endpoint.open(ai.base+ai.probe),ai,value.getBytes(StandardCharsets.UTF_8)))
-                    result = ai.title+" doesn’t know this key. Copy it again and paste all of it.";
+                new Vault(app).save(Ai.OPENAI, "", false);
+                app.getSharedPreferences("setup", 0).edit().remove("custom_base").apply();
+            } catch (Exception failed) {
+                result = "Android couldn’t remove the key, unlock your phone and try again.";
+            }
+            String told = result;
+            ui.post(() -> {
+                saving = false;
+                saved = told;
+                if (screen != null) screen.saved();
+            });
+        }).start();
+    }
+
+    // Tried once with the service: only a clear no keeps a key out, not a missing connection.
+    // For custom servers, address and key are saved together only on success.
+    void save(Ai ai, String value, String customBase) {
+        saving = true;
+        String root = ai == Ai.CUSTOM ? Ai.normalizeCustomBase(customBase) : ai.base;
+        boolean allowEmpty = ai == Ai.CUSTOM && Ai.isLocalBase(root);
+        new Thread(() -> {
+            String result = "";
+            try {
+                if (!root.isEmpty() && (!value.isEmpty() || allowEmpty)
+                    && Provider.wrong(Endpoint.open(root + ai.probe), ai, value.getBytes(StandardCharsets.UTF_8)))
+                    result = ai.title + " doesn’t know this key. Copy it again and paste all of it.";
             } catch (IOException offline) { }
-            try { if (result.isEmpty()) new Vault(app).save(ai,value); }
-            catch (Exception failed) { result = "Android couldn’t save the key, unlock your phone and try again."; }
+            try {
+                if (result.isEmpty()) {
+                    new Vault(app).save(ai, value, allowEmpty);
+                    SharedPreferences.Editor ed = app.getSharedPreferences("setup", 0).edit();
+                    if (ai == Ai.CUSTOM) ed.putString("custom_base", root);
+                    else ed.remove("custom_base");
+                    ed.apply();
+                }
+            } catch (Exception failed) {
+                result = "Android couldn’t save the key, unlock your phone and try again.";
+            }
             String told = result;
             ui.post(() -> {
                 saving = false;
@@ -301,6 +343,7 @@ final class Session {
     void laterChanged() {
         ui.removeCallbacks(due);
         laterRequested = true;
+        ReminderAlarm.sync(app);
         resumeLater();
     }
 
@@ -348,6 +391,7 @@ final class Session {
     }
 
     private void deliverDue(JSONObject dueTask) {
+        ReminderAlarm.schedule(app, dueTask.optLong("remind_at", 0));
         if (dueTask.has("at")) {
             long delay = dueTask.optLong("at")*1000 - System.currentTimeMillis();
             ui.postDelayed(due,Math.max(250,delay));
@@ -402,10 +446,65 @@ final class Session {
 
     void submit(String text, boolean speech) { submit(text,speech,false); }
 
+    boolean autoMode() { return app.getSharedPreferences("setup", 0).getBoolean("auto", false); }
+
+    void setAuto(boolean on) {
+        offeringAuto = false;
+        ui.removeCallbacks(expireAutoOffer);
+        app.getSharedPreferences("setup", 0).edit().putBoolean("auto", on).apply();
+        if (job != null && !job.remote) job.write(on ? "\001auto on" : "\001auto off");
+        reply = on ? "Auto mode is on ⚡️ I won’t ask any more" : "Auto mode is off 👍 I ask before risky steps again";
+        ui.removeCallbacks(hide);
+        ui.postDelayed(hide, 4500);
+        draw();
+    }
+
+    void offerAuto() {
+        if (autoMode()) {
+            reply = "Auto mode is on. Say “auto mode off” to end it";
+            ui.removeCallbacks(hide);
+            ui.postDelayed(hide, 4000);
+            draw();
+            return;
+        }
+        typing = false;
+        dismiss();
+        offeringAuto = true;
+        ui.removeCallbacks(expireAutoOffer);
+        ui.postDelayed(expireAutoOffer, 60000L);
+        draw();
+    }
+
+    void cancelAutoOffer() {
+        offeringAuto = false;
+        ui.removeCallbacks(expireAutoOffer);
+        reply = "Auto mode stays off.";
+        ui.removeCallbacks(hide);
+        ui.postDelayed(hide, 3500);
+        draw();
+    }
+
     private void submit(String text, boolean speech, boolean ambient) {
         if (locked()) return;
         if (Turn.stop(text)) { stop(); return; }
         if (!Turn.valid(text) || !active || work == null) return;
+        Boolean autoWish = Turn.autoWish(text);
+        if (autoWish != null) {
+            if (Boolean.TRUE.equals(autoWish)) offerAuto();
+            else setAuto(false);
+            return;
+        }
+        if (offeringAuto) {
+            Boolean yn = Turn.reply(text);
+            if (Boolean.FALSE.equals(yn)) { cancelAutoOffer(); return; }
+            if (Boolean.TRUE.equals(yn)) {
+                step = "Tap Turn On to switch on auto mode";
+                draw();
+                return;
+            }
+            offeringAuto = false;
+            ui.removeCallbacks(expireAutoOffer);
+        }
         if (job != null && job.remote && Turn.picture(text)) {
             job.write("picture");
             typing = false;
@@ -494,7 +593,70 @@ final class Session {
                 }
                 return;
             }
-            else if (line.equals("\001later-changed")) { laterChanged(); return; }
+            else if (line.startsWith("\001later-changed")) {
+                String tail = line.length() > 14 ? line.substring(14).trim() : "";
+                if (!tail.isEmpty()) {
+                    try { ReminderAlarm.schedule(app, Long.parseLong(tail)); }
+                    catch (NumberFormatException ignored) { ReminderAlarm.sync(app); }
+                    ui.removeCallbacks(due);
+                    laterRequested = true;
+                    resumeLater();
+                } else {
+                    laterChanged();
+                }
+                return;
+            }
+            else if (line.equals("\001reminder-set")) {
+                android.app.NotificationManager nm = app.getSystemService(android.app.NotificationManager.class);
+                boolean allowed = nm != null && nm.areNotificationsEnabled()
+                    && (Build.VERSION.SDK_INT < 33
+                        || app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED);
+                if (!allowed) from.noNotifications = true;
+                return;
+            }
+            else if (line.startsWith("\001mini ")) {
+                JSONObject m = new JSONObject(line.substring(6));
+                String kind = m.optString("kind");
+                String id = m.optString("id");
+                if ("preview".equals(kind)) {
+                    int seq = m.optInt("seq", 0);
+                    JSONObject page = m.optJSONObject("page");
+                    String html = m.optString("rendered", page == null ? "" : page.optString("html"));
+                    String name = page == null ? "" : page.optString("name");
+                    if (page == null || html.isEmpty() || name.isEmpty()) {
+                        from.write("\001mini-result " + seq + " failed Invalid mini app.");
+                        return;
+                    }
+                    org.json.JSONArray src = page.optJSONArray("sources");
+                    StringBuilder sb = new StringBuilder();
+                    if (src != null) for (int i = 0; i < src.length(); i++) {
+                        if (i > 0) sb.append(", ");
+                        sb.append(src.optString(i));
+                    }
+                    String sources = sb.toString();
+                    JSONObject staged = new JSONObject()
+                        .put("name", name).put("html", html).put("sources", sources);
+                    MiniApp.preview(app, id, html, sources, (ok, err) -> {
+                        if (job != from) return;
+                        if (ok) {
+                            miniPending.put(id + ":" + seq, staged);
+                            from.write("\001mini-result " + seq + " ok");
+                        } else {
+                            String clean = err.replaceAll("[\\r\\n\\p{Cntrl}]+", " ").trim();
+                            from.write("\001mini-result " + seq + (clean.isEmpty() ? " failed" : " failed " + clean));
+                        }
+                    });
+                } else if ("show".equals(kind)) {
+                    int seq = m.optInt("seq", 0);
+                    JSONObject page = miniPending.remove(id + ":" + seq);
+                    if (page != null && !locked()) {
+                        MiniApp.open(app, id, page.optString("name"), page.optString("html"), page.optString("sources"));
+                    }
+                } else if ("delete".equals(kind)) {
+                    MiniApp.closeIfShowing(id);
+                }
+                return;
+            }
             else if (line.equals("\001shortcuts-changed")) { from.refreshShortcuts = true; return; }
             else if (line.equals("\001nothing")) { from.nothing = true; return; }
             else if (line.startsWith("\001problem ")) {
@@ -529,6 +691,8 @@ final class Session {
     void finish(String message) {
         Job old = job;
         job = null;
+        offeringAuto = false;
+        ui.removeCallbacks(expireAutoOffer);
         if (old != null) old.cancel();
         if (old != null && !old.nothing) endedAt = SystemClock.elapsedRealtime();
         voice.afterTask();
@@ -563,7 +727,7 @@ final class Session {
         final String request;
         final boolean remote;
         final boolean ambient;
-        boolean nothing, refreshShortcuts;
+        boolean nothing, refreshShortcuts, noNotifications;
 
         Job(String text,boolean spoken,boolean ambient,JSONObject dueTask) {
             this.ambient = ambient;
@@ -576,6 +740,7 @@ final class Session {
                 if (dueTask.has("place") && !dueTask.isNull("place")) write("\001place "+dueTask.optString("place"));
                 if (dueTask.has("question")) write("\001phone-late "+dueTask.optString("question"));
             }
+            if (dueTask == null && autoMode()) write("\001auto on");
             if (ambient) write("\001heard");
             if (spoken) write("\001also ");
             write(text);
@@ -648,9 +813,13 @@ final class Session {
             try (Bridge link = new Bridge(Session.this)) {
                 bridge = link;
                 if (cancelled) return;
-                ProcessBuilder builder = engine("run","--provider",link.ai == null ? "local" : link.ai.engine);
+                String chosenModel = selectedModel(link.ai);
+                ProcessBuilder builder = !chosenModel.isEmpty() && link.ai != null
+                    ? engine("run","--provider",link.ai.engine,"--model",chosenModel)
+                    : engine("run","--provider",link.ai == null ? "local" : link.ai.engine);
                 Map<String,String> env = builder.environment();
                 if (link.ai == Ai.OPENFALL) env.put("OPENAI_BASE_URL",link.ai.base);
+                else if (link.ai == Ai.CUSTOM && !customBase().isEmpty()) env.put("OPENAI_BASE_URL",customBase());
                 env.put("OPENFALL_SOCKET",link.name);
                 env.put("OPENFALL_WORD",link.word);
                 env.put("OPENFALL_ASKS","voice");
@@ -673,6 +842,8 @@ final class Session {
                 ui.post(() -> {
                     if (job != this) return;
                     String answer = output.toString().trim();
+                    if (noNotifications && !answer.isEmpty())
+                        answer += "\nNotifications are off for Openfall. Allow them in Settings so reminders can show.";
                     finish(nothing ? "" : !problem.isEmpty() ? problem :
                         !answer.isEmpty() ? answer : success ? "Done." : "The task stopped, check the screen before trying again.");
                 });

@@ -52,7 +52,9 @@ impl Screen {
                 q["text"] = json!(t);
                 if matches!(op,Op::Fill(_)) { "fill" } else { "type" }
             }
-            Op::Key(k) if n.edit && n.focused && matches!(k.to_ascii_lowercase().as_str(),"enter"|"return") => "enter",
+            Op::Key(k) if n.edit && n.focused && matches!(k.to_ascii_lowercase().as_str(),"enter"|"return"|"search") => "enter",
+            Op::Key(k) if n.edit && n.focused && matches!(k.to_ascii_lowercase().as_str(),"tab"|"next") => "next",
+            Op::Key(k) if n.edit && n.focused && matches!(k.to_ascii_lowercase().as_str(),"backspace"|"delete") => "delete",
             Op::Key(k) if n.edit && n.focused => match clipboard_key(k) {
                 Some('a') => "selectall",
                 Some('c') => "copy",
@@ -83,6 +85,7 @@ impl Screen {
         q["op"] = json!(match (kind,to) {
             (Some(Gesture::Drag),Some((x,y))) => { q["tx"] = json!(x); q["ty"] = json!(y); "drag" }
             (Some(Gesture::RightClick),None) => "long",
+            (Some(Gesture::DoubleClick),None) => "doubletap",
             (None,None) => "tap",
             _ => return Err(BLOCK.into()),
         });
@@ -100,6 +103,13 @@ impl Screen {
         let thumb = Thumb { w:(size.0 as usize/8).max(1),h:(size.1 as usize/8).max(1),px:decode(&data["thumb"])? };
         if thumb.w*thumb.h != thumb.px.len() { return Err(BLOCK.into()); }
         Ok(Shot { jpeg:if full {jpeg} else {vec![]},size,rect,thumb,taken:Some(std::time::Instant::now()),whole:None })
+    }
+
+    #[cfg(any(test, target_os = "android"))]
+    pub fn picture_rgb(&self, call: impl FnOnce(Value) -> Result<Value>) -> Result<(crate::capture::shot::Rgb, [f64; 4])> {
+        let shot = self.picture(call, true)?;
+        let rgb = crate::capture::shot::Rgb::from_jpeg(&shot.jpeg).ok_or(BLOCK)?;
+        Ok((rgb, shot.rect))
     }
 }
 
@@ -194,6 +204,9 @@ mod tests {
         assert_eq!(s.nodes()[0].value,"Sky");
         assert_eq!(s.action(None,&Op::Type("!".into())).unwrap()["id"],"0.0");
         assert_eq!(s.action(None,&Op::Key("Enter".into())).unwrap()["op"],"enter");
+        assert_eq!(s.action(None,&Op::Key("search".into())).unwrap()["op"],"enter");
+        assert_eq!(s.action(None,&Op::Key("next".into())).unwrap()["op"],"next");
+        assert_eq!(s.action(None,&Op::Key("backspace".into())).unwrap()["op"],"delete");
         for nav in ["back","home","recents","notifications","quicksettings","splitscreen","camera","files","event","swiperight","pinchin"] {
             let request = s.action(None,&Op::Key(nav.into())).unwrap();
             assert_eq!(request["op"],nav);
@@ -243,7 +256,9 @@ mod tests {
         let s = Screen::read("ink",7,|_| Ok(tree("Pay",false))).unwrap();
         assert!(s.action(Some(1),&Op::Click).is_err());
         let q = s.gesture(Some(Gesture::RightClick),(12.,20.),None).unwrap();
-        assert_eq!((&q["ticket"],&q["id"]),(&json!(51),&json!("0.0")));
+        assert_eq!((&q["ticket"],&q["id"],&q["op"]),(&json!(51),&json!("0.0"),&json!("long")));
+        let d = s.gesture(Some(Gesture::DoubleClick),(12.,20.),None).unwrap();
+        assert_eq!((&d["ticket"],&d["id"],&d["op"]),(&json!(51),&json!("0.0"),&json!("doubletap")));
         assert!(s.picture(|_| Err(BLOCK.into()),true).is_err());
         let rgb = crate::capture::shot::Rgb {w:16,h:16,px:vec![42;768]};
         let jpeg = rgb.shot([0.,0.,16.,16.],true).unwrap().jpeg;
@@ -253,6 +268,12 @@ mod tests {
         },true).unwrap();
         assert_eq!(image.thumb.px,[1,2,3,4]);
         assert_eq!(image.jpeg,jpeg);
+        let (decoded, rect) = s.picture_rgb(|q| {
+            assert_eq!(q["ticket"],51);
+            Ok(json!({"rect":[0,0,16,16],"jpeg":crate::capture::shot::base64(&jpeg),"thumb":"AQIDBA=="}))
+        }).unwrap();
+        assert_eq!((decoded.w, decoded.h, rect), (16, 16, [0., 0., 16., 16.]));
+        assert_eq!(decoded.px.len(), 16 * 16 * 3);
     }
 
     #[derive(Default)]

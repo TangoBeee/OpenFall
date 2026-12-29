@@ -543,7 +543,7 @@ final class Screen {
         boolean sent;
         if (action.startsWith("swipe") || action.startsWith("pinch")) {
             sent = touch(action, stopped);
-        } else if (action.equals("drag") || action.equals("tap") || action.equals("long")) {
+        } else if (action.equals("drag") || action.equals("tap") || action.equals("long") || action.equals("doubletap")) {
             int x = q.getInt("x"), y = q.getInt("y");
             service.avoid(new Rect(x,y,x+1,y+1));
             if (action.equals("long") && target != null && target.node.isLongClickable()) {
@@ -551,6 +551,8 @@ final class Screen {
                 check();
                 require(!stopped.getAsBoolean());
                 sent = target.node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
+            } else if (action.equals("doubletap")) {
+                sent = doubleTap(x, y, stopped);
             } else sent = gesture(x, y, q.optInt("tx", x), q.optInt("ty", y), action, stopped);
         } else {
             require(target != null && target.node.isEnabled());
@@ -571,6 +573,31 @@ final class Screen {
                     require(n.isFocused() && target.data.getBoolean("edit"));
                     sent = n.performAction(AccessibilityAction.ACTION_IME_ENTER.getId());
                     break;
+                case "next": {
+                    require(n.isFocused() && target.data.getBoolean("edit"));
+                    AccessibilityNodeInfo nextNode = n.focusSearch(android.view.View.FOCUS_FORWARD);
+                    sent = nextNode != null && nextNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                    break;
+                }
+                case "delete": {
+                    require(n.isFocused() && target.data.getBoolean("edit"));
+                    String old = target.data.getString("value");
+                    int a = target.start, b = target.end;
+                    if (a < 0 && b < 0) { a = old.length(); b = old.length(); }
+                    require(a >= 0 && b >= a && b <= old.length());
+                    int cut = b > a ? a : a > 0 ? Character.offsetByCodePoints(old, a, -1) : 0;
+                    String after = old.substring(0, cut) + old.substring(b);
+                    Bundle delArgs = new Bundle();
+                    delArgs.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, after);
+                    sent = n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, delArgs);
+                    if (sent) {
+                        Bundle sel = new Bundle();
+                        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cut);
+                        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cut);
+                        n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
+                    }
+                    break;
+                }
                 case "selectall":
                 case "copy":
                     require(n.isFocused() && target.data.getBoolean("edit"));
@@ -630,17 +657,52 @@ final class Screen {
                 int far = Math.min(dx, dy), near = Math.max(2, far / 3);
                 int from = action.equals("pinchin") ? far : near;
                 int to = action.equals("pinchin") ? near : far;
-                return strokes(stopped, 320, new int[]{x-from,y,x-to,y}, new int[]{x+from,y,x+to,y});
+                return strokes(stopped, 320, true, new int[]{x-from,y,x-to,y}, new int[]{x+from,y,x+to,y});
             default: return false;
         }
     }
 
-    private boolean gesture(int x, int y, int tx, int ty, String kind, BooleanSupplier stopped) throws Exception {
-        long duration = kind.equals("tap") ? 60 : kind.equals("swipe") ? 270 : 700;
-        return strokes(stopped, duration, new int[]{x,y,tx,ty});
+    private boolean doubleTap(int x, int y, BooleanSupplier stopped) throws Exception {
+        require(clean && area.contains(x, y));
+        Rect path = new Rect(x, y, x + 1, y + 1);
+        service.avoid(path);
+        for (AccessibilityWindowInfo w : service.getWindows()) {
+            if (w.getId() == window) break;
+            if (w.getType() == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+                && service.getPackageName().equals(Hands.windowPackage(w))) continue;
+            Rect r = new Rect();
+            w.getBoundsInScreen(r);
+            require(!Rect.intersects(path, r));
+        }
+        Path first = new Path();
+        first.moveTo(x, y);
+        Path second = new Path();
+        second.moveTo(x, y);
+        GestureDescription built = new GestureDescription.Builder()
+            .addStroke(new GestureDescription.StrokeDescription(first, 0, 50))
+            .addStroke(new GestureDescription.StrokeDescription(second, 110, 50))
+            .build();
+        return dispatchOnce(built, 160, stopped);
     }
 
-    private boolean strokes(BooleanSupplier stopped, long duration, int[]... paths) throws Exception {
+    private boolean gesture(int x, int y, int tx, int ty, String kind, BooleanSupplier stopped) throws Exception {
+        long duration = kind.equals("tap") ? 60 : kind.equals("swipe") ? 270 : 700;
+        return strokes(stopped, duration, kind.equals("swipe"), new int[]{x,y,tx,ty});
+    }
+
+    private boolean dispatchOnce(GestureDescription built, long duration, BooleanSupplier stopped) throws Exception {
+        CompletableFuture<Boolean> done = new CompletableFuture<>();
+        check();
+        require(!stopped.getAsBoolean());
+        service.markAgentGesture(duration);
+        if (!service.dispatchGesture(built, new AccessibilityService.GestureResultCallback() {
+            @Override public void onCompleted(GestureDescription g) { done.complete(true); }
+            @Override public void onCancelled(GestureDescription g) { done.complete(false); }
+        }, null)) return false;
+        return done.get(1500, TimeUnit.MILLISECONDS);
+    }
+
+    private boolean strokes(BooleanSupplier stopped, long duration, boolean retryCancelled, int[]... paths) throws Exception {
         require(clean);
         Rect path = new Rect();
         GestureDescription.Builder gesture = new GestureDescription.Builder();
@@ -662,14 +724,17 @@ final class Screen {
             w.getBoundsInScreen(r);
             require(!Rect.intersects(path, r));
         }
-        CompletableFuture<Boolean> done = new CompletableFuture<>();
-        check();
-        require(!stopped.getAsBoolean());
-        if (!service.dispatchGesture(gesture.build(), new AccessibilityService.GestureResultCallback() {
-            @Override public void onCompleted(GestureDescription g) { done.complete(true); }
-            @Override public void onCancelled(GestureDescription g) { done.complete(false); }
-        }, null)) return false;
-        return done.get(1500, TimeUnit.MILLISECONDS);
+        GestureDescription built = gesture.build();
+        long changesBefore = service.changes;
+        long scrollBefore = scrollChanges;
+        long windowsBefore = service.windowChanges;
+        if (dispatchOnce(built, duration, stopped)) return true;
+        // A busy phone can cancel a swipe or pinch before anything moves; try once more only when untouched.
+        if (retryCancelled && !stopped.getAsBoolean()
+            && service.changes == changesBefore && scrollChanges == scrollBefore && service.windowChanges == windowsBefore) {
+            return dispatchOnce(built, duration, stopped);
+        }
+        return false;
     }
 
     private JSONObject encode(Bitmap source) throws Exception {

@@ -38,7 +38,21 @@ public final class Hands extends AccessibilityService {
     volatile long changes;
     volatile long windowChanges;
     volatile long lastWindowChangeMs;
+    private volatile long lastUserTouchMs;
+    private volatile long ourGestureUntilMs;
     static final AtomicLong serial = new AtomicLong();
+
+    void markAgentGesture(long durationMs) {
+        long until = android.os.SystemClock.uptimeMillis() + Math.max(400L, durationMs + 400L);
+        if (until > ourGestureUntilMs) ourGestureUntilMs = until;
+    }
+    void noteOutsideTouch(long atMs) {
+        if (atMs > ourGestureUntilMs) lastUserTouchMs = atMs;
+    }
+    static Island currentIsland() {
+        Hands h = current;
+        return h == null ? null : h.island;
+    }
     private final Map<Integer, String> activities = new HashMap<>();
     private Set<String> blockedPackages;
     private Set<String> blockedActivities;
@@ -482,6 +496,47 @@ public final class Hands extends AccessibilityService {
         String op = q.getString("op");
         Intent intent;
         switch (op) {
+            case "idle": {
+                long touched = lastUserTouchMs;
+                long ms = touched == 0 ? 3600000L : Math.max(0L, android.os.SystemClock.uptimeMillis() - touched);
+                return ok.put("data", ms);
+            }
+            case "fact": {
+                String kind = q.getString("kind");
+                if ("battery".equals(kind)) {
+                    android.os.BatteryManager bm = getSystemService(android.os.BatteryManager.class);
+                    int pct = bm == null ? -1 : bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                    return ok.put("data", new JSONObject().put("percent", pct));
+                } else if ("disk".equals(kind)) {
+                    android.os.StatFs fs = new android.os.StatFs(android.os.Environment.getDataDirectory().getPath());
+                    return ok.put("data", new JSONObject().put("free_kb", fs.getAvailableBytes() / 1024L));
+                } else if ("memory".equals(kind)) {
+                    android.app.ActivityManager am = getSystemService(android.app.ActivityManager.class);
+                    if (am == null) return new JSONObject().put("error", "unavailable");
+                    android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+                    am.getMemoryInfo(mi);
+                    return ok.put("data", new JSONObject()
+                        .put("avail_mb", mi.availMem / (1024L * 1024L))
+                        .put("total_mb", mi.totalMem / (1024L * 1024L)));
+                } else if ("clipboard".equals(kind)) {
+                    Session s = Session.get(this);
+                    boolean focused = (s.screen != null && s.screen.hasWindowFocus())
+                        || (island != null && island.hasFocus());
+                    if (!focused) return ok.put("data", new JSONObject().put("blocked", true));
+                    android.content.ClipboardManager cm = getSystemService(android.content.ClipboardManager.class);
+                    String text = "";
+                    if (cm != null && cm.hasPrimaryClip()) {
+                        android.content.ClipData clip = cm.getPrimaryClip();
+                        if (clip != null && clip.getItemCount() > 0 && clip.getItemAt(0).getText() != null)
+                            text = clip.getItemAt(0).getText().toString();
+                    }
+                    return ok.put("data", new JSONObject().put("text", text));
+                }
+                return new JSONObject().put("error", "unavailable");
+            }
+            case "fetch": {
+                return fetchPage(q, stopped, null);
+            }
             case "front": {
                 Screen f = resolveFront(stopped);
                 if (f == null || !allowed(f.owner, f.activity, null)) return new JSONObject().put("error", "protected");
@@ -542,6 +597,14 @@ public final class Hands extends AccessibilityService {
             case "photos": intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_GALLERY); break;
             case "files": intent = picker("*/*"); break;
             case "internet": intent = new Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY); break;
+            case "wifi": intent = new Intent(Settings.ACTION_WIFI_SETTINGS); break;
+            case "bluetooth": intent = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS); break;
+            case "display": intent = new Intent(Settings.ACTION_DISPLAY_SETTINGS); break;
+            case "battery": intent = new Intent(Intent.ACTION_POWER_USAGE_SUMMARY); break;
+            case "sound": intent = new Intent(Settings.ACTION_SOUND_SETTINGS); break;
+            case "appsettings": intent = new Intent(Settings.ACTION_APPLICATION_SETTINGS); break;
+            case "location": intent = new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS); break;
+            case "storage": intent = new Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS); break;
             case "volume": intent = new Intent(Settings.Panel.ACTION_VOLUME); break;
             case "share":
                 intent = Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
@@ -582,6 +645,123 @@ public final class Hands extends AccessibilityService {
         catch (SecurityException denied) { return new JSONObject().put("error","protected"); }
         changed(before, stopped);
         return ok;
+    }
+
+    private static boolean isPrivateV4(int b0, int b1, int b2, int b3) {
+        if (b0 == 0 || b0 == 10 || b0 == 127 || b0 >= 224) return true;
+        if (b0 == 100 && (b1 & 0xC0) == 64) return true;
+        if (b0 == 169 && b1 == 254) return true;
+        if (b0 == 172 && (b1 & 0xF0) == 16) return true;
+        if (b0 == 192 && b1 == 168) return true;
+        return false;
+    }
+
+    static boolean isPrivateAddress(java.net.InetAddress addr) {
+        if (addr == null || addr.isAnyLocalAddress() || addr.isLoopbackAddress()
+            || addr.isLinkLocalAddress() || addr.isSiteLocalAddress() || addr.isMulticastAddress())
+            return true;
+        byte[] b = addr.getAddress();
+        if (b.length == 4) {
+            return isPrivateV4(b[0] & 0xFF, b[1] & 0xFF, b[2] & 0xFF, b[3] & 0xFF);
+        }
+        if (b.length == 16) {
+            int b0 = b[0] & 0xFF, b1 = b[1] & 0xFF, b2 = b[2] & 0xFF, b3 = b[3] & 0xFF;
+            // fc00::/7 (unique local) and fe80::/10 (link-local)
+            if ((b0 & 0xFE) == 0xFC) return true;
+            if (b0 == 0xFE && (b1 & 0xC0) == 0x80) return true;
+            // ::ffff:0:0/96 (IPv4-mapped) or ::/96 (IPv4-compatible)
+            boolean zero0to7 = (b0 | b1 | b2 | b3 | (b[4] & 0xFF) | (b[5] & 0xFF) | (b[6] & 0xFF) | (b[7] & 0xFF)) == 0;
+            int b8 = b[8] & 0xFF, b9 = b[9] & 0xFF, b10 = b[10] & 0xFF, b11 = b[11] & 0xFF;
+            if (zero0to7 && b8 == 0 && b9 == 0 && ((b10 == 0 && b11 == 0) || (b10 == 0xFF && b11 == 0xFF))) {
+                return isPrivateV4(b[12] & 0xFF, b[13] & 0xFF, b[14] & 0xFF, b[15] & 0xFF);
+            }
+            // ::ffff:0:0:0/96 (IPv4-translated)
+            if (zero0to7 && b8 == 0xFF && b9 == 0xFF && b10 == 0 && b11 == 0) {
+                return isPrivateV4(b[12] & 0xFF, b[13] & 0xFF, b[14] & 0xFF, b[15] & 0xFF);
+            }
+            // 64:ff9b::/96 (NAT64 well-known) and 64:ff9b:1::/48 (NAT64 local)
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) {
+                if ((b[4] & 0xFF) == 0 && (b[5] & 0xFF) == 1) return true;
+                if (((b[4] & 0xFF) | (b[5] & 0xFF) | (b[6] & 0xFF) | (b[7] & 0xFF) | b8 | b9 | b10 | b11) == 0) {
+                    return isPrivateV4(b[12] & 0xFF, b[13] & 0xFF, b[14] & 0xFF, b[15] & 0xFF);
+                }
+            }
+            // 2002::/16 (6to4)
+            if (b0 == 0x20 && b1 == 0x02) {
+                return isPrivateV4(b2, b3, b[4] & 0xFF, b[5] & 0xFF);
+            }
+            // 2001:0000::/32 (Teredo: inverted IPv4 in last 4 bytes)
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) {
+                return isPrivateV4((~b[12]) & 0xFF, (~b[13]) & 0xFF, (~b[14]) & 0xFF, (~b[15]) & 0xFF);
+            }
+        }
+        return false;
+    }
+
+    static JSONObject fetchPage(JSONObject q, BooleanSupplier stopped,
+            java.util.function.Consumer<java.net.HttpURLConnection> onConnect) throws Exception {
+        String url = q.getString("url");
+        int timeMs = Math.max(1000, Math.min(15000, q.optInt("time_ms", 6000)));
+        boolean noRedirect = q.optBoolean("no_redirect", false);
+        long deadline = android.os.SystemClock.uptimeMillis() + timeMs;
+        android.os.Handler timer = new android.os.Handler(android.os.Looper.getMainLooper());
+        for (int hops = 0; hops < 6; hops++) {
+            long left = deadline - android.os.SystemClock.uptimeMillis();
+            if (left <= 0 || stopped.getAsBoolean()) return new JSONObject().put("error", "failed");
+            Uri uri = Uri.parse(url);
+            String host = uri.getHost();
+            if (!"https".equals(uri.getScheme()) || host == null || host.isEmpty())
+                return new JSONObject().put("error", "protected");
+            java.net.InetAddress[] addrs = java.net.InetAddress.getAllByName(host);
+            if (addrs == null || addrs.length == 0) return new JSONObject().put("error", "failed");
+            for (java.net.InetAddress addr : addrs) {
+                if (isPrivateAddress(addr)) return new JSONObject().put("error", "protected");
+            }
+            left = deadline - android.os.SystemClock.uptimeMillis();
+            if (left <= 0 || stopped.getAsBoolean()) return new JSONObject().put("error", "failed");
+            java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout((int) Math.min(3000L, left));
+            conn.setReadTimeout((int) left);
+            conn.setRequestProperty("User-Agent", "Openfall/0.3");
+            if (onConnect != null) onConnect.accept(conn);
+            Runnable cut = () -> new Thread(conn::disconnect).start();
+            timer.postDelayed(cut, left);
+            try {
+                if (stopped.getAsBoolean()) return new JSONObject().put("error", "failed");
+                int code = conn.getResponseCode();
+                if (code >= 300 && code < 400) {
+                    String loc = conn.getHeaderField("Location");
+                    if (noRedirect || loc == null || loc.isEmpty()) return new JSONObject().put("error", "failed");
+                    url = new java.net.URL(new java.net.URL(url), loc).toString();
+                    continue;
+                }
+                if (code != 200) return new JSONObject().put("error", "failed");
+                String kind = conn.getContentType();
+                String low = kind == null ? "" : kind.toLowerCase(Locale.ROOT);
+                if (!low.isEmpty() && !low.startsWith("text/") && !low.contains("json") && !low.contains("xml"))
+                    return new JSONObject().put("error", "failed");
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                try (java.io.InputStream in = conn.getInputStream()) {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (stopped.getAsBoolean() || android.os.SystemClock.uptimeMillis() >= deadline)
+                            return new JSONObject().put("error", "failed");
+                        int keep = Math.min(n, 2 * 1024 * 1024 - out.size());
+                        if (keep > 0) out.write(buf, 0, keep);
+                        if (out.size() >= 2 * 1024 * 1024) break;
+                    }
+                }
+                return new JSONObject().put("ok", true).put("data",
+                    new JSONObject().put("url", url).put("body", out.toString("UTF-8")));
+            } finally {
+                timer.removeCallbacks(cut);
+                if (onConnect != null) onConnect.accept(null);
+                conn.disconnect();
+            }
+        }
+        return new JSONObject().put("error", "failed");
     }
 
     private static Intent picker(String type) {

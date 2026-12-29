@@ -20,6 +20,34 @@ final class Turn {
     private static final java.util.Set<String> NOS = set("no|nope|nah|no thanks|no thank you|don't|do not|don't do it|don't do that|not now|not yet|never|leave it|skip|skip it|forget it|no way"
         + "|nahi|nahin|mat karo|rehne do|नहीं|नही|मत करो|रहने दो|non|nein|não|нет|لا|いいえ|不|不要|아니요");
     private static final java.util.Set<String> POLITE = set("um|uh|er|hm|hmm|mm|mhm|ah|oh|okay|ok|yeah|yes|yep|no|nope|well|so|right|hello|hi|hey|thanks|thank|you|i|see|very|much|nice|good|great|cool|wow|haha|it's|that's|is|it|that|fine|sure");
+    private static final java.util.Set<String> AUTO_POLITE = set("please|now|the|a|hey|hi|ok|okay|can|could|would|will|you|just|to|into|in|your|my|openfall|openfall's|again|thanks|mode|auto|automode|automatic|i|i'd|want|need|like|have|let's|lets|it|be|put");
+    private static final java.util.Set<String> AUTO_ON = set("on|turn|switch|enable|start|activate|use|go|set|begin|chalu|shuru|karo|kar|do|kardo|karna");
+    private static final java.util.Set<String> AUTO_OFF = set("off|disable|stop|exit|end|leave|deactivate|quit|no|not|don't|cancel|without|band|bandh|hatao");
+
+    static Boolean autoWish(String s) {
+        if (s == null) return null;
+        String clean = s.replace('’', '\'').replace('-', ' ').toLowerCase(java.util.Locale.ROOT)
+            .replaceAll("[^a-z0-9' ]", " ").trim();
+        if (clean.isEmpty()) return null;
+        String[] words = clean.split("\\s+");
+        if (words.length > 12) return null;
+        boolean mentions = false;
+        for (int i = 0; i < words.length; i++) {
+            if ("automode".equals(words[i]) || i + 1 < words.length
+                && ("auto".equals(words[i]) || "automatic".equals(words[i])) && "mode".equals(words[i + 1])) {
+                mentions = true;
+                break;
+            }
+        }
+        if (!mentions) return null;
+        boolean off = false;
+        for (String w : words) {
+            if (AUTO_POLITE.contains(w)) continue;
+            if (AUTO_OFF.contains(w)) off = true;
+            else if (!AUTO_ON.contains(w)) return null;
+        }
+        return !off;
+    }
 
     static boolean stop(String s) { String rest = addressed(s);
         return STOPS.contains(shortcut(rest == null ? s : rest).replaceFirst("^please ","").replaceFirst(" please$","").replaceAll("[.,!]","")); }

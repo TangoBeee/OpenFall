@@ -32,6 +32,46 @@ pub fn capture(pid: u32, title: &str, rect: [f64; 4]) -> Result<(Rgb, [f64; 4])>
     pixels(pid, title, rect).ok_or_else(|| "Cannot isolate this X11 window. Check XComposite and window bounds.".into())
 }
 
+pub fn window_id(pid: u32, title: &str, rect: [f64; 4]) -> Option<u32> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let root = c.setup().roots[screen].root;
+    window(&c, root, pid, title, Some(rect)).map(|(id, _)| id)
+}
+
+/// Capture an X11 window by its XID for window watching: returns (rgb, rect, app_name, title).
+pub fn capture_id(id: u32) -> Option<(Rgb, [f64; 4], String, String)> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let root = c.setup().roots[screen].root;
+    c.composite_query_version(0, 4).ok()?.reply().ok()?;
+    let attr = c.get_window_attributes(id).ok()?.reply().ok()?;
+    if attr.map_state != x11rb::protocol::xproto::MapState::VIEWABLE { return None; }
+    let geom = c.get_geometry(id).ok()?.reply().ok()?;
+    let (w, h) = (geom.width, geom.height);
+    if w == 0 || h == 0 { return None; }
+    let pos = c.translate_coordinates(id, root, 0, 0).ok()?.reply().ok()?;
+    let rect = [pos.dst_x as f64, pos.dst_y as f64, w as f64, h as f64];
+    let intern = |name: &[u8]| c.intern_atom(false, name).ok().and_then(|q| q.reply().ok()).map_or(0, |r| r.atom);
+    let wm_name = intern(b"_NET_WM_NAME");
+    let utf8 = intern(b"UTF8_STRING");
+    let title = (wm_name != 0 && utf8 != 0)
+        .then(|| c.get_property(false, id, wm_name, utf8, 0, 4096).ok()?.reply().ok())
+        .flatten()
+        .map(|p| String::from_utf8_lossy(&p.value).into_owned())
+        .unwrap_or_default();
+    let app_name = window_app_name(&c, id);
+    c.composite_redirect_window(id, Redirect::AUTOMATIC).ok()?.check().ok()?;
+    let pixmap = c.generate_id().ok()?;
+    c.composite_name_window_pixmap(id, pixmap).ok()?.check().ok()?;
+    let image = c.get_image(ImageFormat::Z_PIXMAP, pixmap, 0, 0, w, h, u32::MAX).ok()?.reply().ok()?;
+    if !matches!(image.depth, 24 | 32)
+        || c.setup().image_byte_order != ImageOrder::LSB_FIRST
+        || image.data.len() != w as usize * h as usize * 4
+    {
+        return None;
+    }
+    Some((Rgb::from_bgra(w.into(), h.into(), &image.data)?, rect, app_name, title))
+}
+
 // Name the redirected backing pixmap. Reading an obscured window directly
 // can return undefined pixels. Closing this connection releases the pixmap.
 fn pixels(pid: u32, title: &str, rect: [f64; 4]) -> Option<(Rgb, [f64; 4])> {

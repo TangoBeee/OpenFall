@@ -417,13 +417,33 @@ impl Later {
             std::fs::rename(next, path)
         })().map_err(|e| format!("Could not keep that for later: {e}"))?;
         #[cfg(target_os = "android")]
-        if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}later-changed"); }
+        if std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+            eprintln!("\u{1}later-changed {}", self.next_reminder().unwrap_or(0));
+        }
         Ok(())
     }
     pub fn all(&self) -> &[Task] { &self.all }
     #[cfg(any(test, target_os = "android"))]
     pub fn next_timed(&self) -> Option<i64> {
         self.all.iter().filter(|t| !t.paused && t.event.is_none()).map(|t| t.at).min()
+    }
+    #[cfg(any(test, target_os = "android"))]
+    pub fn next_reminder(&self) -> Option<i64> {
+        self.all.iter().filter(|t| !t.paused && t.remind && t.event.is_none()).map(|t| t.at).min()
+    }
+    #[cfg(any(test, target_os = "android"))]
+    pub fn take_reminder(&mut self, now: DateTime<Local>) -> Option<Task> {
+        let _lock = crate::engine::acting_lock::transaction("later.lock").ok()?;
+        self.read();
+        let i = self.all.iter().position(|t| !t.paused && t.remind && t.event.is_none() && t.at <= now.timestamp())?;
+        let task = self.all[i].clone();
+        if let Some(every) = task.every {
+            self.all[i].at = next(task.at, every, now);
+        } else {
+            self.all.remove(i);
+        }
+        self.save().ok()?;
+        Some(task)
     }
     /// Keep it. What the person is told.
     #[cfg(test)]
@@ -450,7 +470,11 @@ impl Later {
         let id = self.all.iter().map(|t| t.id).max().unwrap_or(0).saturating_add(1).max(Local::now().timestamp_micros() as u64);
         self.all.push(Task { id, event, spoken, paused: false, recent: vec![], at: plan.when.at.timestamp(), every: plan.when.every, text: plan.text, remind: plan.remind, place });
         self.save()?;
-        Ok(told + if cfg!(target_os = "android") { " (during an unlocked Openfall session)." }
+        #[cfg(target_os = "android")]
+        if plan.remind && std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+            eprintln!("\u{1}reminder-set");
+        }
+        Ok(told + if cfg!(target_os = "android") && !plan.remind { " (during an unlocked Openfall session)." }
             else if asleep { " (while the computer is awake and unlocked)." } else { "" })
     }
     pub fn cancel(&mut self, id: u64) -> bool {

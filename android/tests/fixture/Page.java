@@ -61,7 +61,7 @@ public class Page extends Activity {
         if (getIntent().getBooleanExtra("full",false))
             getWindow().getInsetsController().hide(WindowInsets.Type.systemBars());
         String screen = getIntent().getStringExtra("screen");
-        if ("form".equals(screen)) {
+        if ("form".equals(screen) || "emoji".equals(screen)) {
             getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
             EditText topic = field("Topic", 0);
             field("Destination", 0);
@@ -71,20 +71,31 @@ public class Page extends Activity {
             column.addView(star);
             Button send = button("Send");
             send.setOnClickListener(v -> send.setText("Count " + ++sends));
-        } else if ("touch".equals(screen)) {
+        } else if ("touch".equals(screen) || "doubletap".equals(screen)) {
             TextView status = label("Ready for touch");
             View pad = new View(this);
             pad.setMinimumHeight(getResources().getDisplayMetrics().heightPixels);
             column.addView(pad);
             pad.setOnTouchListener(new View.OnTouchListener() {
-                float startX;
-                boolean two;
+                float startX, lastDownX, lastDownY;
+                long lastDownMs;
+                boolean two, doubleTap;
                 @Override public boolean onTouch(View v, MotionEvent e) {
                     switch (e.getActionMasked()) {
-                        case MotionEvent.ACTION_DOWN: startX = e.getX(); two = false; break;
+                        case MotionEvent.ACTION_DOWN:
+                            long now = e.getEventTime();
+                            doubleTap = lastDownMs > 0 && now - lastDownMs < 400
+                                && Math.abs(e.getX() - lastDownX) < 40 && Math.abs(e.getY() - lastDownY) < 40;
+                            lastDownMs = now;
+                            lastDownX = e.getX();
+                            lastDownY = e.getY();
+                            startX = e.getX();
+                            two = false;
+                            break;
                         case MotionEvent.ACTION_POINTER_DOWN: two = true; break;
                         case MotionEvent.ACTION_UP:
                             if (two) status.setText("Two fingers");
+                            else if (doubleTap) status.setText("Double tapped");
                             else if (e.getX() < startX - 30) status.setText("Swiped left");
                             break;
                     }

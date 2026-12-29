@@ -90,6 +90,70 @@ fn split_words(s: &str) -> String {
 mod screen;
 #[cfg(target_os = "android")]
 pub(crate) fn pastes(key: &str) -> bool { screen::clipboard_key(key) == Some('v') }
+
+pub(crate) fn from_app_env(ppid: u32, parent: Option<&str>, socket: Option<&str>, word: Option<&str>) -> bool {
+    ppid > 1
+        && parent.and_then(|p| p.parse::<u32>().ok()) == Some(ppid)
+        && socket.is_some_and(|s| !s.is_empty() && s.len() <= 100)
+        && word.is_some_and(|w| w.len() >= 32)
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn parse_fetch(v: &Value) -> Result<crate::net::fetch::Got> {
+    let url = v["url"].as_str().ok_or("nobody answered")?;
+    let body = v["body"].as_str().ok_or("nobody answered")?;
+    let url = crate::net::navigation::normalize_url(url)?.url;
+    Ok(crate::net::fetch::Got { url, body: body.to_owned() })
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn parse_idle(v: &Value) -> Option<std::time::Duration> {
+    Some(std::time::Duration::from_millis(v.as_u64()?))
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn format_fact(fact: crate::platform::facts::Fact, data: &Value) -> Option<String> {
+    use crate::platform::facts::Fact;
+    match fact {
+        Fact::Battery => {
+            let pct = data["percent"].as_i64()?;
+            (0..=100).contains(&pct).then(|| format!("Battery at {pct}%."))
+        }
+        Fact::Disk => {
+            let kb = data["free_kb"].as_u64()?;
+            Some(format!("{:.1} GiB free.", kb as f64 / 1048576.))
+        }
+        Fact::Memory => {
+            let avail = data["avail_mb"].as_u64()?;
+            let total = data["total_mb"].as_u64()?;
+            (total > 0).then(|| format!("Memory: {avail} MiB free of {total} MiB."))
+        }
+        Fact::Clipboard => {
+            if data["blocked"].as_bool() == Some(true) {
+                return Some("Android only lets the app in front read the clipboard.".into());
+            }
+            let raw = data["text"].as_str()?;
+            if raw.trim().is_empty() {
+                return Some("No clipboard text.".into());
+            }
+            let scrubbed = crate::providers::redact::scrub(raw);
+            let clean: String = scrubbed.split_whitespace().take(400).collect::<Vec<_>>().join(" ")
+                .chars().filter(|c| !c.is_control()).take(400).collect();
+            Some(format!("Clipboard text: {clean}"))
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn from_app() -> bool {
+    let ppid = unsafe { libc::getppid() };
+    let Ok(ppid) = u32::try_from(ppid) else { return false };
+    let parent = std::env::var("OPENFALL_PARENT").ok();
+    let socket = std::env::var("OPENFALL_SOCKET").ok();
+    let word = std::env::var("OPENFALL_WORD").ok();
+    from_app_env(ppid, parent.as_deref(), socket.as_deref(), word.as_deref())
+}
+
 #[cfg(target_os = "android")]
 mod native;
 #[cfg(target_os = "android")]
@@ -116,6 +180,47 @@ mod tests {
         }
         tree["nodes"][0]["sensitive"] = json!(true);
         assert!(read(&tree).is_err());
+    }
+
+    #[test]
+    fn parse_fetch_validates_https_url_and_body() {
+        let got = parse_fetch(&json!({"url": "https://example.org/info", "body": "hello"})).unwrap();
+        assert_eq!(got.url, "https://example.org/info");
+        assert_eq!(got.body, "hello");
+        assert!(parse_fetch(&json!({"url": "file:///etc/passwd", "body": "x"})).is_err());
+        assert!(parse_fetch(&json!({"url": "https://example.org/"})).is_err());
+    }
+
+    #[test]
+    fn format_fact_handles_all_phone_facts() {
+        use crate::platform::facts::Fact;
+        assert_eq!(format_fact(Fact::Battery, &json!({"percent": 82})).as_deref(), Some("Battery at 82%."));
+        assert_eq!(format_fact(Fact::Battery, &json!({"percent": -1})), None);
+        assert_eq!(format_fact(Fact::Disk, &json!({"free_kb": 2097152})).as_deref(), Some("2.0 GiB free."));
+        assert_eq!(format_fact(Fact::Memory, &json!({"avail_mb": 1500, "total_mb": 6144})).as_deref(), Some("Memory: 1500 MiB free of 6144 MiB."));
+        assert_eq!(format_fact(Fact::Clipboard, &json!({"blocked": true})).as_deref(),
+            Some("Android only lets the app in front read the clipboard."));
+        assert_eq!(format_fact(Fact::Clipboard, &json!({"text": ""})).as_deref(), Some("No clipboard text."));
+        assert_eq!(format_fact(Fact::Clipboard, &json!({"text": "hello\tworld"})).as_deref(), Some("Clipboard text: hello world"));
+    }
+
+    #[test]
+    fn parse_idle_reads_millis() {
+        assert_eq!(parse_idle(&json!(250)), Some(std::time::Duration::from_millis(250)));
+        assert_eq!(parse_idle(&json!(0)), Some(std::time::Duration::from_millis(0)));
+        assert_eq!(parse_idle(&json!(-1)), None);
+        assert_eq!(parse_idle(&json!("250")), None);
+    }
+
+    #[test]
+    fn from_app_requires_parent_and_bridge_secret() {
+        let word = "0123456789abcdef0123456789abcdef";
+        assert!(from_app_env(4242, Some("4242"), Some("openfall.sock"), Some(word)));
+        assert!(!from_app_env(1, Some("1"), Some("openfall.sock"), Some(word)));
+        assert!(!from_app_env(4242, Some("9999"), Some("openfall.sock"), Some(word)));
+        assert!(!from_app_env(4242, None, Some("openfall.sock"), Some(word)));
+        assert!(!from_app_env(4242, Some("4242"), Some(""), Some(word)));
+        assert!(!from_app_env(4242, Some("4242"), Some("openfall.sock"), Some("short")));
     }
 
     #[test]
@@ -167,7 +272,8 @@ pub(crate) fn system_key(key: &str) -> Option<&str> {
     match key {
         "home" | "back" | "recents" | "notifications" | "quicksettings" | "splitscreen"
         | "settings" | "internet" | "volume" | "alarms" | "calendar" | "event"
-        | "dialer" | "messages" | "camera" | "photos" | "files" => Some(key),
+        | "dialer" | "messages" | "camera" | "photos" | "files"
+        | "bluetooth" | "display" | "battery" | "wifi" | "sound" | "appsettings" | "location" | "storage" => Some(key),
         _ => None,
     }
 }
@@ -214,6 +320,14 @@ fn shortcut(text: &str) -> Option<Value> {
         "show notifications" => return Some(json!({"op":"notifications"})),
         "show quick settings" | "open quick settings" => return Some(json!({"op":"quicksettings"})),
         "open internet settings" => return Some(json!({"op":"internet"})),
+        "open wifi settings" | "open wi-fi settings" | "open wifi" | "open wi-fi" => return Some(json!({"op":"wifi"})),
+        "open bluetooth settings" | "open bluetooth" => return Some(json!({"op":"bluetooth"})),
+        "open display settings" | "open display" => return Some(json!({"op":"display"})),
+        "open battery settings" | "open battery" => return Some(json!({"op":"battery"})),
+        "open sound settings" => return Some(json!({"op":"sound"})),
+        "open app settings" | "open apps settings" => return Some(json!({"op":"appsettings"})),
+        "open location settings" => return Some(json!({"op":"location"})),
+        "open storage settings" => return Some(json!({"op":"storage"})),
         "open volume controls" => return Some(json!({"op":"volume"})),
         "open settings" => return Some(json!({"op":"settings"})),
         "open alarms" => return Some(json!({"op":"alarms"})),
@@ -252,6 +366,12 @@ fn exact_intents_only() {
         assert_eq!((alarm["hour"].clone(),alarm["minute"].clone()),(json!(hour),json!(minute)),"{words}");
     }
     assert_eq!(shortcut("Open Settings.").unwrap()["op"],"settings");
+    assert_eq!(shortcut("Open Bluetooth settings").unwrap()["op"],"bluetooth");
+    assert_eq!(shortcut("Open Wi-Fi settings").unwrap()["op"],"wifi");
+    assert_eq!(shortcut("Open display settings").unwrap()["op"],"display");
+    assert_eq!(shortcut("Open battery settings").unwrap()["op"],"battery");
+    assert_eq!(shortcut("Open sound settings").unwrap()["op"],"sound");
+    assert_eq!(shortcut("Open storage settings").unwrap()["op"],"storage");
     assert_eq!(shortcut("Set a timer for 9 minutes.").unwrap()["seconds"], 540);
     assert_eq!(shortcut("Set a 9 minute timer").unwrap()["seconds"], 540);
     assert_eq!(shortcut("Draft a text to +1234567 saying See you soon!").unwrap(),

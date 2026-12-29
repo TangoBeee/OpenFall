@@ -112,6 +112,62 @@ impl Desktop for Native {
     fn view(&self) -> Option<[f64; 4]> { self.page }
     fn soft_breaks(&mut self, on: bool) { self.soft = on; }
     fn default_browser(&self) -> Option<String> { default_browser_os() }
+    fn watch_window(&mut self, window_id: Option<u64>) -> crate::agent::later::WatchSample {
+        use crate::agent::later::{Grey, WatchSample, WATCH_WIDTH};
+        let hwnd = window_id.filter(|&id| id > 0).map(|id| id as isize).unwrap_or(self.hwnd);
+        if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 { return WatchSample::Closed; }
+        if unsafe { IsWindowVisible(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 { return WatchSample::Hidden; }
+        let pid = owner(hwnd);
+        if pid == 0 { return WatchSample::Closed; }
+        let app_name = process(pid).ok()
+            .and_then(|(_, p)| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+            .unwrap_or_default();
+        if crate::keep_out::rules().app(&app_name).is_err() {
+            return WatchSample::Refused("Excluded apps are never watched.".into());
+        }
+        let title = window_title(hwnd);
+        if crate::engine::session::place::private_words(&title) {
+            return WatchSample::Refused("Private windows are never watched.".into());
+        }
+        let _px = PhysicalPixels::new();
+        let mut r = Rect::default();
+        if unsafe { GetWindowRect(hwnd, &mut r) } == 0 { return WatchSample::Hidden; }
+        let (w, h) = (r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top));
+        if w <= 0 || h <= 0 { return WatchSample::Hidden; }
+        let mut data = vec![];
+        if capture::pixels(hwnd, (w, h), &mut data).ok() != Some(true) || capture::black(&data) {
+            return WatchSample::Hidden;
+        }
+        let Some(rgb) = Rgb::from_bgra(w as usize, h as usize, &data) else { return WatchSample::Hidden; };
+        let Some(grey) = Grey::from_rgb(&rgb, WATCH_WIDTH) else { return WatchSample::Hidden; };
+        WatchSample::Picture { id: hwnd as u64, grey, rect: Some([r.left as f64, r.top as f64, w as f64, h as f64]) }
+    }
+    fn watch_shot(&mut self, window_id: u64) -> Option<Shot> {
+        let hwnd = window_id as isize;
+        if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 || unsafe { IsWindowVisible(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 {
+            return None;
+        }
+        let pid = owner(hwnd);
+        if pid == 0 { return None; }
+        let app_name = process(pid).ok()
+            .and_then(|(_, p)| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+            .unwrap_or_default();
+        if crate::keep_out::rules().app(&app_name).is_err() { return None; }
+        if crate::engine::session::place::private_words(&window_title(hwnd)) { return None; }
+        let _px = PhysicalPixels::new();
+        let mut r = Rect::default();
+        if unsafe { GetWindowRect(hwnd, &mut r) } == 0 { return None; }
+        let (w, h) = (r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top));
+        if w <= 0 || h <= 0 { return None; }
+        let mut data = vec![];
+        if capture::pixels(hwnd, (w, h), &mut data).ok() != Some(true) || capture::black(&data) { return None; }
+        let rect = [r.left as f64, r.top as f64, w as f64, h as f64];
+        let mut rgb = Rgb::from_bgra(w as usize, h as usize, &data)?;
+        if hwnd == self.hwnd {
+            mask(&mut rgb, rect, self.secure.rects(rect).ok()?);
+        }
+        rgb.fit(crate::agent::later::ASK_WIDTH).shot(rect, true).ok()
+    }
     fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { crate::platform::facts::answer(_fact, _stop) }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { crate::platform::files::by_hand(want, stop) }
     fn settings(&self, words: &str) -> Option<(String, bool)> { crate::platform::pages::pick(&crate::platform::pages::windows(), words) }

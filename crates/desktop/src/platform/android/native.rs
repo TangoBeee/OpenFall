@@ -194,7 +194,21 @@ impl Desktop for Native {
     fn capture(&mut self,full:bool) -> Result<crate::capture::shot::Shot> {
         self.screen.as_ref().ok_or(BLOCK)?.picture(call,full)
     }
+    fn capture_rgb(&mut self) -> Result<(crate::capture::shot::Rgb, [f64; 4])> {
+        self.screen.as_ref().ok_or(BLOCK)?.picture_rgb(call)
+    }
     fn hit(&mut self,x:f64,y:f64) -> Option<Node> { self.screen.as_ref()?.hit((x,y)).cloned() }
+    fn user_idle(&self) -> Option<Duration> { parse_idle(&call(json!({"op":"idle"})).ok()?) }
+    fn local_fact(&self, fact: crate::platform::facts::Fact, stop: &dyn Fn() -> bool) -> Option<String> {
+        if stop() { return None; }
+        let kind = match fact {
+            crate::platform::facts::Fact::Battery => "battery",
+            crate::platform::facts::Fact::Disk => "disk",
+            crate::platform::facts::Fact::Memory => "memory",
+            crate::platform::facts::Fact::Clipboard => "clipboard",
+        };
+        format_fact(fact, &call(json!({"op":"fact","kind":kind})).ok()?)
+    }
     fn own_mouse(&self) -> Option<bool> { Some(true) }
     fn click_at(&mut self,x:f64,y:f64,_:bool) -> Result<()> {
         call(self.screen.take().ok_or(BLOCK)?.gesture(None,(x,y),None)?).map(drop)
@@ -207,6 +221,29 @@ impl Desktop for Native {
         let app = launcher(name)?;
         call(json!({"op":"open","package":app.package}))?;
         self.attach(Some(name))
+    }
+    fn read_web(&mut self, urls: &[String], time: Duration, enough: usize, stop: &dyn Fn() -> bool) -> Vec<Result<crate::net::fetch::Got>> {
+        let mut out = Vec::with_capacity(urls.len());
+        let mut ok_count = 0usize;
+        let ms = time.as_millis().clamp(1000, 15000) as u64;
+        let no_redirect = keep_out::rules().sites();
+        for raw in urls {
+            if stop() { out.push(Err("Stopped".into())); continue; }
+            if ok_count >= enough { out.push(Err("not needed".into())); continue; }
+            let got = (|| {
+                let norm = crate::net::navigation::normalize_url(raw)?.url;
+                keep_out::rules().url(&norm)?;
+                if !crate::net::search::readable(&norm) {
+                    return Err(format!("{} does not let programs read it", crate::net::search::site(&norm)));
+                }
+                let mut io = connect(".fetch")?;
+                let data = exchange(&mut io, json!({"op":"fetch","url":norm,"time_ms":ms,"no_redirect":no_redirect}))?;
+                parse_fetch(&data)
+            })();
+            if got.is_ok() { ok_count += 1; }
+            out.push(got);
+        }
+        out
     }
     fn home(&self) -> Option<std::path::PathBuf> { None }
 }

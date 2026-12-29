@@ -421,7 +421,7 @@ impl Session {
     /// and hand control back instead of fighting them.
     pub(super) fn check_user(&mut self, gate: &dyn Gate) -> Result<()> {
         gate.check()?;
-        if !self.yield_to_user || self.mode != Mode::Run {
+        if !self.yield_to_user || self.mode != Mode::Run || self.last_act.is_none() {
             return Ok(());
         }
         let used = |s: &Self| match (s.desk.user_idle(), s.last_act) {

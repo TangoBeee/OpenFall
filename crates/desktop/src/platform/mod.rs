@@ -37,6 +37,13 @@ mod windows_rules;
 mod linux_rules;
 
 /// Was this started by the bar of this very copy of the program, by way of its runner?
+#[cfg(target_os = "android")]
+pub(crate) fn from_the_bar() -> bool {
+    android::from_app()
+}
+
+/// Was this started by the bar of this very copy of the program, by way of its runner?
+#[cfg(not(target_os = "android"))]
 pub(crate) fn from_the_bar() -> bool {
     let Ok(own) = std::env::current_exe().and_then(|p| p.canonicalize()) else { return false };
     let beside = |name: &str| own.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));

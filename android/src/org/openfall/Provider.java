@@ -52,6 +52,109 @@ final class Provider {
         finally { c.disconnect(); }
     }
 
+    private static final String[] NON_TEXT = {
+        "embed", "whisper", "tts", "dall-e", "image", "audio", "realtime", "transcribe",
+        "moderation", "sora", "babbage", "davinci", "veo", "imagen", "lyria", "aqa",
+        "rerank", "speech", "video", "music"
+    };
+
+    private static boolean textModelId(String id) {
+        if (id == null || !id.matches("[A-Za-z0-9_.:/-]{1,120}")) return false;
+        String low = id.toLowerCase(Locale.ROOT);
+        for (String skip : NON_TEXT) if (low.contains(skip)) return false;
+        return true;
+    }
+
+    // Fetch text-writing models from the maker's models endpoint, newest first where dated, capped at 40.
+    static java.util.List<String> models(HttpURLConnection c, Ai ai, byte[] secret) {
+        java.util.List<String> empty = java.util.Collections.emptyList();
+        try {
+            c.setInstanceFollowRedirects(false);
+            c.setUseCaches(false);
+            c.setConnectTimeout(5000);
+            c.setReadTimeout(8000);
+            if (ai == Ai.ANTHROPIC) c.setRequestProperty("anthropic-version", "2023-06-01");
+            ai.sign(c, secret);
+            if (c.getResponseCode() != 200) return empty;
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (InputStream in = c.getInputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (out.size() + n > 4 * 1024 * 1024) break;
+                    out.write(buf, 0, n);
+                }
+            }
+            org.json.JSONObject root = new org.json.JSONObject(out.toString("UTF-8"));
+            org.json.JSONArray arr = root.optJSONArray(ai == Ai.GEMINI ? "models" : "data");
+            if (arr == null) return empty;
+            final class Entry {
+                final String id;
+                final long created;
+                Entry(String id, long created) { this.id = id; this.created = created; }
+            }
+            java.util.List<Entry> entries = new java.util.ArrayList<>();
+            boolean hasDates = false;
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject item = arr.optJSONObject(i);
+                if (item == null) continue;
+                String id;
+                if (ai == Ai.GEMINI) {
+                    org.json.JSONArray methods = item.optJSONArray("supportedGenerationMethods");
+                    boolean gen = false;
+                    if (methods != null) {
+                        for (int j = 0; j < methods.length(); j++) {
+                            if ("generateContent".equals(methods.optString(j))) { gen = true; break; }
+                        }
+                    }
+                    if (!gen) continue;
+                    id = item.optString("name", "");
+                    if (id.startsWith("models/")) id = id.substring(7);
+                } else {
+                    if (ai == Ai.OPENROUTER) {
+                        org.json.JSONObject arch = item.optJSONObject("architecture");
+                        if (arch != null) {
+                            org.json.JSONArray outs = arch.optJSONArray("output_modalities");
+                            if (outs != null) {
+                                boolean writesText = false;
+                                for (int j = 0; j < outs.length(); j++) {
+                                    if ("text".equalsIgnoreCase(outs.optString(j))) { writesText = true; break; }
+                                }
+                                if (!writesText) continue;
+                            } else {
+                                String mod = arch.optString("modality", "");
+                                int arrow = mod.indexOf("->");
+                                if (arrow >= 0 && !mod.substring(arrow + 2).toLowerCase(Locale.ROOT).contains("text")) continue;
+                            }
+                        }
+                    }
+                    id = item.optString("id", "");
+                }
+                if (!textModelId(id)) continue;
+                long created = item.optLong("created", 0L);
+                if (created == 0L && item.has("created_at")) {
+                    try { created = java.time.Instant.parse(item.optString("created_at")).getEpochSecond(); }
+                    catch (Exception ignored) { }
+                }
+                if (created > 0L) hasDates = true;
+                entries.add(new Entry(id, created));
+            }
+            if (hasDates) {
+                entries.sort((a, b) -> Long.compare(b.created, a.created));
+            }
+            java.util.LinkedHashSet<String> unique = new java.util.LinkedHashSet<>();
+            for (Entry e : entries) {
+                unique.add(e.id);
+                if (unique.size() >= 40) break;
+            }
+            return new java.util.ArrayList<>(unique);
+        } catch (Exception unavailable) {
+            return empty;
+        } finally {
+            c.disconnect();
+        }
+    }
+
     static void stream(HttpURLConnection c, Ai ai, String[] headers, byte[] body, byte[] secret, OutputStream out) throws IOException {
         boolean streaming = false;
         try {

@@ -114,7 +114,6 @@ impl Session {
     }
 
     /// Looked up for something that is made of it: the text, and the sites it was read from.
-    #[cfg(any(not(target_os = "android"), test))]
     pub fn research(&mut self, what: &str, gate: &dyn Gate) -> Result<(String, Vec<String>)> {
         if let Some(known) = self.live_answer(what, gate)? { return Ok((format!("{}\n{}", known.say, known.more), if known.from.is_empty() { vec![] } else { vec![known.from.to_string()] })); }
         self.found = Found::default();

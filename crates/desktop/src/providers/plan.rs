@@ -44,6 +44,30 @@ pub(crate) fn link(id: &str, instead: bool) -> Result<Way> {
     }
 }
 
+/// The person's own page, signed in already. The service makes an address that is good for a minute,
+/// so the licence itself never stands in one.
+pub(crate) fn open() -> Result<()> {
+    let base = address().ok_or("This build has no hosted service.")?;
+    let got = short(&format!("{base}/signin"), &headers()?, Some(&json!({})), "10").map_err(|code| match code {
+        Some(401 | 403) => "This Openfall licence is not active. Check your subscription.",
+        _ => "Openfall's service cannot be reached right now.",
+    })?;
+    let v: Value = serde_json::from_slice(&got).map_err(|_| "Openfall's service gave no clear answer.")?;
+    crate::platform::open_url_os(ours(&base, &v).ok_or("Openfall's service gave no clear answer.")?, None)
+}
+/// Only a page of the same service is opened.
+fn ours<'a>(base: &str, v: &'a Value) -> Option<&'a str> {
+    let host = base.strip_suffix("/v1").unwrap_or(base);
+    v["url"].as_str().filter(|u| u.strip_prefix(host).is_some_and(|rest| rest.starts_with('/')) && !u.chars().any(|c| c.is_control() || c.is_whitespace()))
+}
+#[test]
+fn only_a_page_of_the_service_itself_is_opened() {
+    let base = "https://account.openfall.example/v1";
+    let at = |u: &str| ours(base, &json!({"url":u})).is_some();
+    assert!(at("https://account.openfall.example/enter?t=ab_-1"));
+    for bad in ["https://account.openfall.example.evil.example/enter", "http://account.openfall.example/enter", "file:///etc/passwd", "", "https://account.openfall.example/a b"] { assert!(!at(bad), "{bad}"); }
+}
+
 /// How much of the plan is used, in a line.
 pub(crate) fn status() -> Result<String> {
     let base = address().ok_or("This build has no hosted service.")?;

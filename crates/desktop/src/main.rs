@@ -44,7 +44,7 @@ const USAGE: &str = concat!("Openfall ", env!("CARGO_PKG_VERSION"), " — let yo
   openfall timing                        last 10 tasks, newest first (seconds model, silent model, doing, waiting, then extra requests)
   openfall spending [dollars|off]         today’s reported API costs and spending limit
   openfall usage                         daily token totals and estimated costs
-  openfall key anthropic|openai|openrouter|gemini|NAME   store an API key (read from stdin)
+  openfall key anthropic|openai|openrouter|gemini|NAME   store an API key (read from stdin); auto finds out whose it is
   openfall doctor                        check permissions and agents
   openfall relay PORT DATABASE           serve one encrypted vault on loopback
   openfall link                           pair devices and manage shared memory
@@ -115,6 +115,7 @@ fn run() -> Result<(), String> {
         Some("key") => cli::key::command(&args)?,
         #[cfg(not(target_os = "android"))]
         Some("update") => net::upgrade::command(&args[1..])?,
+        Some("plan") if args.get(1).is_some_and(|a| a == "open") => if let Err(e) = providers::plan::open() { println!("{e}") }, // the bar shows what stands here
         Some("plan") => println!("{}", providers::plan::status()?),
         Some("mcp") => cli::mcp::command(demo),
         Some("run") => cli::run::request(

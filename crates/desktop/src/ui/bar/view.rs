@@ -220,6 +220,9 @@ impl eframe::App for Bar {
                                     self.refresh_waiting();
                                 }
                             }
+                            // Without an AI there is one thing to do first.
+                            let first = self.practice.is_none() && !keys::thinks(&self.agents);
+                            if first { self.keys(ui); ui.separator(); }
                             if self.procs.is_empty() && self.live.is_none() && !self.is_listening() {
                                 self.tools(ui);
                                 if self.practice.is_some() || self.preview.is_some() || self.pulling { return; }
@@ -251,6 +254,7 @@ impl eframe::App for Bar {
                                 }
                             }
                             ui.separator();
+                            if !first { self.keys(ui); }
                             if let Some(agents) = self.agents.as_array() {
                                 for entry in agents {
                                     let id = entry["id"].as_str().unwrap_or_default();

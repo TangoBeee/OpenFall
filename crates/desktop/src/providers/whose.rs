@@ -1,0 +1,60 @@
+//! A pasted key: whose it is, and whether it works, before it is kept. Nobody has to know a name
+//! or a command for it.
+use super::*;
+
+/// Most keys begin with a sign of the company they belong to.
+fn of(key: &str, plan: bool) -> Option<&'static str> {
+    let begins = [("sk-or-", "openrouter"), ("sk-ant-", "anthropic"), ("AIza", "gemini"), ("of-", plan::NAME), ("sk-", "openai")];
+    begins.iter().find(|(b, id)| key.starts_with(b) && (plan || *id != plan::NAME)).map(|(_, id)| *id)
+        // A licence comes from the shop and has no sign of ours.
+        .or_else(|| (plan && key.len() >= 16 && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then_some(plan::NAME))
+}
+fn title(id: &str) -> &'static str {
+    match id { "openrouter" => "OpenRouter", "anthropic" => "Anthropic", "gemini" => "Gemini", "openai" => "OpenAI", _ => "Openfall" }
+}
+/// An address that answers only to a good key and costs nothing.
+fn probe(id: &str, key: &str) -> Option<(String, Vec<String>)> {
+    let bearer = vec![format!("authorization: Bearer {key}")];
+    Some(match id {
+        "openrouter" => ("https://openrouter.ai/api/v1/key".into(), bearer),
+        "openai" => ("https://api.openai.com/v1/models".into(), bearer),
+        "anthropic" => ("https://api.anthropic.com/v1/models?limit=1".into(), vec![format!("x-api-key: {key}"), "anthropic-version: 2023-06-01".into()]),
+        "gemini" => ("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1".into(), vec![format!("x-goog-api-key: {key}")]),
+        _ => (format!("{}/account", plan::address()?), bearer),
+    })
+}
+/// Only a clear no keeps a key out. Without a network it is kept and shows itself later.
+fn judged(id: &str, got: std::result::Result<(), Option<u16>>) -> Result<String> {
+    match got {
+        Err(Some(400 | 401 | 403)) => Err(format!("{} does not accept this key. Copy it again, whole.", title(id))),
+        Ok(()) => Ok(format!("{} works. You can start.", title(id))),
+        Err(_) => Ok(format!("Saved the {} key. It could not be tried right now.", title(id))),
+    }
+}
+/// Its service and what to say about it.
+pub(crate) fn add(key: &str) -> Result<(&'static str, String)> {
+    let key = key.trim();
+    let with = plan::address().is_some();
+    let id = of(key, with).filter(|_| key.len() >= 16 && !key.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .ok_or(if with { "That does not look like a licence or a key from OpenAI, Anthropic, Gemini or OpenRouter." } else { "That does not look like a key from OpenAI, Anthropic, Gemini or OpenRouter." })?;
+    let (url, headers) = probe(id, key).ok_or("This build has no hosted service.")?;
+    let said = judged(id, short(&url, &headers, None, "6").map(|_| ()))?;
+    keep_key(id, key)?;
+    Ok((id, said))
+}
+
+#[test]
+fn a_key_shows_whose_it_is() {
+    for (key, id) in [("sk-or-v1-abc", "openrouter"), ("sk-ant-api03-x", "anthropic"), ("sk-proj-x", "openai"), ("AIzaSyx", "gemini")] {
+        for plan in [false, true] { assert_eq!(of(key, plan), Some(id), "{key}"); }
+    }
+    assert_eq!((of("9F2A-77C1-LICENCE-01", true), of("9F2A-77C1-LICENCE-01", false), of("of-1234567890", false)), (Some(plan::NAME), None, None));
+    assert_eq!((of("hello there my key", true), of("short", true)), (None, None));
+    assert!(add("sk-or- broken by a space").is_err() && add("").is_err());
+}
+#[test]
+fn only_a_clear_no_keeps_a_key_out() {
+    for code in [400, 401, 403] { assert!(judged("openai", Err(Some(code))).unwrap_err().starts_with("OpenAI does not accept")); }
+    for code in [None, Some(429), Some(500)] { assert!(judged("gemini", Err(code)).unwrap().contains("could not be tried")); }
+    assert_eq!(judged("openrouter", Ok(())).unwrap(), "OpenRouter works. You can start.");
+}

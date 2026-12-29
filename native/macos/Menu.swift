@@ -646,23 +646,30 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   @objc func refreshAgents(){loadAgents()}
   @objc func addKey() {
     let plan = agents.contains { $0.id == "openfall" }
-    let ids = (plan ? ["openfall"] : []) + ["openai", "anthropic", "gemini", "openrouter"]
-    let pick = NSPopUpButton(frame: NSRect(x: 0, y: 34, width: 300, height: 26))
-    pick.addItems(withTitles: (plan ? ["Openfall licence"] : []) + ["OpenAI", "Anthropic", "Gemini", "OpenRouter"])
     let key = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
-    let box = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 62))
-    box.addSubview(pick); box.addSubview(key)
     let alert = NSAlert()
     alert.messageText = plan ? "Add a licence or an API key" : "Add an API key"
-    alert.accessoryView = box
+    alert.informativeText = "Paste " + (plan ? "your Openfall licence, or " : "") + "a key from OpenAI, Anthropic, Gemini or OpenRouter. Openfall finds out whose it is and tries it once."
+    alert.accessoryView = key
     alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Cancel")
     alert.window.initialFirstResponder = key
     NSApp.activate(ignoringOtherApps: true)
     guard alert.runModal() == .alertFirstButtonReturn, !key.stringValue.isEmpty else { return }
-    // The engine says on its output that it was saved, and nothing there when it was not.
-    let saved = engine(["key", ids[pick.indexOfSelectedItem]], input: key.stringValue + "\n")
-    show(saved.isEmpty ? "That does not look like a key. Nothing was saved." : ids[pick.indexOfSelectedItem] == "openfall" ? "Saved your licence." : "Saved the \(pick.titleOfSelectedItem ?? "") key.")
-    loadAgents()
+    let pasted = key.stringValue
+    show("Trying the key…")
+    DispatchQueue.global(qos: .userInitiated).async { [self] in
+      let told = (try? JSONSerialization.jsonObject(with: Data(engine(["key", "auto"], input: pasted + "\n").utf8))) as? [String: Any]
+      DispatchQueue.main.async { [self] in
+        show(told?["said"] as? String ?? "The key could not be saved.")
+        loadAgents()
+      }
+    }
+  }
+  @objc func openPlan() {
+    DispatchQueue.global(qos: .userInitiated).async { [self] in
+      let wrong = engine(["plan", "open"])
+      if !wrong.isEmpty { DispatchQueue.main.async { [self] in show(wrong) } }
+    }
   }
   @objc func chooseModel(_ sender:NSMenuItem) {
     guard run == nil, captureID == nil, let id = sender.representedObject as? String else {return}
@@ -739,7 +746,8 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
       if choice.available, let why = choice.hint { option.toolTip = why }
     }
     providers.addItem(.separator())
-    add(providers,"Add an API key…",#selector(addKey))
+    if agents.contains(where: { $0.id == "openfall" && $0.available }) { add(providers,"Your plan…",#selector(openPlan)) }
+    add(providers,agents.contains { $0.id == "openfall" } ? "Add a licence or API key…" : "Add an API key…",#selector(addKey))
     add(providers,"Refresh agents",#selector(refreshAgents))
     let agentRow = setting("Agent",(autoAgent ? "Auto · " : "") + (currentAgent?.name ?? agent),"person.crop.circle")
     agentRow.submenu = providers

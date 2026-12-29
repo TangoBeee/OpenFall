@@ -39,6 +39,7 @@ mod openai;
 mod stubs;
 #[cfg(feature = "realtime")]
 mod socket;
+pub(crate) mod whose;
 pub(crate) mod gemini;
 pub(crate) mod models;
 pub(crate) mod redact;
@@ -278,18 +279,27 @@ fn key_file(provider: &str) -> Option<PathBuf> {
 }
 /// Read the key from stdin so it never appears in the argument list.
 pub fn save_key(provider: &str) -> Result<()> {
+    let mut key = String::new();
+    std::io::stdin().lock().take(4096).read_line(&mut key).map_err(|e| e.to_string())?;
+    // Whose it is, said by the key itself.
+    if provider == "auto" {
+        let (id, said) = match whose::add(&key) { Ok((id, said)) => (Some(id), said), Err(e) => (None, e) };
+        println!("{}", json!({"id":id,"said":said}));
+        return Ok(());
+    }
+    println!("{}", keep_key(provider, &key)?);
+    Ok(())
+}
+fn keep_key(provider: &str, key: &str) -> Result<String> {
     if !crate::providers::models::valid_name(provider) {
         return Err("Expected a valid key name".into());
     }
-    let mut key = String::new();
-    std::io::stdin().lock().take(4096).read_line(&mut key).map_err(|e| e.to_string())?;
     let key = key.trim();
     if key.len() < 8 || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("That does not look like a key".into());
     }
     if USE_STORE && !cfg!(test) && credentials::save(provider, key) {
-        println!("Saved the {provider} key in the OS credential store.");
-        return Ok(());
+        return Ok(format!("Saved the {provider} key in the OS credential store."));
     }
     let path = key_file(provider).ok_or("No config folder")?;
     fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -308,12 +318,8 @@ pub fn save_key(provider: &str) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700));
     }
-    if USE_STORE {
-        println!("OS credential store unavailable. Saved the {provider} key in a local file.");
-    } else {
-        println!("Saved the {provider} key in a private file only your account can read.");
-    }
-    Ok(())
+    Ok(if USE_STORE { format!("OS credential store unavailable. Saved the {provider} key in a local file.") }
+        else { format!("Saved the {provider} key in a private file only your account can read.") })
 }
 
 fn decode_key(bytes: &[u8]) -> Option<String> {

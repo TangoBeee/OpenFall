@@ -29,6 +29,8 @@ enum Event {
     Pulled(&'static str),
     Update(String),
     Updated(Result<(), String>),
+    Key(Result<(&'static str, String), String>),
+    Said(String),
 }
 
 fn preview() -> Result<String, String> {
@@ -130,6 +132,7 @@ struct Bar {
     model: String,
     request: Option<serde_json::Value>,
     expanded: bool,
+    keys: keys::Keys,
     started: Instant,
     draft: String,
     result: String,
@@ -328,6 +331,15 @@ impl Bar {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Preview(text) => { if self.preview.is_some() { self.preview = Some(text); } }
+                Event::Key(got) => {
+                    self.keys.done(&got);
+                    if let Ok((id, _)) = got {
+                        self.agents = crate::providers::models::catalog();
+                        // Who has just added it wants to use it.
+                        (self.provider, self.model) = (id.into(), String::new());
+                    }
+                }
+                Event::Said(text) => self.setup = text,
                 Event::Detected(names) => self.servers = Some(names),
                 Event::Progress(n) => self.setup = format!("Downloading · {n}%"),
                 Event::Pulled(status) => {
@@ -1302,6 +1314,7 @@ fn drawable(ctx: &egui::Context, text: &str) -> String {
 }
 
 mod view;
+mod keys;
 mod linked;
 pub(super) mod mini;
 
@@ -1379,6 +1392,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 _bar_lock: bar_lock,
                 save_failed: false,
                 linked: { let mut linked = linked::Linked::default(); if !review { linked.ready(&cc.egui_ctx); } linked },
+                keys: keys::Keys::default(),
                 agents,
                 provider,
                 model: String::new(),

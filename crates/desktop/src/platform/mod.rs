@@ -13,6 +13,8 @@ pub(crate) mod pages;
 pub(crate) mod rhythm;
 #[cfg(any(windows, target_os = "linux", test))]
 mod reading;
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) mod resume;
 pub use appmatch::{exactly, folder_path, home_folder, is_browser, names_browser, no_app, pick_error, rank, the_browser, Pick};
 #[cfg(not(windows))]
 pub use appmatch::titled;

@@ -497,7 +497,7 @@ mod tests {
             }
             thread::sleep(Duration::from_secs(5));
         });
-        (Claude { careful: false, ponder: false, exe: "/nowhere/claude".into(), system: String::new(), model: "x".into(), program, call: None, owed: false, image: None, shown: 1, told: 0, first: String::new(), spare: None, usual: 0.05, least: 0.4 }, told)
+        (Claude { careful: false, ponder: false, exe: "/nowhere/claude".into(), system: String::new(), model: "x".into(), program, call: None, owed: false, image: None, shown: 1, told: 0, first: String::new(), spare: None, usual: 0.05, least: 0.8 }, told)
     }
     fn said(c: &mut Claude, what: &str, stop: bool) -> (Result<String>, String) {
         let mut all = String::new();

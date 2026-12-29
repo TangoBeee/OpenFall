@@ -161,6 +161,7 @@ impl Desktop for Native {
     }
     fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { crate::platform::facts::answer(_fact, _stop) }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { crate::platform::files::by_hand(want, stop) }
+    fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { crate::platform::resume::find_resumes(stop) }
     fn settings(&self, words: &str) -> Option<(String, bool)> { crate::platform::pages::pick(&crate::platform::pages::gnome(), words) }
     fn arrange(&mut self, words: &str, gate: &dyn Gate, adjust: Option<(arrange::Placement, f64)>) -> Option<Result<(String, Option<arrange::Placement>)>> { arrange::run(self, words, gate, adjust) }
     fn show(&mut self, what: &str) -> Result<()> { show(what) }
@@ -227,6 +228,73 @@ impl Desktop for Native {
             if !self.no_page || wait.is_none_or(|t| Instant::now() >= t) || crate::ui::show::stopped() { return Ok(nodes); }
             std::thread::sleep(Duration::from_millis(40));
         }
+    }
+    fn every(&mut self, want: &dyn Fn(&Node) -> bool, most: usize) -> Result<(Vec<Node>, bool)> {
+        self.search(want, most)
+    }
+    fn boxes(&mut self) -> Result<Option<Vec<(Node, Vec<usize>)>>> {
+        self.boxed()
+    }
+    fn bring(&mut self, want: &dyn Fn(&Node) -> bool, nth: usize) -> Result<Option<bool>> {
+        self.bring_into_view(want, nth)
+    }
+    fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
+        self.confirm_identity().ok()?;
+        self.focused_text_state()
+    }
+    fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
+        self.confirm_identity()?;
+        self.select_range(before, range)
+    }
+    fn text_format(&mut self, field: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<crate::engine::session::TextFormat> {
+        self.confirm_identity()?;
+        self.format_at(field, range)
+    }
+    fn replace_selection(&mut self, field: &crate::engine::session::FocusedText, with: &str, method: crate::engine::session::Replacement) -> Result<bool> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
+        self.confirm_identity()?;
+        if self.focused_text_state().as_ref() != Some(field) {
+            return Err("Selection changed.".into());
+        }
+        let (id, secure, ifaces) = self.focused_editable().ok_or("Focus moved.")?;
+        if secure { return Err("Never edit password fields".into()); }
+        match method {
+            crate::engine::session::Replacement::Selected if ifaces.iter().any(|s| s == EDIT) => {
+                let bus = self.bus()?.clone();
+                let edit = proxy(&bus, &id, EDIT)?;
+                let s_off = byte_to_char(&field.text, field.range.start).ok_or("Text range out of bounds")? as i32;
+                let e_off = byte_to_char(&field.text, field.range.end).ok_or("Text range out of bounds")? as i32;
+                let old = &field.text[field.range.clone()];
+                let toolkit = &self.toolkit;
+                replace_editable(
+                    s_off,
+                    e_off,
+                    old,
+                    with,
+                    |s, end| edit.call::<_, _, bool>("DeleteText", &(s, end)).map_err(e),
+                    |at, text| edit.call::<_, _, bool>("InsertText", &(at, text, length(text, toolkit))).map_err(e),
+                )
+            }
+            crate::engine::session::Replacement::Typing if !with.contains(char::is_control) => {
+                if with.is_empty() {
+                    if !field.range.is_empty() { self.keys("backspace")?; }
+                } else {
+                    self.type_text(with)?;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+    fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
+        self.set_text_range(before, range.clone())?;
+        let selected = crate::engine::session::FocusedText { range, ..before.clone() };
+        if self.replace_selection(&selected, with, crate::engine::session::Replacement::Selected)?
+            || self.replace_selection(&selected, with, crate::engine::session::Replacement::Typing)? {
+            return Ok(());
+        }
+        Err("Could not replace selection".into())
     }
     fn adjust(&mut self, index: usize, to: f64) -> Result<()> {
         self.confirm_identity()?;
@@ -312,7 +380,8 @@ impl Desktop for Native {
     fn user_idle(&self) -> Option<Duration> {
         self.monitor.as_ref()?.idle()
     }
-    // Under Wayland the system itself asks the person for each picture.
+    // Under Wayland the system itself asks the person for each picture; on X11 only auto-OCR drawn windows.
+    fn sees(&mut self) -> bool { linux_sees(wayland(), self.drawn, crate::capture::ocr::available) }
     fn pictured(&mut self) -> bool { !wayland() }
     fn capture(&mut self, full: bool) -> Result<Shot> {
         let (img, rect) = self.frame(full)?;
@@ -595,9 +664,11 @@ impl Native {
             if has(COMPONENT) {
                 node.rect = bounds(&bus, &id, place);
             }
+            let focused = node.focused;
             nodes.push(node);
-            self.handles.push(Handle { id: id.clone(), action, edit, direct: has(EDIT) });
+            self.handles.push(Handle { id: id.clone(), action, edit, direct: has(EDIT), focused });
         }
+        self.drawn = is_drawn_window(&nodes);
         self.left_out.empty_web = page == Some(true);
         self.no_page = page != Some(false);
         for (i, boxes) in later.into_iter().enumerate() {
@@ -614,5 +685,165 @@ impl Native {
             }, || start.elapsed() > time);
         }
         Ok(nodes)
+    }
+
+    /// Walk the whole window in page order, off-screen content included, reporting each node with
+    /// its AT-SPI container path (`boxes`, outermost first). Never reads password fields.
+    fn walk_all(&self, time: Duration, need_rect: bool, each: &mut dyn FnMut(&Id, Node, &[usize]) -> bool) -> Result<bool> {
+        #[derive(Clone)]
+        struct AllWithin { web: bool, layer: Option<&'static str>, said: Option<String> }
+        let bus = self.bus()?.clone();
+        let win = self.win.clone().ok_or("Attach first")?;
+        let place = self.place;
+        let root = proxy(&bus, &win, ACCESS).map_err(|_| "The window closed. Observe again.".to_string())?;
+        let start = Instant::now();
+        let browser = crate::platform::is_browser(&self.app);
+        let within = Rc::new(AllWithin { web: false, layer: layer(&role(&root), false), said: None });
+        let mut stack: Vec<(Id, Rc<AllWithin>, usize)> = children(&root).into_iter().rev().map(|c| (c, within.clone(), 0)).collect();
+        for id in self.from.as_ref().and_then(|app| proxy(&bus, app, ACCESS).ok()).map_or(vec![], |app| children(&app)).into_iter().take(64) {
+            let Ok(p) = proxy(&bus, &id, ACCESS) else { continue };
+            if id == win || state(&p) & SHOWING == 0 || !matches!(role(&p).as_str(), "window" | "menu" | "popup menu") { continue; }
+            let within = Rc::new(AllWithin { web: false, layer: Some("menu"), said: None });
+            stack.extend(children(&p).into_iter().rev().map(|c| (c, within.clone(), 0)));
+        }
+        let (mut visited, mut boxes) = (0usize, vec![]);
+        while let Some((id, within, depth)) = stack.pop() {
+            visited += 1;
+            boxes.truncate(depth);
+            if visited > 20_000 || start.elapsed() > time { return Ok(false); }
+            let Ok(p) = proxy(&bus, &id, ACCESS) else { continue };
+            let Ok(raw) = p.call::<_, _, String>("GetRoleName", &()) else { continue };
+            if raw.contains("password") { continue; }
+            let all = states(&p);
+            let bits = all[0];
+            let mut role = simple_role(&raw);
+            let layer = within.layer.or(layer(&raw, within.web));
+            if matches!(raw.as_str(), "document web" | "document frame") {
+                let inside = Rc::new(AllWithin { web: true, layer, said: None });
+                boxes.push(visited);
+                let next_depth = boxes.len();
+                stack.extend(children(&p).into_iter().rev().map(|c| (c, inside.clone(), next_depth)));
+                continue;
+            }
+            let label = name(&p);
+            let interfaces: Vec<String> = p.call("GetInterfaces", &()).unwrap_or_default();
+            let has = |iface: &str| interfaces.iter().any(|s| s == iface);
+            let edit = bits & EDITABLE != 0 && (has(EDIT) || has(TEXT));
+            if edit && matches!(role, "" | "textfield") { role = if bits & MULTI_LINE != 0 { "textarea" } else { "textfield" }; }
+            let mut node = Node::new(format!("{}{}", id.0, id.1.as_str()), role, &label, "");
+            if has(TEXT) && (edit || role == "text" && label.is_empty()) {
+                if let Ok(t) = proxy(&bus, &id, TEXT) {
+                    let count = t.get_property::<i32>("CharacterCount").unwrap_or(0);
+                    if let Ok(s) = t.call::<_, _, String>("GetText", &(0i32, count.clamp(0, 2001))) {
+                        let s = s.replace('\u{fffc}', "");
+                        if role == "text" {
+                            node.name = crate::engine::session::shorten(s.trim(), crate::engine::session::NAME);
+                        } else {
+                            node.value = crate::engine::session::clip(&s, 2000);
+                        }
+                    }
+                }
+            }
+            node.edit = edit;
+            let named = !node.name.trim().is_empty();
+            let told = role == "text" && repeats(within.said.as_deref(), &node.name);
+            if !edit && (!named || !whole(role)) {
+                let said = if named && matches!(role, "text" | "heading" | "row" | "cell" | "treeitem") { Some(node.name.clone()) } else { within.said.clone() };
+                let inside = Rc::new(AllWithin { web: within.web, layer, said });
+                boxes.push(visited);
+                let next_depth = boxes.len();
+                stack.extend(children(&p).into_iter().take(2000).rev().map(|c| (c, inside.clone(), next_depth)));
+            }
+            if told { continue; }
+            let held = bits & if role == "tab" { SELECTED } else { CHECKED } != 0;
+            if let Some(held) = crate::platform::held(role, if held { "1" } else { "0" }) { node.value = held.into(); }
+            if matches!(role, "slider" | "stepper") && node.value.is_empty() && has(VALUE) {
+                if let Ok(v) = proxy(&bus, &id, VALUE).and_then(|p| p.get_property::<f64>("CurrentValue").map_err(e)) { node.value = v.to_string(); }
+            }
+            let act = if has(ACTION) && !edit { action(&bus, &id, if role == "text" { 1 } else { 6 }) } else { None };
+            node.click = act.is_some();
+            if node.role.is_empty() {
+                if node.click { node.role = "button".into(); }
+                else if node.name.is_empty() { continue; }
+                else { node.role = "group".into(); }
+            }
+            if node.name.is_empty() && node.value.is_empty() && !node.click && !node.edit { continue; }
+            node.focused = bits & FOCUSED != 0;
+            node.selected = bits & SELECTED != 0;
+            node.enabled = !(node.click || node.edit) || enabled(all);
+            node.layer = within.layer;
+            node.toolbar = browser && !within.web;
+            if need_rect && has(COMPONENT) { node.rect = bounds(&bus, &id, place); }
+            if !each(&id, node, &boxes) { return Ok(false); }
+        }
+        Ok(true)
+    }
+
+    /// Search the whole window, off-screen content included.
+    fn search(&mut self, want: &dyn Fn(&Node) -> bool, most: usize) -> Result<(Vec<Node>, bool)> {
+        self.confirm_identity()?;
+        let mut hits = vec![];
+        let all = self.walk_all(Duration::from_secs(3), true, &mut |_, n, _| {
+            if want(&n) {
+                if hits.len() == most { return false; }
+                hits.push(n);
+            }
+            true
+        })?;
+        Ok((hits, all))
+    }
+
+    /// All of the page, each thing with the boxes it is in. None when incomplete.
+    fn boxed(&mut self) -> Result<Option<Vec<(Node, Vec<usize>)>>> {
+        self.confirm_identity()?;
+        let mut page = vec![];
+        let all = self.walk_all(Duration::from_secs(3), false, &mut |_, n, boxes| {
+            if !n.toolbar { page.push((n, boxes.to_vec())); }
+            page.len() < 9000
+        })?;
+        Ok(all.then_some(page))
+    }
+
+    /// Scroll the `nth` matching element into view via AT-SPI Component::ScrollTo.
+    fn bring_into_view(&mut self, want: &dyn Fn(&Node) -> bool, nth: usize) -> Result<Option<bool>> {
+        self.confirm_identity()?;
+        let bus = self.bus()?.clone();
+        let place = self.place;
+        let view = self.page.or_else(|| self.extents().ok());
+        let (mut here, mut side) = (vec![], vec![]);
+        self.walk_all(Duration::from_millis(1500), false, &mut |id, n, _| {
+            if !want(&n) { return here.len() <= nth; }
+            if let (Some(v), true) = (view, place != Place::Unknown) {
+                if let Some(r) = bounds(&bus, id, place) {
+                    if r[2] > 4. || r[3] > 4. {
+                        if beside(r, v) { side.push(id.clone()) } else { here.push(id.clone()) }
+                    }
+                }
+            } else if place == Place::Unknown {
+                here.push(id.clone());
+            }
+            here.len() <= nth
+        })?;
+        let Some(id) = pick_nth(here, side, nth) else { return Ok(None) };
+        // ATSPI_SCROLL_ANYWHERE = 0
+        let scrolled = proxy(&bus, &id, COMPONENT)
+            .and_then(|p| p.call::<_, _, bool>("ScrollTo", &(0u32,)).map_err(e))
+            .unwrap_or(false);
+        Ok(bring_outcome(scrolled, || {
+            let mut last = None;
+            for _ in 0..10 {
+                let visible = if let (Some(v), true) = (view, place != Place::Unknown) {
+                    let now = bounds(&bus, &id, place).filter(|&r| shown(r, v));
+                    let settled = now.is_some() && now == last;
+                    last = now;
+                    settled
+                } else {
+                    proxy(&bus, &id, ACCESS).is_ok_and(|p| state(&p) & SHOWING != 0)
+                };
+                if visible { return true; }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            false
+        }))
     }
 }

@@ -96,4 +96,140 @@ impl Native {
         }
         Ok(())
     }
+
+    pub(super) fn focused_editable(&self) -> Option<(Id, bool, Vec<String>)> {
+        let bus = self.bus().ok()?;
+        let check = |id: &Id| -> FocusCheck<Vec<String>> {
+            let Ok(p) = proxy(bus, id, ACCESS) else { return FocusCheck::NotFocused };
+            let bits = states(&p)[0];
+            if bits & FOCUSED == 0 { return FocusCheck::NotFocused; }
+            if role(&p).contains("password") { return FocusCheck::Password; }
+            if bits & EDITABLE == 0 { return FocusCheck::NotFocused; }
+            let ifaces: Vec<String> = p.call("GetInterfaces", &()).unwrap_or_default();
+            if ifaces.iter().any(|s| s == TEXT) { FocusCheck::Editable(ifaces) } else { FocusCheck::NotFocused }
+        };
+        let focused_handles: Vec<Id> = self.handles.iter().filter(|h| h.focused).map(|h| h.id.clone()).collect();
+        let other_handles: Vec<Id> = self.handles.iter().filter(|h| !h.focused).map(|h| h.id.clone()).collect();
+        let win = self.win.as_ref()?.clone();
+        let found = find_focused(
+            &mut self.focused_field.borrow_mut(),
+            &focused_handles,
+            &other_handles,
+            check,
+            |probe| {
+                let start = Instant::now();
+                let mut stack = vec![win];
+                let mut visited = 0usize;
+                while let Some(id) = stack.pop() {
+                    visited += 1;
+                    if visited > 4000 || start.elapsed() > Duration::from_millis(400) { break; }
+                    match probe(&id) {
+                        FocusCheck::Editable(ifaces) => return Some((id, false, Some(ifaces))),
+                        FocusCheck::Password => return Some((id, true, None)),
+                        FocusCheck::NotFocused => {}
+                    }
+                    let Ok(p) = proxy(bus, &id, ACCESS) else { continue };
+                    stack.extend(children(&p).into_iter().take(200).rev());
+                }
+                None
+            },
+        )?;
+        Some((found.0, found.1, found.2.unwrap_or_default()))
+    }
+
+    /// Read text and selection from a known field Id, verifying it is still focused and not a password field.
+    fn read_text_of(&self, id: &Id) -> Option<crate::engine::session::FocusedText> {
+        let bus = self.bus().ok()?;
+        let p = proxy(bus, id, ACCESS).ok()?;
+        let bits = states(&p)[0];
+        if bits & FOCUSED == 0 { return None; }
+        if role(&p).contains("password") {
+            return Some(crate::engine::session::FocusedText {
+                field: 0, text: String::new(), range: 0..0, secure: true, plain_edit: false,
+            });
+        }
+        let t = proxy(bus, id, TEXT).ok()?;
+        let count = t.get_property::<i32>("CharacterCount").ok()?;
+        if !(0..=200_000).contains(&count) { return None; }
+        let text: String = t.call("GetText", &(0i32, count)).ok()?;
+        let n_sel: i32 = t.call("GetNSelections", &()).unwrap_or(0);
+        if n_sel > 1 { return None; }
+        let (s_off, e_off) = if n_sel == 1 {
+            let (a, b): (i32, i32) = t.call("GetSelection", &(0i32,)).ok()?;
+            (a.min(b), a.max(b))
+        } else {
+            let c: i32 = t.get_property("CaretOffset").ok()?;
+            (c, c)
+        };
+        if s_off < 0 || e_off < s_off { return None; }
+        let start = char_to_byte(&text, s_off as usize)?;
+        let end = char_to_byte(&text, e_off as usize)?;
+        let field = field_hash(&format!("{}{}", id.0, id.1.as_str()));
+        Some(crate::engine::session::FocusedText { field, text, range: start..end, secure: false, plain_edit: false })
+    }
+
+    pub(super) fn focused_text_state(&self) -> Option<crate::engine::session::FocusedText> {
+        let (id, secure, _) = self.focused_editable()?;
+        if secure {
+            return Some(crate::engine::session::FocusedText {
+                field: 0, text: String::new(), range: 0..0, secure: true, plain_edit: false,
+            });
+        }
+        self.read_text_of(&id)
+    }
+
+    pub(super) fn select_range(&self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
+        let bus = self.bus()?;
+        let (id, secure, _) = self.focused_editable().ok_or("No focused text field")?;
+        if secure { return Err("Never edit password fields".into()); }
+        let now = self.read_text_of(&id).ok_or("No readable text")?;
+        if now != *before { return Err("Focused text changed".into()); }
+        if range.start > range.end || range.end > before.text.len()
+            || !before.text.is_char_boundary(range.start) || !before.text.is_char_boundary(range.end) {
+            return Err("Text range out of bounds".into());
+        }
+        let s_off = byte_to_char(&before.text, range.start).ok_or("Text range out of bounds")? as i32;
+        let e_off = byte_to_char(&before.text, range.end).ok_or("Text range out of bounds")? as i32;
+        let t = proxy(bus, &id, TEXT)?;
+        let n_sel: i32 = t.call("GetNSelections", &()).unwrap_or(0);
+        let ok = if s_off == e_off {
+            for _ in 0..n_sel.max(0) { let _ = t.call::<_, _, bool>("RemoveSelection", &(0i32,)); }
+            t.call::<_, _, bool>("SetCaretOffset", &(s_off,)).unwrap_or(false)
+        } else if n_sel > 0 {
+            t.call::<_, _, bool>("SetSelection", &(0i32, s_off, e_off)).unwrap_or(false)
+        } else {
+            t.call::<_, _, bool>("AddSelection", &(s_off, e_off)).unwrap_or(false)
+        };
+        if !ok { return Err("Could not set text selection range".into()); }
+        let began = Instant::now();
+        loop {
+            if self.read_text_of(&id).is_some_and(|ft| !ft.secure && ft.field == before.field && ft.text == before.text && ft.range == range) {
+                return Ok(());
+            }
+            if began.elapsed() >= Duration::from_millis(250) {
+                return Err("Text selection did not take effect".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub(super) fn format_at(&self, field: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<crate::engine::session::TextFormat> {
+        use crate::engine::session::TextFormat;
+        if self.focused_text_state().as_ref() != Some(field) { return Err("Focus moved.".into()); }
+        let (id, secure, _) = self.focused_editable().ok_or("Focus moved.")?;
+        if secure { return Err("Never edit password fields".into()); }
+        let sample = sample_range(&field.text, range).ok_or("No text run.")?;
+        let s_off = byte_to_char(&field.text, sample.start).ok_or("Text range out of bounds")? as i32;
+        let e_off = byte_to_char(&field.text, sample.end).ok_or("Text range out of bounds")? as i32;
+        let t = proxy(self.bus()?, &id, TEXT)?;
+        let Ok((attrs, run_start, run_end)) = t.call::<_, _, (std::collections::HashMap<String, String>, i32, i32)>("GetAttributes", &(s_off,)) else {
+            return Ok(TextFormat::Unavailable);
+        };
+        if run_start > s_off || run_end < e_off {
+            return Err("Selection has mixed formatting.".into());
+        }
+        let mut pairs: Vec<(String, String)> = attrs.into_iter().collect();
+        pairs.sort();
+        Ok(TextFormat::Style(pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(";")))
+    }
 }

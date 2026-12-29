@@ -134,6 +134,8 @@ pub(super) struct Handle {
     pub(super) edit: bool,
     /// Its text can be set without the keyboard. No browser made from Chromium has that.
     pub(super) direct: bool,
+    /// Whether this node was focused at the last read.
+    pub(super) focused: bool,
 }
 /// Which action of a control clicks it. They are asked for one by one, by the names that programs
 /// use: the list of all has the words for people, in their language and with a capital.
@@ -209,7 +211,9 @@ impl Native {
         self.remote = None;
         self.secure = SecureFields::default();
         self.handles.clear();
+        self.drawn = false;
         self.doc.borrow_mut().take();
+        self.focused_field.borrow_mut().take();
         Ok(())
     }
     pub(super) fn dec(&self) -> Result<Proxy<'_>> {
@@ -247,7 +251,9 @@ impl Native {
         self.title = w.title;
         self.secure = SecureFields::default();
         self.handles.clear();
+        self.drawn = false;
         self.doc.borrow_mut().take();
+        self.focused_field.borrow_mut().take();
         self.bus = Some(bus);
         self.follow()
     }

@@ -170,6 +170,7 @@ impl Desktop for Native {
     }
     fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { crate::platform::facts::answer(_fact, _stop) }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { crate::platform::files::by_hand(want, stop) }
+    fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { crate::platform::resume::find_resumes(stop) }
     fn settings(&self, words: &str) -> Option<(String, bool)> { crate::platform::pages::pick(&crate::platform::pages::windows(), words) }
     fn arrange(&mut self, words: &str, gate: &dyn Gate, adjust: Option<(arrange::Placement, f64)>) -> Option<Result<(String, Option<arrange::Placement>)>> { arrange::run(self, words, gate, adjust) }
     fn show(&mut self, what: &str) -> Result<()> { show(what) }
@@ -264,6 +265,60 @@ impl Desktop for Native {
             if !self.no_page || wait.is_none_or(|t| Instant::now() >= t) || crate::ui::show::stopped() { return Ok(nodes); }
             std::thread::sleep(Duration::from_millis(40));
         }
+    }
+    fn every(&mut self, want: &dyn Fn(&Node) -> bool, most: usize) -> Result<(Vec<Node>, bool)> {
+        self.search(want, most)
+    }
+    fn boxes(&mut self) -> Result<Option<Vec<(Node, Vec<usize>)>>> {
+        self.boxed()
+    }
+    fn bring(&mut self, want: &dyn Fn(&Node) -> bool, nth: usize) -> Result<Option<bool>> {
+        self.bring_into_view(want, nth)
+    }
+    fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
+        self.confirm_identity().ok()?;
+        self.focused_text_state()
+    }
+    fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
+        self.confirm_identity()?;
+        self.select_range(before, range)
+    }
+    fn text_format(&mut self, field: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<crate::engine::session::TextFormat> {
+        self.confirm_identity()?;
+        self.format_at(field, range)
+    }
+    fn replace_selection(&mut self, field: &crate::engine::session::FocusedText, with: &str, method: crate::engine::session::Replacement) -> Result<bool> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
+        self.confirm_identity()?;
+        if self.focused_text_state().as_ref() != Some(field) {
+            return Err("Selection changed.".into());
+        }
+        match method {
+            crate::engine::session::Replacement::Typing if !with.contains(char::is_control) => {
+                self.front()?;
+                if self.focused_text_state().as_ref() != Some(field) {
+                    return Err("Selection changed.".into());
+                }
+                if with.is_empty() {
+                    if !field.range.is_empty() {
+                        Keyboard::new().interval(0).send_keys("{DELETE}").map_err(err)?;
+                    }
+                } else {
+                    self.type_text(with)?;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+    fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
+        self.set_text_range(before, range.clone())?;
+        let selected = crate::engine::session::FocusedText { range, ..before.clone() };
+        if !self.replace_selection(&selected, with, crate::engine::session::Replacement::Typing)? {
+            return Err("Could not replace selection".into());
+        }
+        Ok(())
     }
     fn adjust(&mut self, index: usize, to: f64) -> Result<()> {
         self.confirm_identity()?;
@@ -389,6 +444,7 @@ impl Desktop for Native {
         }
         Some(Duration::from_millis(unsafe { GetTickCount() }.wrapping_sub(info.time) as u64))
     }
+    fn sees(&mut self) -> bool { crate::capture::ocr::available() }
     fn pictured(&mut self) -> bool { true }
     fn capture(&mut self, full: bool) -> Result<Shot> {
         let (img, rect) = self.frame(full)?;

@@ -125,14 +125,63 @@ fn upright(text: &str) -> String {
 }
 
 #[cfg(windows)]
-fn recognize(shot: &Shot, _quick: bool) -> Option<Vec<Label>> {
-    use windows::{Graphics::Imaging::{BitmapDecoder, BitmapPixelFormat, BitmapAlphaMode}, Media::Ocr::OcrEngine,
-        Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
-        Win32::System::{Com::CoIncrementMTAUsage, WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED}}};
+pub(crate) fn mta() -> bool {
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
     // The classes used below are kept for the next picture. They live in the runtime, so it has to stay when
     // the thread that read this one ends: without that, the second picture would be read through dead pointers.
     static STAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*STAYS.get_or_init(|| unsafe { CoIncrementMTAUsage() }.is_ok()) { return None; }
+    *STAYS.get_or_init(|| unsafe { CoIncrementMTAUsage() }.is_ok())
+}
+
+/// Run WinRT OCR on an encoded image stream (JPEG, PNG, BMP). Caller must be on an MTA thread.
+#[cfg(windows)]
+pub(crate) fn recognize_stream(
+    stream: &windows::Storage::Streams::InMemoryRandomAccessStream,
+) -> windows::core::Result<(Vec<Label>, String)> {
+    use windows::{
+        Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat},
+        Media::Ocr::OcrEngine,
+    };
+    stream.Seek(0)?;
+    let bitmap = BitmapDecoder::CreateAsync(stream)?.join()?
+        .GetSoftwareBitmapConvertedAsync(BitmapPixelFormat::Gray8, BitmapAlphaMode::Ignore)?.join()?;
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
+    let result = engine.RecognizeAsync(&bitmap)?.join()?;
+    let mut labels = vec![];
+    let mut lines = vec![];
+    for line in result.Lines()? {
+        lines.push(line.Text()?.to_string());
+        for word in line.Words()? {
+            let r = word.BoundingRect()?;
+            labels.push((word.Text()?.to_string(), [r.X.into(), r.Y.into(), r.Width.into(), r.Height.into()]));
+        }
+    }
+    Ok((labels, lines.join("\n")))
+}
+
+/// Whether on-device text recognition is available here, checked once and cached.
+#[cfg(windows)]
+pub fn available() -> bool {
+    use windows::{Media::Ocr::OcrEngine, Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED}};
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READY.get_or_init(|| {
+        if !mta() { return false; }
+        std::thread::scope(|scope| scope.spawn(|| {
+            if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() { return false; }
+            let ok = OcrEngine::TryCreateFromUserProfileLanguages().is_ok();
+            unsafe { RoUninitialize() };
+            ok
+        }).join().unwrap_or(false))
+    })
+}
+
+#[cfg(windows)]
+fn recognize(shot: &Shot, _quick: bool) -> Option<Vec<Label>> {
+    use windows::{
+        Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
+        Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+    };
+    if !mta() { return None; }
     std::thread::scope(|scope| scope.spawn(|| {
         unsafe { RoInitialize(RO_INIT_MULTITHREADED).ok()? };
         let result = (|| -> windows::core::Result<Vec<Label>> {
@@ -140,22 +189,36 @@ fn recognize(shot: &Shot, _quick: bool) -> Option<Vec<Label>> {
             let writer = DataWriter::CreateDataWriter(&stream.GetOutputStreamAt(0)?)?;
             writer.WriteBytes(&shot.jpeg)?;
             writer.StoreAsync()?.join()?;
-            stream.Seek(0)?;
-            let bitmap = BitmapDecoder::CreateAsync(&stream)?.join()?
-                .GetSoftwareBitmapConvertedAsync(BitmapPixelFormat::Gray8, BitmapAlphaMode::Ignore)?.join()?;
-            let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
-            let mut labels = vec![];
-            for line in engine.RecognizeAsync(&bitmap)?.join()?.Lines()? {
-                for word in line.Words()? {
-                    let r = word.BoundingRect()?;
-                    labels.push((word.Text()?.to_string(), [r.X.into(), r.Y.into(), r.Width.into(), r.Height.into()]));
-                }
-            }
-            Ok(labels)
+            Ok(recognize_stream(&stream)?.0)
         })();
         unsafe { RoUninitialize() };
         result.ok()
     }).join().ok().flatten())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn has_executable(name: &str, path_var: &std::ffi::OsStr) -> bool {
+    std::env::split_paths(path_var).any(|dir| {
+        let candidate = dir.join(name);
+        let Ok(meta) = std::fs::metadata(&candidate) else { return false };
+        if !meta.is_file() { return false; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        { true }
+    })
+}
+
+/// Whether `tesseract` (and `timeout`) are available on PATH, checked once and cached.
+#[cfg(target_os = "linux")]
+pub fn available() -> bool {
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READY.get_or_init(|| {
+        std::env::var_os("PATH").is_some_and(|p| has_executable("tesseract", &p) && has_executable("timeout", &p))
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -205,6 +268,22 @@ fn requires_one_complete_label() {
     assert_eq!(unique_label(&[a.clone(), b.clone()], "Save"), Some(a.1));
     assert!(unique_label(&[b], "Save").is_none());
     assert!(unique_label(&[a.clone(), a], "Save").is_none());
+}
+
+#[test]
+fn executable_lookup_requires_runnable_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("tesseract");
+    std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!has_executable("tesseract", dir.path().as_os_str()));
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(has_executable("tesseract", dir.path().as_os_str()));
+    assert!(!has_executable("missing_ocr_tool", dir.path().as_os_str()));
 }
 
 #[cfg(target_os = "android")]

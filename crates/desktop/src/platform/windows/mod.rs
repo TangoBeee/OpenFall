@@ -19,8 +19,9 @@ use std::{
 use uiautomation::{
     inputs::Keyboard,
     patterns::{
-        UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UIScrollPattern,
-        UIRangeValuePattern, UISelectionItemPattern, UITogglePattern, UIValuePattern,
+        UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UIScrollItemPattern,
+        UIScrollPattern, UIRangeValuePattern, UISelectionItemPattern, UITextPattern,
+        UITogglePattern, UIValuePattern,
     },
     core::UICacheRequest,
     types::{ControlType, ExpandCollapseState, ScrollAmount, ToggleState, UIProperty},

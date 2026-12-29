@@ -2704,6 +2704,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "cpal",
  "eframe",
+ "flate2",
  "futures-lite",
  "getrandom 0.3.4",
  "jpeg-encoder",

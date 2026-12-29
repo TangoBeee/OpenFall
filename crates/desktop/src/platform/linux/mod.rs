@@ -66,6 +66,8 @@ pub struct Native {
     wait: Option<Instant>,
     /// The last read found no web page, or an empty one.
     no_page: bool,
+    /// The last read found fewer than 8 clickable/editable controls (a drawn window).
+    drawn: bool,
     /// See `Desktop::soft_breaks`.
     soft: bool,
     /// Where that page is seen, without the bars of its browser.
@@ -74,6 +76,8 @@ pub struct Native {
     handles: Vec<Handle>,
     /// Cached visible Document id for the currently attached window (address is never cached).
     doc: std::cell::RefCell<Option<(Id, Id)>>,
+    /// Cached focused editable field id for the currently attached window.
+    focused_field: std::cell::RefCell<Option<Id>>,
 }
 
 /// Who started a process, when, and the program file it runs.

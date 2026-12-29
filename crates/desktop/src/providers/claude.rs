@@ -88,7 +88,9 @@ impl Drop for Alive {
     }
 }
 /// The program, and the way it calls us.
-struct Program { _alive: Option<Alive>, to: Box<dyn Write + Send>, events: Receiver<Event>, back: Arc<Mutex<Option<std::net::TcpStream>>> }
+struct Program { _alive: Option<Alive>, to: Box<dyn Write + Send>, events: Receiver<Event>, back: Arc<Mutex<Option<std::net::TcpStream>>>,
+    /// How many beginnings of a message stand before the first words that are news.
+    overtook: u8 }
 impl Program {
     fn start(exe: &Path, model: &str, system: &str) -> Result<Self> {
         let door = Door::open()?;
@@ -136,9 +138,15 @@ impl Program {
         });
         let writer = back.clone();
         thread::spawn(move || { if let Some(stream) = door.wait() { *writer.lock().unwrap() = stream.try_clone().ok(); serve(stream, &calls, &writer); } });
-        Self { _alive: None, to, events, back }
+        Self { _alive: None, to, events, back, overtook: 0 }
     }
     fn write(&mut self, v: Value) -> Result<()> { writeln!(self.to, "{v}").map_err(|_| FAIL.to_string()) }
+    /// Words of a call that has long been carried out.
+    fn stale(&mut self, e: &Event) -> bool {
+        let Event::Said(v) = e else { return false };
+        if self.overtook > 0 && v["event"]["type"] == "message_start" { self.overtook -= 1; }
+        self.overtook > 0 && matches!(v["type"].as_str(), Some("stream_event" | "assistant"))
+    }
     fn result(&mut self, id: &Value, content: Vec<Value>) -> Result<()> { answer(&self.back, id, json!({"content": content})) }
 }
 
@@ -227,6 +235,7 @@ impl Claude {
             gate.check()?;
             match self.program.events.recv_timeout(Duration::from_millis(15)) {
                 Ok(Event::Gone) | Err(RecvTimeoutError::Disconnected) => return Err(FAIL.into()),
+                Ok(e) if self.program.stale(&e) => {}
                 Ok(e) => {
                     if !super::BRIEF.get() && !crate::agent::is_private() && env::var_os("OPENFALL_DEBUG_CLAUDE").is_some() {
                         let told = match &e { Event::Said(v) => v.to_string(), Event::Call { commands, .. } => format!("CALL {commands}"), Event::Gone => String::new() };
@@ -273,6 +282,7 @@ impl Claude {
             if self.spare.is_some() && Instant::now() >= sent + early {
                 // A limit or reply may already have arrived during startup.
                 if let Ok(e) = self.program.events.try_recv() {
+                    if self.program.stale(&e) { continue; }
                     if matches!(e, Event::Gone) { return Err(FAIL.into()); }
                     if first(&e) { return Ok(Some(e)); }
                     continue;
@@ -348,6 +358,8 @@ impl Claude {
             heard = Instant::now();
             match event {
                 Event::Call { id, commands } => {
+                    // It came before its own words, over the other connection: those are not the next answer.
+                    if !begun { self.program.overtook = 2; }
                     let Some(rest) = commands.strip_prefix(said.as_str()) else { return Err("Stopped: the call contradicts the steps it began with.".into()) };
                     self.call = Some(id);
                     if rest.is_empty() || on_text(rest) { on_text("\n"); }
@@ -538,10 +550,29 @@ mod tests {
         assert_eq!(text(&last), "a new task");
     }
     #[test]
+    fn words_that_come_after_their_call_are_not_the_next_answer() {
+        let (tx, events) = mpsc::channel();
+        let program = Program { _alive: None, to: Box::new(Vec::<u8>::new()), events, back: Arc::new(Mutex::new(None)), overtook: 0 };
+        let mut c = Claude { careful: false, ponder: false, exe: PathBuf::new(), system: String::new(), model: "x".into(), program,
+            call: None, owed: false, image: None, shown: 1, told: 0, first: String::new(), spare: None, usual: 0.5, least: 2. };
+        let words = |what: &str| for e in [json!({"type":"message_start"}), json!({"type":"content_block_start","content_block":{"type":"tool_use"}}),
+            json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":json!({"commands": what}).to_string()}})] {
+            tx.send(Event::Said(json!({"type":"stream_event","event":e}))).unwrap();
+        };
+        tx.send(Event::Call { id: json!(1), commands: "click 1".into() }).unwrap();
+        assert_eq!(said(&mut c, "first", false).0.unwrap(), "click 1");
+        words("click 1");
+        words("click 2");
+        tx.send(Event::Call { id: json!(2), commands: "click 2".into() }).unwrap();
+        c.call = None;
+        let (r, all) = said(&mut c, "second", false);
+        assert_eq!((r.unwrap(), all.trim()), ("click 2".into(), "click 2"));
+    }
+    #[test]
     fn standby_wins_once() {
         let program = || {
             let (tx, events) = mpsc::channel();
-            (Program { _alive: None, to: Box::new(Vec::<u8>::new()), events, back: Arc::new(Mutex::new(None)) }, tx)
+            (Program { _alive: None, to: Box::new(Vec::<u8>::new()), events, back: Arc::new(Mutex::new(None)), overtook: 0 }, tx)
         };
         let (primary, _quiet) = program();
         let (ready, reply) = program();

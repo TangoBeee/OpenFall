@@ -821,11 +821,11 @@ extension Composer: NSWindowDelegate {
     page.add(words("On in System Settings, but not here?\nTake Openfall off that list there, and add it again.", 11.5, .regular, 0.45, wide: 400, center: true), gap: 16)
   }
   /// The AIs that are ready to think for it.
-  private var brains: [AgentChoice] { agents.filter { $0.available && !["local", "realtime"].contains($0.id) } }
+  private var brains: [AgentChoice] { agents.filter { $0.available && $0.id != "local" && !$0.isLive } }
   private func brain(_ page: Page) {
     page.head("Pick my brain", "Which AI should think for me?\nYou can change it any time in the menu bar.")
     let icons = ["codex": "terminal", "claude": "terminal", "ollama": "desktopcomputer", "lmstudio": "desktopcomputer", "local": "command"]
-    let why = ["openfall": "The AI is included in your plan", "openai": "Your API key", "anthropic": "Your API key", "gemini": "Your API key", "openrouter": "Your API key, with many models", "realtime": "Your OpenAI key, live voice", "codex": "On this Mac, with your ChatGPT plan",
+    let why = ["openfall": "The AI is included in your plan", "openai": "Your API key", "anthropic": "Your API key", "gemini": "Your API key", "gemini-live": "Your Gemini key, live voice", "openrouter": "Your API key, with many models", "realtime": "Your OpenAI key, live voice", "codex": "On this Mac, with your ChatGPT plan",
                "claude": "On this Mac, with your own sign-in", "ollama": "On this Mac: nothing leaves it", "lmstudio": "On this Mac: nothing leaves it", "agy": "Your Antigravity", "local": "No AI, only simple commands"]
     let how = [("codex", "Codex", "Install it and sign in, to use your ChatGPT plan"), ("claude", "Claude Code", "Install it and sign in"), ("ollama", "Ollama", "Free, on this Mac. The menu bar can set it up")]
     // Three that are ready, and among them always the one that was picked in the menu. With fewer, also what else there is.

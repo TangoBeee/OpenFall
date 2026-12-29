@@ -22,8 +22,11 @@ struct AgentChoice: Decodable, Equatable {
   let hint: String?
   /// The model that is taken when the person picks none.
   let usual: String?
+  static func isLive(_ id: String) -> Bool { id == "realtime" || id == "gemini-live" }
+  var isLive: Bool { Self.isLive(id) }
 }
 final class Composer: NSObject, NSTextFieldDelegate {
+  var isLiveAgent: Bool { AgentChoice.isLive(agent) }
   let panel = Bar(
     contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
     defer: false)
@@ -750,7 +753,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
     let input = Pipe()
     let output = Pipe()
     p.executableURL = resources.appendingPathComponent("openfall")
-    p.arguments = ["live", "--events"] + (model.isEmpty ? [] : ["--model", model])
+    p.arguments = ["live", "--events"]
+      + (agent == "realtime" ? [] : ["--provider", agent])
+      + (model.isEmpty ? [] : ["--model", model])
     var env = ProcessInfo.processInfo.environment
     env["PATH"] = commandPath
     env.removeValue(forKey: "OPENFALL_BROWSER_PID")
@@ -1174,7 +1179,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     let written = typing ? field.stringValue : ""
     // Dictation hears words while they are spoken, so certain parts ("open chrome and …")
     // start before the sentence ends. Live voice only hears a request once it is over.
-    if agent == "realtime" && selection == nil && browserTarget == nil && written.isEmpty && voiceMode
+    if isLiveAgent && selection == nil && browserTarget == nil && written.isEmpty && voiceMode
       && UserDefaults.standard.bool(forKey:"openfall.liveVoice") {
       if voicePrint == nil { startLive(); return }
       show(VoicePrint.unavailable)

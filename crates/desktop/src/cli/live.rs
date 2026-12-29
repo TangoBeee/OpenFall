@@ -5,12 +5,15 @@ use std::{io::{self, BufRead}, sync::{atomic::Ordering::SeqCst, Arc}, thread};
 
 /// Live voice session. stdin carries JSON lines: {"audio": base64 PCM16 24 kHz mono}
 /// or {"text": "typed request"}. Closing stdin ends the session.
-pub(crate) fn live(model: String, demo: bool, events: bool, mic: bool) -> Result<(), String> {
+pub(crate) fn live(provider: String, model: String, demo: bool, events: bool, mic: bool) -> Result<(), String> {
+    if !crate::providers::models::is_live(&provider) {
+        return Err(format!("Unknown live voice provider: {provider}. Use realtime or gemini-live."));
+    }
     let gate = Arc::new(mcp::Control::default());
     let mut session = Session::new(desktop(demo), demo);
     session.yield_to_user = false; // the person is talking to it; speech interrupts instead
     let _ = session.attach(None, gate.as_ref());
-    let mut rt = realtime::Realtime::start_voice(&model, gate.as_ref())?;
+    let mut rt = realtime::Realtime::start_voice_provider(&provider, &model, gate.as_ref())?;
     let sink = rt.sink();
     // Kept alive for the whole session; dropping it stops the microphone.
     #[cfg(all(feature = "mic", not(any(target_os = "macos", target_os = "android"))))]

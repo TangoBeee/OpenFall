@@ -161,7 +161,7 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
         let ev = match typed_request {
             Some(_) => Value::Null,
             None => match rt.events.recv_timeout(Duration::from_millis(30)) {
-                Ok(v) if v["type"] == "openfall.closed" => return Err(crate::providers::redact::scrub(v["why"].as_str().unwrap_or("OpenAI Realtime closed the session."))),
+                Ok(v) if v["type"] == "openfall.closed" => return Err(crate::providers::redact::scrub(v["why"].as_str().unwrap_or(&format!("{} closed the session.", rt.provider_name())))),
                 Ok(v) => v,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     // The Mac bar owns its clock. Elsewhere use an idle gap in the live loop.
@@ -172,7 +172,7 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
                     if due.is_none() { continue; }
                     Value::Null
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("OpenAI Realtime closed the session.".into()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(format!("{} closed the session.", rt.provider_name())),
             },
         };
         speech.observe(&ev);

@@ -611,7 +611,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   }
   /// Fastest first among what is set up: an OpenAI key, other API keys, then signed-in agents, then local.
   func bestAgent() -> String? {
-    let order = ["openfall","openai","anthropic","realtime","gemini","openrouter","codex","claude","ollama","lmstudio"]
+    let order = ["openfall","openai","anthropic","realtime","gemini","gemini-live","openrouter","codex","claude","ollama","lmstudio"]
     return order.first { id in agents.contains { $0.id == id && $0.available } }
       // Then a server the person saved, before no AI at all.
       ?? agents.first { $0.available && $0.route == "builtin" }?.id ?? "local"
@@ -739,7 +739,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     auto.state = autoAgent ? .on : .off
     providers.addItem(.separator())
     for choice in agents {
-      let hint = choice.id == "agy" ? "requires agy" : choice.id == "openfall" ? "needs your licence" : ["anthropic","openai","gemini","openrouter","realtime"].contains(choice.id) ? "needs an API key" : ["ollama","lmstudio"].contains(choice.id) ? "start it, then refresh" : "unavailable"
+      let hint = choice.id == "agy" ? "requires agy" : choice.id == "openfall" ? "needs your licence" : (choice.isLive || ["anthropic","openai","gemini","openrouter"].contains(choice.id)) ? "needs an API key" : ["ollama","lmstudio"].contains(choice.id) ? "start it, then refresh" : "unavailable"
       let option = add(providers,choice.name + (choice.available ? "" : "  ·  " + hint),#selector(chooseAgent(_:)),choice.id)
       option.isEnabled = choice.available
       option.state = !autoAgent && choice.id == agent ? .on : .off

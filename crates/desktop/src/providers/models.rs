@@ -148,6 +148,8 @@ fn entries((codex, made): (Vec<String>, Option<String>), ollama: Vec<String>, lm
     all.extend([
         json!({"id":"realtime","name":"OpenAI Realtime","route":"builtin","available":crate::providers::has_key("openai") && cfg!(feature = "realtime"),"models":["gpt-realtime-2.1-mini","gpt-realtime-2.1"],
          "hint":"Fastest: one live session, first step in about a second. Needs an OpenAI API key."}),
+        json!({"id":"gemini-live","name":"Gemini Live","route":"builtin","available":crate::providers::has_key("gemini") && cfg!(feature = "realtime"),"models":["gemini-live-1"],
+         "hint":"Live voice with your Gemini API key: one live session."}),
         json!({"id":"codex","name":"Codex","route":"builtin","available":installed("codex"),"models":codex,
          "hint":"Your own Codex with your ChatGPT sign-in. The default is its model for using a computer; a bigger one thinks better and is slower."}),
         json!({"id":"claude","name":"Claude Code","route":"builtin","available":installed("claude"),"models":["haiku","sonnet","opus"],
@@ -196,6 +198,11 @@ fn concise_catalog() {
 use crate::engine::session::Result;
 
 
+/// True for every live voice service (OpenAI Realtime, Gemini Live).
+pub fn is_live(provider: &str) -> bool {
+    matches!(provider, "realtime" | "gemini-live")
+}
+
 pub fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len()) && !name.starts_with('-')
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
@@ -234,7 +241,7 @@ pub struct Server {
 }
 
 pub(crate) fn file(name: &str) -> Result<PathBuf> {
-    if !valid_name(name) || matches!(name,"auto"|"openai"|"anthropic"|"gemini"|"openrouter"|"realtime"|"local"|"lmstudio"|"ollama"|"codex"|"claude"|"agy"|"openfall") {
+    if !valid_name(name) || matches!(name,"auto"|"openai"|"anthropic"|"gemini"|"gemini-live"|"openrouter"|"realtime"|"local"|"lmstudio"|"ollama"|"codex"|"claude"|"agy"|"openfall") {
         return Err("Invalid or reserved server name".into());
     }
     Ok(crate::providers::config_dir().ok_or("No config folder")?.join("servers").join(format!("server-{name}.json")))

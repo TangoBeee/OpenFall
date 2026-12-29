@@ -160,7 +160,7 @@ impl eframe::App for Bar {
                                         self.result.clear();
                                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., if self.expanded { 260. } else { 46. })));
                                     }
-                                    None => match Live::start(&self.model) {
+                                    None => match Live::start(&self.provider, &self.model) {
                                         Ok(live) => {
                                             self.live = Some(live);
                                             self.result = "Starting…".into();
@@ -436,7 +436,7 @@ impl Bar {
                 }
             } else if self.voice_print.is_some() {
                 ui.label("On · Your voice print stays on this device.");
-                if self.provider == "realtime" { ui.label(crate::voice::print::UNAVAILABLE); }
+                if crate::providers::models::is_live(&self.provider) { ui.label(crate::voice::print::UNAVAILABLE); }
                 if ui.button("Remove voice print").clicked() {
                     let removed = crate::providers::config_dir().is_some_and(|d| {
                         std::fs::remove_file(d.join(crate::voice::print::FILE))

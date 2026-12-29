@@ -51,6 +51,8 @@ openfall run --provider codex <<< "open Notes"    # your ChatGPT plan, through t
 openfall run --provider claude <<< "open Notes"   # Claude Code with your own sign-in; --model sonnet picks another
 openfall run --provider realtime <<< "rename this note to Groceries"   # OpenAI Realtime, typed
 openfall live --events                            # OpenAI Realtime voice: stdin takes {"audio": base64 PCM16 24 kHz} lines
+openfall run --provider gemini-live <<< "rename this note to Groceries" # Gemini Live, typed (needs GEMINI_API_KEY)
+openfall live --provider gemini-live --events     # Gemini Live voice: same stdin/stdout protocol as OpenAI Realtime
 echo "$KEY" | openfall key gemini                 # Gemini, with screenshots
 openfall run --provider ollama <<< "open Notes"   # the newest model you have; --model picks another
 openfall run --provider lmstudio <<< "open Notes" # the same for LM Studio

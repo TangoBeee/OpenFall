@@ -28,15 +28,15 @@ const USAGE: &str = concat!("Openfall ", env!("CARGO_PKG_VERSION"), " — let yo
   openfall log [NUMBER|all|clear]        what it did for the last tasks, on this computer only
   openfall run [--provider P] [--model M] [--demo] [--dry-run|--guide]
                                          read one request on stdin and do it
-                                         P: codex | realtime | anthropic | openai | openrouter | ollama | lmstudio | gemini | NAME | local
+                                         P: codex | realtime | gemini-live | anthropic | openai | openrouter | ollama | lmstudio | gemini | NAME | local
   openfall dictate                       speak once; prints the text (needs whisper.cpp)
   openfall workflow list|show|run|save|forget   saved tasks with parameters
   openfall browser open https://…        open a page in Openfall's own browser profile
   openfall extension [status|on|off|pair]  optional browser extension bridge (off by default)
   openfall tools [status|list|on|off|add|enable|disable|remove|path]
                                          optional external MCP tools (off by default)
-  openfall live [--model M] [--demo] [--events] [--mic]
-                                         voice session (OpenAI Realtime); stdin: JSON lines with audio or text;
+  openfall live [--provider P] [--model M] [--demo] [--events] [--mic]
+                                         voice session (realtime or gemini-live); stdin: JSON lines with audio or text;
                                          --mic listens to the default microphone (Windows, Linux)
   openfall setup claude-code|codex|antigravity [--demo]
   openfall models add NAME --base-url URL --model M [--key-from-store NAME]
@@ -111,7 +111,13 @@ fn run() -> Result<(), String> {
         Some("workflow") => cli::workflow::command(&args[1..], demo)?,
         Some("watch") => cli::watch::command(&args[1..], demo)?,
         #[cfg(feature = "realtime")]
-        Some("live") => cli::live::live(flag(&args, "--model").unwrap_or_default(), demo, args.iter().any(|a| a == "--events"), args.iter().any(|a| a == "--mic"))?,
+        Some("live") => cli::live::live(
+            flag(&args, "--provider").unwrap_or_else(|| "realtime".into()),
+            flag(&args, "--model").unwrap_or_default(),
+            demo,
+            args.iter().any(|a| a == "--events"),
+            args.iter().any(|a| a == "--mic"),
+        )?,
         Some("key") => cli::key::command(&args)?,
         #[cfg(not(target_os = "android"))]
         Some("update") => net::upgrade::command(&args[1..])?,

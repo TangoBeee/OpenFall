@@ -197,7 +197,7 @@ fn wait(gate: &dyn Gate, until: Instant, call: impl FnOnce() -> Option<String> +
 }
 
 fn enabled(provider: &str, setting: Option<&str>) -> bool {
-    setting == Some("1") && !matches!(provider, "local" | "realtime")
+    setting == Some("1") && provider != "local" && !crate::providers::models::is_live(provider)
 }
 
 pub(super) fn finish(s: &mut Session, gate: Arc<mcp::Control>, provider: String, model: String, message: &str) {

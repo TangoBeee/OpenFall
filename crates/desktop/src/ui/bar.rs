@@ -169,7 +169,7 @@ struct Live {
     events: mpsc::Receiver<String>,
 }
 impl Live {
-    fn start(model: &str) -> io::Result<Live> {
+    fn start(provider: &str, model: &str) -> io::Result<Live> {
         let mut cmd = Command::new(std::env::current_exe()?);
         #[cfg(windows)]
         {
@@ -177,6 +177,9 @@ impl Live {
             cmd.creation_flags(0x08000000);
         }
         cmd.args(["live", "--mic", "--events"]);
+        if provider != "realtime" {
+            cmd.args(["--provider", provider]);
+        }
         if !model.is_empty() {
             cmd.args(["--model", model]);
         }
@@ -1283,7 +1286,7 @@ impl Bar {
     }
     fn use_live_voice(&self) -> bool {
         #[cfg(feature = "mic")]
-        { self.provider == "realtime" && self.voice_print.is_none() }
+        { crate::providers::models::is_live(&self.provider) && self.voice_print.is_none() }
         #[cfg(not(feature = "mic"))]
         { false }
     }
@@ -1313,7 +1316,7 @@ impl Bar {
             super::shortcut::SummonMode::Listen => {
                 if use_live {
                     if self.live.is_none() {
-                        match Live::start(&self.model) {
+                        match Live::start(&self.provider, &self.model) {
                             Ok(live) => {
                                 self.live = Some(live);
                                 self.result = "Listening…".into();

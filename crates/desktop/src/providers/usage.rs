@@ -34,6 +34,7 @@ impl Request {
             self.cached = g["cachedContentTokenCount"].as_u64().unwrap_or(self.cached);
             self.output = g["candidatesTokenCount"]
                 .as_u64()
+                .or_else(|| g["responseTokenCount"].as_u64())
                 .unwrap_or(0)
                 .saturating_add(g["thoughtsTokenCount"].as_u64().unwrap_or(0));
             return;

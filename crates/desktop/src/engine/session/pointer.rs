@@ -356,7 +356,7 @@ impl Session {
                 || identity(dest) != identity(end.and_then(|(a, b)| self.desk.hit(a, b))) {
                 return Err("Gesture target changed. Use look again.".into());
             }
-            let sure = self.surely(deed) || end.is_some() && !self.desk.own_drag();
+            let sure = self.surely(deed) || !self.desk.own_gestures() || end.is_some() && !self.desk.own_drag();
             was.ours = !sure;
             self.desk.lend(sure);
             let done = self.guarded_gesture(k, (gx, gy), end, gate);
@@ -371,9 +371,9 @@ impl Session {
                 came = self.came_of(&was, None, None, gate)?;
             }
             if came == Came::Nothing && deed {
-                again = self.may_borrow() && self.unanswered();
+                again = !sure && self.may_borrow() && self.unanswered();
                 came
-            } else if came == Came::Nothing && self.may_borrow() {
+            } else if came == Came::Nothing && !sure && self.may_borrow() {
                 self.check_user(gate)?;
                 self.check_instance()?;
                 was.ours = false;
@@ -384,7 +384,7 @@ impl Session {
                 self.last_act = Some(Instant::now());
                 self.came_of(&was, way, None, gate)?
             } else {
-                if came != Came::Nothing { self.reacted(); }
+                if came != Came::Nothing && !sure { self.reacted(); }
                 came
             }
         } else {

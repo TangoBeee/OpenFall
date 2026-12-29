@@ -110,7 +110,7 @@ impl Session {
 
     pub(super) fn command_run(&mut self, line: &str, text: &str, gate: &dyn Gate) -> Result<Value> {
         if self.demo { return Err("Practice mode runs no commands".into()); }
-        let portable = self.desk.portable_shell().filter(|_| !line.starts_with("files ") && !line.starts_with("setting "));
+        let portable = self.desk.portable_shell().filter(|_| !line.starts_with("files ") && !line.starts_with("setting ") && !line.starts_with("install "));
         use crate::platform::portable::Review;
         let home = self.desk.home().ok_or("There is no home folder")?;
         let read = portable.and_then(|s| s.read_plan(line,&home));
@@ -122,8 +122,26 @@ impl Session {
             let mut plan = Plan::default();
             plan.programs.push("setting".into());
             plan
+        } else if let Some(id) = line.strip_prefix("install ") {
+            let os = match self.desk.portable_shell() {
+                Some(crate::platform::portable::Shell::Windows) => "windows",
+                Some(crate::platform::portable::Shell::Linux) => "linux",
+                None => std::env::consts::OS,
+            };
+            if !self.wants_program() || self.ordered() {
+                return Err("Only software the person asked to install can be installed.".into());
+            }
+            if !crate::platform::install::valid_id(id, os) {
+                return Err("Give the exact package ID to install.".into());
+            }
+            let mut plan = Plan::default();
+            plan.programs.push("install".into());
+            plan
         } else if let Some(read) = read { read } else { shell::plan(line)? };
-        let (mut job, why) = self.allowance(line, &plan, &home);
+        let (mut job, mut why) = self.allowance(line, &plan, &home);
+        if let Some(id) = line.strip_prefix("install ") {
+            why = Some(format!("Installs package {id} through the system package manager."));
+        }
         let own = self.own();
         let why = why.or_else(|| self.ordered().then(|| if own { "Looks like a shell command".into() }
             else { "Something on the screen gives orders to an AI.".into() }));
@@ -132,7 +150,8 @@ impl Session {
             if let Some(shell) = portable {
                 let keep = !job.change.is_empty() || !job.take.is_empty() || job.trash || !plan.targets.is_empty()
                     || plan.changes.is_some() || plan.moves;
-                if shell.confined() && !keep && !direct {
+                let can_confine = shell.confined() && (!matches!(shell, crate::platform::portable::Shell::Windows) || job.read.is_empty());
+                if can_confine && !keep && !direct {
                     job.review = Review::Confined;
                 } else if !direct || keep {
                     job.review = Review::Full;
@@ -401,5 +420,29 @@ mod tests {
         s.run(&Step::Run { line: "rmdir ~/Desktop/empty".into() }, &gate).unwrap();
         let asked = gate.0.borrow();
         assert!(asked.len() == 1 && asked[0].contains("cannot be undone"), "{asked:?}");
+    }
+
+    #[test]
+    fn package_install_requires_request_valid_id_and_approval() {
+        use crate::platform::portable::Shell::*;
+        for (shell, id) in [(Windows, "VideoLAN.VLC"), (Linux, "vlc"), (Linux, "org.videolan.VLC")] {
+            let (jobs, gate) = (Rc::new(RefCell::new(vec![])), Ask(Default::default()));
+            let mut s = Session::new(Box::new(Wall(jobs.clone(), said("Installed"), String::new(), Some(shell))), false);
+            s.user_request = "install VLC".into();
+            s.run(&Step::Run { line: format!("install {id}") }, &gate).unwrap();
+            assert_eq!(jobs.borrow().len(), 1);
+            assert_eq!(jobs.borrow()[0].line, format!("install {id}"));
+            assert_eq!(gate.0.borrow().len(), 1);
+        }
+        // Unasked install is refused without touching command_line.
+        let (jobs, gate) = (Rc::new(RefCell::new(vec![])), Ask(Default::default()));
+        let mut s = Session::new(Box::new(Wall(jobs.clone(), said("Installed"), String::new(), Some(Windows))), false);
+        s.user_request = "summarize this page".into();
+        assert!(s.run(&Step::Run { line: "install VideoLAN.VLC".into() }, &gate).is_err());
+        assert!(jobs.borrow().is_empty());
+        // Bad package ID is refused.
+        s.user_request = "install VLC".into();
+        assert!(s.run(&Step::Run { line: "install bad;calc".into() }, &gate).is_err());
+        assert!(jobs.borrow().is_empty());
     }
 }

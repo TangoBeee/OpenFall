@@ -306,12 +306,13 @@ impl Session {
         if let Some(other) = self.hidden_by(thing, at, gate)? { return Err(format!("It is covered by {:?}. Deal with that first.", clip(&flat(&other), 60))); }
         self.show.aim(part, text);
         self.show.pause();
+        let own = self.desk.own_gestures();
         for lent in [false, true] {
-            if lent && !self.may_borrow() { break; }
+            if lent && (!own || !self.may_borrow()) { break; }
             gate.check()?;
             self.check_instance()?;
             self.show.press(part);
-            self.desk.lend(lent);
+            self.desk.lend(lent || !own);
             let done = self.guarded_gesture(Gesture::RightClick, at, None, gate);
             self.desk.lend(false);
             done.map_err(|e| format!("{UNKNOWN} ({e})"))?;
@@ -319,7 +320,7 @@ impl Session {
             self.menu_open = true;
             let items = self.come_up(&was, thing, 700, gate)?;
             if items.is_empty() { continue; }
-            if !lent { self.reacted(); }
+            if !lent && own { self.reacted(); }
             let (browsers, own): (Vec<usize>, Vec<usize>) = items.into_iter().partition(|&i| self.nodes[i].toolbar);
             if !own.is_empty() && self.lies_at(thing, at) { return Ok(Way::Menu(own)); }
             if !own.is_empty() { self.put_away(first, gate)?; break; }

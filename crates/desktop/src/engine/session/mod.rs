@@ -505,6 +505,9 @@ pub trait Desktop {
     /// Do drags of our own mouse reach what is in this app as a hand's do? False where it is known
     /// that they do not: then the person's pointer is used for a drag from the start.
     fn own_drag(&self) -> bool { true }
+    /// Do gestures (right-click, double-click, hover, drag) reach the app without the person's
+    /// pointer? False where gestures already use the real pointer from the start.
+    fn own_gestures(&self) -> bool { true }
     /// Some windows take no notice of our own pointer before a button was pressed in them. Press one there that
     /// means nothing. True: that was done just now, so it is worth pointing once more.
     fn knock(&mut self, _at: Point) -> Result<bool> { Ok(false) }

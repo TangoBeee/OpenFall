@@ -208,6 +208,21 @@ fn what_was_allowed_by_position_goes_out_once() {
     }
 }
 
+#[test]
+fn gesture_without_own_gestures_goes_out_once() {
+    let st = Rc::new(RefCell::new(CanvasState { own_mouse: Some(false), ignores_background: true, no_own_gestures: true, ..Default::default() }));
+    let mut s = canvas(&st);
+    s.run(&Step::Look, &Allow).unwrap();
+    let v = s.run(&Step::GestureAt { kind: Gesture::DoubleClick, at: (100, 60), to: None, label: "Item".into() }, &Allow).unwrap();
+    assert_eq!((v["verified"].as_bool(), st.borrow().gestures.len()), (Some(false), 1), "{v}");
+
+    let st = Rc::new(RefCell::new(CanvasState { own_mouse: Some(false), ignores_background: true, ..Default::default() }));
+    let mut s = canvas(&st);
+    s.run(&Step::Look, &Allow).unwrap();
+    let v = s.run(&Step::GestureAt { kind: Gesture::DoubleClick, at: (100, 60), to: None, label: "Item".into() }, &Allow).unwrap();
+    assert_eq!((v["verified"].as_bool(), st.borrow().gestures.len()), (Some(false), 2), "{v}");
+}
+
 /// A list that draws itself: rows of irregular strokes, `down` of them pushed further down, and a dialog over it.
 #[derive(Clone, Copy, Default)]
 struct Rows { down: usize, alike: bool, dialog: bool }

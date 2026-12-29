@@ -225,6 +225,11 @@ impl Session {
     }
     /// Start an app that was just installed. At its first start macOS may ask the person whether to open it.
     fn first_start(&mut self, app: files::Installed, gate: &dyn Gate) -> Result<Value> {
+        if app.path.as_os_str().is_empty() {
+            crate::agent::diary::add("installed it");
+            self.brought.push(app.name.clone());
+            return Ok(json!({"verified": true, "note": format!("{} is installed. Open the app by its name.", app.name)}));
+        }
         crate::agent::diary::add(if app.new { "installed it in Applications" } else { "it was installed already" });
         self.show.status(&format!("Opening {}", app.name));
         self.let_go();
@@ -292,6 +297,9 @@ mod tests {
             let name = file.file_name().unwrap().to_string_lossy().into_owned();
             self.opened.borrow_mut().push(format!("install {name}"));
             if name.ends_with(".pkg") { return Ok(None); }
+            if name.ends_with(".msi") || name.ends_with(".flatpakref") {
+                return Ok(Some(files::Installed { name: "VLC".into(), path: PathBuf::new(), new: true }));
+            }
             if name.starts_with("odd") { return Err("Not installed: macOS does not know who made it".into()); }
             Ok(Some(files::Installed { name: "Preview".into(), path: "/Applications/Preview.app".into(), new: true }))
         }
@@ -525,7 +533,7 @@ mod tests {
         const OBS: &str = "obs-studio-33.0.3-macos-apple.dmg";
         let go = |request: &str, before: Option<&str>, name: &str, days: u64, auto: bool| {
             let opened = Rc::new(RefCell::new(vec![]));
-            let files = vec![("Downloads/obs-studio-33.0.3-macos-apple.dmg", days), ("Downloads/odd-tool.dmg", days), ("Downloads/helper.pkg", days)];
+            let files = vec![("Downloads/obs-studio-33.0.3-macos-apple.dmg", days), ("Downloads/odd-tool.dmg", days), ("Downloads/helper.pkg", days), ("Downloads/vlc-3.0.msi", days)];
             let mut s = Session::new(Box::new(Shelf { files, front: "Finder — Desktop".into(), opened: opened.clone(), ..Default::default() }), false);
             s.user_request = request.into();
             if let Some(b) = before { let mut h = std::mem::take(&mut s.history); h.remember(&s, b, &Ok(crate::agent::Outcome { message: "Stopped on the way".into(), ok: false })); s.history = h; }
@@ -545,6 +553,11 @@ mod tests {
         }
         // One that asks things on its way opens, for the person to see.
         assert_eq!(go("install the helper", None, "helper.pkg", 0, true).1, ["install helper.pkg", "helper.pkg"]);
+        // A finished .msi or flatpak is not opened again; the note says it is installed and can be opened by name.
+        let (out, opened, asked) = go("install vlc", None, "vlc-3.0.msi", 0, true);
+        let note = out.as_ref().unwrap()["note"].as_str().unwrap();
+        assert!(out.as_ref().unwrap()["verified"] == true && note.contains("is installed") && note.contains("by its name"), "{note}");
+        assert!(opened == ["install vlc-3.0.msi"] && asked.is_empty(), "{opened:?} {asked:?}");
         // What macOS does not trust stays out, and is not opened by another way.
         let (out, opened, _) = go("install the odd tool", None, "odd-tool.dmg", 0, true);
         assert!(out.is_err_and(|e| e.starts_with("Not installed")) && opened == ["install odd-tool.dmg"]);

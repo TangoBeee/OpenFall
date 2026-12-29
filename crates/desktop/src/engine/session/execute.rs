@@ -623,7 +623,7 @@ impl Session {
             if !mouse_click { self.show.release(); }
         }
         let evidence = self.evidence(&op);
-        let (sure, mut again) = (self.surely(deed), false);
+        let (mut sure, mut again) = (self.surely(deed), false);
         let (mut path, mut bare) = (None, None);
         if let Step::Gesture { kind, .. } = step {
             let fresh = self.read(gate)?;
@@ -648,7 +648,8 @@ impl Session {
                 bare = self.desk.capture(true).ok();
                 self.drawn = bare.as_ref().map(|s| s.thumb.clone());
             }
-            self.desk.lend(sure || to.is_some() && !self.desk.own_drag());
+            sure |= !self.desk.own_gestures() || to.is_some() && !self.desk.own_drag();
+            self.desk.lend(sure);
             let done = self.guarded_gesture(*kind, from, to, gate);
             self.desk.lend(false);
             done.map_err(|e| format!("{UNKNOWN} ({e})"))?;
@@ -694,10 +695,10 @@ impl Session {
         if mouse_click || path.is_some() {
             if verified {
                 if !sure { self.reacted(); }
-            } else if deed && same(&before, &after) && self.may_borrow() {
+            } else if deed && same(&before, &after) && !sure && self.may_borrow() {
                 again = self.unanswered();
                 note = Some("Clicked once, and nothing changed yet. It is not repeated by itself: look before you try again.".into());
-            } else if same(&before, &after) && self.may_borrow() {
+            } else if same(&before, &after) && !sure && self.may_borrow() {
                 // Nothing at all happened, in an app that may not take our mouse: once with theirs.
                 self.check_user(gate)?;
                 self.check_instance()?;

@@ -48,6 +48,7 @@ struct CanvasState {
     clicks: Vec<(f64, f64, bool)>,
     ignores_background: bool,
     own_mouse: Option<bool>,
+    no_own_gestures: bool,
     lent: bool,
     no_background: bool,
 }
@@ -98,6 +99,9 @@ impl Desktop for Canvas {
     }
     fn own_mouse(&self) -> Option<bool> {
         self.0.borrow().own_mouse
+    }
+    fn own_gestures(&self) -> bool {
+        !self.0.borrow().no_own_gestures
     }
     fn lend(&mut self, real: bool) {
         self.0.borrow_mut().lent = real;

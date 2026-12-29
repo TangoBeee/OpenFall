@@ -410,6 +410,7 @@ impl Desktop for Hybrid {
         if self.in_browser() { Some(true) } else { self.native.own_mouse() }
     }
     fn own_drag(&self) -> bool { self.in_browser() || self.native.own_drag() }
+    fn own_gestures(&self) -> bool { self.in_browser() || self.native.own_gestures() }
     fn knock(&mut self, at: Point) -> Result<bool> { if self.in_browser() { Ok(false) } else { self.native.knock(at) } }
     fn soft_breaks(&mut self, on: bool) { if let Some(w) = self.web.as_mut() { w.soft = on; } self.native.soft_breaks(on) }
     fn lend(&mut self, real: bool) {

@@ -2477,7 +2477,12 @@ const UNINSTALLS: &str = "\n\n(To uninstall a program: quit \"Name\" if it is op
 const THEIR_PRESS: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 180 });
 
 /// How a program gets on this computer.
+#[cfg(not(any(target_os = "linux", windows)))]
 const INSTALLS: &str = "\n\n(To install a program: get it from the site of its maker with goto, click its download for this computer, then open \"<name of the file>\". That waits for the download, puts the app in Applications, answers the question that comes at its first start, and starts it: all in the same reply as the click, no waiting in between. quit \"Name\" and open \"Name\" start an app anew. Then go on with what they want done in it, to the end.)";
+#[cfg(windows)]
+const INSTALLS: &str = "\n\n(To install a program: prefer run \"install <Exact.PackageId>\" using the exact winget package ID from its real maker. Only when there is no such package in winget, download a signed installer from the maker's site with goto and open \"<name of the file>\". Nothing unsigned is started.)";
+#[cfg(target_os = "linux")]
+const INSTALLS: &str = "\n\n(To install a program: prefer run \"install <package-id>\" using the exact package name or Flatpak ID from the system package manager. Only when there is no such package there, download an installer from the maker's site with goto and open \"<name of the file>\". Nothing unsigned is started.)";
 
 /// What a model has to know for a picture, or for typing what is shown.
 fn crafted(session: &mut Session, (draws, copies): (bool, bool)) -> String {

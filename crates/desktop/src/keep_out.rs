@@ -210,6 +210,7 @@ impl Desktop for Guard<'_> {
     fn click_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> { self.here()?; self.inner.click_at(x, y, borrow) }
     fn own_mouse(&self) -> Option<bool> { self.here().ok()?; self.inner.own_mouse() }
     fn own_drag(&self) -> bool { if self.here().is_err() { return Default::default(); } self.inner.own_drag() }
+    fn own_gestures(&self) -> bool { if self.here().is_err() { return Default::default(); } self.inner.own_gestures() }
     fn knock(&mut self, at: Point) -> Result<bool> { self.here()?; self.inner.knock(at) }
     fn soft_breaks(&mut self, on: bool) { self.inner.soft_breaks(on) }
     fn lend(&mut self, real: bool) { self.inner.lend(real) }

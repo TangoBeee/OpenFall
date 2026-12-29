@@ -115,8 +115,12 @@ impl Desktop for Native {
         Ok(true)
     }
     fn portable_shell(&self) -> Option<crate::platform::portable::Shell> { Some(crate::platform::portable::Shell::Linux) }
+    fn install(&mut self, file: &std::path::Path, stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> {
+        crate::platform::install::install_file(file, stop)
+    }
     fn command_line(&mut self, job: &crate::engine::shell::Job, stop: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> {
         if let Some(what) = job.line.strip_prefix("setting ") { return crate::platform::setting::run(what,stop); }
+        if let Some(id) = job.line.strip_prefix("install ") { return crate::platform::install::run(id, stop); }
         let home = self.home().ok_or("There is no home folder")?;
         if job.line.starts_with("files ") { return crate::platform::file_step::run(&job.line, &home, stop); }
         self.portable_shell().unwrap().run(job, &home, stop)
@@ -485,15 +489,22 @@ impl Desktop for Native {
             emit(x.round() as i32, y.round() as i32, code)
         }, restore)
     }
+    fn own_mouse(&self) -> Option<bool> {
+        (!wayland()).then_some(false)
+    }
+    fn own_drag(&self) -> bool { false }
+    fn own_gestures(&self) -> bool { false }
     fn click_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> {
         let _turn = crate::engine::acting_lock::focus(false)?;
         self.confirm_identity()?;
-        if !borrow {
-            return Err(NO_BACKGROUND.into());
-        }
         let r = self.extents()?;
         if !(x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]) {
             return Err("That point is outside the window".into());
+        }
+        if !borrow {
+            if wayland() { return Err(NO_BACKGROUND.into()); }
+            let (x, y) = (x.round() as i32, y.round() as i32);
+            return x11::background_click(self.pid()?, &self.title, r, x, y);
         }
         if wayland() {
             return self.remote(r)?.click(x - r[0], y - r[1]);

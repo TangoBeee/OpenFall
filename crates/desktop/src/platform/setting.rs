@@ -5,6 +5,10 @@ const FAILED: &str = "Could not confirm that system setting.";
 type Call<'a> = dyn FnMut(&str,&[&str]) -> Result<String> + 'a;
 
 pub fn requested(words: &str) -> Option<String> {
+    requested_for(words, std::env::consts::OS)
+}
+
+fn requested_for(words: &str, os: &str) -> Option<String> {
     let words = words.trim().trim_end_matches(['.','!']).to_ascii_lowercase();
     let s = words.strip_prefix("please ").unwrap_or(&words);
     let (name,on) = if let Some(s) = s.strip_prefix("turn on ") { (s,true) }
@@ -14,26 +18,97 @@ pub fn requested(words: &str) -> Option<String> {
             let (what,n) = s.strip_prefix("the ").unwrap_or(s).split_once(" to ")?;
             let n = n.strip_suffix('%').or_else(|| n.strip_suffix(" percent")).unwrap_or(n).parse::<u8>().ok()?;
             return match what {
-                "brightness" | "screen brightness" if n > 0 && n <= 100 && !cfg!(target_os="macos") => Some(format!("brightness {n}")),
-                "volume" | "system volume" if n <= 100 && cfg!(target_os="linux") => Some(format!("volume {n}")),
+                "brightness" | "screen brightness" if n > 0 && n <= 100 && matches!(os,"macos"|"linux"|"windows") => Some(format!("brightness {n}")),
+                "volume" | "system volume" if n <= 100 && matches!(os,"linux"|"windows") => Some(format!("volume {n}")),
                 _ => None,
             };
         };
     let name = name.strip_prefix("the ").unwrap_or(name);
     let state = if on { "on" } else { "off" };
     match name.strip_prefix("system ").unwrap_or(name) {
-        "dark mode" if !cfg!(windows) => Some(format!("dark {state}")),
-        "do not disturb" if cfg!(target_os="linux") => Some(format!("quiet {state}")),
-        "wi-fi" | "wifi" if on && !cfg!(windows) => Some("wifi on".into()),
-        "bluetooth" if on && cfg!(target_os="linux") => Some("bluetooth on".into()),
+        "dark mode" if matches!(os,"macos"|"linux"|"windows") => Some(format!("dark {state}")),
+        "do not disturb" if os == "linux" => Some(format!("quiet {state}")),
+        "wi-fi" | "wifi" if on && matches!(os,"macos"|"linux") => Some("wifi on".into()),
+        "bluetooth" if on && os == "linux" => Some("bluetooth on".into()),
         _ => None,
     }
+}
+
+#[cfg(any(test, windows))]
+fn volume_matches(got: f32, want: u8) -> bool {
+    got.is_finite() && (got * 100.).round() == f32::from(want)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn brightness_matches(got: f32, want: u8) -> bool {
+    got.is_finite() && ((got * 100.).round() - f32::from(want)).abs() <= 2.0
+}
+
+fn parse_percent(key: &str, value: &str) -> Result<u8> {
+    value.parse::<u8>().ok().filter(|n| *n <= 100 && (*n > 0 || key == "volume")).ok_or_else(|| FAILED.into())
+}
+
+#[cfg(windows)]
+fn notify_theme_change() {
+    use windows::Win32::{Foundation::{HWND, LPARAM, WPARAM}, UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE}};
+    let name: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+    // Broadcast with a short timeout so a hung window never blocks us.
+    let mut _res = 0usize;
+    unsafe {
+        let _ = SendMessageTimeoutW(HWND(-1isize as *mut _), WM_SETTINGCHANGE, WPARAM(0), LPARAM(name.as_ptr() as isize), SMTO_ABORTIFHUNG, 500, Some(&mut _res));
+    }
+}
+
+#[cfg(windows)]
+fn set_windows_volume(n: u8) -> Result<()> {
+    use windows::Win32::{
+        Media::Audio::{eConsole, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator},
+        System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED},
+    };
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let uninit = hr.is_ok();
+    let res = (|| -> Result<()> {
+        let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(|_| FAILED)?;
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.map_err(|_| FAILED)?;
+        let vol: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|_| FAILED)?;
+        let target = f32::from(n) / 100.0;
+        unsafe { vol.SetMasterVolumeLevelScalar(target, std::ptr::null()) }.map_err(|_| FAILED)?;
+        if n > 0 { let _ = unsafe { vol.SetMute(false, std::ptr::null()) }; }
+        let got = unsafe { vol.GetMasterVolumeLevelScalar() }.map_err(|_| FAILED)?;
+        if volume_matches(got, n) { Ok(()) } else { Err(FAILED.into()) }
+    })();
+    if uninit { unsafe { CoUninitialize() }; }
+    res
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_brightness(n: u8) -> Result<()> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" { fn CGMainDisplayID() -> u32; }
+    type SetFn = unsafe extern "C" fn(u32, f32) -> i32;
+    type GetFn = unsafe extern "C" fn(u32, *mut f32) -> i32;
+    let lib = unsafe { libc::dlopen(c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices".as_ptr(), libc::RTLD_LAZY) };
+    if lib.is_null() { return Err(FAILED.into()); }
+    let res = (|| -> Result<()> {
+        let set_sym = unsafe { libc::dlsym(lib, c"DisplayServicesSetBrightness".as_ptr()) };
+        let get_sym = unsafe { libc::dlsym(lib, c"DisplayServicesGetBrightness".as_ptr()) };
+        if set_sym.is_null() || get_sym.is_null() { return Err(FAILED.into()); }
+        let set_fn: SetFn = unsafe { std::mem::transmute(set_sym) };
+        let get_fn: GetFn = unsafe { std::mem::transmute(get_sym) };
+        let id = unsafe { CGMainDisplayID() };
+        if unsafe { set_fn(id, f32::from(n) / 100.0) } != 0 { return Err(FAILED.into()); }
+        let mut got = -1.0f32;
+        if unsafe { get_fn(id, &mut got) } != 0 { return Err(FAILED.into()); }
+        if brightness_matches(got, n) { Ok(()) } else { Err(FAILED.into()) }
+    })();
+    unsafe { libc::dlclose(lib) };
+    res
 }
 
 fn change(what: &str, os: &str, call: &mut Call) -> Result<()> {
     let (key,value) = what.split_once(' ').ok_or(FAILED)?;
     let on = match value { "on" => true, "off" => false, _ if matches!(key,"brightness"|"volume") => false, _ => return Err(FAILED.into()) };
-    let percent = || value.parse::<u8>().ok().filter(|n| *n <= 100 && (*n > 0 || key == "volume")).ok_or(FAILED);
+    let percent = || parse_percent(key, value);
     let ok = match (os,key) {
         ("macos","dark") => {
             let state = on.to_string();
@@ -75,6 +150,18 @@ fn change(what: &str, os: &str, call: &mut Call) -> Result<()> {
             call("/usr/bin/brightnessctl",&["-c","backlight","set",&format!("{n}%")])?;
             call("/usr/bin/brightnessctl",&["-c","backlight","-m","info"])?.split(',').nth(3) == Some(format!("{n}%").as_str())
         }
+        ("windows","dark") => {
+            let (val, want) = if on { ("0", "0x0") } else { ("1", "0x1") };
+            let tool = r"C:\Windows\System32\reg.exe";
+            let reg = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+            call(tool, &["add", reg, "/v", "AppsUseLightTheme", "/t", "REG_DWORD", "/d", val, "/f"])?;
+            call(tool, &["add", reg, "/v", "SystemUsesLightTheme", "/t", "REG_DWORD", "/d", val, "/f"])?;
+            #[cfg(windows)]
+            notify_theme_change();
+            let apps = call(tool, &["query", reg, "/v", "AppsUseLightTheme"])?;
+            let sys = call(tool, &["query", reg, "/v", "SystemUsesLightTheme"])?;
+            apps.split_whitespace().last() == Some(want) && sys.split_whitespace().last() == Some(want)
+        }
         ("windows","brightness") => {
             let n = percent()?;
             let tool = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
@@ -89,9 +176,21 @@ fn change(what: &str, os: &str, call: &mut Call) -> Result<()> {
 }
 
 pub fn run(what: &str,stop: &dyn Fn() -> bool) -> Result<Ran> {
+    if stop() { return Err(FAILED.into()); }
     if cfg!(target_os="linux") && (what.starts_with("dark ") || what.starts_with("quiet ")) &&
         !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|s| s.split(':').any(|d| d.eq_ignore_ascii_case("gnome"))) {
         return Err(FAILED.into());
+    }
+    let done = Ran { out:format!("Confirmed {what}").into_bytes(),code:Some(0),..Default::default() };
+    #[cfg(windows)]
+    if let Some(v) = what.strip_prefix("volume ") {
+        set_windows_volume(parse_percent("volume", v)?)?;
+        return Ok(done);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(v) = what.strip_prefix("brightness ") {
+        set_macos_brightness(parse_percent("brightness", v)?)?;
+        return Ok(done);
     }
     change(what,std::env::consts::OS,&mut |tool,args| {
         if stop() { return Err(FAILED.into()); }
@@ -103,18 +202,33 @@ pub fn run(what: &str,stop: &dyn Fn() -> bool) -> Result<Ran> {
         if ran.code != Some(0) || ran.cut || ran.late { return Err(FAILED.into()); }
         Ok(String::from_utf8_lossy(&ran.out).trim().to_owned())
     })?;
-    Ok(Ran { out:format!("Confirmed {what}").into_bytes(),code:Some(0),..Default::default() })
+    Ok(done)
 }
 
 #[test]
 fn only_named_settings_and_verified_changes() {
-    for words in ["turn off Wi-Fi","turn off bluetooth","turn on wifi and send","set brightness to 101%","turn on dark mode in a document"] { assert_eq!(requested(words),None); }
-    for (os,what,answer) in [("linux","dark on","'prefer-dark'"),("linux","wifi on","enabled"),("linux","quiet on","false"),("linux","bluetooth on","Powered: yes"),("linux","volume 40","Volume: 0.40"),("linux","brightness 40","panel,backlight,4,40%,10"),("macos","dark on","true"),("windows","brightness 40","40")] {
+    for words in ["turn off Wi-Fi","turn off bluetooth","turn on wifi and send","set brightness to 101%","turn on dark mode in a document"] {
+        for os in ["macos","linux","windows"] { assert_eq!(requested_for(words, os), None); }
+    }
+    assert_eq!(requested_for("set brightness to 60%", "macos").as_deref(), Some("brightness 60"));
+    assert_eq!(requested_for("set volume to 35%", "windows").as_deref(), Some("volume 35"));
+    assert_eq!(requested_for("turn on dark mode", "windows").as_deref(), Some("dark on"));
+    assert_eq!(requested_for("turn off dark mode", "windows").as_deref(), Some("dark off"));
+    assert_eq!(requested_for("set volume to 35%", "macos"), None);
+    for (os,what,answer,expected_calls) in [
+        ("linux","dark on","'prefer-dark'",2),("linux","wifi on","enabled",2),("linux","quiet on","false",2),
+        ("linux","bluetooth on","Powered: yes",2),("linux","volume 40","Volume: 0.40",2),("linux","brightness 40","panel,backlight,4,40%,10",2),
+        ("macos","dark on","true",2),("windows","brightness 40","40",2),
+        ("windows","dark on","    AppsUseLightTheme    REG_DWORD    0x0",4),
+        ("windows","dark off","    AppsUseLightTheme    REG_DWORD    0x1",4),
+    ] {
         let mut count = 0;
         change(what,os,&mut |_,_| { count += 1; Ok(answer.into()) }).unwrap();
-        assert_eq!(count,2);
+        assert_eq!(count,expected_calls,"{os} {what}");
         assert!(change(what,os,&mut |_,_| Ok("wrong".into())).is_err());
     }
+    assert!(volume_matches(0.4, 40) && !volume_matches(0.5, 40) && !volume_matches(f32::NAN, 40));
+    assert!(brightness_matches(0.61, 60) && !brightness_matches(0.5, 60));
     for key in ["wifi off","bluetooth off","volume 201","brightness 0"] {
         assert!(change(key,"linux",&mut |_,_| panic!()).is_err());
     }

@@ -10,7 +10,7 @@ use x11rb::{
         screensaver,
         xfixes::ConnectionExt as _,
         xinput::{ConnectionExt as _, EventMask, KeyEventFlags, XIEventMask},
-        xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask as Mask, ImageFormat, ImageOrder},
+        xproto::{AtomEnum, ButtonPressEvent, ButtonReleaseEvent, ClientMessageEvent, ConnectionExt as _, EventMask as Mask, ImageFormat, ImageOrder, KeyButMask, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT},
         xtest::ConnectionExt as _,
         Event,
     },
@@ -95,6 +95,62 @@ fn pixels(pid: u32, title: &str, rect: [f64; 4]) -> Option<(Rgb, [f64; 4])> {
         return None;
     }
     Some((Rgb::from_bgra(w.into(), h.into(), &image.data)?, at))
+}
+
+/// Send a left click to an X11 window without moving the real pointer.
+/// Fails with NO_BACKGROUND if X11 cannot deliver it; the caller checks whether the screen changed.
+pub fn background_click(pid: u32, title: &str, rect: [f64; 4], x: i32, y: i32) -> Result<()> {
+    exposed(pid, title, rect, x, y).ok_or("Cannot confirm the attached window is under that point")?;
+    let (c, screen) = x11rb::connect(None).map_err(|_| super::NO_BACKGROUND)?;
+    let root = c.setup().roots[screen].root;
+    let (mut target, _) = window(&c, root, pid, title, Some(rect)).ok_or(super::NO_BACKGROUND)?;
+    let (rx, ry) = (i16::try_from(x).map_err(|_| super::NO_BACKGROUND)?, i16::try_from(y).map_err(|_| super::NO_BACKGROUND)?);
+    let mut tr = c.translate_coordinates(root, target, rx, ry).map_err(|_| super::NO_BACKGROUND)?
+        .reply().map_err(|_| super::NO_BACKGROUND)?;
+    for _ in 0..16 {
+        if tr.child == 0 { break; }
+        let next = tr.child;
+        let Ok(cookie) = c.translate_coordinates(root, next, rx, ry) else { break };
+        let Ok(reply) = cookie.reply() else { break };
+        target = next;
+        tr = reply;
+    }
+    let press = ButtonPressEvent {
+        response_type: BUTTON_PRESS_EVENT,
+        detail: 1,
+        sequence: 0,
+        time: x11rb::CURRENT_TIME,
+        root,
+        event: target,
+        child: 0,
+        root_x: rx,
+        root_y: ry,
+        event_x: tr.dst_x,
+        event_y: tr.dst_y,
+        state: KeyButMask::default(),
+        same_screen: true,
+    };
+    c.send_event(false, target, Mask::BUTTON_PRESS, press).map_err(|_| super::NO_BACKGROUND)?
+        .check().map_err(|_| super::NO_BACKGROUND)?;
+    std::thread::sleep(Duration::from_millis(30));
+    let release = ButtonReleaseEvent {
+        response_type: BUTTON_RELEASE_EVENT,
+        detail: 1,
+        sequence: 0,
+        time: x11rb::CURRENT_TIME,
+        root,
+        event: target,
+        child: 0,
+        root_x: rx,
+        root_y: ry,
+        event_x: tr.dst_x,
+        event_y: tr.dst_y,
+        state: KeyButMask::BUTTON1,
+        same_screen: true,
+    };
+    c.send_event(false, target, Mask::BUTTON_RELEASE, release).map_err(|_| super::NO_BACKGROUND)?
+        .check().map_err(|_| super::NO_BACKGROUND)?;
+    Ok(())
 }
 
 /// Ask the window manager to bring a window to the front, the way a task bar does.

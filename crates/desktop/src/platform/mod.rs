@@ -4,6 +4,7 @@ pub(crate) mod portable;
 use crate::engine::session::{Desktop, Node, Op, Result};
 mod appmatch;
 pub(crate) mod setting;
+pub(crate) mod install;
 pub(crate) mod file_step;
 pub(crate) mod command;
 pub(crate) mod files;

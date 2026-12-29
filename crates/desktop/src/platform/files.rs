@@ -250,7 +250,7 @@ pub(super) fn excluded(rest: &Path, include_builds: bool) -> bool {
     })
 }
 /// May opening it need the person's yes: it is no document, or lies where secrets are kept?
-pub fn installer(path: &Path) -> bool { matches!(ending_of(path).as_str(), "dmg" | "pkg" | "mpkg" | "msi" | "exe" | "zip" | "deb" | "rpm" | "appimage") }
+pub fn installer(path: &Path) -> bool { matches!(ending_of(path).as_str(), "dmg" | "pkg" | "mpkg" | "msi" | "msix" | "appx" | "exe" | "zip" | "deb" | "rpm" | "appimage" | "flatpakref") }
 /// An app that was put where apps belong, or was there before.
 pub struct Installed { pub name: String, pub path: PathBuf, pub new: bool }
 /// How much of a download is there, while more of it is to come. None once it is whole. Browsers keep it under

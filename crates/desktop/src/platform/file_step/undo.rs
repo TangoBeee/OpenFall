@@ -94,9 +94,79 @@ fn inventory_in_trash(root: &Path, trash_dir: &Path, stop: &dyn Fn() -> bool) ->
     Ok(all)
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn xdg_trash_root(home: &Path) -> io::Result<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.starts_with(home))
+        .unwrap_or_else(|| home.join(".local/share"));
+    Ok(base.join("Trash"))
+}
+
+#[cfg(any(test, windows))]
+fn windows_recycle_meta(path: &Path) -> Option<PathBuf> {
+    let s = path.to_str()?;
+    let (dir, name) = s.rsplit_once(['\\', '/'])?;
+    let sep = s.as_bytes()[dir.len()] as char;
+    let (up, sid) = dir.rsplit_once(['\\', '/'])?;
+    let (_, bin) = up.rsplit_once(['\\', '/'])?;
+    if !bin.eq_ignore_ascii_case("$Recycle.Bin") || !sid.starts_with("S-") { return None; }
+    let rest = name.strip_prefix("$R").or_else(|| name.strip_prefix("$r"))?;
+    Some(PathBuf::from(format!("{dir}{sep}$I{rest}")))
+}
+
+fn trash_dir_for(path: &Path, home: &Path) -> io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = path;
+        return Ok(home.join(".Trash"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(test)]
+        if home.join(".Trash").is_dir() && path.starts_with(home.join(".Trash")) {
+            return Ok(home.join(".Trash"));
+        }
+        let _ = path;
+        return Ok(xdg_trash_root(home)?.join("files"));
+    }
+    #[cfg(windows)]
+    {
+        #[cfg(test)]
+        if home.join(".Trash").is_dir() && path.starts_with(home.join(".Trash")) {
+            return Ok(home.join(".Trash"));
+        }
+        let _ = home;
+        if windows_recycle_meta(path).is_some() {
+            return path.parent().map(Path::to_path_buf).ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        return denied();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = (path, home);
+        denied()
+    }
+}
+
+fn cleanup_trash_meta(path: &Path, trashed: bool) {
+    let _ = path;
+    if !trashed { return; }
+    #[cfg(any(test, target_os = "linux"))]
+    if let Some(files_dir) = path.parent().filter(|p| p.file_name() == Some(std::ffi::OsStr::new("files"))) {
+        if let (Some(root), Some(name)) = (files_dir.parent(), path.file_name().and_then(|n| n.to_str())) {
+            let _ = fs::remove_file(root.join("info").join(format!("{name}.trashinfo")));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(meta) = windows_recycle_meta(path) {
+        let _ = fs::remove_file(meta);
+    }
+}
+
 fn snapshot(path: &Path,home: &Path,in_trash: bool,stop: &dyn Fn() -> bool) -> io::Result<Vec<Entry>> {
     let all = if in_trash {
-        let bin = home.join(".Trash");
+        let bin = trash_dir_for(path, home)?;
         if bin.canonicalize()? != bin { return denied(); }
         if checked_in_trash(path, &bin)? { inventory_in_trash(path, &bin, stop)? } else { vec![(PathBuf::new(),false)] }
     } else if checked(path,home)? { inventory(path,home,stop)? } else { vec![(PathBuf::new(),false)] };
@@ -215,7 +285,7 @@ impl Act {
                 && p.parent().is_some_and(|d| d.canonicalize().as_deref().ok() == Some(d))
         };
         if self.trashed {
-            let bin = home.join(".Trash");
+            let Ok(bin) = trash_dir_for(&self.path, home) else { return false; };
             if bin.canonicalize().ok().as_deref() != Some(bin.as_path()) || self.path.parent() != Some(bin.as_path()) { return false; }
         } else if !safe(&self.path) { return false; }
         if let Some(old) = &self.old {
@@ -227,7 +297,94 @@ impl Act {
     }
 }
 
-#[cfg(any(test,target_os="macos"))]
+#[cfg(any(test, target_os = "linux"))]
+fn encode_trash_path(path: &Path) -> String {
+    let mut out = String::new();
+    for &b in path.as_os_str().as_encoded_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn ensure_safe_dir(dir: &Path, home: &Path) -> io::Result<()> {
+    let mut cur = home.to_path_buf();
+    let rel = dir.strip_prefix(home).map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
+    for part in rel.components() {
+        cur.push(part);
+        match cur.symlink_metadata() {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return denied(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                #[cfg_attr(not(unix), allow(unused_mut))]
+                let mut b = fs::DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+                b.create(&cur)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if dir.canonicalize()? != dir { return denied(); }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn linux_trash_to(path: &Path, home: &Path) -> io::Result<PathBuf> {
+    let root = xdg_trash_root(home)?;
+    let files = root.join("files");
+    let info = root.join("info");
+    ensure_safe_dir(&files, home)?;
+    ensure_safe_dir(&info, home)?;
+    let base = path.file_name().and_then(|n| n.to_str()).ok_or(io::ErrorKind::InvalidInput)?;
+    let stem = Path::new(base).file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let ext = Path::new(base).extension().and_then(|s| s.to_str());
+    let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S");
+    let body = format!("[Trash Info]\nPath={}\nDeletionDate={now}\n", encode_trash_path(path));
+    for n in 0..100u32 {
+        let name = if n == 0 {
+            base.to_owned()
+        } else if let Some(e) = ext {
+            format!("{stem}-{n}.{e}")
+        } else {
+            format!("{stem}-{n}")
+        };
+        let info_path = info.join(format!("{name}.trashinfo"));
+        let mut opts = File::options();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut info_file = match opts.open(&info_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        if info_file.write_all(body.as_bytes()).is_err() {
+            let _ = fs::remove_file(&info_path);
+            return denied();
+        }
+        let dest = files.join(&name);
+        match exclusive(path, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&info_path);
+                continue;
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&info_path);
+                return Err(e);
+            }
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+#[cfg(any(test, target_os = "macos"))]
 pub(super) fn trash_to(path: &Path,home: &Path) -> io::Result<PathBuf> {
     let bin = home.join(".Trash");
     if bin.canonicalize()? != bin { return denied(); }
@@ -251,17 +408,33 @@ pub(super) fn trash_to(path: &Path,home: &Path) -> io::Result<PathBuf> {
     Err(io::ErrorKind::AlreadyExists.into())
 }
 
-#[cfg(all(not(test),not(target_os="macos")))]
+#[cfg(all(not(test), target_os = "linux"))]
+pub(super) fn trash_to(path: &Path, home: &Path) -> io::Result<PathBuf> {
+    linux_trash_to(path, home)
+}
+
+#[cfg(all(not(test), windows))]
+pub(super) fn trash_to(path: &Path, _home: &Path) -> io::Result<PathBuf> {
+    windows_trash_to(path)
+}
+
+#[cfg(all(not(test), not(any(target_os = "macos", target_os = "linux", windows))))]
 pub(super) fn trash_to(_path: &Path,_home: &Path) -> io::Result<PathBuf> { denied() }
 
 #[cfg(any(test,target_os="macos"))]
 fn trash(path: &Path,home: &Path) -> io::Result<()> { trash_to(path,home).map(|_| ()) }
 
 #[cfg(all(not(test),target_os="linux"))]
-fn trash(path: &Path,_home: &Path) -> io::Result<()> {
-    let status = std::process::Command::new("/usr/bin/gio").args(["trash","--"]).arg(path)
-        .stderr(std::process::Stdio::null()).status()?;
-    if status.success() { Ok(()) } else { denied() }
+fn trash(path: &Path,home: &Path) -> io::Result<()> {
+    match linux_trash_to(path, home) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            let status = std::process::Command::new("/usr/bin/gio").args(["trash","--"]).arg(path)
+                .stderr(std::process::Stdio::null()).status()?;
+            if status.success() { Ok(()) } else { denied() }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -278,46 +451,87 @@ fn windows_trash_path(raw: &str) -> Option<Vec<u16>> {
     Some(plain.encode_utf16().chain([0, 0]).collect())
 }
 
-#[cfg(all(not(test),windows))]
-fn trash(path: &Path,_home: &Path) -> io::Result<()> {
-    #[repr(C)]
-    struct ShFileOpW {
-        hwnd: isize,
-        func: u32,
-        from: *const u16,
-        to: *const u16,
-        flags: u16,
-        aborted: i32,
-        mappings: *mut std::ffi::c_void,
-        title: *const u16,
-    }
-    #[link(name = "shell32")]
-    extern "system" {
-        fn SHFileOperationW(op: *mut ShFileOpW) -> i32;
-    }
-    const FO_DELETE: u32 = 0x0003;
-    const FOF_SILENT: u16 = 0x0004;
-    const FOF_NOCONFIRMATION: u16 = 0x0010;
-    const FOF_ALLOWUNDO: u16 = 0x0040;
-    const FOF_NOERRORUI: u16 = 0x0400;
-    let raw = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-    let from = windows_trash_path(raw).ok_or(io::ErrorKind::InvalidInput)?;
-    let mut op = ShFileOpW {
-        hwnd: 0,
-        func: FO_DELETE,
-        from: from.as_ptr(),
-        to: std::ptr::null(),
-        flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT,
-        aborted: 0,
-        mappings: std::ptr::null_mut(),
-        title: std::ptr::null(),
+#[cfg(all(not(test), windows))]
+fn windows_trash_to(path: &Path) -> io::Result<PathBuf> {
+    use std::sync::{Arc, Mutex};
+    use windows_core::{implement, Ref, HRESULT, PCWSTR};
+    use windows::Win32::{
+        Foundation::E_ABORT,
+        System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED},
+        UI::Shell::{
+            FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
+            IShellItem, SHCreateItemFromParsingName, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO,
+            FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SIGDN_FILESYSPATH,
+        },
     };
-    if unsafe { SHFileOperationW(&mut op) } == 0 && op.aborted == 0 {
-        Ok(())
-    } else {
-        denied()
+    const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x0080;
+
+    #[implement(IFileOperationProgressSink)]
+    struct Sink(Arc<Mutex<Option<PathBuf>>>);
+    impl IFileOperationProgressSink_Impl for Sink_Impl {
+        fn StartOperations(&self) -> windows::core::Result<()> { Ok(()) }
+        fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> { Ok(()) }
+        fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+        fn PostRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+        fn PreMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+        fn PostMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+        fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+        fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+        fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> windows::core::Result<()> {
+            // Never delete permanently when the Recycle Bin cannot accept this item.
+            if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE == 0 {
+                return Err(E_ABORT.into());
+            }
+            Ok(())
+        }
+        fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, hr: HRESULT, created: Ref<IShellItem>) -> windows::core::Result<()> {
+            if hr.is_ok() {
+                if let Some(item) = created.as_ref() {
+                    if let Ok(pwstr) = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) } {
+                        if let Ok(s) = unsafe { pwstr.to_string() } {
+                            *self.0.lock().unwrap() = Some(PathBuf::from(s));
+                        }
+                        unsafe { CoTaskMemFree(Some(pwstr.0 as *const _)) };
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+        fn PostNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+        fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> { Ok(()) }
+        fn ResetTimer(&self) -> windows::core::Result<()> { Ok(()) }
+        fn PauseTimer(&self) -> windows::core::Result<()> { Ok(()) }
+        fn ResumeTimer(&self) -> windows::core::Result<()> { Ok(()) }
     }
+
+    let raw = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    let wide = windows_trash_path(raw).ok_or(io::ErrorKind::InvalidInput)?;
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let uninit = hr.is_ok();
+    let res = (|| -> io::Result<PathBuf> {
+        let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }.map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
+        let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE;
+        unsafe { op.SetOperationFlags(flags) }.map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
+        let captured = Arc::new(Mutex::new(None));
+        let sink: IFileOperationProgressSink = Sink(captured.clone()).into();
+        let cookie = unsafe { op.Advise(&sink) }.map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
+        let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }.map_err(|_| io::Error::from(io::ErrorKind::NotFound))?;
+        let perform = unsafe { op.DeleteItem(&item, None).and_then(|()| op.PerformOperations()) };
+        let _ = unsafe { op.Unadvise(cookie) };
+        perform.map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
+        if unsafe { op.GetAnyOperationsAborted() }.map(|b| b.as_bool()).unwrap_or(true) {
+            return denied();
+        }
+        let dest = captured.lock().unwrap().take().ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+        Ok(dest.canonicalize().unwrap_or(dest))
+    })();
+    if uninit { unsafe { CoUninitialize() }; }
+    res
 }
+
+#[cfg(all(not(test),windows))]
+fn trash(path: &Path,home: &Path) -> io::Result<()> { trash_to(path, home).map(|_| ()) }
 
 #[cfg(all(not(test), target_os = "android"))]
 fn trash(_path: &Path,_home: &Path) -> io::Result<()> { denied() }
@@ -423,7 +637,7 @@ impl Wish {
                     return Err("Cancelled.".into());
                 }
                 let step = match &h.acts[idx].old {
-                    Some(old) => exclusive(&h.acts[idx].path,old).map_err(|_| "Couldn't safely move it back. Nothing more was moved."),
+                    Some(old) => exclusive(&h.acts[idx].path,old).map(|()| cleanup_trash_meta(&h.acts[idx].path, h.acts[idx].trashed)).map_err(|_| "Couldn't safely move it back. Nothing more was moved."),
                     None => trash(&h.acts[idx].path,&home).map_err(|_| "Couldn't safely move it to the Trash."),
                 };
                 if let Err(e) = step {
@@ -470,7 +684,10 @@ impl Wish {
         gate.check()?;
         if gate.waiting() { return Err("Cancelled.".into()); }
         match &act.old {
-            Some(old) => exclusive(&act.path,old).map_err(|_| "Couldn't safely move it back. Nothing was moved.")?,
+            Some(old) => {
+                exclusive(&act.path,old).map_err(|_| "Couldn't safely move it back. Nothing was moved.")?;
+                cleanup_trash_meta(&act.path, act.trashed);
+            }
             None => trash(&act.path,&home).map_err(|_| "Couldn't safely move it to the Trash.")?,
         }
         h.acts.remove(live);
@@ -777,5 +994,40 @@ mod tests {
         assert_eq!(decode(windows_trash_path(r"C:\Temp\folder").unwrap()), r"C:\Temp\folder");
         assert!(windows_trash_path("").is_none());
         assert!(windows_trash_path("a\0b").is_none());
+        assert_eq!(
+            windows_recycle_meta(Path::new("/$Recycle.Bin/S-1-5-21-1000/$Rabc123.txt")).as_deref(),
+            Some(Path::new("/$Recycle.Bin/S-1-5-21-1000/$Iabc123.txt"))
+        );
+        assert_eq!(
+            windows_recycle_meta(Path::new(r"\\?\C:\$Recycle.Bin\S-1-5-21-1000\$Rabc123.txt")).as_deref(),
+            Some(Path::new(r"\\?\C:\$Recycle.Bin\S-1-5-21-1000\$Iabc123.txt"))
+        );
+        assert!(windows_recycle_meta(Path::new("/Users/alice/doc.txt")).is_none());
+    }
+
+    #[test]
+    fn linux_freedesktop_trash_writes_info_handles_collisions_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let a = home.join("my note.txt");
+        fs::write(&a, "first").unwrap();
+        let dest1 = linux_trash_to(&a, &home).unwrap();
+        assert!(!a.exists() && dest1.ends_with(".local/share/Trash/files/my note.txt"));
+        let info1 = home.join(".local/share/Trash/info/my note.txt.trashinfo");
+        let meta = fs::read_to_string(&info1).unwrap();
+        assert!(meta.starts_with("[Trash Info]\nPath="));
+        assert!(meta.contains("my%20note.txt"));
+        assert!(meta.contains("DeletionDate="));
+
+        // Second file with same name gets a -1 suffix without overwriting.
+        fs::write(&a, "second").unwrap();
+        let dest2 = linux_trash_to(&a, &home).unwrap();
+        assert!(dest2.ends_with(".local/share/Trash/files/my note-1.txt"));
+        assert_eq!(fs::read(&dest1).unwrap(), b"first");
+        assert_eq!(fs::read(&dest2).unwrap(), b"second");
+
+        // Restoring cleans up the .trashinfo metadata file.
+        cleanup_trash_meta(&dest1, true);
+        assert!(!info1.exists());
     }
 }

@@ -158,7 +158,7 @@ impl Show {
     /// Start the overlay helper. Missing helpers are not an error: the work
     /// still runs and is still reported in text.
     pub fn start() -> Self {
-        let pace = slow().then_some(Duration::from_millis(15));
+        let pace = (!cfg!(target_os = "android") && slow()).then_some(Duration::from_millis(15));
         if std::env::var("OPENFALL_OVERLAY").as_deref() == Ok("0") {
             return Self::off();
         }
@@ -288,6 +288,7 @@ impl Show {
     }
     /// How long until a press at the last aim comes together with the pointer.
     pub fn arrival(&self) -> Duration {
+        if cfg!(target_os = "android") { return Duration::ZERO; }
         let Some(lands) = self.lands.filter(|_| self.line.watched()) else { return Duration::ZERO };
         let left = lands.saturating_duration_since(Instant::now());
         match self.pace { Some(extra) => left + extra, None => left.saturating_sub(GLIMPSE) }

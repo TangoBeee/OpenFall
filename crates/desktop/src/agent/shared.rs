@@ -170,6 +170,24 @@ impl Memory {
             }
         }
     }
+    /// Remove an exact remembered fact from linked shared memory too, so sync does not bring it back.
+    pub(super) fn forget_shared_fact(&mut self, needle: &str) -> bool {
+        let Some(path) = self.path.as_ref().map(|p| p.with_file_name("linked.db")).filter(|p| p.exists()) else { return false };
+        let Ok(mut local) = Local::load(&path) else { return false };
+        if local.replica.vault().members().len() < 2 { return false; }
+        let exact = local
+            .replica
+            .facts()
+            .into_values()
+            .flatten()
+            .find(|s| s.trim() == needle);
+        let Some(exact) = exact else { return false };
+        if local.forget(Some(&exact)).is_err() { return false; }
+        drop(local);
+        crate::link::sync_after_change(&path);
+        self.peek();
+        true
+    }
 }
 
 #[cfg(test)]
@@ -201,9 +219,15 @@ mod tests {
         assert!(!prompt.contains("my colour is"));
         assert!(matches!(memory().wish("remember that I like rivers"), Some(Wish::Share(_))));
         local.revise(&id, "my colour is yellow", &[]).unwrap();
+        drop(local);
         let prompt = memory().context("paint it my colour", &|_| false);
         assert!(prompt.contains("my colour is yellow"));
         assert!(!prompt.contains("my colour is red") && !prompt.contains("my colour is blue"));
+        // Forgetting a shared fact removes it from linked.db too so reload does not bring it back.
+        let mut m = memory();
+        assert!(m.all_facts().contains(&"my colour is yellow".to_string()));
+        assert!(m.forget_fact("my colour is yellow"));
+        assert!(!memory().all_facts().contains(&"my colour is yellow".to_string()));
     }
 
     #[test]

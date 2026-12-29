@@ -5,6 +5,7 @@ mod bar;
 mod mini;
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub(crate) mod overlay;
+pub mod look;
 pub(crate) mod show;
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub use bar::{run, run_summoned};

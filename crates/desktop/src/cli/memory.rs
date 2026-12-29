@@ -119,7 +119,7 @@ pub fn log(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `openfall memory [show|forget|on|off|shortcuts|forget-shortcut <phrase>]`
+/// `openfall memory [show|forget|on|off|facts|forget-fact <text>|shortcuts|forget-shortcut <phrase>]`
 pub fn command(args: &[String]) -> Result<()> {
     let mut m = Memory::load();
     match args.first().map(String::as_str) {
@@ -128,6 +128,17 @@ pub fn command(args: &[String]) -> Result<()> {
         Some("on") => { m.turn(true); println!("on") }
         Some("off") => { m.turn(false); crate::agent::diary::clear(); println!("off") }
         Some("state") => println!("{}", if m.off { "off" } else { "on" }),
+        Some("facts") => println!("{}", serde_json::to_string(&m.all_facts()).map_err(|e| e.to_string())?),
+        Some("forget-fact") => {
+            let fact = if args.len() == 1 {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().lock().take(16384).read_to_string(&mut buf).map_err(|_| "Cannot read the remembered item.")?;
+                buf
+            } else { args[1..].join(" ") };
+            if fact.trim().is_empty() { return Err("memory forget-fact <text>".into()); }
+            if m.forget_fact(&fact) { println!("Forgotten."); } else { return Err("Nothing like that is remembered.".into()); }
+        }
         Some("shortcuts") => println!("{}", serde_json::to_string(m.shortcuts()).map_err(|e| e.to_string())?),
         Some("shortcut-phrases") => {
             let keys: Vec<_> = m.shortcuts().iter().filter(|_| !m.off)
@@ -144,7 +155,45 @@ pub fn command(args: &[String]) -> Result<()> {
             if phrase.trim().is_empty() { return Err("memory forget-shortcut <phrase>".into()); }
             if m.forget_shortcut(&phrase) { println!("Forgotten."); } else { return Err("No shortcut with that phrase.".into()); }
         }
-        _ => return Err("memory show | forget | on | off | shortcuts | forget-shortcut <phrase>".into()),
+        _ => return Err("memory show | forget | on | off | facts | forget-fact <text> | shortcuts | forget-shortcut <phrase>".into()),
+    }
+    Ok(())
+}
+
+/// `openfall instructions [show|set|clear]`: standing instructions in a private file beside memory.json.
+pub fn instructions(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        None | Some("show") => println!("{}", crate::agent::instructions::load()),
+        Some("clear") => {
+            crate::agent::instructions::save("").map_err(|e| e.to_string())?;
+            println!("Cleared.");
+        }
+        Some("set") => {
+            use std::io::Read;
+            let mut text = String::new();
+            std::io::stdin().lock().take(16384).read_to_string(&mut text).map_err(|_| "Cannot read instructions.")?;
+            let saved = crate::agent::instructions::save(&text).map_err(|e| e.to_string())?;
+            println!("{saved}");
+        }
+        _ => return Err("instructions show | set | clear".into()),
+    }
+    Ok(())
+}
+
+/// `openfall look [show|set <color> <size> <speed>]`: cursor & drawing appearance.
+pub fn look(args: &[String]) -> Result<()> {
+    use crate::ui::look::{Color, CursorSpeed, Look, WordSize};
+    let mut current = Look::load();
+    match args.first().map(String::as_str) {
+        None | Some("show") => println!("{}", serde_json::to_string(&current).map_err(|e| e.to_string())?),
+        Some("set") => {
+            if let Some(c) = args.get(1).and_then(|s| Color::parse(s)) { current.color = c; }
+            if let Some(s) = args.get(2).and_then(|s| WordSize::parse(s)) { current.size = s; }
+            if let Some(sp) = args.get(3).and_then(|s| CursorSpeed::parse(s)) { current.speed = sp; }
+            current.save().map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string(&current).map_err(|e| e.to_string())?);
+        }
+        _ => return Err("look show | set <color> <size> <speed>".into()),
     }
     Ok(())
 }

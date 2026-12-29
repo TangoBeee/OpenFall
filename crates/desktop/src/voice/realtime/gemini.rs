@@ -1,6 +1,6 @@
 //! Google Gemini Live over one WebSocket, translated to and from the OpenAI Realtime
 //! events that `mod.rs` and `live.rs` already speak.
-use super::{emit, io_timeout, live, tools, Socket, INSTRUCTIONS};
+use super::{emit, io_timeout, live, tools, Socket};
 use crate::engine::session::{Gate, Result};
 use serde_json::{json, Value};
 use std::{
@@ -109,7 +109,7 @@ pub(crate) fn function_declarations() -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn setup_message(model: &str, resume_handle: Option<&str>, thinking: bool) -> Value {
+pub(crate) fn setup_message(model: &str, resume_handle: Option<&str>, thinking: bool, standing: &str) -> Value {
     let model = if model.is_empty() { DEFAULT_MODEL } else { model };
     let full_model = if model.starts_with("models/") {
         model.to_owned()
@@ -128,7 +128,7 @@ pub(crate) fn setup_message(model: &str, resume_handle: Option<&str>, thinking: 
         "setup": {
             "model": full_model,
             "generationConfig": gen_cfg,
-            "systemInstruction": {"parts": [{"text": INSTRUCTIONS}]},
+            "systemInstruction": {"parts": [{"text": tools::system_instructions(standing)}]},
             "tools": [{"functionDeclarations": function_declarations()}],
             "realtimeInputConfig": {
                 "automaticActivityDetection": {
@@ -806,6 +806,7 @@ pub(crate) struct Session {
     text_queued: bool,
     url: String,
     model: String,
+    standing: String,
     thinking: bool,
     closed: bool,
 }
@@ -871,10 +872,10 @@ fn close_reason(code: CloseCode, reason: &str, during_setup: bool) -> String {
 }
 
 /// Connect and complete the `setup` handshake, retrying once without `thinkingConfig` on close 1007.
-fn handshake(url: &str, model: &str, resume_handle: Option<&str>, thinking: bool, gate: &dyn Gate) -> Result<(Socket, bool)> {
+fn handshake(url: &str, model: &str, resume_handle: Option<&str>, thinking: bool, standing: &str, gate: &dyn Gate) -> Result<(Socket, bool)> {
     'attempt: for try_thinking in if thinking { vec![true, false] } else { vec![false] } {
         let mut ws = open_ws(url)?;
-        let setup = setup_message(model, resume_handle, try_thinking);
+        let setup = setup_message(model, resume_handle, try_thinking, standing);
         ws.send(Message::text(setup.to_string()))
             .map_err(|e| crate::providers::redact::scrub(format!("Gemini Live setup failed: {e}")))?;
         let begun = Instant::now();
@@ -909,24 +910,26 @@ fn handshake(url: &str, model: &str, resume_handle: Option<&str>, thinking: bool
 
 pub(crate) fn connect(
     model: &str,
+    standing: &str,
     gate: &dyn Gate,
     interruptions: Arc<live::Interruptions>,
     speech: Arc<AtomicBool>,
 ) -> Result<(SharedGemini, mpsc::Receiver<Value>, String)> {
     let api_key = key()?;
     let url = build_url(ENDPOINT, &api_key);
-    connect_url(&url, model, gate, interruptions, speech)
+    connect_url(&url, model, standing, gate, interruptions, speech)
 }
 
 pub(crate) fn connect_url(
     url: &str,
     model: &str,
+    standing: &str,
     gate: &dyn Gate,
     interruptions: Arc<live::Interruptions>,
     speech: Arc<AtomicBool>,
 ) -> Result<(SharedGemini, mpsc::Receiver<Value>, String)> {
     let model = if model.is_empty() { DEFAULT_MODEL } else { model }.to_owned();
-    let (ws, thinking) = handshake(url, &model, None, true, gate)?;
+    let (ws, thinking) = handshake(url, &model, None, true, standing, gate)?;
     let (tx, events) = mpsc::channel();
     let session = Arc::new(Mutex::new(Session {
         ws: Some(ws),
@@ -936,6 +939,7 @@ pub(crate) fn connect_url(
         text_queued: false,
         url: url.to_owned(),
         model: model.clone(),
+        standing: standing.to_owned(),
         thinking,
         closed: false,
     }));
@@ -1040,7 +1044,7 @@ fn try_reconnect(session: &SharedGemini, attempts: &mut VecDeque<Instant>) -> Re
         return Err("Gemini Live disconnected and could not reconnect.".into());
     }
     attempts.push_back(now);
-    let (url, model, handle, thinking) = {
+    let (url, model, standing, handle, thinking) = {
         let mut s = session.lock().map_err(|_| "Gemini Live connection lost".to_string())?;
         s.ws = None;
         s.outbox.retain(|w| w.get("toolResponse").is_none());
@@ -1053,10 +1057,10 @@ fn try_reconnect(session: &SharedGemini, attempts: &mut VecDeque<Instant>) -> Re
             s.outbox.push_back(w);
             s.text_queued = true;
         }
-        (s.url.clone(), s.model.clone(), s.translator.resumption_handle.clone(), s.thinking)
+        (s.url.clone(), s.model.clone(), s.standing.clone(), s.translator.resumption_handle.clone(), s.thinking)
     };
     let gate = ReconnectGate(session);
-    match handshake(&url, &model, handle.as_deref(), thinking, &gate) {
+    match handshake(&url, &model, handle.as_deref(), thinking, &standing, &gate) {
         Ok((ws, new_thinking)) => {
             let mut s = session.lock().map_err(|_| "Gemini Live connection lost".to_string())?;
             if s.closed {

@@ -32,6 +32,7 @@ public final class Main extends Activity {
     private int linkForm;
     private String invitation = "";
     private String settingText = "", settingState = "";
+    private String instructionsDraft;
     private boolean readingSetting, forgetMemory;
     private TextView sessionStatus;
 
@@ -103,7 +104,7 @@ public final class Main extends Activity {
         session.draw();
         session.linkedReady();
         if (new File(getFilesDir(),"linked.db").isFile()) loadLinks();
-        if (page >= 8) loadEnginePage(null);
+        if (page >= 8 && page != 12) loadEnginePage(null);
     }
 
     @Override protected void onPause() {
@@ -325,7 +326,7 @@ public final class Main extends Activity {
             at.topMargin = dp(16);
             column.addView(mark,at);
         }
-        TextView title = text(new String[]{"Openfall","Let it use the screen","Talk to it","Choose your AI","Openfall","Settings",maker.title,"Linked devices","Memory","API spending","Scheduled tasks","What Openfall did lately"}[page],28,ink);
+        TextView title = text(new String[]{"Openfall","Let it use the screen","Talk to it","Choose your AI","Openfall","Settings",maker.title,"Linked devices","Memory","API spending","Scheduled tasks","What Openfall did lately","Look","My instructions"}[page],28,ink);
         title.setAccessibilityHeading(true);
         add(title,page == 5 ? 8 : 16);
         switch (page) {
@@ -355,8 +356,11 @@ public final class Main extends Activity {
             case 7:
                 linkedPage();
                 break;
-            case 8: case 9: case 10: case 11:
+            case 8: case 9: case 10: case 11: case 13:
                 enginePage();
+                break;
+            case 12:
+                lookPage();
                 break;
             default:
                 options();
@@ -549,6 +553,8 @@ public final class Main extends Activity {
         LinearLayout first = group();
         Ai ai = new Vault(this).ai();
         row(first,"AI",ai != null ? ai.title : "None",() -> show(3));
+        row(first,"Look","→",() -> show(12));
+        row(first,"My instructions","→",() -> openEnginePage(13));
         row(first,"Linked devices","→",this::openLinks);
         row(first,"Memory","→",() -> openEnginePage(8));
         row(first,"API spending","→",() -> openEnginePage(9));
@@ -599,6 +605,7 @@ public final class Main extends Activity {
 
     private void openEnginePage(int next) {
         settingText = settingState = "";
+        instructionsDraft = null;
         forgetMemory = false;
         show(next);
         loadEnginePage(null);
@@ -616,8 +623,11 @@ public final class Main extends Activity {
         new Thread(() -> {
             String content, state = "";
             try {
-                String command = current == 8 ? "memory" : current == 9 ? "spending" : current == 10 ? "later" : "log";
-                if (change != null) session.setting(command,change);
+                String command = current == 8 ? "memory" : current == 9 ? "spending" : current == 10 ? "later" : current == 13 ? "instructions" : "log";
+                if (change != null) {
+                    if (current == 13) session.settingInput(change, "instructions", "set");
+                    else session.setting(command, change);
+                }
                 content = current == 11 ? session.setting(command,"30") : session.setting(command);
                 if (current == 8) state = session.setting("memory","state");
             } catch (Exception failed) {
@@ -677,6 +687,36 @@ public final class Main extends Activity {
             row(actions,"Copy","→",() -> getSystemService(ClipboardManager.class)
                 .setPrimaryClip(ClipData.newPlainText("What Openfall did lately",settingText)));
             row(actions,"Clear","→",() -> loadEnginePage("clear"));
+        } else if (page == 13) {
+            label("Sent with every task as your own wishes (at most 1,500 characters). They never approve risky steps or turn off questions.");
+            LinearLayout card = group();
+            EditText box = new EditText(this);
+            box.setTextColor(ink);
+            box.setHintTextColor(quiet);
+            box.setHint("Use the mail app of this computer. Answer in German.");
+            box.setMinLines(4);
+            box.setMaxLines(8);
+            box.setGravity(Gravity.TOP | Gravity.START);
+            box.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(1500)});
+            box.setText(instructionsDraft != null ? instructionsDraft : settingText);
+            box.addTextChangedListener(new android.text.TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override public void afterTextChanged(android.text.Editable s) { instructionsDraft = s.toString(); }
+            });
+            box.setPadding(dp(16), dp(12), dp(16), dp(12));
+            card.addView(box, new LinearLayout.LayoutParams(-1, -2));
+            row(card, "Save", "→", () -> {
+                instructionsDraft = null;
+                loadEnginePage(box.getText().toString().trim());
+            });
+            row(card, "Clear", "→", () -> {
+                instructionsDraft = null;
+                loadEnginePage("");
+            });
+            LinearLayout mem = group();
+            row(mem, "What Openfall remembers", "→", () -> openEnginePage(8));
+            return;
         } else {
             label("Tasks and reminders run during an unlocked Openfall session. Say “what is scheduled” or “cancel the reminder”.");
         }
@@ -684,6 +724,40 @@ public final class Main extends Activity {
             TextView contents = text(settingText,16,ink);
             if (page == 11) contents.setTextIsSelectable(true);
             add(contents,12);
+        }
+    }
+
+    private void lookPage() {
+        Look cur = Look.load(prefs);
+        label("Colour");
+        LinearLayout colors = group();
+        for (int i = 0; i < Look.COLORS.length; i++) {
+            String id = Look.COLORS[i];
+            row(colors, Look.COLOR_LABELS[i], cur.color.equals(id) ? "✓" : "", () -> {
+                new Look(id, cur.size, cur.speed).save(prefs);
+                Hands.sampleLook();
+                show(12);
+            });
+        }
+        label("Words on screen");
+        LinearLayout sizes = group();
+        for (int i = 0; i < Look.SIZES.length; i++) {
+            String id = Look.SIZES[i];
+            row(sizes, Look.SIZE_LABELS[i], cur.size.equals(id) ? "✓" : "", () -> {
+                new Look(cur.color, id, cur.speed).save(prefs);
+                Hands.sampleLook();
+                show(12);
+            });
+        }
+        label("Cursor speed");
+        LinearLayout speeds = group();
+        for (int i = 0; i < Look.SPEEDS.length; i++) {
+            String id = Look.SPEEDS[i];
+            row(speeds, Look.SPEED_LABELS[i], cur.speed.equals(id) ? "✓" : "", () -> {
+                new Look(cur.color, cur.size, id).save(prefs);
+                Hands.sampleLook();
+                show(12);
+            });
         }
     }
 

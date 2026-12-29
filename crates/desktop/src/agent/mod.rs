@@ -27,6 +27,7 @@ pub mod early;
 pub mod early_arrange;
 pub mod opening;
 pub mod hearing;
+pub mod instructions;
 pub(crate) mod later;
 pub mod lookup;
 pub mod memory;
@@ -277,7 +278,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         Mode::DryRun => "Dry run. Show the plan, never claim execution. Finish after preview.\n",
         Mode::Guide => "Guide the user one control at a time. Only the user acts.\n",
     };
-    prompt = format!("{context}{}{}{prompt}", instructions(session), format_args!("{}{}", session.memory.context(session.history.last_request().filter(|_| guard::once_more(request)).unwrap_or(request), &|place| session.is_at(place)), session.history.context()));
+    prompt = format!("{context}{}{}{}{prompt}", instructions(session), crate::agent::instructions::for_prompt(&session.instructions), format_args!("{}{}", session.memory.context(session.history.last_request().filter(|_| guard::once_more(request)).unwrap_or(request), &|place| session.is_at(place)), session.history.context()));
     if session.history.change.is_some() && request.split_whitespace().take(9).count() <= 8 {
         let lower = request.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
         if words::follow(&lower).is_some() || lower.split_whitespace().any(|w| matches!(w, "more" | "again" | "less" | "back" | "same")) {

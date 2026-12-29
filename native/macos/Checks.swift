@@ -2937,7 +2937,120 @@ extension Composer {
     onAuto = {}
     escape()
     checkBackgroundCards()
+    checkLookSettings()
     func escape() { _ = control(field, textView: NSTextView(), doCommandBy: #selector(NSResponder.cancelOperation(_:))) }
+  }
+
+  /// Look settings (colour, word size, cursor speed), voice commands, contrast, and My instructions.
+  func checkLookSettings() {
+    let prevColor = setupDefaults.object(forKey: "openfall.look.color")
+    let prevSize = setupDefaults.object(forKey: "openfall.look.size")
+    let prevSpeed = setupDefaults.object(forKey: "openfall.look.speed")
+    let prevOverlay = Self.sendLookOverlay
+    let prevWrite = Self.writeLookFile
+    let prevModal = Self.editInstructionsModal
+    let prevLoad = Self.loadInstructions
+    let prevSave = Self.saveInstructions
+    defer {
+      if let prevColor { setupDefaults.set(prevColor, forKey: "openfall.look.color") } else { setupDefaults.removeObject(forKey: "openfall.look.color") }
+      if let prevSize { setupDefaults.set(prevSize, forKey: "openfall.look.size") } else { setupDefaults.removeObject(forKey: "openfall.look.size") }
+      if let prevSpeed { setupDefaults.set(prevSpeed, forKey: "openfall.look.speed") } else { setupDefaults.removeObject(forKey: "openfall.look.speed") }
+      Self.sendLookOverlay = prevOverlay
+      Self.writeLookFile = prevWrite
+      Self.editInstructionsModal = prevModal
+      Self.loadInstructions = prevLoad
+      Self.saveInstructions = prevSave
+    }
+
+    // 1. Damaged or unknown stored values fall back to usual (usual, usual, usual).
+    setupDefaults.set("magenta", forKey: "openfall.look.color")
+    setupDefaults.set("giant", forKey: "openfall.look.size")
+    setupDefaults.set("warp", forKey: "openfall.look.speed")
+    precondition(lookColor == "usual" && lookSize == "usual" && lookSpeed == "usual")
+
+    // 2. First colour is "usual", and all 7 chosen colour swatches meet WCAG AA (>= 4.5:1) contrast.
+    precondition(Self.lookColors.count == 8 && Self.lookColors[0].id == "usual")
+    func lum(_ r: Double, _ g: Double, _ b: Double) -> Double {
+      func ch(_ c: Double) -> Double { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+      return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+    }
+    for c in Self.lookColors.dropFirst() {
+      let l1 = lum(c.rgb.0, c.rgb.1, c.rgb.2)
+      let l2 = c.lightInk ? lum(1, 1, 1) : lum(17.0 / 255.0, 17.0 / 255.0, 17.0 / 255.0)
+      let ratio = (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+      precondition(ratio >= 4.5, "contrast failed for \(c.id): \(ratio)")
+    }
+
+    // 3. Speed never exceeds a landing time; calm slows only flights without a landing time.
+    precondition(abs(Self.lookFlightDuration(base: 0.25, hasLand: true, speed: "calm") - 0.25) < 1e-9)
+    precondition(abs(Self.lookFlightDuration(base: 0.25, hasLand: true, speed: "usual") - 0.25) < 1e-9)
+    precondition(Self.lookFlightDuration(base: 0.25, hasLand: true, speed: "fast") < 0.25)
+    precondition(Self.lookFlightDuration(base: 0.25, hasLand: false, speed: "calm") > 0.25)
+    precondition(abs(Self.lookFlightDuration(base: 0.25, hasLand: false, speed: "usual") - 0.25) < 1e-9)
+    precondition(Self.lookFlightDuration(base: 0.25, hasLand: false, speed: "fast") < 0.25)
+
+    // 4. Voice commands match clear Look phrases and reject look-alikes.
+    for (said, want) in [
+      ("make the cursor blue", LookWish.color("blue")),
+      ("make the cursor orange", .color("orange")),
+      ("Openfall, cursor green please", .color("green")),
+      ("change cursor color to purple", .color("purple")),
+      ("default cursor color", .color("usual")),
+      ("normal cursor colour", .color("usual")),
+      ("usual cursor colour", .color("usual")),
+      ("your drawings in blue", .color("blue")),
+      ("make your drawings teal", .color("teal")),
+      ("bigger notes", .size("large")),
+      ("smaller notes", .size("small")),
+      ("larger notes", .size("large")),
+      ("normal notes", .size("usual")),
+      ("make your notes bigger", .size("large")),
+      ("make your notes smaller", .size("small")),
+      ("openfall's text larger", .size("large")),
+      ("your usual note size", .size("usual")),
+      ("calm cursor", .speed("calm")),
+      ("slow down the cursor", .speed("calm")),
+      ("faster cursor", .speed("fast")),
+      ("usual cursor speed", .speed("usual")),
+    ] {
+      precondition(Self.lookWish(said) == want, said)
+    }
+    for nope in [
+      "", "blue", "draw a blue circle", "draw a blue arrow to Save", "highlight it in blue",
+      "open Notes", "make a bigger note in Notes", "take notes", "delete my notes",
+      "move the cursor to the blue button", "make the cursor blue and open Safari",
+      "what color is the cursor", "why is the cursor slow", "make the text bigger in Word",
+      "search for blue cursor", "make the text bigger", "openfall make the text bigger", "make the words smaller",
+      "make the text on the screen larger", "make the labels bigger", "make the captions yellow",
+      "make the drawings blue", "change the text size to large", "turn the notes green",
+      "make my notes bigger", "make it bigger", "move the cursor down", "put the cursor at the end",
+      "set the pointer speed in System Settings to fast", "make the pointer bigger in the accessibility settings",
+    ] {
+      precondition(Self.lookWish(nope) == nil, nope)
+    }
+
+    // 5. Changing Look via switches() updates settings, writes bridge file, and sends sample to overlay.
+    var sent: [(String, String, String, Bool)] = []
+    var written: [(String, String, String)] = []
+    Self.sendLookOverlay = { c, s, sp, sample in sent.append((c, s, sp, sample)) }
+    Self.writeLookFile = { c, s, sp in written.append((c, s, sp)) }
+    precondition(switches("make the cursor blue"))
+    precondition(lookColor == "blue" && sent.last?.0 == "blue" && sent.last?.3 == true && written.last?.0 == "blue")
+    precondition(switches("bigger notes"))
+    precondition(lookSize == "large" && sent.last?.1 == "large" && sent.last?.3 == true)
+    precondition(switches("calm cursor"))
+    precondition(lookSpeed == "calm" && sent.last?.2 == "calm" && sent.last?.3 == true)
+
+    // 5. My instructions clips to 1,500 chars and saves via made-up closure (no real process).
+    var savedText = ""
+    Self.loadInstructions = { "Answer in German." }
+    Self.saveInstructions = { savedText = $0 }
+    Self.editInstructionsModal = { current in
+      precondition(current == "Answer in German.")
+      return String(repeating: "a", count: 1600)
+    }
+    editInstructions()
+    precondition(savedText.count == 1500 && notice.text == "Instructions saved.")
   }
 
   func checkBackgroundCards() {

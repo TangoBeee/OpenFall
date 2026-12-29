@@ -125,6 +125,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         if !remembered {
             if !session.private_task && !session.private_place() { crate::link::sync_soon(); }
             session.memory = agent::memory::Memory::load();
+            session.instructions = agent::instructions::load();
             remembered = true;
         }
         // The voice says that this is all of it. It is thought about, and nothing is done yet.
@@ -228,7 +229,10 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
         }
     };
     drop(input);
-    if !demo { session.memory = agent::memory::Memory::load(); }
+    if !demo {
+        session.memory = agent::memory::Memory::load();
+        session.instructions = agent::instructions::load();
+    }
     let link_settings = crate::link::words(&text);
     let linked = link_settings.is_some() || session.memory.wish(&text).is_some();
     let shortcut_allowed = mode == session::Mode::Run && !heard && !session.starts.fired() && open_question.is_none() && place.is_none() && early.is_empty();

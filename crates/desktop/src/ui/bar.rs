@@ -153,6 +153,10 @@ struct Bar {
     ear_worker: Option<crate::voice::ear::Worker>,
     voice_consent: bool,
     diary: Option<String>,
+    look: crate::ui::look::Look,
+    instructions_open: bool,
+    instructions_draft: String,
+    memory_facts: Vec<String>,
     #[cfg(feature = "mic")]
     voice_print: Option<crate::voice::print::Profile>,
     #[cfg(feature = "mic")]
@@ -1000,6 +1004,13 @@ impl Bar {
             self.result = format!("Auto mode is {}.", if on { "on" } else { "off" });
             return;
         }
+        if let Some(change) = crate::ui::look::wish(&text) {
+            self.look.apply(change);
+            let _ = self.look.save();
+            self.preview_look();
+            self.result = change.reply();
+            return;
+        }
         if let Some(live) = self.live.as_mut() {
             live.send(&text);
             return;
@@ -1490,6 +1501,10 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 ear_worker: None,
                 voice_consent: false,
                 diary: None,
+                look: if review { crate::ui::look::Look::default() } else { crate::ui::look::Look::load() },
+                instructions_open: false,
+                instructions_draft: String::new(),
+                memory_facts: Vec::new(),
                 #[cfg(feature = "mic")]
                 voice_print: if review { None } else { dir.as_deref().and_then(crate::voice::print::load) },
                 #[cfg(feature = "mic")]

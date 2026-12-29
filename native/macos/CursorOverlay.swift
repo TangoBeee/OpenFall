@@ -101,6 +101,10 @@ final class CursorOverlay: @unchecked Sendable {
     send(#"{"ev":"state","state":"\#(state)"}"#)
   }
 
+  func look(color: String, size: String, speed: String, sample: Bool) {
+    send(#"{"ev":"look","color":"\#(color)","size":"\#(size)","speed":"\#(speed)","sample":\#(sample ? "true" : "false")}"#)
+  }
+
   private func writeLocked(_ json: String) {
     guard let input, process?.isRunning == true else { return }
     do { try input.write(contentsOf: Data((json + "\n").utf8)) } catch { self.input = nil }

@@ -523,6 +523,50 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
       show(result.isEmpty ? "Enter a positive dollar amount or “off”." : result)
     }
   }
+  @objc func pickLookColor(_ item: NSMenuItem) {
+    guard let id = item.representedObject as? String else { return }
+    setLook(color: id, sample: true)
+    show("Cursor and drawings are \(id) now.")
+  }
+  @objc func pickLookSize(_ item: NSMenuItem) {
+    guard let id = item.representedObject as? String else { return }
+    setLook(size: id, sample: true)
+    show("Screen words are \(id) now.")
+  }
+  @objc func pickLookSpeed(_ item: NSMenuItem) {
+    guard let id = item.representedObject as? String else { return }
+    setLook(speed: id, sample: true)
+    show("Cursor speed is \(id) now.")
+  }
+  static var editInstructionsModal: (String) -> String? = { current in
+    let alert = NSAlert()
+    alert.messageText = "My instructions"
+    alert.informativeText = "Sent with every task as your own wishes (at most 1,500 characters). They never approve risky steps or turn off questions."
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 480, height: 180))
+    scroll.hasVerticalScroller = true
+    scroll.borderType = .bezelBorder
+    let view = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+    view.isEditable = true
+    view.isRichText = false
+    view.font = .systemFont(ofSize: 13)
+    view.string = current
+    view.autoresizingMask = [.width]
+    scroll.documentView = view
+    alert.accessoryView = scroll
+    alert.addButton(withTitle: "Save")
+    alert.addButton(withTitle: "Cancel")
+    alert.window.initialFirstResponder = view
+    return alert.runModal() == .alertFirstButtonReturn ? String(view.string.prefix(1500)) : nil
+  }
+  static var loadInstructions: (() -> String)?
+  static var saveInstructions: ((String) -> Void)?
+  @objc func editInstructions() {
+    let current = Self.loadInstructions?() ?? engine(["instructions", "show"])
+    guard let updated = Self.editInstructionsModal(current) else { return }
+    let clipped = String(updated.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1500))
+    if let save = Self.saveInstructions { save(clipped) } else { _ = engine(["instructions", "set"], input: clipped) }
+    show(clipped.isEmpty ? "Instructions cleared." : "Instructions saved.")
+  }
   @objc func showMemory() {
     while true {
       let alert = NSAlert()
@@ -530,10 +574,15 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
       alert.accessoryView = Self.page(engine(["memory", "show"]))
       alert.addButton(withTitle: "Close")
       alert.addButton(withTitle: "Forget Everything")
+      let factData = Data(engine(["memory", "facts"]).utf8)
+      let facts = (try? JSONSerialization.jsonObject(with: factData)) as? [String] ?? []
       let data = Data(engine(["memory", "shortcuts"]).utf8)
       let entries = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
       let phrases = entries.compactMap { $0["phrase"] as? String }
-      if !phrases.isEmpty { alert.addButton(withTitle: "Forget a Shortcut…") }
+      var items: [(title: String, isShortcut: Bool, value: String)] = []
+      for f in facts { items.append((f, false, f)) }
+      for p in phrases { items.append(("Shortcut: \(p)", true, p)) }
+      if !items.isEmpty { alert.addButton(withTitle: "Forget an Item…") }
       switch alert.runModal() {
       case .alertSecondButtonReturn:
         engine(["memory", "forget"])
@@ -541,17 +590,28 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
         show("Forgotten.")
         return
       case .alertThirdButtonReturn:
-        let pick = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 380, height: 26))
-        pick.addItems(withTitles: phrases)
+        let pick = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 420, height: 26))
+        for entry in items {
+          pick.menu?.addItem(NSMenuItem(title: entry.title, action: nil, keyEquivalent: ""))
+        }
         let remove = NSAlert()
-        remove.messageText = "Forget a shortcut"
+        remove.messageText = "Forget an item"
         remove.accessoryView = pick
         remove.addButton(withTitle: "Forget")
         remove.addButton(withTitle: "Cancel")
-        if remove.runModal() == .alertFirstButtonReturn, let phrase = pick.titleOfSelectedItem {
-          let out = engine(["memory", "forget-shortcut"], input: phrase + "\n")
-          if out.isEmpty { show("Could not forget that shortcut.") }
-          if listening { refreshVoiceShortcuts() }
+        if remove.runModal() == .alertFirstButtonReturn {
+          let idx = pick.indexOfSelectedItem
+          if idx >= 0, idx < items.count {
+            let chosen = items[idx]
+            if chosen.isShortcut {
+              let out = engine(["memory", "forget-shortcut"], input: chosen.value + "\n")
+              if out.isEmpty { show("Could not forget that shortcut.") }
+              if listening { refreshVoiceShortcuts() }
+            } else {
+              let out = engine(["memory", "forget-fact"], input: chosen.value)
+              if out.isEmpty { show("Could not forget that item.") }
+            }
+          }
         }
       default: return
       }
@@ -828,6 +888,31 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     } else if let agentProblem {
       row(agentProblem,"exclamationmark.triangle").isEnabled = false
     }
+    let look = NSMenu()
+    look.autoenablesItems = false
+    let curColor = lookColor, curSize = lookSize, curSpeed = lookSpeed
+    let colorHead = NSMenuItem(title: "Colour", action: nil, keyEquivalent: "")
+    colorHead.isEnabled = false
+    look.addItem(colorHead)
+    for c in Self.lookColors {
+      add(look, c.title, #selector(pickLookColor(_:)), c.id).state = curColor == c.id ? .on : .off
+    }
+    look.addItem(.separator())
+    let sizeHead = NSMenuItem(title: "Words on screen", action: nil, keyEquivalent: "")
+    sizeHead.isEnabled = false
+    look.addItem(sizeHead)
+    for s in Self.lookSizes {
+      add(look, s.title, #selector(pickLookSize(_:)), s.id).state = curSize == s.id ? .on : .off
+    }
+    look.addItem(.separator())
+    let speedHead = NSMenuItem(title: "Cursor speed", action: nil, keyEquivalent: "")
+    speedHead.isEnabled = false
+    look.addItem(speedHead)
+    for sp in Self.lookSpeeds {
+      add(look, sp.title, #selector(pickLookSpeed(_:)), sp.id).state = curSpeed == sp.id ? .on : .off
+    }
+    row("Look", "paintbrush").submenu = look
+    row("My instructions…", "text.quote", #selector(editInstructions))
     let memory = NSMenu()
     memory.autoenablesItems = false
     let remembers = engine(["memory","state"]) != "off"
@@ -1282,6 +1367,7 @@ extension Composer {
     CursorOverlay.shared.start(home: home, from: panel.isVisible ? global(nest) : nil, after: island.opensIn + 0.25) { [weak self] in
       if let self, self.run != nil { self.stopRun() }
     }
+    Self.sendLookOverlay(lookColor, lookSize, lookSpeed, false)
   }
   /// The same point counted from the top of the first screen, as the pointer and the engine do.
   func global(_ p: NSPoint) -> CGPoint { CGPoint(x: p.x, y: (NSScreen.screens.first?.frame.height ?? 0) - p.y) }

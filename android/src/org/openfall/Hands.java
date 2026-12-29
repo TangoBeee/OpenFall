@@ -72,7 +72,31 @@ public final class Hands extends AccessibilityService {
     }
 
     private Island island;
+    private Overlay overlay;
     private int secure = -1;
+    static void overlay(String json) {
+        Hands h = current;
+        if (h != null && h.overlay != null && enabled(h)) h.getMainExecutor().execute(() -> h.overlay.handle(json));
+    }
+    static void sampleLook() {
+        Hands h = current;
+        if (h != null && h.overlay != null && enabled(h)) h.getMainExecutor().execute(() -> h.overlay.sample());
+    }
+    static void clearOverlay() {
+        Hands h = current;
+        if (h != null && h.overlay != null) h.getMainExecutor().execute(() -> h.overlay.clear());
+    }
+    void hideOverlayForShot(boolean hide) {
+        Overlay o = overlay;
+        if (o == null) return;
+        java.util.concurrent.CompletableFuture<Boolean> done = new java.util.concurrent.CompletableFuture<>();
+        getMainExecutor().execute(() -> {
+            o.setHiddenForShot(hide);
+            done.complete(true);
+        });
+        try { done.get(1, java.util.concurrent.TimeUnit.SECONDS); }
+        catch (Exception ignored) {}
+    }
     static boolean connected() { return current != null; }
     static boolean enabled(android.content.Context c) {
         String list = Settings.Secure.getString(c.getContentResolver(),Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
@@ -92,6 +116,7 @@ public final class Hands extends AccessibilityService {
                 s.dismiss();
                 s.typing = false;
                 island.clear();
+                if (overlay != null) overlay.clear();
                 if (s.work != null) s.work.update();
             } else {
                 if (s.turn.pending != 0) s.ask();
@@ -124,6 +149,7 @@ public final class Hands extends AccessibilityService {
             }
         } catch (RuntimeException unavailable) { hidden = true; }
         island.hidden = hidden;
+        if (hidden && overlay != null) overlay.clear();
         show(s);
     }
 
@@ -141,6 +167,7 @@ public final class Hands extends AccessibilityService {
     @Override protected void onServiceConnected() {
         current = this;
         island = new Island(this);
+        overlay = new Overlay(this);
         android.content.IntentFilter filter = new android.content.IntentFilter(Intent.ACTION_SCREEN_OFF);
         filter.addAction(Intent.ACTION_USER_PRESENT);
         filter.addAction(Intent.ACTION_SCREEN_ON);
@@ -168,9 +195,12 @@ public final class Hands extends AccessibilityService {
 
     static void idle() {
         Hands service = current;
-        if (service != null) synchronized (service) {
-            service.front = null;
-            service.watch(false);
+        if (service != null) {
+            synchronized (service) {
+                service.front = null;
+                service.watch(false);
+            }
+            if (service.overlay != null) service.getMainExecutor().execute(() -> service.overlay.clear());
         }
     }
 
@@ -196,6 +226,7 @@ public final class Hands extends AccessibilityService {
 
     @Override public void onInterrupt() { front = null; }
     @Override public void onDestroy() {
+        if (overlay != null) overlay.clear();
         if (island != null) { unregisterReceiver(locks); island.clear(); }
         if (current == this) {
             current = null;
@@ -210,6 +241,7 @@ public final class Hands extends AccessibilityService {
     @Override public synchronized void onAccessibilityEvent(AccessibilityEvent event) {
         int type = event.getEventType();
         if (island != null && island.owns(event.getWindowId())) return;
+        if (overlay != null && overlay.owns(event.getWindowId())) return;
         if (getPackageName().contentEquals(event.getPackageName() == null ? "" : event.getPackageName())) return;
         if (type == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
             Screen screen = front;

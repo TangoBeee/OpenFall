@@ -25,9 +25,80 @@ import QuartzCore
 
 let persistent = CommandLine.arguments.contains("--persistent")
 let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-let tintTop = CGColor(srgbRed: 0.25, green: 0.55, blue: 1.0, alpha: 1)
-let tintBottom = CGColor(srgbRed: 0.60, green: 0.30, blue: 1.0, alpha: 1)
-let inkDefault = CGColor(srgbRed: 1.0, green: 0.30, blue: 0.12, alpha: 1)
+
+struct LookStyle {
+  var colorName: String = "usual"
+  var sizeName: String = "usual"
+  var speedName: String = "usual"
+
+  static let swatches: [String: (Double, Double, Double, Bool)] = [
+    "orange": (1.0, 122.0 / 255.0, 69.0 / 255.0, false),
+    "blue": (29.0 / 255.0, 100.0 / 255.0, 232.0 / 255.0, true),
+    "green": (46.0 / 255.0, 204.0 / 255.0, 89.0 / 255.0, false),
+    "red": (217.0 / 255.0, 45.0 / 255.0, 45.0 / 255.0, true),
+    "purple": (138.0 / 255.0, 63.0 / 255.0, 214.0 / 255.0, true),
+    "teal": (32.0 / 255.0, 196.0 / 255.0, 184.0 / 255.0, false),
+    "yellow": (245.0 / 255.0, 196.0 / 255.0, 30.0 / 255.0, false),
+  ]
+
+  var colorTop: CGColor {
+    guard colorName != "usual", let c = Self.swatches[colorName] else {
+      return CGColor(srgbRed: 0.25, green: 0.55, blue: 1.0, alpha: 1)
+    }
+    return CGColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: 1)
+  }
+  var colorBottom: CGColor {
+    guard colorName != "usual", let c = Self.swatches[colorName] else {
+      return CGColor(srgbRed: 0.60, green: 0.30, blue: 1.0, alpha: 1)
+    }
+    return CGColor(srgbRed: max(0, c.0 * 0.82), green: max(0, c.1 * 0.82), blue: max(0, c.2 * 0.82), alpha: 1)
+  }
+  var ink: CGColor {
+    guard colorName != "usual", let c = Self.swatches[colorName] else {
+      return CGColor(srgbRed: 1.0, green: 0.30, blue: 0.12, alpha: 1)
+    }
+    return CGColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: 1)
+  }
+  var badgeInk: NSColor {
+    guard colorName != "usual", let c = Self.swatches[colorName] else { return .white }
+    return c.3 ? .white : NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0, alpha: 1)
+  }
+  var wordPoints: CGFloat {
+    switch sizeName {
+    case "small": return 13
+    case "large": return 21
+    default: return 16
+    }
+  }
+  var speedFactor: Double {
+    switch speedName {
+    case "calm": return 1.8
+    case "fast": return 0.45
+    default: return 1.0
+    }
+  }
+
+  static func from(_ dict: [String: Any]) -> LookStyle {
+    var out = LookStyle()
+    if let c = (dict["color"] as? String)?.lowercased(), c == "usual" || Self.swatches[c] != nil { out.colorName = c }
+    if let s = (dict["size"] as? String)?.lowercased(), ["small", "usual", "large"].contains(s) { out.sizeName = s }
+    if let sp = (dict["speed"] as? String)?.lowercased(), ["calm", "usual", "fast"].contains(sp) { out.speedName = sp }
+    return out
+  }
+
+  static func load() -> LookStyle {
+    guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return LookStyle() }
+    let url = support.appendingPathComponent("openfall/look.json")
+    guard let data = try? Data(contentsOf: url),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return LookStyle() }
+    return from(obj)
+  }
+}
+
+var lookStyle = LookStyle.load()
+var tintTop: CGColor { lookStyle.colorTop }
+var tintBottom: CGColor { lookStyle.colorBottom }
+var inkDefault: CGColor { lookStyle.ink }
 let clearNote = Notification.Name("app.openfall.drawings.clear")
 let badgeCenter = CGPoint(x: 22, y: -28)  // the state badge, relative to the pointer tip
 
@@ -113,6 +184,7 @@ func parseColor(_ any: Any?) -> CGColor? {
   let named: [String: (Double, Double, Double)] = [
     "red": (1.0, 0.23, 0.19), "blue": (0.16, 0.48, 1.0), "green": (0.18, 0.80, 0.35),
     "yellow": (1.0, 0.84, 0.04), "orange": (1.0, 0.58, 0.0), "purple": (0.69, 0.32, 0.87),
+    "teal": (32.0 / 255.0, 196.0 / 255.0, 184.0 / 255.0),
     "pink": (1.0, 0.41, 0.71), "gray": (0.56, 0.56, 0.58), "grey": (0.56, 0.56, 0.58),
     "white": (1, 1, 1), "black": (0.05, 0.05, 0.06),
   ]
@@ -322,6 +394,15 @@ final class Pointer {
     for l in [glow, fill, mask, edge] as [CALayer] { l.contentsScale = scale }
   }
 
+  func applyLook() {
+    quiet {
+      glow.fillColor = tintBottom
+      glow.shadowColor = tintBottom
+      fill.colors = [tintTop, tintBottom]
+      badge.spinner.strokeColor = tintBottom
+    }
+  }
+
   func setVisible(_ on: Bool, duration: CFTimeInterval) {
     let from = root.presentation()?.opacity ?? root.opacity
     root.opacity = on ? 1 : 0
@@ -372,11 +453,19 @@ func until(_ any: Any?) -> Double? { (any as? Double).map { $0 - Date().timeInte
 /// in proportion. Used when an event does not say when to land.
 func flightTime(_ d: Double) -> Double { 0.11 + 0.05 * log2(d / 20 + 1) }
 
+/// Visual flight duration in seconds: never exceeds a landing time; "calm" only slows flights without one.
+func scaledFlightDuration(base: Double, hasLand: Bool, speedFactor: Double) -> Double {
+  let clamped = min(2.0, max(0.03, base))
+  let factor = hasLand ? min(1.0, speedFactor) : speedFactor
+  return min(hasLand ? clamped : 2.0, max(0.03, clamped * factor))
+}
+
 /// The panel's content. `world` uses global AppKit coordinates, so screen
 /// changes only move the window, never the things drawn in it.
 final class Stage: NSView {
   let world = CALayer()
   let sketches = CALayer()
+  let sampleLayer = CALayer()
   let marks = CALayer()
   var pointer: Pointer
   var pos = CGPoint.zero
@@ -401,7 +490,7 @@ final class Stage: NSView {
     wantsLayer = true
     world.anchorPoint = .zero
     world.position = .zero
-    for l in [sketches, marks, pointer.root] { world.addSublayer(l) }
+    for l in [sketches, sampleLayer, marks, pointer.root] { world.addSublayer(l) }
     layer!.addSublayer(world)
   }
   required init?(coder: NSCoder) { nil }
@@ -577,8 +666,9 @@ final class Stage: NSView {
     // Nor by the same amount: two trips never look alike.
     if Double.random(in: 0..<1) < 0.65 { side = -side }
     let bow = min(d * CGFloat.random(in: 0.02...0.085), 42) * side
-    flight = (pos, CGPoint(x: -dy * bow, y: dx * bow), speed, p, CACurrentMediaTime(),
-      lands.map { min(2, max(0.03, $0)) } ?? flightTime(Double(d)), dx)
+    let baseDur = lands.map { min(2, max(0.03, $0)) } ?? flightTime(Double(d))
+    let visualDur = scaledFlightDuration(base: baseDur, hasLand: lands != nil, speedFactor: lookStyle.speedFactor)
+    flight = (pos, CGPoint(x: -dy * bow, y: dx * bow), speed, p, CACurrentMediaTime(), visualDur, dx)
     pointer.breathe(false)
     link?.isPaused = false
   }
@@ -695,7 +785,7 @@ final class Stage: NSView {
       setShadow(pill, opacity: 0.3, radius: 2)
       let label = CATextLayer()
       label.string = NSAttributedString(string: text, attributes: [
-        .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold), .foregroundColor: NSColor.white,
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold), .foregroundColor: lookStyle.badgeInk,
       ])
       label.alignmentMode = .center
       label.frame = CGRect(x: 0, y: 2, width: w, height: 14)
@@ -797,7 +887,7 @@ final class Stage: NSView {
   /// A readable label on a soft dark plate. Anchored by its top-left or bottom-left corner.
   func note(_ text: String, color: CGColor?, topLeft: CGPoint? = nil, bottomLeft: CGPoint? = nil) -> CALayer {
     let attr = NSAttributedString(string: text, attributes: [
-      .font: NSFont.systemFont(ofSize: 16, weight: .semibold), .foregroundColor: NSColor.white,
+      .font: NSFont.systemFont(ofSize: lookStyle.wordPoints, weight: .semibold), .foregroundColor: NSColor.white,
     ])
     let size = attr.boundingRect(with: CGSize(width: 520, height: 4000), options: [.usesLineFragmentOrigin, .usesFontLeading]).size
     let w = ceil(size.width) + 2, h = ceil(size.height)
@@ -875,6 +965,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
   var ended = false        // "end" received (and nothing since)
   var inputClosed = false  // stdin closed
   var taskActive = false   // between the first busy event and the next "end"
+  var sampleToken = 0
   var badgesUntil = Date.distantPast
   var monitor: Any?
   /// Escape twice stops only a task that is actually running.
@@ -902,7 +993,8 @@ final class Overlay: NSObject, NSApplicationDelegate {
     let menus = menusUnderMark(shape)
     guard let r = screenRect(shape["rect"]),
           let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: r.midX, y: r.midY)) }) else { cancelMenus(menus); return false }
-    let plate = stage.note(shape["text"] as? String ?? "", color: inkDefault, bottomLeft: .zero)
+    let markColor = parseColor(shape["color"]) ?? inkDefault
+    let plate = stage.note(shape["text"] as? String ?? "", color: markColor, bottomLeft: .zero)
     let (ring, label) = markFrames(r, plate.bounds.size, screen.frame)
     guard !ring.isNull else { cancelMenus(menus); return false }
     let frame = ring.union(label).insetBy(dx: -4, dy: -4).integral.intersection(screen.frame)
@@ -916,7 +1008,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
     let path = shape["kind"] as? String == "ellipse" ? CGPath(ellipseIn: box, transform: nil)
       : CGPath(roundedRect: box, cornerWidth: 5, cornerHeight: 5, transform: nil)
     layer.addSublayer(stage.stroke(path, CGColor(gray: 0, alpha: 0.8), 7))
-    layer.addSublayer(stage.stroke(path, inkDefault, 4))
+    layer.addSublayer(stage.stroke(path, markColor, 4))
     plate.frame = label.offsetBy(dx: -frame.minX, dy: -frame.minY)
     layer.addSublayer(plate)
     mark?.orderOut(nil)
@@ -1029,9 +1121,11 @@ final class Overlay: NSObject, NSApplicationDelegate {
       default: break
       }
     case "aim":
+      stage.sampleLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
       stage.setMood(.working)
       if let r = screenRect(e["rect"]) { stage.fly(to: CGPoint(x: r.midX, y: r.midY), lands: until(e["land"])) }
     case "click":
+      stage.sampleLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
       stage.setMood(.working)
       if let r = screenRect(e["rect"]) {
         stage.click(at: CGPoint(x: r.midX, y: r.midY), down: until(e["down"]), up: until(e["up"]))
@@ -1055,6 +1149,28 @@ final class Overlay: NSObject, NSApplicationDelegate {
       if drew {
         if let w = e["window"] as? [Double], w.count == 4 { sketchWindow = w }
         watchSketchWindow()
+      }
+    case "look":
+      lookStyle = LookStyle.from(e)
+      stage.pointer.applyLook()
+      if e["sample"] as? Bool == true && !taskActive {
+        sampleToken += 1
+        let token = sampleToken
+        stage.show()
+        let screen = NSScreen.screens.first?.frame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let center = CGPoint(x: screen.midX, y: screen.midY)
+        let start = CGPoint(x: center.x - 110, y: center.y - 24)
+        stage.sampleLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        quiet { stage.place(start) }
+        stage.fly(to: center, lands: nil)
+        let ring = CGPath(ellipseIn: CGRect(x: center.x - 22, y: center.y - 22, width: 44, height: 44), transform: nil)
+        stage.sampleLayer.addSublayer(stage.stroke(ring, inkDefault, 4))
+        stage.sampleLayer.addSublayer(stage.note("Openfall", color: inkDefault, bottomLeft: CGPoint(x: center.x + 28, y: center.y - 12)))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+          guard let self, self.sampleToken == token else { return }
+          self.stage.sampleLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+          if !self.taskActive, let home = self.stage.home { self.stage.fly(to: home, lands: nil) }
+        }
       }
     case "clear":
       clearDrawings(broadcast: true)

@@ -12,8 +12,9 @@ pub(crate) fn live(provider: String, model: String, demo: bool, events: bool, mi
     let gate = Arc::new(mcp::Control::default());
     let mut session = Session::new(desktop(demo), demo);
     session.yield_to_user = false; // the person is talking to it; speech interrupts instead
+    if !demo { session.instructions = crate::agent::instructions::load(); }
     let _ = session.attach(None, gate.as_ref());
-    let mut rt = realtime::Realtime::start_voice_provider(&provider, &model, gate.as_ref())?;
+    let mut rt = realtime::Realtime::start_voice_provider(&provider, &model, &session.instructions, gate.as_ref())?;
     let sink = rt.sink();
     // Kept alive for the whole session; dropping it stops the microphone.
     #[cfg(all(feature = "mic", not(any(target_os = "macos", target_os = "android"))))]

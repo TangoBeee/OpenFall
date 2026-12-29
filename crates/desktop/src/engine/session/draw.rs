@@ -8,7 +8,7 @@ const SHAPES: [(&str, &str); 14] = [
     ("box", "rect"), ("rect", "rect"), ("rectangle", "rect"), ("square", "rect"), ("highlight", "rect"),
     ("circle", "ellipse"), ("ellipse", "ellipse"), ("oval", "ellipse"), ("text", "text"), ("clear", "clear"),
 ];
-const COLORS: [&str; 10] = ["red", "blue", "green", "yellow", "orange", "purple", "pink", "white", "black", "gray"];
+const COLORS: [&str; 11] = ["red", "blue", "green", "yellow", "orange", "purple", "pink", "teal", "white", "black", "gray"];
 
 /// The canonical shape for a name the model wrote.
 pub fn shape_name(name: &str) -> Result<String> {

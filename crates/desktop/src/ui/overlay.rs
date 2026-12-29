@@ -15,6 +15,7 @@ use std::{
 };
 
 const TITLE: &str = "Openfall overlay";
+#[cfg(test)]
 const ACCENT: Color32 = Color32::from_rgb(255, 122, 69);
 const INK: Color32 = Color32::from_rgb(250, 248, 242);
 
@@ -26,6 +27,7 @@ struct Step {
 
 struct Overlay {
     rx: mpsc::Receiver<Option<Value>>,
+    look: crate::ui::look::Look,
     status: String,
     steps: Vec<Step>,
     caption: String,
@@ -46,6 +48,7 @@ struct Overlay {
     badges: Vec<[f64; 4]>,
     numbered: Instant,
     reduce_motion: bool,
+    base_flight: Duration,
     flight: Duration,
     #[cfg(windows)]
     esc: (bool, Option<Instant>),
@@ -54,9 +57,14 @@ struct Overlay {
 }
 
 impl Overlay {
+    #[cfg(test)]
     fn new(rx: mpsc::Receiver<Option<Value>>, flight: Duration) -> Self {
+        Self::with_look(rx, flight, crate::ui::look::Look::default())
+    }
+    fn with_look(rx: mpsc::Receiver<Option<Value>>, flight: Duration, look: crate::ui::look::Look) -> Self {
         Overlay {
             rx,
+            look,
             status: String::new(),
             steps: vec![],
             caption: String::new(),
@@ -75,12 +83,21 @@ impl Overlay {
             badges: vec![],
             numbered: Instant::now(),
             reduce_motion: std::env::var("OPENFALL_REDUCE_MOTION").as_deref() == Ok("1"),
+            base_flight: flight,
             flight,
             #[cfg(windows)]
             esc: (false, None),
             #[cfg(windows)]
             hidden: false,
         }
+    }
+    fn accent(&self) -> Color32 {
+        let [r, g, b] = self.look.color.rgb();
+        Color32::from_rgb(r, g, b)
+    }
+    fn accent_ink(&self) -> Color32 {
+        let [r, g, b] = self.look.color.ink_rgb();
+        Color32::from_rgb(r, g, b)
     }
     fn apply(&mut self, ctx: &egui::Context, v: Value) {
         self.last = Instant::now();
@@ -162,6 +179,23 @@ impl Overlay {
                 self.target = None;
                 self.locating = false;
             }
+            "look" => {
+                self.look = crate::ui::look::Look::from_value(&v);
+                let busy = !self.steps.is_empty() || self.live.is_some() || (!self.status.is_empty() && self.closing.is_none());
+                if v["sample"] == true && !busy {
+                    let area = self.display.map(|r| r.size() / self.scale.max(1.)).unwrap_or(vec2(1280., 800.));
+                    let cx = area.x * 0.5;
+                    let cy = area.y * 0.42;
+                    self.from = pos2((cx - 110.).max(24.), cy + 28.);
+                    self.to = pos2(cx, cy);
+                    self.live = None;
+                    self.moved = Instant::now();
+                    self.flight = Duration::from_secs_f64(self.look.speed.flight_duration(0.35, false));
+                    self.target = Some(Rect::from_center_size(self.to, vec2(44., 44.)));
+                    self.caption = "Openfall".into();
+                    self.closing = Some(Instant::now() + Duration::from_millis(2200));
+                }
+            }
             "aim" => {
                 if let Ok(r) = serde_json::from_value(v["rect"].clone()) {
                     let Some(rect) = local(r, self.display, self.scale) else { return };
@@ -169,10 +203,13 @@ impl Overlay {
                     self.live = None;
                     self.to = rect.center();
                     self.moved = Instant::now();
-                    // Land when the engine acts, however late this line arrived.
+                    // Visual cursor speed never delays a flight with a landing time.
                     if let Some(at) = v["land"].as_f64() {
                         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-                        self.flight = Duration::from_secs_f64((at - now).clamp(0.05, 2.));
+                        let base = (at - now).clamp(0.05, 2.);
+                        self.flight = Duration::from_secs_f64(self.look.speed.flight_duration(base, true));
+                    } else {
+                        self.flight = Duration::from_secs_f64(self.look.speed.flight_duration(self.base_flight.as_secs_f64(), false));
                     }
                     self.target = Some(rect);
                     self.caption = text;
@@ -339,18 +376,22 @@ impl eframe::App for Overlay {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("overlay")));
         let marks = if self.last.elapsed() > Duration::from_secs(6) { 0. } else { 1. };
 
+        let accent = self.accent();
+        let accent_ink = self.accent_ink();
+        let word_size = self.look.size.points();
+
         for s in &self.sketches {
-            paint_sketch(&painter, s, self.display, self.scale, fade);
+            paint_sketch(&painter, s, self.display, self.scale, accent, word_size, fade);
         }
 
         if let Some(rect) = self.target.filter(|_| marks > 0.) {
             let pulse = 0.5 + 0.5 * (self.moved.elapsed().as_secs_f32() * 4.).sin().abs();
-            painter.rect_stroke(rect.expand(4.), 6., Stroke::new(2.5, fade(ACCENT, 0.6 + 0.4 * pulse)), egui::StrokeKind::Outside);
-            painter.rect_filled(rect.expand(4.), 6., fade(ACCENT, 0.08));
+            painter.rect_stroke(rect.expand(4.), 6., Stroke::new(2.5, fade(accent, 0.6 + 0.4 * pulse)), egui::StrokeKind::Outside);
+            painter.rect_filled(rect.expand(4.), 6., fade(accent, 0.08));
             let tip = self.cursor();
-            painter.extend(arrow(tip, fade(ACCENT, 1.), 1.));
+            painter.extend(arrow(tip, fade(accent, 1.), 1.));
             if !self.caption.is_empty() {
-                let font = FontId::proportional(13.);
+                let font = FontId::proportional(word_size);
                 let galley = painter.layout_no_wrap(self.caption.chars().take(80).collect(), font, fade(INK, 1.));
                 let size = galley.size() + vec2(18., 10.);
                 let edge = painter.clip_rect().max - size - vec2(4., 4.);
@@ -360,7 +401,8 @@ impl eframe::App for Overlay {
                 painter.galley(at + vec2(9., 5.), galley, fade(INK, 1.));
             }
         } else if self.live.is_some() && marks > 0. {
-            let (color, size) = if self.pressed() { (Color32::from_rgb(205, 84, 40), 0.8) } else { (ACCENT, 1.) };
+            let pressed = if self.look.color == crate::ui::look::Color::Usual { Color32::from_rgb(205, 84, 40) } else { accent.gamma_multiply(0.8) };
+            let (color, size) = if self.pressed() { (pressed, 0.8) } else { (accent, 1.) };
             painter.extend(arrow(self.cursor(), fade(color, 1.), size));
         }
 
@@ -372,7 +414,7 @@ impl eframe::App for Overlay {
         if a > 0. && (!self.status.is_empty() || !self.steps.is_empty()) {
             painter.rect_filled(card, 12., fade(Color32::from_rgb(24, 23, 21), 0.9));
             painter.rect_stroke(card, 12., Stroke::new(1., fade(Color32::from_gray(80), 1.)), egui::StrokeKind::Inside);
-            painter.text(card.min + vec2(14., 12.), Align2::LEFT_TOP, "Openfall", FontId::proportional(13.), fade(ACCENT, 1.));
+            painter.text(card.min + vec2(14., 12.), Align2::LEFT_TOP, "Openfall", FontId::proportional(13.), fade(accent, 1.));
             let status: String = self.status.chars().take(44).collect();
             painter.text(card.min + vec2(80., 12.), Align2::LEFT_TOP, status, FontId::proportional(13.), fade(INK, 1.));
             for (i, s) in self.steps.iter().enumerate() {
@@ -381,7 +423,7 @@ impl eframe::App for Overlay {
                     "fail" => ("✗", Color32::from_rgb(235, 95, 85)),
                     "ask" => ("?", Color32::from_rgb(240, 190, 80)),
                     "warn" => ("!", Color32::from_rgb(240, 190, 80)),
-                    _ => ("●", ACCENT),
+                    _ => ("●", accent),
                 };
                 let y = 36. + i as f32 * 20.;
                 painter.text(card.min + vec2(14., y), Align2::LEFT_TOP, mark, FontId::proportional(13.), fade(color, 1.));
@@ -395,8 +437,8 @@ impl eframe::App for Overlay {
             for (i, r) in self.badges.iter().enumerate() {
                 if let Some(rect) = local(*r, self.display, self.scale).filter(|r| screen.intersects(*r)) {
                     let at = screen.shrink(16.).clamp(rect.min + vec2(10., 10.));
-                    painter.circle_filled(at, 14., fade(ACCENT, 1.));
-                    painter.text(at, Align2::CENTER_CENTER, i+1, FontId::proportional(12.), fade(Color32::BLACK, 1.));
+                    painter.circle_filled(at, 14., fade(accent, 1.));
+                    painter.text(at, Align2::CENTER_CENTER, i+1, FontId::proportional(12.), fade(accent_ink, 1.));
                 }
             }
         }
@@ -437,14 +479,14 @@ pub fn run() -> Result<(), String> {
                 let _ = tx.send(None);
                 ctx.request_repaint();
             });
-            Ok(Box::new(Overlay::new(rx, Duration::from_millis(pace.max(120)))))
+            Ok(Box::new(Overlay::with_look(rx, Duration::from_millis(pace.max(120)), crate::ui::look::Look::load())))
         }),
     )
     .map_err(|e| e.to_string())
 }
 
-fn parse_color(v: &Value) -> Color32 {
-    let Some(s) = v.as_str().map(|s| s.trim().to_lowercase()) else { return ACCENT };
+fn parse_color(v: &Value, default: Color32) -> Color32 {
+    let Some(s) = v.as_str().map(|s| s.trim().to_lowercase()) else { return default };
     match s.as_str() {
         "red" => Color32::from_rgb(255, 59, 48),
         "blue" => Color32::from_rgb(41, 122, 255),
@@ -452,6 +494,7 @@ fn parse_color(v: &Value) -> Color32 {
         "yellow" => Color32::from_rgb(255, 214, 10),
         "orange" => Color32::from_rgb(255, 148, 0),
         "purple" => Color32::from_rgb(176, 82, 222),
+        "teal" => Color32::from_rgb(32, 196, 184),
         "pink" => Color32::from_rgb(255, 105, 180),
         "gray" | "grey" => Color32::from_rgb(143, 143, 148),
         "white" => Color32::WHITE,
@@ -460,9 +503,9 @@ fn parse_color(v: &Value) -> Color32 {
             let r = u8::from_str_radix(&hex[1..3], 16).ok();
             let g = u8::from_str_radix(&hex[3..5], 16).ok();
             let b = u8::from_str_radix(&hex[5..7], 16).ok();
-            r.zip(g).zip(b).map_or(ACCENT, |((r, g), b)| Color32::from_rgb(r, g, b))
+            r.zip(g).zip(b).map_or(default, |((r, g), b)| Color32::from_rgb(r, g, b))
         }
-        _ => ACCENT,
+        _ => default,
     }
 }
 
@@ -474,9 +517,9 @@ fn local_pt(v: &Value, display: Option<Rect>, scale: f32) -> Option<Pos2> {
     p.is_finite().then_some(p)
 }
 
-fn paint_label(painter: &egui::Painter, at: Pos2, label: &str, color: Color32, fade: impl Fn(Color32, f32) -> Color32) {
+fn paint_label(painter: &egui::Painter, at: Pos2, label: &str, color: Color32, word_size: f32, fade: impl Fn(Color32, f32) -> Color32) {
     if label.is_empty() { return; }
-    let galley = painter.layout_no_wrap(label.chars().take(80).collect(), FontId::proportional(13.), fade(INK, 1.));
+    let galley = painter.layout_no_wrap(label.chars().take(80).collect(), FontId::proportional(word_size), fade(INK, 1.));
     let size = galley.size() + vec2(14., 8.);
     let edge = painter.clip_rect().max - size - vec2(4., 4.);
     let pos = pos2(at.x.min(edge.x).max(4.), at.y.min(edge.y).max(4.));
@@ -486,8 +529,8 @@ fn paint_label(painter: &egui::Painter, at: Pos2, label: &str, color: Color32, f
     painter.galley(pos + vec2(7., 4.), galley, fade(INK, 1.));
 }
 
-fn paint_sketch(painter: &egui::Painter, s: &Value, display: Option<Rect>, scale: f32, fade: impl Fn(Color32, f32) -> Color32) {
-    let color = parse_color(&s["color"]);
+fn paint_sketch(painter: &egui::Painter, s: &Value, display: Option<Rect>, scale: f32, default: Color32, word_size: f32, fade: impl Fn(Color32, f32) -> Color32) {
+    let color = parse_color(&s["color"], default);
     let width = s["width"].as_f64().unwrap_or(3.5).clamp(1., 40.) as f32;
     let stroke = Stroke::new(width, fade(color, 1.));
     let label = s["text"].as_str().unwrap_or_default();
@@ -495,7 +538,7 @@ fn paint_sketch(painter: &egui::Painter, s: &Value, display: Option<Rect>, scale
         "line" => {
             if let (Some(a), Some(b)) = (local_pt(&s["from"], display, scale), local_pt(&s["to"], display, scale)) {
                 painter.line_segment([a, b], stroke);
-                paint_label(painter, pos2((a.x + b.x) / 2., a.y.min(b.y) - 26.), label, color, fade);
+                paint_label(painter, pos2((a.x + b.x) / 2., a.y.min(b.y) - 26.), label, color, word_size, fade);
             }
         }
         "arrow" => {
@@ -508,14 +551,14 @@ fn paint_sketch(painter: &egui::Painter, s: &Value, display: Option<Rect>, scale
                     let back = b - u * len;
                     painter.line_segment([a, b - u * (len * 0.7)], stroke);
                     painter.add(Shape::convex_polygon(vec![b, back + n * (len * 0.58), back - n * (len * 0.58)], fade(color, 1.), Stroke::NONE));
-                    paint_label(painter, pos2(a.x, a.y - 26.), label, color, fade);
+                    paint_label(painter, pos2(a.x, a.y - 26.), label, color, word_size, fade);
                 }
             }
         }
         "rect" => {
             if let Some(r) = serde_json::from_value::<[f64; 4]>(s["rect"].clone()).ok().and_then(|r| local(r, display, scale)) {
                 painter.rect_stroke(r, 4., stroke, egui::StrokeKind::Middle);
-                paint_label(painter, pos2(r.min.x, r.min.y - 26.), label, color, fade);
+                paint_label(painter, pos2(r.min.x, r.min.y - 26.), label, color, word_size, fade);
             }
         }
         "ellipse" => {
@@ -526,12 +569,12 @@ fn paint_sketch(painter: &egui::Painter, s: &Value, display: Option<Rect>, scale
                     pos2(c.x + rx * t.cos(), c.y + ry * t.sin())
                 }).collect();
                 painter.add(Shape::closed_line(pts, stroke));
-                paint_label(painter, pos2(r.min.x, r.min.y - 26.), label, color, fade);
+                paint_label(painter, pos2(r.min.x, r.min.y - 26.), label, color, word_size, fade);
             }
         }
         "text" => {
             if let Some(p) = local_pt(&s["from"], display, scale) {
-                paint_label(painter, p, label, color, fade);
+                paint_label(painter, p, label, color, word_size, fade);
             }
         }
         "path" => {
@@ -539,7 +582,7 @@ fn paint_sketch(painter: &egui::Painter, s: &Value, display: Option<Rect>, scale
             if pts.len() >= 2 {
                 let first = pts[0];
                 painter.add(Shape::line(pts, stroke));
-                paint_label(painter, pos2(first.x, first.y - 26.), label, color, fade);
+                paint_label(painter, pos2(first.x, first.y - 26.), label, color, word_size, fade);
             }
         }
         _ => {}
@@ -620,8 +663,15 @@ fn draw_clear_and_colors_work_on_non_mac_overlay() {
         {"kind":"line","from":[50.,50.],"to":[150.,50.],"text":"Note","color":"gray"}
     ]}));
     assert_eq!(o.sketches.len(), 2);
-    assert_eq!(parse_color(&serde_json::json!("pink")), Color32::from_rgb(255, 105, 180));
-    assert_eq!(parse_color(&serde_json::json!("gray")), Color32::from_rgb(143, 143, 148));
+    assert_eq!(parse_color(&serde_json::json!("pink"), ACCENT), Color32::from_rgb(255, 105, 180));
+    assert_eq!(parse_color(&serde_json::json!("gray"), ACCENT), Color32::from_rgb(143, 143, 148));
+    // Explicit color wins over Look default (keeping HEAD drawing RGBs); missing color uses Look default.
+    let blue = Color32::from_rgb(29, 100, 232);
+    assert_eq!(parse_color(&serde_json::Value::Null, blue), blue);
+    assert_eq!(parse_color(&serde_json::json!("red"), blue), Color32::from_rgb(255, 59, 48));
+    assert_eq!(parse_color(&serde_json::json!("blue"), ACCENT), Color32::from_rgb(41, 122, 255));
+    assert_eq!(parse_color(&serde_json::json!("green"), blue), Color32::from_rgb(46, 204, 89));
+    assert_eq!(parse_color(&serde_json::json!("teal"), blue), Color32::from_rgb(32, 196, 184));
     // Window moving clears sketches.
     o.apply(&ctx, serde_json::json!({"ev":"status","window":[20.,0.,800.,600.],"text":"ok"}));
     assert!(o.sketches.is_empty());
@@ -648,4 +698,26 @@ fn idle_overlay_stops_repainting() {
     assert_eq!(o.next_repaint(settled), Some(Duration::from_secs(5)));
     // Once fade starts, animates at 60 fps.
     assert_eq!(o.next_repaint(settled + Duration::from_secs(5)), Some(Duration::from_millis(16)));
+}
+
+#[test]
+fn calm_speed_never_delays_aim_with_landing_time() {
+    let mut o = Overlay::with_look(
+        mpsc::channel().1,
+        Duration::from_millis(300),
+        crate::ui::look::Look { color: crate::ui::look::Color::Usual, size: crate::ui::look::WordSize::Usual, speed: crate::ui::look::CursorSpeed::Calm },
+    );
+    (o.display, o.scale) = (Some(Rect::from_min_size(pos2(0., 0.), vec2(1280., 800.))), 1.);
+    let ctx = egui::Context::default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    o.apply(&ctx, serde_json::json!({"ev":"aim","rect":[100.,100.,40.,20.],"text":"Click","land":now + 0.25}));
+    assert!(o.way() <= Duration::from_millis(260), "calm must not exceed landing time: {:?}", o.way());
+    // Without a landing time, calm slows the flight.
+    o.apply(&ctx, serde_json::json!({"ev":"aim","rect":[200.,200.,40.,20.],"text":"Point"}));
+    assert!(o.way() > Duration::from_millis(450), "calm slows flights without landing time: {:?}", o.way());
+    // Fast arrives earlier than the landing time.
+    o.look.speed = crate::ui::look::CursorSpeed::Fast;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    o.apply(&ctx, serde_json::json!({"ev":"aim","rect":[300.,300.,40.,20.],"text":"Click","land":now + 0.40}));
+    assert!(o.way() < Duration::from_millis(250), "fast may arrive earlier: {:?}", o.way());
 }

@@ -239,6 +239,12 @@ impl eframe::App for Bar {
                                 if self.practice.is_some() || self.preview.is_some() || self.pulling { return; }
                             }
                             self.voice_setting(ui);
+                            self.look_setting(ui);
+                            if ui.button("My instructions…").clicked() {
+                                self.instructions_draft = crate::agent::instructions::load();
+                                self.memory_facts = crate::agent::memory::Memory::load().all_facts();
+                                self.instructions_open = true;
+                            }
                             if ui.button("What Openfall did lately…").clicked() {
                                 self.diary = Some(crate::agent::diary::show(30));
                             }
@@ -407,6 +413,7 @@ impl eframe::App for Bar {
         });
         self.linked.show(ctx);
         self.show_diary(ctx);
+        self.show_instructions(ctx);
         self.show_background_cards(ctx);
         self.minis.show(ctx);
     }
@@ -421,6 +428,133 @@ fn picture(jpeg: &[u8]) -> Option<egui::ColorImage> {
 }
 
 impl Bar {
+    pub(super) fn preview_look(&self) {
+        if !self.procs.is_empty() || self.live.is_some() || !self.tasks.running.is_empty() {
+            return;
+        }
+        let ev = self.look.event(true).to_string();
+        thread::spawn(move || {
+            let Ok(exe) = std::env::current_exe() else { return };
+            let mut cmd = Command::new(exe);
+            cmd.arg("--overlay").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            if let Ok(mut child) = cmd.spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = writeln!(stdin, "{ev}");
+                    let _ = stdin.flush();
+                }
+                let _ = child.wait();
+            }
+        });
+    }
+
+    fn look_setting(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::look::{Color, CursorSpeed, WordSize};
+        ui.menu_button("Look", |ui| {
+            let before = self.look;
+            ui.small("Colour");
+            for c in Color::ALL {
+                ui.selectable_value(&mut self.look.color, c, c.label());
+            }
+            ui.separator();
+            ui.small("Words on screen");
+            for s in WordSize::ALL {
+                ui.selectable_value(&mut self.look.size, s, s.label());
+            }
+            ui.separator();
+            ui.small("Cursor speed");
+            for sp in CursorSpeed::ALL {
+                ui.selectable_value(&mut self.look.speed, sp, sp.label());
+            }
+            if self.look != before {
+                if self.look.save().is_err() {
+                    self.result = "Could not save look settings.".into();
+                } else {
+                    self.preview_look();
+                }
+            }
+        });
+    }
+
+    fn show_instructions(&mut self, ctx: &egui::Context) {
+        if !self.instructions_open { return; }
+        let mut close = false;
+        let mut save = false;
+        let mut clear = false;
+        let mut forget_fact: Option<String> = None;
+        let mut forget_all = false;
+        let builder = egui::ViewportBuilder::default()
+            .with_title("My instructions").with_inner_size([520., 420.]);
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("my-instructions"), builder, |ctx, kind| {
+            close |= ctx.input(|i| i.viewport().close_requested());
+            let show = |ui: &mut egui::Ui| {
+                ui.label("Sent with every task as your own wishes. They never approve risky steps or turn off questions.");
+                let count = self.instructions_draft.chars().count();
+                ui.small(format!("{count} / {} characters", crate::agent::instructions::MAX_CHARS));
+                egui::ScrollArea::vertical().id_salt("inst-edit").max_height(150.).show(ui, |ui| {
+                    let edit = egui::TextEdit::multiline(&mut self.instructions_draft)
+                        .hint_text("Use the mail app of this computer. Answer in German.")
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(6);
+                    if ui.add(edit).changed() && self.instructions_draft.chars().count() > crate::agent::instructions::MAX_CHARS {
+                        self.instructions_draft = self.instructions_draft.chars().take(crate::agent::instructions::MAX_CHARS).collect();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() { save = true; }
+                    if ui.button("Clear").clicked() { clear = true; }
+                    if ui.button("Close").clicked() { close = true; }
+                });
+                if !self.memory_facts.is_empty() {
+                    ui.separator();
+                    ui.small("What Openfall remembers:");
+                    egui::ScrollArea::vertical().id_salt("inst-mem").max_height(120.).show(ui, |ui| {
+                        for fact in &self.memory_facts {
+                            ui.horizontal(|ui| {
+                                ui.label(drawable(ctx, fact));
+                                if ui.small_button("Remove").clicked() {
+                                    forget_fact = Some(fact.clone());
+                                }
+                            });
+                        }
+                    });
+                    if ui.small_button("Forget everything").clicked() { forget_all = true; }
+                }
+            };
+            if kind == egui::ViewportClass::Embedded {
+                egui::Window::new("My instructions").show(ctx, show);
+            } else {
+                egui::CentralPanel::default().show(ctx, show);
+            }
+        });
+        if save {
+            match crate::agent::instructions::save(&self.instructions_draft) {
+                Ok(saved) => { self.instructions_draft = saved; self.result = "Instructions saved.".into(); close = true; }
+                Err(_) => { self.result = "Could not save instructions.".into(); }
+            }
+        }
+        if clear {
+            self.instructions_draft.clear();
+            let _ = crate::agent::instructions::save("");
+            self.result = "Instructions cleared.".into();
+        }
+        if let Some(fact) = forget_fact {
+            let mut m = crate::agent::memory::Memory::load();
+            if m.forget_fact(&fact) { self.memory_facts = m.all_facts(); }
+        }
+        if forget_all {
+            let mut m = crate::agent::memory::Memory::load();
+            m.clear();
+            crate::agent::diary::clear();
+            self.memory_facts.clear();
+        }
+        if close { self.instructions_open = false; }
+    }
+
     fn voice_setting(&mut self, ui: &mut egui::Ui) {
         #[cfg(not(feature = "mic"))]
         ui.label("Only my voice is unavailable in this build.");

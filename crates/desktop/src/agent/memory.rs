@@ -638,6 +638,22 @@ impl Memory {
     }
     #[cfg(test)]
     pub fn facts(&self) -> &[String] { &self.facts }
+    pub fn all_facts(&self) -> Vec<String> {
+        let mut out = self.facts.clone();
+        for f in &self.shared {
+            if !out.contains(f) { out.push(f.clone()); }
+        }
+        out
+    }
+    pub fn forget_fact(&mut self, fact: &str) -> bool {
+        let needle = fact.trim();
+        let before = self.facts.len();
+        self.facts.retain(|f| f.trim() != needle);
+        let removed_local = self.facts.len() != before;
+        if removed_local { self.persist(); }
+        let removed_shared = self.forget_shared_fact(needle);
+        removed_local || removed_shared
+    }
     /// Requests about the memory itself, answered without a model.
     #[cfg(test)]
     pub fn command(&mut self, text: &str) -> Option<String> {

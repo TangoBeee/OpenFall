@@ -148,31 +148,31 @@ fn emit(mut v: Value) {
 impl Realtime {
     /// Text-only session (typed requests).
     pub fn start(model: &str, gate: &dyn Gate) -> Result<Self> {
-        Self::connect(model, false, gate)
+        Self::connect(model, false, "", gate)
     }
     /// Voice session: microphone in, server-side end-of-speech detection.
-    pub fn start_voice(model: &str, gate: &dyn Gate) -> Result<Self> {
-        Self::connect(model, true, gate)
+    pub fn start_voice(model: &str, standing: &str, gate: &dyn Gate) -> Result<Self> {
+        Self::connect(model, true, standing, gate)
     }
     /// Text-only session for any live provider ("realtime" or "gemini-live").
     pub fn start_provider(provider: &str, model: &str, gate: &dyn Gate) -> Result<Self> {
         match provider {
-            "gemini-live" => Self::connect_gemini(model, false, gate),
+            "gemini-live" => Self::connect_gemini(model, false, "", gate),
             _ => Self::start(model, gate),
         }
     }
     /// Voice session for any live provider ("realtime" or "gemini-live").
-    pub fn start_voice_provider(provider: &str, model: &str, gate: &dyn Gate) -> Result<Self> {
+    pub fn start_voice_provider(provider: &str, model: &str, standing: &str, gate: &dyn Gate) -> Result<Self> {
         match provider {
-            "gemini-live" => Self::connect_gemini(model, true, gate),
-            _ => Self::start_voice(model, gate),
+            "gemini-live" => Self::connect_gemini(model, true, standing, gate),
+            _ => Self::start_voice(model, standing, gate),
         }
     }
-    fn connect_gemini(model: &str, voice: bool, gate: &dyn Gate) -> Result<Self> {
+    fn connect_gemini(model: &str, voice: bool, standing: &str, gate: &dyn Gate) -> Result<Self> {
         if voice { crate::providers::limit::begin(gate)?; }
         let interruptions = Arc::new(live::Interruptions::default());
         let speech = Arc::new(AtomicBool::new(false));
-        let (session, events, model) = gemini::connect(model, gate, interruptions.clone(), speech.clone())?;
+        let (session, events, model) = gemini::connect(model, standing, gate, interruptions.clone(), speech.clone())?;
         Ok(Self {
             wire: Wire::Gemini(session),
             events,
@@ -194,7 +194,7 @@ impl Realtime {
         if voice { crate::providers::limit::begin(gate)?; }
         let interruptions = Arc::new(live::Interruptions::default());
         let speech = Arc::new(AtomicBool::new(false));
-        let (session, events, model) = gemini::connect_url(url, model, gate, interruptions.clone(), speech.clone())?;
+        let (session, events, model) = gemini::connect_url(url, model, "", gate, interruptions.clone(), speech.clone())?;
         Ok(Self {
             wire: Wire::Gemini(session),
             events,
@@ -217,7 +217,7 @@ impl Realtime {
             Wire::Gemini(_) => "Gemini Live",
         }
     }
-    fn connect(model: &str, voice: bool, gate: &dyn Gate) -> Result<Self> {
+    fn connect(model: &str, voice: bool, standing: &str, gate: &dyn Gate) -> Result<Self> {
         if voice { crate::providers::limit::begin(gate)?; }
         let model = if model.is_empty() { DEFAULT_MODEL } else { model }.to_owned();
         let mut req = format!("wss://api.openai.com/v1/realtime?model={model}")
@@ -241,7 +241,7 @@ impl Realtime {
         let mut session = json!({
             "type":"realtime",
             "output_modalities":["text"],
-            "instructions":INSTRUCTIONS,
+            "instructions":tools::system_instructions(standing),
             "tools":tools(),
             "tool_choice":"required",
         });

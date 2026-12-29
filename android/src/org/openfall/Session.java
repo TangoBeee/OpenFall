@@ -247,8 +247,16 @@ final class Session {
     }
 
     String setting(String... args) throws Exception {
+        return settingInput(null, args);
+    }
+
+    String settingInput(String input, String... args) throws Exception {
         java.lang.Process child = engine(args).redirectError(new File("/dev/null")).start();
         try {
+            if (input != null) {
+                child.getOutputStream().write(input.getBytes(StandardCharsets.UTF_8));
+                child.getOutputStream().flush();
+            }
             child.getOutputStream().close();
             int limit = args.length > 0 && "log".equals(args[0]) ? 30 * (48 * 1024 + 1) + 1 : 131072;
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -419,6 +427,17 @@ final class Session {
             return;
         }
         typing = false;
+        Look.Wish lookWish = Look.wish(text);
+        if (lookWish != null) {
+            SharedPreferences prefs = app.getSharedPreferences("setup", 0);
+            lookWish.applyTo(Look.load(prefs)).save(prefs);
+            Hands.sampleLook();
+            reply = lookWish.reply();
+            ui.removeCallbacks(hide);
+            ui.postDelayed(hide, 3500);
+            draw();
+            return;
+        }
         if (running()) {
             job.write(Turn.more(text,ambient));
             voice.listen();
@@ -496,6 +515,9 @@ final class Session {
                 question = "";
                 voice.quiet();
                 voice.listen();
+            } else if (line.startsWith("\001overlay ")) {
+                if (!locked()) Hands.overlay(line.substring(9));
+                return;
             } else if (line.startsWith("\001status ") && turn.pending == 0) step = line.substring(8);
             else return;
             draw();
@@ -633,7 +655,7 @@ final class Session {
                 env.put("OPENFALL_WORD",link.word);
                 env.put("OPENFALL_ASKS","voice");
                 env.put("OPENFALL_BAR_STATUS","1");
-                env.put("OPENFALL_OVERLAY","0");
+                env.put("OPENFALL_BAR_OVERLAY","1");
                 child = builder.start();
                 if (cancelled) return;
                 new Thread(link::serve).start();

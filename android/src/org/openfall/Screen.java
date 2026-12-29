@@ -101,9 +101,11 @@ final class Screen {
                 return;
             }
             java.util.concurrent.atomic.AtomicBoolean heard = new java.util.concurrent.atomic.AtomicBoolean();
+            boolean hidOverlay = Build.VERSION.SDK_INT < 34;
             AccessibilityService.TakeScreenshotCallback callback = new AccessibilityService.TakeScreenshotCallback() {
                 @Override public void onFailure(int code) {
                     heard.set(true);
+                    if (hidOverlay) service.hideOverlayForShot(false);
                     if (code == AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
                         answer.complete("secure");
                     } else if (retries > 0 && code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
@@ -117,6 +119,7 @@ final class Screen {
                 }
                 @Override public void onSuccess(AccessibilityService.ScreenshotResult result) {
                     heard.set(true);
+                    if (hidOverlay) service.hideOverlayForShot(false);
                     try (HardwareBuffer buffer = result.getHardwareBuffer()) {
                         if (answer.isDone()) return;
                         if (!model && Build.VERSION.SDK_INT >= 34) { answer.complete("public"); return; }
@@ -131,10 +134,16 @@ final class Screen {
                 }
             };
             if (Build.VERSION.SDK_INT >= 34) service.takeScreenshotOfWindow(window, Runnable::run, callback);
-            else service.takeScreenshot(Display.DEFAULT_DISPLAY, Runnable::run, callback);
+            else {
+                service.hideOverlayForShot(true);
+                service.takeScreenshot(Display.DEFAULT_DISPLAY, Runnable::run, callback);
+            }
             // Android sometimes loses its own listener to the garbage collector and never answers.
             if (retries > 0) new Handler(service.getMainLooper()).postDelayed(() -> {
-                if (!heard.get()) picture(answer, model, retries - 1);
+                if (!heard.get()) {
+                    if (hidOverlay) service.hideOverlayForShot(false);
+                    picture(answer, model, retries - 1);
+                }
             }, 700);
         } catch (IllegalStateException settling) {
             // A window that has moved for good is read again, waiting does not bring it back.

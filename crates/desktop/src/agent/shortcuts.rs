@@ -860,6 +860,9 @@ pub fn sure(session: &mut Session, gate: &dyn Gate, request: &str) -> Result<Vec
     if super::guard::show_only(request) || super::guard::wants_preview(request) {
         return Err(String::new());
     }
+    if let Some(line) = request.trim().strip_prefix("run ").filter(|s| session.simple_read(s)) {
+        return commands(&[format!("run {}",serde_json::to_string(line).unwrap())]);
+    }
     let r = plain(request);
     if let Some(rest) = strip_ci(r, "fill in ").or_else(|| strip_ci(r, "fill ")) {
         if !rest.contains(['"', '“']) && (rest.contains(',') || rest.contains(" and ")) {

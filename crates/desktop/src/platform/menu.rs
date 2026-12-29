@@ -51,16 +51,16 @@ pub(super) mod native {
         assert_eq!(shortcut("x;<Alt>F:x;"), "");
     }
 
-    pub enum Part { Frame, Bar, Group, Entry(String, bool, bool, bool) }
+    pub enum Part { Decoration, Frame, Bar, Group, Entry(String, bool, bool, bool) }
     use Part::*;
 
     // Only descend through window furniture to a menu bar. A document can have menus of its own.
     pub fn read<T>(root: T, mut inspect: impl FnMut(&T) -> Option<(Part, Vec<T>)>, binding: impl Fn(&T) -> Option<String>) -> Option<Vec<(Command,T)>> {
         let start = std::time::Instant::now();
-        let mut stack = vec![(root, 0, None::<Vec<String>>)];
+        let mut stack = vec![(root, 0, true, None::<Vec<String>>)];
         let mut out = vec![];
         for _ in 0..1800 {
-            let Some((el, depth, mut path)) = stack.pop() else { return (!out.is_empty()).then_some(out) };
+            let Some((el, depth, mut available, mut path)) = stack.pop() else { return (!out.is_empty()).then_some(out) };
             if start.elapsed().as_millis() > 1500 || depth > 16 { return None; }
             let Some((part, children)) = inspect(&el) else { continue };
             match part {
@@ -70,14 +70,16 @@ pub(super) mod native {
                 Entry(name, enabled, on, branch) if !name.trim().is_empty() => {
                     let Some(p) = &mut path else { continue };
                     p.push(name.trim().into());
-                    if p.len() > 1 && !branch && children.is_empty() {
+                    available &= enabled;
+                    if p.len() > 1 && !branch && children.len() <= 16 && children.iter().all(|child| matches!(inspect(child), Some((Decoration,_)))) {
                         let keys = binding(&el).as_deref().map(shortcut).unwrap_or_default();
-                        out.push((Command { keys, own: whose(p), path:p.clone(), enabled, on, ..Default::default() },el));
+                        out.push((Command { keys, own: whose(p), path:p.clone(), enabled:available, on, ..Default::default() },el));
+                        continue;
                     }
                 }
                 _ => continue,
             }
-            stack.extend(children.into_iter().rev().map(|c| (c, depth+1, path.clone())));
+            stack.extend(children.into_iter().rev().map(|c| (c, depth+1, available, path.clone())));
         }
         None
     }
@@ -102,6 +104,18 @@ pub(super) mod native {
             std::thread::yield_now();
         }
         assert_eq!(menu.cached().unwrap().len(),1);
+    }
+
+    #[test]
+    fn portable_regression_disabled_parent_and_decorated_leaf() {
+        let all = read(0, |i| Some(match i {
+            0 => (Bar, vec![1,2]),
+            1 | 2 => (Entry(format!("Group {i}"), *i == 2, false, true), vec![3]),
+            3 => (Entry("Zoom".into(),true,false,false),vec![4]),
+            _ => (Decoration, vec![]),
+        }), |_| None).unwrap();
+        assert!(!all[0].0.enabled);
+        assert!(all[1].0.enabled);
     }
 
     #[test]

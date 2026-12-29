@@ -1,4 +1,5 @@
 mod menu;
+pub(crate) mod portable;
 use crate::engine::session::{Desktop, Node, Op, Result};
 mod appmatch;
 pub(crate) mod setting;

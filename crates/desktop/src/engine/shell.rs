@@ -413,6 +413,7 @@ fn local_hearing_shell_search_scope() {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Job {
+    pub review: crate::platform::portable::Review,
     pub line: String,
     /// What may be started. Empty: anything, because the person said yes to it.
     pub programs: Vec<String>,

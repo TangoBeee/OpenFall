@@ -617,6 +617,10 @@ impl Worker {
         let tx_ev = ev_tx;
         let tx_wake = wake;
         std::thread::spawn(move || {
+            use std::time::Instant;
+            let start = || super::whisper::server::Server::start(&cli,&model,silero.as_deref());
+            let mut server = start();
+            let mut failed = Instant::now();
             while !tx_stop.load(Ordering::Relaxed) {
                 match job_rx.recv_timeout(std::time::Duration::from_millis(150)) {
                     Ok((mut number, mut is_final, mut samples)) => {
@@ -631,13 +635,16 @@ impl Worker {
                         if tx_stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        match super::whisper::transcribe_samples(
-                            &cli,
-                            &model,
-                            silero.as_deref(),
-                            &samples,
-                            "Openfall",
-                        ) {
+                        if server.is_none() && super::whisper::server::retry(failed,Instant::now()) {
+                            server = start();
+                            failed = Instant::now();
+                        }
+                        let heard = server.as_mut().and_then(|s| s.hear(&samples,&tx_stop));
+                        if tx_stop.load(Ordering::Relaxed) { break; }
+                        match heard.map(Ok).unwrap_or_else(|| {
+                            if server.take().is_some() { failed = Instant::now(); }
+                            super::whisper::transcribe_samples(&cli,&model,silero.as_deref(),&samples,"Openfall")
+                        }) {
                             Ok(text) if !text.is_empty() => {
                                 let ev = if let Some(number) = number {
                                     EarEvent::CheckedSpeech(number, text)

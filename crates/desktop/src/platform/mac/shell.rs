@@ -143,7 +143,7 @@ mod tests {
         fn run(&self, line: &str, read: &[&str], take: &[&str], change: &[&str]) -> (String, String, Option<i32>) {
             let all = |l: &[&str]| l.iter().map(|p| self.at(p)).collect::<Vec<_>>();
             let programs = crate::engine::shell::plan(line).map(|p| if p.unknown.is_some() { vec![] } else { p.programs }).unwrap_or_else(|_| vec!["true".into()]);
-            let job = Job { line: line.into(), programs, read: all(read), take: all(take), change: all(change), trash: false };
+            let job = Job { line: line.into(), programs, read: all(read), take: all(take), change: all(change), review: Default::default(), trash: false };
             let ran = run(&job, &self.0, &|| false).unwrap();
             (String::from_utf8_lossy(&ran.out).trim().into(), String::from_utf8_lossy(&ran.err).trim().into(), ran.code)
         }

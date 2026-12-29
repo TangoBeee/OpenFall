@@ -1,6 +1,9 @@
 #![cfg_attr(target_os = "macos", allow(dead_code))]
 //! Local speech recognition via whisper.cpp (MIT) and Silero VAD (MIT).
-//! Only the private temporary WAV path and local model paths go to the local executable.
+//! PCM goes over stdin or a loopback connection.
+mod release;
+#[cfg(any(windows, target_os="linux", test))]
+pub(crate) mod server;
 
 use crate::engine::session::Result;
 use std::{
@@ -17,7 +20,7 @@ use std::{sync::mpsc, time::{Duration, Instant}};
 pub const MODEL_NAME: &str = "ggml-base.bin";
 pub const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
 pub const MODEL_SHA256: &str = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe";
-pub const MODEL_SIZE_LABEL: &str = "~148 MB";
+pub const MODEL_SIZE_LABEL: &str = "about 160 MB in all";
 pub const SILERO_NAME: &str = "ggml-silero-v5.1.2.bin";
 
 /// Cached flag: set to false if the installed `whisper-cli` rejects `--vad`.
@@ -31,6 +34,7 @@ pub enum ModelStatus {
 }
 
 pub fn find_cli() -> Option<PathBuf> {
+    if let Some(cli) = crate::providers::config_dir().and_then(|dir| release::installed(&dir)) { return Some(cli); }
     env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .filter(|dir| dir.is_absolute())
         .flat_map(|dir| ["whisper-cli", "whisper-cpp"].map(|name| dir.join(format!("{name}{}", env::consts::EXE_SUFFIX))))
@@ -58,7 +62,7 @@ pub fn find_silero_model() -> Option<PathBuf> {
 
 pub fn model_status() -> ModelStatus {
     if find_cli().is_none() {
-        ModelStatus::MissingCli
+        if release::available() { ModelStatus::NeedsConsent } else { ModelStatus::MissingCli }
     } else if find_model().is_some() {
         ModelStatus::Ready
     } else {
@@ -95,11 +99,13 @@ pub fn install_verified(
     if !agreed {
         return Err("Model download requires your agreement first.".into());
     }
+    if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("No verified release for this system.".into());
+    }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Cannot create model folder: {e}"))?;
     }
-    let part = dest.with_extension("bin.part");
-    let _ = fs::remove_file(&part);
+    let part = dest.with_extension(format!("{}.part", getrandom::u64().map_err(|_| "Cannot choose download path")?));
     let res = fetch(&part).and_then(|()| verify_sha256(&part, expected_sha256));
     if let Err(e) = res {
         let _ = fs::remove_file(&part);
@@ -114,36 +120,48 @@ pub fn install_verified(
 
 /// Fetch `ggml-base.bin` over HTTPS after explicit user agreement and check its SHA-256.
 pub fn download_model_with_consent(config_dir: &Path, agreed: bool) -> Result<PathBuf> {
-    let dest = config_dir.join(MODEL_NAME);
-    install_verified(&dest, MODEL_SHA256, agreed, |part| {
-        let mut cmd = Command::new("curl");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let status = cmd
-            .args([
-                "-q",
-                "--fail",
-                "--location",
-                "--silent",
-                "--show-error",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--output",
-            ])
-            .arg(part)
-            .arg(MODEL_URL)
-            .status()
-            .map_err(|e| format!("Cannot start curl to download model: {e}"))?;
-        if !status.success() {
-            return Err("Could not download the local speech model.".into());
-        }
-        Ok(())
-    })
+    if !agreed { return Err("Local voice needs permission to download.".into()); }
+    if find_cli().is_none() { release::install(config_dir, agreed)?; }
+    if let Some(model) = find_model() { return Ok(model); }
+    install_verified(&config_dir.join(MODEL_NAME), MODEL_SHA256, agreed, |part| fetch(part,MODEL_URL))
+}
+
+fn system_tool(name: &str) -> Result<Command> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let root = env::var_os("SystemRoot").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or("Cannot find Windows")?;
+        let mut cmd = Command::new(root.join("System32").join(format!("{name}.exe")));
+        cmd.creation_flags(0x08000000);
+        Ok(cmd)
+    }
+    #[cfg(not(windows))]
+    Ok(Command::new(name))
+}
+
+fn fetch(part: &Path, url: &str) -> Result<()> {
+    let mut cmd = system_tool("curl")?;
+    let status = cmd
+        .args([
+            "-q",
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--output",
+        ])
+        .arg(part)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("Cannot start curl to download local speech: {e}"))?;
+    if !status.success() {
+        return Err("Could not download local speech.".into());
+    }
+    Ok(())
 }
 
 pub fn build_args(model: &Path, wav: &Path, silero: Option<&Path>, prompt: &str, use_vad: bool) -> Vec<String> {
@@ -205,7 +223,7 @@ pub fn transcribe_samples(
     if samples.len() < 1600 {
         return Ok(String::new());
     }
-    let wav = Wav::create(samples)?;
+    let wav = wav_bytes(samples);
     let try_vad = silero.is_some() && CLI_SUPPORTS_VAD.load(Ordering::Relaxed);
     let run = |use_vad: bool| {
         let mut cmd = Command::new(cli);
@@ -214,9 +232,18 @@ pub fn transcribe_samples(
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        cmd.args(build_args(model, &wav.0, silero, prompt, use_vad))
-            .output()
-            .map_err(|e| format!("Cannot start whisper.cpp: {e}"))
+        use std::process::Stdio;
+        let mut child = cmd.args(build_args(model, Path::new("-"), silero, prompt, use_vad))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().map_err(|e| format!("Cannot start whisper.cpp: {e}"))?;
+        let wav = &wav;
+        let mut input = child.stdin.take().unwrap();
+        std::thread::scope(|scope| {
+            let write = scope.spawn(move || input.write_all(&wav[..]));
+            let out = child.wait_with_output().map_err(|e| e.to_string())?;
+            if out.status.success() { write.join().map_err(|_| "Speech input stopped")?.map_err(|e| e.to_string())?; }
+            Ok::<_,String>(out)
+        })
     };
     let mut output = run(try_vad)?;
     if !output.status.success() && try_vad {
@@ -274,43 +301,22 @@ fn record() -> Result<Vec<i16>> {
     Err("No complete utterance in 60 seconds. Speak and pause to finish.".into())
 }
 
-struct Wav(PathBuf);
-
-impl Wav {
-    fn create(samples: &[i16]) -> Result<Self> {
-        let id = getrandom::u64().map_err(|_| "Cannot generate a temporary filename.")?;
-        let path = env::temp_dir().join(format!("openfall-{id:016x}.wav"));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&path).map_err(|e| format!("Cannot create temporary WAV: {e}"))?;
-        let wav = Self(path);
-        let len = (samples.len() * 2) as u32;
-        let mut data = b"RIFF".to_vec();
-        data.extend((36 + len).to_le_bytes());
-        data.extend(b"WAVEfmt ");
-        data.extend(16u32.to_le_bytes()); // format chunk size
-        data.extend(1u16.to_le_bytes()); // PCM
-        data.extend(1u16.to_le_bytes()); // mono
-        data.extend(16_000u32.to_le_bytes());
-        data.extend(32_000u32.to_le_bytes());
-        data.extend(2u16.to_le_bytes()); // bytes per frame
-        data.extend(16u16.to_le_bytes());
-        data.extend(b"data");
-        data.extend(len.to_le_bytes());
-        data.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
-        let result = file.write_all(&data);
-        drop(file);
-        result.map_err(|e| format!("Cannot write temporary WAV: {e}"))?;
-        Ok(wav)
-    }
-}
-
-impl Drop for Wav {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+fn wav_bytes(samples: &[i16]) -> Vec<u8> {
+    let len = (samples.len() * 2) as u32;
+    let mut data = b"RIFF".to_vec();
+    data.extend((36 + len).to_le_bytes());
+    data.extend(b"WAVEfmt ");
+    data.extend(16u32.to_le_bytes()); // format chunk size
+    data.extend(1u16.to_le_bytes()); // PCM
+    data.extend(1u16.to_le_bytes()); // mono
+    data.extend(16_000u32.to_le_bytes());
+    data.extend(32_000u32.to_le_bytes());
+    data.extend(2u16.to_le_bytes()); // bytes per frame
+    data.extend(16u16.to_le_bytes());
+    data.extend(b"data");
+    data.extend(len.to_le_bytes());
+    data.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    data
 }
 
 #[cfg(test)]
@@ -318,15 +324,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn private_pcm_wav_is_removed_on_drop() {
-        let wav = Wav::create(&[1, -2]).unwrap();
-        let path = wav.0.clone();
-        let bytes = fs::read(&path).unwrap();
+    fn portable_regression_no_pin_no_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(install_verified(&dir.path().join("bundle"), "", true, |_| panic!("unverified download")).is_err());
+    }
+
+    #[test]
+    fn portable_regression_pcm_in_memory() {
+        let bytes = wav_bytes(&[1, -2]);
         assert_eq!(&bytes[..12], b"RIFF(\0\0\0WAVE");
         assert_eq!(&bytes[20..28], &[1, 0, 1, 0, 128, 62, 0, 0]);
         assert_eq!(&bytes[32..], b"\x02\0\x10\0data\x04\0\0\0\x01\0\xfe\xff");
-        drop(wav);
-        assert!(!path.exists());
     }
 
     #[test]

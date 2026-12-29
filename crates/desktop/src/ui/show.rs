@@ -458,7 +458,7 @@ pub fn nothing() {
 /// number goes back with the answer, so that a late one never belongs to another question.
 pub fn confirm(n: usize, question: &str, about: &str) {
     let plain = |s: &str, most: usize| s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(most).collect::<String>();
-    eprintln!("\u{1}confirm {}", serde_json::json!({"n": n, "question": plain(question, 200), "about": plain(about, 300)}));
+    eprintln!("\u{1}confirm {}", serde_json::json!({"n": n, "question": plain(question, 200), "about": plain(about, crate::engine::session::REVIEW_LIMIT)}));
 }
 /// That question is over, answered or not.
 pub fn settled(n: usize) { eprintln!("\u{1}settled {n}"); }

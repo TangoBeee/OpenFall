@@ -431,6 +431,7 @@ pub trait Desktop {
     /// The person's own folder.
     fn home(&self) -> Option<std::path::PathBuf> { crate::platform::folder_path("Home") }
     /// Run a command of the system, held to what the job allows, and give what it said.
+    fn portable_shell(&self) -> Option<crate::platform::portable::Shell> { None }
     fn command_line(&mut self, _job: &crate::engine::shell::Job, _stop: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> { Err("Commands are not run on this system. Do it by hand.".into()) }
     /// What is at these addresses, read without a browser, all at the same time and in their order. So
     /// many of them are enough.

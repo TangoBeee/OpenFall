@@ -42,6 +42,13 @@ pub(super) enum Course {
     Block(String),
 }
 impl Course {
+    pub(super) fn show_line(&mut self, line: &str) {
+        if let Course::Ask(q) = self {
+            q.about = format!("{} — {}",visible(line),q.why);
+            q.kind = None;
+        }
+    }
+
     /// For a preview, which sends nothing.
     pub fn risk(&self) -> Risk {
         match self {
@@ -54,6 +61,7 @@ impl Course {
     pub fn asks(&self) -> bool { matches!(self, Course::Ask(_)) }
 }
 
+pub(super) const UNCONFINED: &str = "Looks like a shell command without a sandbox. It can change files and use the network.";
 /// What the agent is told of a step that nobody asked for.
 const ASKS: &str = "Go on with what the request does ask for. Only if that cannot be done without this, give the same step once more: then the person is asked.";
 /// The same in auto mode, where nobody is asked: for what does no harm, and for all else.
@@ -139,6 +147,16 @@ impl Session {
         // The answer in a game that they asked to have played belongs to the game.
         if !flagged && step.node.is_some_and(|n| self.hands_in(n)) { return Course::Go; }
         let mut verdict = stakes::weigh(&step, &said, flagged);
+        let full = why.starts_with(UNCONFINED);
+        if why.starts_with("It reads what is in ") && step.again && self.desk.portable_shell().is_some() && !said.auto {
+            verdict = Verdict::Unasked(Kind::Read,format!("{why} Find the file the person named first"));
+        }
+        if full && !said.auto {
+            let typed = !said.spoken && !flagged && said.request.trim().strip_prefix("run ") == Some(step.text);
+            if !typed {
+                verdict = Verdict::Unasked(Kind::Shell,format!("{why} Try run files or do it by hand"));
+            }
+        }
         // A program that was installed for this very request is started anew as often as it takes.
         let app = step.app.split(" — ").next().unwrap_or_default();
         if !flagged && matches!(verdict, Verdict::Unasked(Kind::Close, _) | Verdict::Ask(Kind::Close, _)) && self.brought.iter().any(|a| a.eq_ignore_ascii_case(app)) { return Course::Go; }

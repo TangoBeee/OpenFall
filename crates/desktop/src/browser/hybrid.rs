@@ -139,6 +139,7 @@ impl Desktop for Hybrid {
     fn home(&self) -> Option<std::path::PathBuf> {
         self.native.home()
     }
+    fn portable_shell(&self) -> Option<crate::platform::portable::Shell> { self.native.portable_shell() }
     fn command_line(&mut self, job: &crate::engine::shell::Job, stop: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> {
         self.native.command_line(job, stop)
     }

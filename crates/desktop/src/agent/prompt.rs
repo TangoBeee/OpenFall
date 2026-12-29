@@ -73,7 +73,9 @@ run "du -sh ~/Downloads/* | sort -h | tail -5"   (runs a line for the shell of t
 "#, r#"- The smart way first: run, a menu command, a shortcut or fill does in one step what takes many clicks. By hand only when there is none.
 "#);
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
-pub const SYSTEM: &str = rules!("", r#"- The smart way first: a shortcut or fill does in one step what takes many clicks. By hand only when there is none.
+pub const SYSTEM: &str = rules!(r#"menu "Export as PDF" or menu "View > Sort By > Name" (app menu bar)
+run "COMMAND" (Windows/Linux: simple reads run at once. Use one program, no pipes without a sandbox. Use run files for changes. No network, elevation or deletion.)
+"#, r#"- The smart way first: run, a menu command, a shortcut or fill does in one step what takes many clicks. By hand only when there is none.
 "#);
 
 #[cfg(any(test,target_os = "android"))]

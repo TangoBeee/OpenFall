@@ -840,7 +840,7 @@ fn talk_and_questions_that_go_on() {
 
 /// Is this about files or the computer itself, and not about what is in front? A command finds that out.
 pub fn of_the_computer(request: &str) -> bool {
-    cfg!(target_os = "macos") && computer_words(request)
+    !cfg!(target_os = "android") && computer_words(request)
 }
 
 pub(crate) fn computer_words(request: &str) -> bool {

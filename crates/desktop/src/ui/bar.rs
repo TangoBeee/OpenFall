@@ -792,7 +792,7 @@ impl Bar {
         #[cfg(feature = "mic")]
         match crate::voice::whisper::model_status() {
             crate::voice::whisper::ModelStatus::MissingCli => {
-                self.result = "Install whisper.cpp (whisper-cli) for local voice, or type your request.".into();
+                self.result = "No verified whisper.cpp download for this system yet. Use an installed whisper-cli or type your request.".into();
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
             }
             crate::voice::whisper::ModelStatus::NeedsConsent => {

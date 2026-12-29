@@ -19,6 +19,7 @@ impl Native {
                     let bits = states(&p);
                     Entry(name(&p),enabled(bits),bits[0] & CHECKED != 0,kind == "menu")
                 }
+                "label" | "image" | "static" => return Some((Decoration, vec![])),
                 _ => return None,
             };
             Some((part, p.call("GetChildren", &()).ok()?))
@@ -49,9 +50,12 @@ impl Desktop for Native {
         }
         Ok(true)
     }
+    fn portable_shell(&self) -> Option<crate::platform::portable::Shell> { Some(crate::platform::portable::Shell::Linux) }
     fn command_line(&mut self, job: &crate::engine::shell::Job, stop: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> {
         if let Some(what) = job.line.strip_prefix("setting ") { return crate::platform::setting::run(what,stop); }
-        crate::platform::file_step::run(&job.line, &self.home().ok_or("There is no home folder")?, stop)
+        let home = self.home().ok_or("There is no home folder")?;
+        if job.line.starts_with("files ") { return crate::platform::file_step::run(&job.line, &home, stop); }
+        self.portable_shell().unwrap().run(job, &home, stop)
     }
     fn can_play(&self) -> bool { true }
     fn hands(&mut self) -> Result<Box<dyn crate::engine::session::Hands>> { Ok(Box::new(self.quick()?)) }

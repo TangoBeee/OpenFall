@@ -321,7 +321,7 @@ impl eframe::App for Bar {
                     if self.voice_consent {
                         ui.separator();
                         ui.label(format!(
-                            "Download local speech model ({}, {})? Its SHA-256 hash will be checked before use.",
+                            "Download {} and whisper.cpp if needed ({})? Each download is checked with SHA-256.",
                             crate::voice::whisper::MODEL_NAME,
                             crate::voice::whisper::MODEL_SIZE_LABEL
                         ));
@@ -354,7 +354,9 @@ impl eframe::App for Bar {
                         ui.separator();
                         ui.label(drawable(ctx, &prompt));
                         if !asking.confirm.about.is_empty() {
-                            ui.small(drawable(ctx, &asking.confirm.about));
+                            egui::ScrollArea::vertical().id_salt("approval").max_height(96.).show(ui, |ui| {
+                                ui.add(egui::Label::new(egui::RichText::new(&asking.confirm.about).small()).wrap());
+                            });
                         }
                         ui.horizontal(|ui| {
                             if ui.button("Deny").clicked() {

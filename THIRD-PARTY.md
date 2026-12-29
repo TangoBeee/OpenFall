@@ -45,7 +45,7 @@ numbers. The sentences come from:
 
 ## Local speech recognition (Windows and Linux)
 
-Openfall invokes `whisper.cpp` (`whisper-cli`) and optionally Silero VAD locally for speech recognition and speech-end detection on Windows and Linux.
+Openfall invokes `whisper.cpp` (`whisper-cli` and, when available, `whisper-server`) and optionally Silero VAD locally for speech recognition and speech-end detection on Windows and Linux.
 
 ### whisper.cpp
 

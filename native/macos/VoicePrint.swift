@@ -90,6 +90,7 @@ final class VoicePrintCapture {
 
 extension Composer {
   @objc func setupVoicePrint() {
+    guard voiceTyping == nil else { return }
     guard run == nil, running.isEmpty, live == nil, !recording, !away, captureID == nil, dragHelp == nil, selection == nil else { return }
     if let why = Ear.impossible { show(why); return }
     voiceEnrollment = []

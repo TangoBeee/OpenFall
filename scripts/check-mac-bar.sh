@@ -10,6 +10,17 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 dir=$(mktemp -d "$PWD/build/check.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
+# Run the field and pasteboard checks without starting AppKit.
+if [ "${1:-}" = typing ] && [ "$#" -eq 1 ]; then
+  { echo 'import Foundation'
+    sed -n '/^final class VoiceTyping {/,/^private enum TypingTarget {/ { /^private enum TypingTarget {/!p; }' native/macos/Listening.swift
+    sed -n '/^func checkVoiceTyping()/,/^}/p' native/macos/Checks.swift
+    echo 'checkVoiceTyping()'
+  } > "$dir/main.swift"
+  swiftc -module-cache-path "$PWD/build/swift-cache" "$dir/main.swift" -o "$dir/typing-check"
+  "$dir/typing-check"
+  exit 0
+fi
 # Exercise the launch path with a fake Process. No bar or watcher is started.
 if [ "${1:-}" = watch-launch ] && [ "$#" -eq 1 ]; then
   { echo 'import Foundation'; echo 'extension Composer {'

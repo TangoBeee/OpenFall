@@ -295,7 +295,7 @@ pub(crate) struct LastTextEdit {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Replacement { Selected, Typing, Page }
+pub enum Replacement { Selected, Typing, Page, #[cfg(any(test, windows, target_os = "linux"))] Dictation }
 
 #[derive(PartialEq)]
 #[cfg_attr(not(feature = "realtime"), allow(dead_code))]
@@ -548,6 +548,11 @@ pub trait Desktop {
     /// Full text and selected byte range of the focused editable field, if readable.
     fn focused_text(&mut self) -> Option<FocusedText> {
         None
+    }
+    /// With no field, identify the keyboard target without sending anything.
+    #[cfg(any(test,windows,target_os="linux"))]
+    fn dictation_keys(&mut self, _field: Option<usize>, _words: &str, _erase: usize) -> Result<usize> {
+        Err("Typing unavailable".into())
     }
     /// Select a byte range in the currently focused text field.
     fn set_text_range(&mut self, _before: &crate::engine::session::FocusedText, _range: std::ops::Range<usize>) -> Result<()> {

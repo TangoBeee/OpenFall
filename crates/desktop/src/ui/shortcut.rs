@@ -5,6 +5,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) fn typing_key(enabled: bool, bar: &str) -> &'static str {
+    if enabled && bar != "Ctrl-Alt-Space" { "Ctrl-Alt-Space" } else { "Off" }
+}
+
+pub(super) fn held_for_typing(ms: u128) -> bool { ms >= 300 }
+
+pub(super) fn release(id: i64, signal: &str) -> Option<bool> {
+    let (started, elapsed) = signal.split_once(' ')?;
+    (started.parse::<i64>().ok()? == id).then_some(held_for_typing(elapsed.parse().ok()?))
+}
+
+#[test]
+fn typing_shortcut_handoff() {
+    assert_eq!(typing_key(true,"Ctrl-Alt-Space"),"Off");
+    assert_eq!(typing_key(true,"Off"),"Ctrl-Alt-Space");
+    assert_eq!(typing_key(false,"Alt-Space"),"Off");
+    assert_eq!(release(20,"20 299"),Some(false));
+    assert_eq!(release(20,"20 300"),Some(true));
+    assert_eq!(release(20,"19 500"),None);
+    assert_eq!(release(20,"20 "),None);
+}
+
 /// Map a menu shortcut name to the XDG GlobalShortcuts portal trigger format.
 #[allow(dead_code)]
 pub fn portal_trigger(name: &str) -> Option<&'static str> {
@@ -278,69 +300,56 @@ pub fn run_agent() -> Result<(), String> {
     use std::time::Duration;
     let Some(_guard) = try_lock("shortcut-agent.lock") else { return Ok(()); };
     let dir = crate::providers::config_dir().ok_or("No settings directory")?;
-    let mut bound_key = String::new();
-    let mut poll: Option<super::summon::Poll> = None;
+    let mut bar = super::summon::Shortcut::new(Default::default());
+    let mut typing = super::summon::Shortcut::new(Default::default());
+    let mut bound = None;
+    let mut held = None;
     loop {
-        if !dir.join("shortcut-after-quit").exists() {
-            return Ok(());
+        if !dir.join("shortcut-after-quit").exists() { return Ok(()); }
+        let running = bar_running();
+        let wanted = if running { "Off" } else {
+            super::bar::shortcut(std::fs::read_to_string(dir.join("summon-shortcut")).unwrap_or_default().trim())
+        };
+        let dictate = held.is_some() || typing_key(!running && !dir.join("dictation-off").exists(),wanted) != "Off";
+        if bound != Some((wanted,dictate)) {
+            bar.set(wanted);
+            typing.set(if dictate { "Ctrl-Alt-Space" } else { "Off" });
+            bound = Some((wanted,dictate));
         }
-        if bar_running() {
-            // Yield the global hotkey while the bar itself is open.
-            poll = None;
-            bound_key.clear();
-            std::thread::sleep(Duration::from_millis(250));
-            continue;
-        }
-        let wanted = std::fs::read_to_string(dir.join("summon-shortcut"))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_else(|| "Alt-Space".into());
-        if wanted == "Off" {
-            poll = None;
-            bound_key.clear();
-            std::thread::sleep(Duration::from_millis(400));
-            continue;
-        }
-        if wanted != bound_key || poll.is_none() {
-            poll = None;
-            bound_key = wanted.clone();
-            if let Ok((p, _)) = super::summon::bind_global(&wanted) {
-                poll = Some(p);
-            } else {
-                std::thread::sleep(Duration::from_secs(2));
-                continue;
-            }
-        }
-        if let Some(read) = &mut poll {
-            match read() {
-                Ok(true) => {
-                    if bar_running() {
-                        let _ = signal_summon(&dir);
-                    } else if let Ok(exe) = std::env::current_exe() {
-                        let mut cmd = std::process::Command::new(exe);
-                        cmd.arg("--summoned")
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null());
-                        #[cfg(windows)]
-                        {
-                            use std::os::windows::process::CommandExt;
-                            cmd.creation_flags(0x08000000);
-                        }
-                        let _ = cmd.spawn();
-                        poll = None;
-                        bound_key.clear();
-                        std::thread::sleep(Duration::from_millis(400));
-                    }
+        let mut launch = None;
+        for (down,at) in typing.changes() {
+            if !down {
+                if let Some((id,when)) = held.take() {
+                    let elapsed = at.saturating_duration_since(when).as_millis();
+                    let _ = std::fs::write(dir.join("dictation-up"),format!("{id} {elapsed}"));
                 }
-                Ok(false) => std::thread::sleep(Duration::from_millis(40)),
-                Err(()) => {
-                    poll = None;
-                    bound_key.clear();
-                    std::thread::sleep(Duration::from_secs(1));
+            } else if dictate && !running && held.is_none() {
+                let when = at;
+                let id = chrono::Utc::now().timestamp_millis();
+                if let Some(target) = super::bar::typing_target() {
+                    held = Some((id,when));
+                    launch = Some(vec!["--dictation".to_owned(),id.to_string(),target.to_string()]);
                 }
             }
         }
+        if bar.pressed() && wanted != "Off" {
+            if bar_running() { let _ = signal_summon(&dir); }
+            else { launch = Some(vec!["--summoned".into()]); }
+        }
+        if let Some(args) = launch {
+            bar.set("Off");
+            if held.is_none() { typing.set("Off"); }
+            let mut cmd = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+            cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            let _ = cmd.spawn();
+            bound = None;
+        }
+        std::thread::sleep(Duration::from_millis(if running && held.is_none() { 250 } else { 35 }));
     }
 }
 

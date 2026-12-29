@@ -13,11 +13,11 @@ mod worker {
     use std::{sync::mpsc, time::Duration};
     use eframe::egui;
 
-    pub type Poll = Box<dyn FnMut() -> Result<bool, ()> + Send>;
+    pub type Poll = Box<dyn FnMut() -> Result<Option<bool>, ()> + Send>;
 
     pub struct Shortcut {
         keys: mpsc::Sender<&'static str>,
-        events: mpsc::Receiver<Option<String>>,
+        events: mpsc::Receiver<Result<(bool,std::time::Instant), String>>,
         pub status: String,
     }
 
@@ -27,16 +27,29 @@ mod worker {
             let (tx, events) = mpsc::channel();
             std::thread::spawn(move || {
                 let mut poll: Option<Poll> = None;
+                let mut retry = None;
                 loop {
-                    let event = match rx.recv_timeout(Duration::from_millis(50)) {
+                    let incoming = rx.recv_timeout(Duration::from_millis(25));
+                    let event = match incoming {
+                        Err(mpsc::RecvTimeoutError::Timeout) if retry.is_some_and(|(_,at)| std::time::Instant::now() >= at) => {
+                            let (name,_) = retry.take().unwrap();
+                            match bind_global(name) {
+                                Ok((read,note)) => { poll = Some(read); Err(note) }
+                                Err(reason) => Err(reason),
+                            }
+                        }
                         Ok(name) => {
+                            retry = None;
                             drop(poll.take());
                             if name == "Off" {
-                                Some("Global shortcut off.".into())
+                                Err("Global shortcut off.".into())
                             } else {
                                 match bind_global(name) {
-                                    Ok((read, note)) => { poll = Some(read); Some(note) }
-                                    Err(reason) => Some(reason),
+                                    Ok((read, note)) => { poll = Some(read); Err(note) }
+                                    Err(reason) => {
+                                        if reason == BUSY { retry = Some((name,std::time::Instant::now()+Duration::from_millis(400))); }
+                                        Err(reason)
+                                    }
                                 }
                             }
                         }
@@ -44,9 +57,9 @@ mod worker {
                         Err(_) => {
                             let Some(read) = &mut poll else { continue };
                             match read() {
-                                Ok(false) => continue,
-                                Ok(true) => None,
-                                Err(_) => { drop(poll.take()); Some("Shortcut connection lost.".into()) }
+                                Ok(None) => continue,
+                                Ok(Some(down)) => Ok((down,std::time::Instant::now())),
+                                Err(_) => { drop(poll.take()); Err("Shortcut connection lost.".into()) }
                             }
                         }
                     };
@@ -61,11 +74,17 @@ mod worker {
             let _ = self.keys.send(key);
         }
         pub fn pressed(&mut self) -> bool {
-            let mut pressed = false;
+            self.changes().iter().any(|e| e.0)
+        }
+        pub fn changes(&mut self) -> Vec<(bool,std::time::Instant)> {
+            let mut changes = Vec::new();
             for event in self.events.try_iter() {
-                if let Some(message) = event { self.status = message; } else { pressed = true; }
+                match event {
+                    Ok(down) => changes.push(down),
+                    Err(message) => self.status = message,
+                }
             }
-            pressed
+            changes
         }
     }
 
@@ -81,6 +100,7 @@ mod worker {
         use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
         #[link(name = "user32")]
         extern "system" {
+            fn GetAsyncKeyState(key: i32) -> i16;
             fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, key: u32) -> i32;
             fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
         }
@@ -88,10 +108,19 @@ mod worker {
         impl Drop for Held { fn drop(&mut self) { unsafe { UnregisterHotKey(0, 1); } } }
         if unsafe { RegisterHotKey(0, 1, mods | 0x4000, 0x20) } == 0 { return Err(BUSY.into()); }
         let held = Held;
+        let mut down = false;
         Ok((Box::new(move || {
             let _keep = &held;
             let mut message = MSG::default();
-            Ok(unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool())
+            if down && unsafe { GetAsyncKeyState(0x20) } >= 0 {
+                down = false;
+                return Ok(Some(false));
+            }
+            if unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool() {
+                down = true;
+                return Ok(Some(true));
+            }
+            Ok(None)
         }), "Global shortcut active.".into()))
     }
 
@@ -113,12 +142,25 @@ mod worker {
             c.grab_key(false, setup.roots[i].root, ModMask::from(mods | lock), space, GrabMode::ASYNC, GrabMode::ASYNC)
                 .map_err(|_| BUSY.to_owned())?.check().map_err(|_| BUSY.to_owned())?;
         }
+        let mut down = false;
         Ok((Box::new(move || {
-            let mut hit = false;
             while let Some(event) = c.poll_for_event().map_err(|_| ())? {
-                if matches!(event, Event::KeyPress(e) if e.detail == space) { hit = true; }
+                match event {
+                    Event::KeyPress(e) if e.detail == space && !down => {
+                        down = true;
+                        return Ok(Some(true));
+                    }
+                    Event::KeyRelease(e) if e.detail == space && down => {
+                        let keys = c.query_keymap().map_err(|_| ())?.reply().map_err(|_| ())?.keys;
+                        if keys[space as usize / 8] & (1 << (space % 8)) == 0 {
+                            down = false;
+                            return Ok(Some(false));
+                        }
+                    }
+                    _ => {}
+                }
             }
-            Ok(hit)
+            Ok(None)
         }), "Global shortcut active.".into()))
     }
 
@@ -172,15 +214,18 @@ mod worker {
             ("preferred_trigger", Value::from(trigger)),
         ]);
         call_req(&bus, &p, "BindShortcuts", &(&session, vec![("summon", opts)], "", HashMap::<&str, Value>::new()))?;
-        let (tx, rx) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel::<bool>();
         let bus_bg = bus.clone();
         let session_bg = session.clone();
         std::thread::spawn(move || {
             let Ok(p) = Proxy::new(&bus_bg, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.GlobalShortcuts") else { return };
-            let Ok(mut signals) = p.receive_signal("Activated") else { return };
+            let Ok(mut signals) = p.receive_all_signals() else { return };
             for msg in &mut signals {
                 let Ok((s, id, _, _)): Result<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>), _> = msg.body().deserialize() else { continue };
-                if s == session_bg && id == "summon" && tx.send(()).is_err() {
+                let down = match msg.header().member().map(|m| m.as_str()) {
+                    Some("Activated") => true, Some("Deactivated") => false, _ => continue,
+                };
+                if s == session_bg && id == "summon" && tx.send(down).is_err() {
                     break;
                 }
             }
@@ -190,20 +235,17 @@ mod worker {
         let guard = Guard(bus);
         Ok(Box::new(move || {
             let _keep = &guard;
-            let mut hit = false;
-            loop {
-                match rx.try_recv() {
-                    Ok(()) => hit = true,
-                    Err(mpsc::TryRecvError::Empty) => return Ok(hit),
-                    Err(mpsc::TryRecvError::Disconnected) => return Err(()),
-                }
+            match rx.try_recv() {
+                Ok(down) => Ok(Some(down)),
+                Err(mpsc::TryRecvError::Empty) => Ok(None),
+                Err(mpsc::TryRecvError::Disconnected) => Err(()),
             }
         }))
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub use worker::{bind_global, Poll, Shortcut};
+pub use worker::Shortcut;
 
 #[test]
 fn summon_keys_are_exact() {

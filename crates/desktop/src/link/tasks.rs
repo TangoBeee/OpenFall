@@ -106,7 +106,7 @@ fn picture() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn awake() -> bool {
+pub(crate) fn awake() -> bool {
     Command::new("loginctl").args(["show-session","self","-p","LockedHint","-p","Active"])
         .output().is_ok_and(|out| {
             let info = String::from_utf8_lossy(&out.stdout);
@@ -115,7 +115,7 @@ fn awake() -> bool {
 }
 
 #[cfg(windows)]
-fn awake() -> bool {
+pub(crate) fn awake() -> bool {
     #[link(name="user32")]
     extern "system" {
         fn OpenInputDesktop(flags:u32, inherit:i32, access:u32) -> isize;
@@ -133,7 +133,7 @@ fn awake() -> bool {
 }
 
 #[cfg(not(any(windows,target_os="linux")))]
-fn awake() -> bool { cfg!(target_os="macos") } // The Mac bar checks lock and sleep notifications.
+pub(crate) fn awake() -> bool { cfg!(target_os="macos") } // The Mac bar checks lock and sleep notifications.
 
 fn send(ch: &mut relay::Channel, value: Value) -> Result<()> {
     ch.send(&serde_json::to_vec(&value).map_err(|_| LOST)?)

@@ -44,6 +44,16 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     let event = NSAppleEventManager.shared().currentAppleEvent
     let login = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
     let summoned = CommandLine.arguments.contains(ShortcutAgent.flag)
+    if let i = CommandLine.arguments.firstIndex(of: ShortcutAgent.dictate) {
+      away = true
+      setupOnReturn = unfinishedSetup
+      let args = CommandLine.arguments.dropFirst(i + 1)
+      if args.count == 2, let pid = Int32(args.first!), let time = Double(args.last!),
+         NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+        typingKey(true, at: time, launching: true)
+      }
+      return
+    }
     if login || summoned {
       away = true
       setupOnReturn = unfinishedSetup
@@ -101,6 +111,8 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     menu.delegate = self
     item.menu = menu
     shortcut.name = setupDefaults.string(forKey: "openfall.shortcut") ?? "Option-Space"
+    shortcut.dictation = !setupDefaults.bool(forKey: ShortcutAgent.dictationOff)
+    shortcut.dictate = { [weak self] in self?.typingKey($0, at: $1) }
     shortcut.action = { [weak self] in
       guard let self, self.readyForShortcut else { return }
       self.summon()
@@ -110,7 +122,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     shortcut.register()
     claimKeys()
     refreshSymbol()
-    if !CommandLine.arguments.contains(ShortcutAgent.flag) || unfinishedSetup {
+    if !CommandLine.arguments.contains(ShortcutAgent.dictate) && (!CommandLine.arguments.contains(ShortcutAgent.flag) || unfinishedSetup) {
       checkUpdate()
       loadAgents()
     }
@@ -853,6 +865,14 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     voice.isEnabled = !locked && selection == nil
     voice.state = voiceMode ? .on : .off
     voice.toolTip = "With the microphone on, keep talking. Say “stop listening” to end. Speech becomes text on this Mac, and only requests go to the selected agent."
+    let dictate = row(shortcut.name == "Control-Option-Space" ? "Type by voice" : "Type by voice · Control-Option-Space","mic",#selector(toggleTypingKey))
+    dictate.state = shortcut.dictation ? .on : .off
+    let tidy = row("Tidy up long dictation","text.alignleft",#selector(toggleTidy))
+    tidy.state = setupDefaults.bool(forKey: "openfall.typing.tidy") ? .on : .off
+    tidy.toolTip = "Send pieces over 40 words to the selected model for punctuation."
+    if shortcut.dictation && !shortcut.dictationBound {
+      row(shortcut.name == "Control-Option-Space" ? "Control-Option-Space opens the bar" : "Control-Option-Space unavailable or in use","exclamationmark.triangle").isEnabled = false
+    }
     let printMenu = NSMenu()
     let printing = setting("Only my voice", voiceEnrollment != nil ? "Setting up" : voicePrint == nil ? "Off" : "On", "waveform")
     printing.submenu = printMenu
@@ -984,6 +1004,17 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     row("Close Openfall","xmark.circle",#selector(dismiss)).toolTip = closeHint
     row("Quit Openfall","power",#selector(quit)).keyEquivalent = "q"
   }
+  @objc func toggleTidy() {
+    let key = "openfall.typing.tidy"
+    setupDefaults.set(!setupDefaults.bool(forKey: key), forKey: key)
+  }
+  @objc func toggleTypingKey() {
+    shortcut.dictation.toggle()
+    setupDefaults.set(!shortcut.dictation, forKey: ShortcutAgent.dictationOff)
+    if !shortcut.dictation { endTypingVoice() }
+    shortcut.register()
+    claimKeys()
+  }
   @objc func setShortcut(_ item:NSMenuItem) {
     shortcut.name = item.title
     setupDefaults.set(shortcut.name, forKey: "openfall.shortcut")
@@ -1005,6 +1036,8 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   /// type or a task leaves nothing to type into, it puts the island away.
   func summon() {
     guard !leaving else { return }
+    endTypingVoice()
+    clearTypingLine()
     let showing = panel.isVisible
     comeBack(summoned: true)
     if settingUp || dragHelp != nil { resumeSetup(); return }
@@ -1384,7 +1417,7 @@ extension Composer {
     #endif
   }
   @objc func takeKeys() {
-    guard !leaving, shortcut.failed else { return }
+    guard !leaving, shortcut.failed || shortcut.dictation && !shortcut.dictationBound else { return }
     shortcut.register()
     warnShortcut()
   }

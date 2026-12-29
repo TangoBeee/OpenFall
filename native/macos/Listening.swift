@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Carbon
 import IOKit.pwr_mgt
 import Speech
 
@@ -157,7 +158,8 @@ extension Composer {
       return
     }
     #endif
-    let open = listening && !away && live == nil && !recording && attended
+    if voiceTyping != nil && (!attended || live != nil || recording) { endTypingVoice() }
+    let open = voiceTyping != nil || listening && !away && live == nil && !recording && attended
     if open, ear == nil {
       openEar()
       log("microphone open")
@@ -184,32 +186,45 @@ extension Composer {
     ear.voicePrint = voicePrint
     ear.enrolling = voiceEnrollment != nil
     ear.onVoiceSample = { [weak self] in self?.enrollVoice($0, $1) }
-    ear.onVoiceNotice = { [weak self] in self?.show($0) }
+    ear.onVoiceNotice = { [weak self] notice in
+      guard let self else { return }
+      if self.voiceTyping != nil { self.showTyping(notice) } else { self.show(notice) }
+    }
     ear.onVoiceStart = { [weak self] in
-      guard let self, self.run == nil, self.warm == nil, self.moment.together else { return }
+      guard let self, self.voiceTyping == nil, self.run == nil, self.warm == nil, self.moment.together else { return }
       self.prewarm()
     }
     // To look for the voice takes a moment, which nobody should wait for later.
     DispatchQueue.global(qos: .utility).async { _ = Speaker.best }
     ear.onWords = { [weak self] in self?.heardSoFar($0) }
     ear.onPause = { [weak self] in
-      guard let self else { return }
+      guard let self, self.voiceTyping == nil else { return }
       if Ear.meaning($0, self.moment) == .stop { self.heardSoFar($0) } else { self.mayBeAll($0, sure: $1) }
     }
-    ear.onOpening = { [weak self] in self?.heardSoFar($0 + " and") }
+    ear.onOpening = { [weak self] text in
+      guard let self, self.voiceTyping == nil, !VoiceCommand.starts(Ear.bare(text)) else { return }
+      self.heardSoFar(text + " and")
+    }
     ear.onSaid = { [weak self] in self?.heard($0, also: $1, sure: $2) }
     ear.onLevel = { [weak self, weak ear] level in
       guard let self, let ear, self.ear === ear else { return }
+      if let mode = self.voiceTyping {
+        if level > 0 { mode.lastSound = self.now }
+        self.island.typingLevel(level)
+        return
+      }
       if self.shortcutListening, ear.receivedSound, self.field.placeholderAttributedString?.string == ShortcutVoice.starting, self.run == nil { self.rest() }
       self.mic.hear(level)
     }
     ear.onTrouble = { [weak self] why in
       guard let self else { return }
+      if self.voiceTyping != nil { return }
       self.trouble = why
       self.log(why ?? "hearing again")
       if self.run == nil { self.rest() }
     }
     #if !CHECK_UI
+    ear.typingHints = voiceTyping?.hints
     ear.start()
     #endif
     if let front = NSWorkspace.shared.frontmostApplication, front != .current { expect(front.processIdentifier) }
@@ -341,6 +356,11 @@ extension Composer {
   }
   /// Words of a sentence that is still being said.
   func heardSoFar(_ text: String) {
+    if let mode = voiceTyping {
+      mode.lastSound = now
+      if !mode.blocked { showTyping(text) }
+      return
+    }
     dropCheck()
     guard selection == nil, captureID == nil, live == nil else { return }
     if speaker.on { interrupted(text); return }
@@ -355,6 +375,7 @@ extension Composer {
     }
     // Whoever is at work with it may be about to ask for something: the agent gets ready while they speak.
     if run == nil, warm == nil, moment.together || Ear.named(text) { prewarm() }
+    if shortcut.dictation && VoiceCommand.starts(Ear.bare(text)) { return }
     let meaning = Ear.meaning(text, moment)
     if case .request(let words) = meaning { follow(text, words) }
     switch meaning {
@@ -412,7 +433,7 @@ extension Composer {
   /// The voice paused as it does at the end of a sentence. Until that is certain the waiting engine
   /// thinks about it already, and does nothing.
   func mayBeAll(_ text: String, sure: Double? = nil) {
-    guard !offered, selection == nil, captureID == nil, live == nil, run == nil, browserTarget == nil, let ear, ear.sureOfEnd, sure ?? 1 >= Ear.Moment.clear,
+    guard voiceTyping == nil, !shortcut.dictation || !VoiceCommand.starts(Ear.bare(text)), !offered, selection == nil, captureID == nil, live == nil, run == nil, browserTarget == nil, let ear, ear.sureOfEnd, sure ?? 1 >= Ear.Moment.clear,
       case .request(let words) = Ear.meaning(text, moment), Ear.words(words).count >= 3, !Ear.unfinished(text, 1), !Ear.bareOpen(text),
       warmable.contains(agent), surelyMine(text, words) else { return }
     if warm == nil { prewarm() }
@@ -427,6 +448,16 @@ extension Composer {
   static func oneLine(_ s: String, _ most: Int) -> String { String(s.split(whereSeparator: { $0.isNewline }).joined(separator: " ").prefix(most)) }
   /// A finished sentence, the other ways it was written down, and how sure recognition was of it.
   func heard(_ said: String, also others: [String] = [], sure: Double? = nil, fromOffer: Bool = false) {
+    if let mode = voiceTyping { writeVoice(said, mode); return }
+    if !fromOffer, VoiceCommand.parse(Ear.bare(said)) == .start {
+      dropCheck()
+      if held { tell("go"); held = false }
+      if fed && run == nil { dropWarm() }
+      guard shortcut.dictation else { return }
+      typingKey(true)
+      voiceTyping?.pressed = nil
+      return
+    }
     dropCheck()
     guard selection == nil, captureID == nil, live == nil else { return }
     defer { held = false }
@@ -646,5 +677,505 @@ extension Composer {
     // Say so at once: the person must see that they were heard. Not about what may have been talk.
     if !perhaps { mention("Got it"); doubted = false }
     if !cancelled { tell((perhaps ? "perhaps " : "more ") + ([line] + also).joined(separator: "\u{1f}")) }
+  }
+}
+
+final class VoiceTyping {
+  struct Field: Equatable {
+    let value: String
+    let selection: NSRange
+    var offset = 0
+    var opaque = false
+    func matches(_ other: Field) -> Bool {
+      guard offset + selection.location == other.offset + other.selection.location,
+        selection.length == other.selection.length, opaque == other.opaque else { return false }
+      let count = min(selection.location, other.selection.location) + selection.length
+      return value.utf16.dropFirst(selection.location + selection.length - count).prefix(count)
+        .elementsEqual(other.value.utf16.dropFirst(other.selection.location + selection.length - count).prefix(count))
+    }
+    func replacing(_ words: String) -> Field {
+      Field(value: (value as NSString).replacingCharacters(in: selection, with: words),
+            selection: NSRange(location: selection.location + words.utf16.count, length: 0), offset: offset, opaque: opaque)
+    }
+  }
+  enum Focus { case here(Field), moved, forbidden, unavailable }
+  enum Edit { case direct, pasted, failed }
+  enum Outcome: Equatable { case wrote(String), copied, stop, failed, ignored }
+  var waiting: [(UUID, String?)] = []
+  var drained = false
+  static func long(_ text: String) -> Bool {
+    text.split(maxSplits: 41, whereSeparator: { $0.isWhitespace }).count > 40
+  }
+  var hints: [String] = []
+  static func hints(_ data: Data) -> [String] {
+    guard let memory = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      memory["off"] as? Bool != true, let facts = memory["facts"] as? [Any] else { return [] }
+    return facts.reversed().compactMap { fact -> String? in
+      guard let fact = fact as? String,
+        let phrase = fact.range(of: #"(?i)\b(?:called|named)\s+"#, options: .regularExpression) else { return nil }
+      let name = fact[phrase.upperBound...].trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+      return !name.isEmpty && name.count <= 64 && name.split(separator: " ").count <= 5 ? name : nil
+    }.prefix(20).map { $0 }
+  }
+  var expected: Field
+  var read: () -> Focus
+  var replace: (Field, Field, String) -> Edit
+  var copy: (String) -> Bool
+  var pressed: Double?
+  var lastSound: Double
+  var finishing = false, blocked = false, pasted = false
+  private var undo: (NSRange, String)?
+  private var copied = ""
+  init(_ field: Field, now: Double, read: @escaping () -> Focus,
+       replace: @escaping (Field, Field, String) -> Edit, copy: @escaping (String) -> Bool) {
+    expected = field
+    lastSound = now
+    self.read = read
+    self.replace = replace
+    self.copy = copy
+  }
+  func released(_ time: Double) -> Bool {
+    guard let start = pressed else { return false }
+    pressed = nil
+    lastSound = time
+    return time >= start + 0.3
+  }
+  func silent(_ time: Double) -> Bool { pressed == nil && time >= lastSound + 8 }
+  static func format(_ said: String, after prefix: String) -> String {
+    func joined(_ c: Character?) -> Bool {
+      guard let n = c?.unicodeScalars.first?.value else { return false }
+      return (0xe00...0xe7f).contains(n) || (0x3040...0x30ff).contains(n) ||
+        (0x3400...0x9fff).contains(n) || (0x20000...0x323af).contains(n)
+    }
+    var text = "", space = false
+    for part in said.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline }).enumerated() {
+      if part.offset > 0 { text += "\n"; space = false }
+      for word in part.element.split(whereSeparator: { $0.isWhitespace }) {
+        // "um" is also a word, in German and Portuguese: then no comma follows it.
+        let bare = word.lowercased().trimmingCharacters(in: .punctuationCharacters)
+        if ["uh","umm","uhh"].contains(bare) || bare == "um" && bare.count < word.count { continue }
+        if space && !(joined(text.last) && joined(word.first)) { text += " " }
+        text += word
+        space = true
+      }
+    }
+    guard let first = text.first, !text.unicodeScalars.contains(where: { $0 != "\n" && CharacterSet.controlCharacters.contains($0) }) else { return "" }
+    let last = prefix.last { !$0.isWhitespace || $0.isNewline }
+    if last == nil || last.map({ ".!?。！？।".contains($0) }) == true || last?.isNewline == true {
+      text = first.uppercased() + text.dropFirst()
+    }
+    guard let prev = prefix.last, !prev.isWhitespace, !"([{‘“/—-".contains(prev),
+      !".,?!:;)]}’。！？、，".contains(first) else { return text }
+    if "。！？、，".contains(prev) { return text }
+    if first.isNewline || joined(prev) || joined(first) { return text }
+    return " " + text
+  }
+  var activity: () -> [UInt32] = { [] }
+  private var stamp: [UInt32] = []
+  func receive(_ said: String) -> Outcome {
+    let command = VoiceCommand.parse(said)
+    if command == .stop { return .stop }
+    if blocked { return .ignored }
+    let focus = read()
+    let scratch = command == .scratch
+    let input = activity()
+    if case .here(let field) = focus, input != stamp || !(field.opaque && expected.opaque || field.matches(expected)) {
+      undo = nil
+      expected = field
+    }
+    let before = (expected.value as NSString).substring(to: expected.selection.location)
+    let words: String
+    var target = expected
+    switch command {
+    case .scratch:
+      guard let (range, old) = undo, copied.isEmpty else { return .ignored }
+      target = Field(value: expected.value, selection: range, offset: expected.offset, opaque: expected.opaque)
+      words = old
+    case .line: words = "\n"
+    case .paragraph: words = "\n\n"
+    default:
+      words = Self.format(said, after: copied.isEmpty ? before : copied)
+      if words.isEmpty { return .ignored }
+    }
+    switch focus {
+    case .forbidden, .unavailable: return .failed
+    case .here where copied.isEmpty:
+      let edit = replace(expected, target, words)
+      guard edit != .failed else { return .failed }
+      let next = target.replacing(words)
+      stamp = input
+      pasted = edit == .pasted && !expected.opaque
+      if edit == .direct {
+        guard case .here(let actual) = read(), actual.matches(next) else { return .failed }
+      }
+      undo = scratch ? nil : (NSRange(location: target.selection.location, length: words.utf16.count),
+                             (target.value as NSString).substring(with: target.selection))
+      expected = next
+      return .wrote(scratch ? "Removed" : words)
+    case .moved, .here:
+      guard !scratch else { return .ignored }
+      copied += words
+      return copy(copied) ? .copied : .failed
+    }
+  }
+}
+
+enum VoiceCommand: Int {
+  case start, stop, line, paragraph, scratch
+  private static let commands = [
+    "type what I say|stop typing|new line|new paragraph|scratch that",
+    "schreib was ich sage|hör auf zu schreiben|neue zeile|neuer absatz|streich das",
+    "escribe lo que digo|deja de escribir|nueva línea|nuevo párrafo|borra eso",
+    "écris ce que je dis|arrête d’écrire|nouvelle ligne|nouveau paragraphe|efface ça",
+    "scrivi quello che dico|smetti di scrivere|nuova riga|nuovo paragrafo|cancella quello",
+    "digite o que eu disser|pare de digitar|nova linha|novo parágrafo|apague isso",
+    "typ wat ik zeg|stop met typen|nieuwe regel|nieuwe alinea|schrap dat",
+    "skriv vad jag säger|sluta skriva|ny rad|nytt stycke|stryk det",
+    "pisz co mówię|przestań pisać|nowa linia|nowy akapit|usuń to",
+    "söylediklerimi yaz|yazmayı bırak|yeni satır|yeni paragraf|bunu sil",
+    "пиши что я говорю|перестань печатать|новая строка|новый абзац|удали это",
+    "пиши що я кажу|припини друкувати|новий рядок|новий абзац|видали це",
+    "जो मैं बोलूं लिखो|लिखना बंद करो|नई लाइन|नया पैराग्राफ|इसे मिटाओ",
+    "jo main bolun likho|likhna band karo|nayi line|naya paragraph|ise mitao",
+    "আমি যা বলি লেখো|লেখা বন্ধ করো|নতুন লাইন|নতুন অনুচ্ছেদ|এটা মুছে দাও",
+    "நான் சொல்வதை எழுது|எழுதுவதை நிறுத்து|புதிய வரி|புதிய பத்தி|அதை நீக்கு",
+    "నేను చెప్పేది రాయి|రాయడం ఆపు|కొత్త పంక్తి|కొత్త పేరా|అది తొలగించు",
+    "اكتب ما أقول|توقف عن الكتابة|سطر جديد|فقرة جديدة|احذف ذلك",
+    "כתוב מה שאני אומר|הפסק להקליד|שורה חדשה|פסקה חדשה|מחק את זה",
+    "私の言うことを入力して|入力をやめて|改行|新しい段落|今のを消して",
+    "输入我说的话|停止输入|换行|新段落|删掉刚才的",
+    "내가 하는 말을 입력해|입력 중지|줄 바꿈|새 단락|방금 말한 거 지워",
+    "ketik apa yang saya katakan|berhenti mengetik|baris baru|paragraf baru|hapus itu",
+    "gõ những gì tôi nói|dừng nhập|dòng mới|đoạn mới|xóa cái đó"
+  ].reduce(into: [String: VoiceCommand]()) { table, row in
+    for (i, phrase) in row.split(separator: "|").enumerated() { table[key(String(phrase))] = VoiceCommand(rawValue: i) }
+  }
+  private static func key(_ text: String) -> String {
+    text.lowercased().replacingOccurrences(of: "’", with: "'")
+      .split { $0.isWhitespace || ".,!?।。！？،".contains($0) }.joined(separator: " ")
+  }
+  static func starts(_ text: String) -> Bool {
+    let prefix = key(text)
+    return !prefix.isEmpty && commands.contains { $0.value == .start && ($0.key == prefix || $0.key.hasPrefix(prefix + " ")) }
+  }
+  static func parse(_ text: String) -> VoiceCommand? { commands[key(text)] }
+}
+
+enum TemporaryPaste {
+  static func send<T>(_ snapshot: T, stage: () -> Int?, change: @escaping () -> Int,
+                      restore: @escaping (T) -> Void, later: (@escaping () -> Void) -> Void,
+                      post: () -> Bool) -> Bool {
+    guard let own = stage() else { return false }
+    let putBack = { if change() == own { restore(snapshot) } }
+    guard change() == own, post() else { putBack(); return false }
+    later(putBack)
+    return true
+  }
+}
+
+private enum TypingTarget {
+  private static func pasteKey() -> CGKeyCode? {
+    guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+      let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+    let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
+    return withExtendedLifetime(source) {
+      guard let bytes = CFDataGetBytePtr(data) else { return nil }
+      let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+      for code: UInt16 in 0..<128 {
+        var dead: UInt32 = 0, count = 0, letter: UniChar = 0
+        if UCKeyTranslate(layout, code, UInt16(kUCKeyActionDisplay), UInt32(cmdKey >> 8), UInt32(LMGetKbdType()),
+          OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, 1, &count, &letter) == noErr, count == 1,
+          letter == 118 || letter == 86 { return code }
+      }
+      return nil
+    }
+  }
+  private static var pending: (() -> Void)?
+  private static func paste(_ words: String, post: () -> Bool) -> Bool {
+    pending?()
+    let board = NSPasteboard.general, before = board.changeCount
+    let items = board.pasteboardItems ?? []
+    guard !items.isEmpty || board.types?.isEmpty != false else { return false }
+    var saved: [NSPasteboardItem] = []
+    for item in items {
+      let copy = NSPasteboardItem()
+      for kind in item.types {
+        guard let data = item.data(forType: kind), copy.setData(data, forType: kind) else { return false }
+      }
+      saved.append(copy)
+    }
+    func restore(_ items: [NSPasteboardItem]) {
+      board.clearContents()
+      if !items.isEmpty { board.writeObjects(items) }
+    }
+    return TemporaryPaste.send(saved, stage: {
+      guard board.changeCount == before, ShortcutAgent.availableHere else { return nil }
+      board.clearContents()
+      guard board.setString(words, forType: .string) else { restore(saved); return nil }
+      return board.changeCount
+    }, change: { board.changeCount }, restore: restore, later: {
+      pending = $0
+      let own = board.changeCount
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+        if board.changeCount == own { pending?(); pending = nil }
+      }
+    }, post: post)
+  }
+  static func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
+    return value
+  }
+  static func focused(_ app: AXUIElement) -> AXUIElement? {
+    guard let field = attribute(app, kAXFocusedUIElementAttribute), CFGetTypeID(field) == AXUIElementGetTypeID() else { return nil }
+    return (field as! AXUIElement)
+  }
+  static func capture(_ now: Double) -> VoiceTyping? {
+    guard ShortcutAgent.availableHere, AXIsProcessTrusted(),
+      let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier, pid != getpid() else { return nil }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.1)
+    func window() -> AXUIElement? {
+      guard let w = attribute(app, kAXFocusedWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() else { return nil }
+      return (w as! AXUIElement)
+    }
+    guard let original = window() else { return nil }
+    let field = focused(app) ?? original
+    AXUIElementSetMessagingTimeout(field, 0.1)
+    let opaque = VoiceTyping.Field(value: "", selection: NSRange(location: 0, length: 0), opaque: true)
+    func read() -> VoiceTyping.Focus {
+      guard ShortcutAgent.availableHere, Composer.attended() else { return .forbidden }
+      guard let front = NSWorkspace.shared.frontmostApplication else { return .unavailable }
+      guard front.processIdentifier == pid, let active = window(), CFEqual(active, original),
+        CFEqual(focused(app) ?? active, field) else { return .moved }
+      guard attribute(field, kAXRoleAttribute) as? String != "AXSecureTextField",
+        attribute(field, kAXSubroleAttribute) as? String != "AXSecureTextField" else { return .forbidden }
+      var range = CFRange()
+      guard let selected = attribute(field, kAXSelectedTextRangeAttribute), CFGetTypeID(selected) == AXValueGetTypeID(),
+        AXValueGetValue(selected as! AXValue, .cfRange, &range),
+        range.location >= 0, range.length >= 0, range.length <= 8192 else { return .here(opaque) }
+      let start = max(0, range.location - 32)
+      var slice = CFRange(location: start, length: range.location - start + range.length)
+      var raw: CFTypeRef?
+      if let param = AXValueCreate(.cfRange, &slice),
+        AXUIElementCopyParameterizedAttributeValue(field, kAXStringForRangeParameterizedAttribute as CFString, param, &raw) == .success,
+        let text = raw as? String, text.utf16.count == slice.length {
+        return .here(.init(value: text, selection: NSRange(location: range.location - start, length: range.length), offset: start))
+      }
+      guard let size = attribute(field, kAXNumberOfCharactersAttribute) as? Int, (0...8192).contains(size),
+        let value = attribute(field, kAXValueAttribute) as? String, range.location <= value.utf16.count,
+        range.length <= value.utf16.count - range.location else { return .here(opaque) }
+      return .here(.init(value: value, selection: NSRange(location: range.location, length: range.length)))
+    }
+    func activity() -> [UInt32] {
+      [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].map {
+        CGEventSource.counterForEventType(.hidSystemState, eventType: $0)
+      }
+    }
+    guard case .here(let initial) = read() else { return nil }
+    var lastInput = activity()
+    let mode = VoiceTyping(initial, now: now, read: read, replace: { expected, target, words in
+      guard case .here(let current) = read(), expected.opaque ? current.opaque : current.matches(expected) else { return .failed }
+      var writable = DarwinBoolean(false)
+      if !expected.opaque { _ = AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute as CFString, &writable) }
+      if !writable.boolValue && target.selection != expected.selection && words.isEmpty {
+        let count = (target.value as NSString).substring(with: target.selection).count
+        guard lastInput == activity(), words.isEmpty, let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Delete), keyDown: true),
+          let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Delete), keyDown: false) else { return .failed }
+        down.flags = []; up.flags = []
+        for _ in 0..<count {
+          guard lastInput == activity(), ShortcutAgent.availableHere,
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+            let active = window(), CFEqual(active, original), CFEqual(focused(app) ?? active, field) else { return .failed }
+          down.postToPid(pid)
+          up.postToPid(pid)
+        }
+        return .pasted
+      }
+      if expected.selection != target.selection {
+        guard expected.selection.length == 0, expected.selection.location == NSMaxRange(target.selection) else { return .failed }
+        var range = CFRange(location: target.offset + target.selection.location, length: target.selection.length)
+        guard let raw = AXValueCreate(.cfRange, &range),
+          AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, raw) == .success,
+          case .here(let selected) = read(), selected.matches(target) else { return .failed }
+      }
+      if !writable.boolValue {
+        guard !words.isEmpty else { return .failed }
+        func ready() -> Bool {
+          guard case .here(let actual) = read() else { return false }
+          return target.opaque ? actual.opaque : actual.matches(target)
+        }
+        if let key = pasteKey(),
+          let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
+          let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false) {
+          let posted = paste(words) {
+            guard ready() else { return false }
+            lastInput = activity()
+            down.flags = .maskCommand
+            up.flags = .maskCommand
+            down.postToPid(pid)
+            up.postToPid(pid)
+            return true
+          }
+          if posted { return .pasted }
+        }
+        // No paste event was posted. Some layouts have no Command-V.
+        guard ready() else { return .failed }
+        lastInput = activity()
+        for letter in words {
+          guard lastInput == activity(), ShortcutAgent.availableHere,
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+            let active = window(), CFEqual(active, original), CFEqual(focused(app) ?? active, field),
+            let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+            let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else { return .failed }
+          let units = Array(letter.utf16)
+          down.flags = []; up.flags = []
+          down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+          up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+          down.postToPid(pid)
+          up.postToPid(pid)
+        }
+        return .pasted
+      }
+      guard case .here(let final) = read(), final.matches(target) else { return .failed }
+      lastInput = activity()
+      return AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, words as CFString) == .success ? .direct : .failed
+    }, copy: { text in
+      guard ShortcutAgent.availableHere, Composer.attended() else { return false }
+      NSPasteboard.general.clearContents()
+      return NSPasteboard.general.setString(text, forType: .string)
+    })
+    mode.activity = activity
+    return mode
+  }
+}
+
+extension Composer {
+  func typingKey(_ down: Bool, at time: Double? = nil, launching: Bool = false) {
+    if let mode = voiceTyping {
+      if down || mode.released(time ?? now) { finishTypingVoice() }
+      return
+    }
+    guard down, shortcut.dictation, (ear != nil || ShortcutAgent.availableHere), Self.attended(),
+      live == nil, !recording, selection == nil, captureID == nil, voiceEnrollment == nil else { return }
+    let start = time ?? now
+    if launching {
+      let age = now - start
+      guard (0...10).contains(age), ![CGEventType.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown].contains(where: {
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) + 0.005 < age
+      }) else { flashTyping("Focus changed"); return }
+    }
+    let mode: VoiceTyping
+    if let target = TypingTarget.capture(now) { mode = target }
+    else {
+      guard ear != nil else { flashTyping("Typing unavailable"); return }
+      mode = VoiceTyping(.init(value: "", selection: NSRange(location: 0, length: 0)), now: now,
+        read: { .unavailable }, replace: { _, _, _ in .failed }, copy: { _ in false })
+      mode.blocked = true
+    }
+    if ear == nil {
+      guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+        SFSpeechRecognizer.authorizationStatus() == .authorized, Ear.impossible == nil,
+        Mic.hasInput, !SoundUse.busyForTask else { flashTyping("Microphone unavailable"); return }
+    }
+    dropCheck()
+    if held { tell("go"); held = false }
+    if fed && run == nil { dropWarm() }
+    mode.pressed = start
+    voiceTyping = mode
+    #if !CHECK_UI
+    let root = ProcessInfo.processInfo.environment["OPENFALL_HOME"] ?? NSHomeDirectory() + "/Library/Application Support/Openfall"
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: root + "/memory.json")) {
+      mode.hints = VoiceTyping.hints(data)
+    }
+    #endif
+    if let ear { ear.typingHints = mode.hints; ear.drop() } else { openEar() }
+    showTyping(mode.blocked ? "Typing unavailable" : "Listening…")
+    let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self, weak mode] timer in
+      guard let self, let mode, self.voiceTyping === mode else { timer.invalidate(); return }
+      guard Self.attended(), self.ear != nil else { self.endTypingVoice(); return }
+      if !mode.blocked && !ShortcutAgent.availableHere {
+        mode.blocked = true
+        self.showTyping("Typing unavailable")
+      }
+      if mode.finishing { return }
+      if let pressed = mode.pressed, !CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_Space)) {
+        let up = self.now - CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyUp)
+        if mode.released(up >= pressed ? up : self.now) { self.finishTypingVoice() }
+      }
+      if mode.silent(self.now) { self.finishTypingVoice() }
+    }
+    typingTimer = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+  private func finishTypingVoice() {
+    guard let mode = voiceTyping, !mode.finishing else { return }
+    mode.finishing = true
+    ear?.finishTyping()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self, weak mode] in
+      guard let self, let mode, self.voiceTyping === mode else { return }
+      mode.drained = true
+      self.ear?.deliverTyping()
+      if self.voiceTyping === mode && mode.waiting.isEmpty { self.endTypingVoice() }
+    }
+  }
+  func endTypingVoice() {
+    guard voiceTyping != nil else { return }
+    typingTimer?.invalidate()
+    typingTimer = nil
+    voiceTyping = nil
+    ear?.typingHints = nil
+    if listening && !away { ear?.drop() }
+    else { ear?.stop(); ear = nil }
+    hideTypingSoon()
+  }
+  private func writeVoice(_ words: String, _ mode: VoiceTyping) {
+    let id = UUID()
+    #if !CHECK_UI
+    if !mode.blocked, VoiceTyping.long(words), setupDefaults.bool(forKey: "openfall.typing.tidy"),
+      case .here = mode.read() {
+      mode.waiting.append((id,nil))
+      let args = ["--tidy-dictation", agent, model]
+      let deadline = DispatchTime.now() + 2
+      func complete(_ answer: String) {
+        guard self.voiceTyping === mode, let i = mode.waiting.firstIndex(where: { $0.0 == id }), mode.waiting[i].1 == nil else { return }
+        mode.waiting[i].1 = answer.isEmpty || DispatchTime.now() > deadline ? words : answer
+        self.drainVoice(mode)
+      }
+      DispatchQueue.main.asyncAfter(deadline: deadline) { complete("") }
+      DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let text = self?.engine(args, input: words) ?? ""
+        DispatchQueue.main.async { complete(text) }
+      }
+      return
+    }
+    #endif
+    mode.waiting.append((id,words))
+    drainVoice(mode)
+  }
+  private func drainVoice(_ mode: VoiceTyping) {
+    while voiceTyping === mode, let words = mode.waiting.first?.1 {
+      mode.waiting.removeFirst()
+      insertVoice(words, mode)
+    }
+    if mode.drained && mode.waiting.isEmpty && voiceTyping === mode { endTypingVoice() }
+  }
+  private func insertVoice(_ words: String, _ mode: VoiceTyping) {
+    switch mode.receive(words) {
+    case .wrote(let text):
+      showTyping(text)
+      guard mode.pasted else { break }
+      let expected = mode.expected
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+        guard let self, self.voiceTyping == nil || self.voiceTyping === mode, mode.expected == expected else { return }
+        if case .here(let actual) = mode.read(), actual.matches(expected) { return }
+        if self.voiceTyping === mode { mode.blocked = true }
+        self.flashTyping("Couldn’t verify insertion")
+      }
+    case .copied: showTyping("Focus changed · Copied to clipboard")
+    case .failed: mode.blocked = true; showTyping("Couldn’t verify insertion")
+    case .stop: endTypingVoice()
+    case .ignored: if VoiceCommand.parse(words) == .scratch { showTyping("Can’t undo") }
+    }
   }
 }

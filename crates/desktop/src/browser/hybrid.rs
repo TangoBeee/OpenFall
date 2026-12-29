@@ -433,6 +433,11 @@ impl Desktop for Hybrid {
     fn hit(&mut self, x: f64, y: f64) -> Option<Node> {
         if self.in_browser() { None } else { self.native.hit(x, y) }
     }
+    #[cfg(any(test,windows,target_os="linux"))]
+    fn dictation_keys(&mut self, field: Option<usize>, words: &str, erase: usize) -> Result<usize> {
+        if self.in_browser() { return Err("No native field".into()); }
+        self.native.dictation_keys(field, words, erase)
+    }
     fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
         if self.on_ext { None }
         else if self.on_web { self.page()?.focused_range().map(|s| s.0) }

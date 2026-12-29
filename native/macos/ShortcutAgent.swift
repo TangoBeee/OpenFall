@@ -25,6 +25,11 @@ import Carbon
     source.setCancelHandler { Darwin.close(fd) }
     source.resume()
     location = source
+    keys.dictate = { [weak self] down, time in
+      if down, ShortcutAgent.availableHere, let front = NSWorkspace.shared.frontmostApplication {
+        self?.open([ShortcutAgent.dictate, String(front.processIdentifier), String(time)])
+      }
+    }
     keys.action = { [weak self] in self?.open() }
     DistributedNotificationCenter.default().addObserver(self, selector: #selector(refresh),
       name: ShortcutAgent.claim, object: nil, suspensionBehavior: .deliverImmediately)
@@ -83,15 +88,16 @@ import Carbon
       watching = nil
       pid = nil
       keys.name = defaults.string(forKey: "openfall.shortcut") ?? "Option-Space"
+      keys.dictation = !defaults.bool(forKey: ShortcutAgent.dictationOff)
       keys.register()
     }
   }
 
-  func open() {
+  func open(_ arguments: [String] = [ShortcutAgent.flag]) {
     guard valid() else { exit(0) }
     keys.press.opening()
     let config = NSWorkspace.OpenConfiguration()
-    config.arguments = [ShortcutAgent.flag]
+    config.arguments = arguments
     config.createsNewApplicationInstance = false
     config.activates = false
     NSWorkspace.shared.openApplication(at: home, configuration: config) { app, _ in

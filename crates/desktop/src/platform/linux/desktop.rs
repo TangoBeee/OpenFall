@@ -238,6 +238,20 @@ impl Desktop for Native {
     fn bring(&mut self, want: &dyn Fn(&Node) -> bool, nth: usize) -> Result<Option<bool>> {
         self.bring_into_view(want, nth)
     }
+    fn dictation_keys(&mut self, field: Option<usize>, words: &str, erase: usize) -> Result<usize> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
+        self.confirm_identity()?;
+        let id = self.voice_field().ok_or("Typing unavailable")?;
+        if !self.in_front() || field.is_some_and(|f| f != id) { return Err("Focus changed".into()); }
+        if field.is_some() {
+            for _ in 0..erase {
+                if !self.in_front() || self.voice_field() != Some(id) { return Err("Focus changed".into()); }
+                self.press("backspace")?;
+            }
+            if !words.is_empty() { self.dec()?.call::<_, _, ()>("GenerateKeyboardEvent", &(0i32, words, 4u32)).map_err(e)?; }
+        }
+        Ok(id)
+    }
     fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
         self.confirm_identity().ok()?;
         self.focused_text_state()
@@ -275,6 +289,15 @@ impl Desktop for Native {
                     |s, end| edit.call::<_, _, bool>("DeleteText", &(s, end)).map_err(e),
                     |at, text| edit.call::<_, _, bool>("InsertText", &(at, text, length(text, toolkit))).map_err(e),
                 )
+            }
+            crate::engine::session::Replacement::Dictation => {
+                self.keyboard_target()?;
+                if with.is_empty() {
+                    if !field.range.is_empty() { self.press("backspace")?; }
+                } else {
+                    self.dec()?.call::<_, _, ()>("GenerateKeyboardEvent", &(0i32, with, 4u32)).map_err(e)?;
+                }
+                Ok(true)
             }
             crate::engine::session::Replacement::Typing if !with.contains(char::is_control) => {
                 if with.is_empty() {

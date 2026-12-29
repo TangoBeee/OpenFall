@@ -230,6 +230,11 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var testVoiceSubmissions = [String](), testTold = [String]()
   #endif
   let shortcut = SummonShortcut()
+  var voiceTyping: VoiceTyping?
+  var typingTimer: Timer?
+  var typingLine: String?
+  var typingHide: DispatchWorkItem?
+  var typingRaised = false
   var shortcutScreen: NSScreen?
   var shortcutHint = false
   var agentProblem: String?
@@ -316,7 +321,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
       center.addObserver(forName: note, object: nil, queue: .main) { [weak self] _ in self?.deskAway(true) }
     }
     DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in self?.deskAway(true) }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.offerCheckpoint() }
+    if !CommandLine.arguments.contains(ShortcutAgent.dictate) {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.offerCheckpoint() }
+    }
     #endif
   }
 
@@ -1148,6 +1155,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     DispatchQueue.main.asyncAfter(deadline: .now() + Ghost.leaves) { NSApp.terminate(nil) }
   }
   @objc func toggleMic() {
+    if voiceTyping != nil { endTypingVoice(); return }
     dropCheck()
     if live != nil {
       stopLive()
@@ -1308,7 +1316,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
 if CommandLine.arguments == [CommandLine.arguments[0], "--mini-js"] { MiniJavaScript.serve(); exit(0) }
 
 let app = NSApplication.shared
-app.setActivationPolicy(.regular)
+if CommandLine.arguments.contains(ShortcutAgent.dictate) { app.setActivationPolicy(.accessory) }
+else { app.setActivationPolicy(.regular) }
 #if !CHECK_UI
 // A second copy must not stop work in the first one.
 if let other = NSRunningApplication.runningApplications(withBundleIdentifier: ShortcutAgent.domain).first(where: {
@@ -1328,6 +1337,7 @@ composer.installMenu()
   Bubble.announce = { _ in }
   if CommandLine.arguments.contains("--check-voice") {
     setbuf(stdout, nil)
+    checkVoiceTyping()
     checkSentences()
     checkMeaning()
     checkNames()

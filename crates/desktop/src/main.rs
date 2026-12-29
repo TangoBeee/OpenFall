@@ -89,6 +89,8 @@ fn run() -> Result<(), String> {
     }
     let demo = args.iter().any(|s| s == "--demo");
     match args.first().map(String::as_str) {
+        #[cfg(target_os="macos")]
+        Some("--tidy-dictation") => voice::tidy::helper(&args)?,
         Some("relay") => link::serve(&args[1..])?,
         Some("link") => link::command(&args[1..])?,
         Some("agents") => cli::agents::command(),
@@ -149,7 +151,7 @@ fn run() -> Result<(), String> {
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
         Some("--overlay") => overlay::run()?,
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
-        None => ui::run(false)?,
+        None | Some("--dictation") => ui::run(false)?,
         Some("--version" | "-V") => println!("openfall {}", env!("CARGO_PKG_VERSION")),
         _ => println!("{USAGE}"),
     }

@@ -188,7 +188,7 @@ impl Desktop for Computer {
     }
     fn replace_selection(&mut self, field: &FocusedText, with: &str, method: Replacement) -> Result<bool> {
         let mut s = self.0.borrow_mut();
-        let path = match method { Replacement::Selected => "selected", Replacement::Typing => "typing", Replacement::Page => "page" };
+        let path = match method { Replacement::Selected => "selected", Replacement::Typing => "typing", Replacement::Page => "page", Replacement::Dictation => "dictation" };
         s.log.push(format!("attempt {path}"));
         if s.rich == "moved" { s.text.as_mut().unwrap().field += 1; return Ok(false); }
         if s.rich == "changed" { s.formatting_kept = !s.formatting_kept; }

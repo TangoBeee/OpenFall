@@ -98,12 +98,23 @@ impl Native {
     }
 
     pub(super) fn focused_editable(&self) -> Option<(Id, bool, Vec<String>)> {
+        self.focused_field_for(false)
+    }
+
+    pub(super) fn voice_field(&self) -> Option<usize> {
+        let (id, secure, _) = self.focused_field_for(true)?;
+        (!secure).then(|| field_hash(&format!("{}{}",id.0,id.1.as_str())))
+    }
+
+    fn focused_field_for(&self, keyboard: bool) -> Option<(Id, bool, Vec<String>)> {
         let bus = self.bus().ok()?;
         let check = |id: &Id| -> FocusCheck<Vec<String>> {
             let Ok(p) = proxy(bus, id, ACCESS) else { return FocusCheck::NotFocused };
             let bits = states(&p)[0];
             if bits & FOCUSED == 0 { return FocusCheck::NotFocused; }
-            if role(&p).contains("password") { return FocusCheck::Password; }
+            let role = role(&p);
+            if role.contains("password") || role.is_empty() { return FocusCheck::Password; }
+            if keyboard { return FocusCheck::Editable(Vec::new()); }
             if bits & EDITABLE == 0 { return FocusCheck::NotFocused; }
             let ifaces: Vec<String> = p.call("GetInterfaces", &()).unwrap_or_default();
             if ifaces.iter().any(|s| s == TEXT) { FocusCheck::Editable(ifaces) } else { FocusCheck::NotFocused }

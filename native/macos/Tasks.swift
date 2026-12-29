@@ -195,7 +195,7 @@ extension Composer {
 
   func deskAway(_ away: Bool) {
     guard away || Self.attended() else { return }
-    if away { stopPhone(); dropWarm() }
+    if away { endTypingVoice(); clearTypingLine(); stopPhone(); dropWarm() }
     else if listening { tend() }
     for job in running where !job.cancelled {
       if let input = job.pipe { Self.write(away ? "\u{1}desk away" : "\u{1}desk back", to: input) }

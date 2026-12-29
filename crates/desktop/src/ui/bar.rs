@@ -10,9 +10,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod typing;
+pub(super) use typing::typing_target;
 const SHORTCUTS: [&str; 4] = ["Alt-Space", "Ctrl-Alt-Space", "Shift-Alt-Space", "Off"];
 
-fn shortcut(value: &str) -> &'static str {
+pub(super) fn shortcut(value: &str) -> &'static str {
     SHORTCUTS.into_iter().find(|s| *s == value).unwrap_or(SHORTCUTS[0])
 }
 
@@ -121,6 +123,11 @@ struct Bar {
     updating: bool,
     summon: super::summon::Shortcut,
     shortcut: &'static str,
+    typing_key: super::summon::Shortcut,
+    typing_launch: Option<(i64,u64)>,
+    dictate: bool,
+    tidy: bool,
+    dictation: Option<typing::Dictation>,
     resident: bool,
     pending_summon: bool,
     summon_seen: String,
@@ -245,16 +252,19 @@ impl Live {
 /// model connection is warm by the time they press Enter.
 struct Warm {
     key: (String, String),
-    child: Child,
-    input: ChildStdin,
+    early: mpsc::Sender<Option<String>>,
+    worker: thread::JoinHandle<io::Result<(Child,ChildStdin)>>,
     dir: PathBuf,
     born: Instant,
 }
 impl Warm {
-    fn send_early(&mut self, line: &str, begin: bool) {
+    fn send_early(&self, line: &str, begin: bool) {
         let tag = if begin { "\u{1}begin " } else { "\u{1}early " };
-        let _ = writeln!(self.input, "{tag}{}", line.replace(['\r', '\n'], " "));
-        let _ = self.input.flush();
+        let _ = self.early.send(Some(format!("{tag}{}", line.replace(['\r', '\n'], " "))));
+    }
+    fn claim(self) -> Option<(Child,ChildStdin)> {
+        self.early.send(None).ok()?;
+        self.worker.join().ok()?.ok()
     }
 }
 fn make_task_dir(id: &str, shared: bool) -> io::Result<PathBuf> {
@@ -408,10 +418,7 @@ impl Bar {
         self.drop_warm();
     }
     fn drop_warm(&mut self) {
-        if let Some(mut w) = self.warm.take() {
-            let _ = w.child.kill();
-            let _ = std::fs::remove_dir_all(&w.dir);
-        }
+        self.warm = None;
     }
     fn set_automatic(&mut self, on: bool) {
         self.offers_automatic = false;
@@ -764,11 +771,27 @@ impl Bar {
             return;
         }
         self.drop_warm();
-        let Ok(dir) = make_task_dir("warm", false) else { return };
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        let Ok(dir) = make_task_dir(&format!("warm-{n}"), false) else { return };
         let inside = self.inside();
-        self.warm = spawn(&key.0, &key.1, self.auto && inside, self.checks, self.automatic && inside, "warm", &dir)
-            .ok()
-            .map(|(child, input)| Warm { key, child, input, dir, born: Instant::now() });
+        let (auto,checks,starts) = (self.auto && inside,self.checks,self.automatic && inside);
+        let (early,lines) = mpsc::channel::<Option<String>>();
+        let (provider,model) = key.clone();
+        let folder = dir.clone();
+        let worker = thread::spawn(move || {
+            let (mut child,mut input) = spawn(&provider,&model,auto,checks,starts,"warm",&folder)?;
+            while let Ok(line) = lines.recv() {
+                let Some(line) = line else { return Ok((child,input)); };
+                let _ = writeln!(input,"{line}");
+                let _ = input.flush();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(folder);
+            Err(io::ErrorKind::Interrupted.into())
+        });
+        self.warm = Some(Warm { key, early, worker, dir, born: Instant::now() });
     }
     fn voice_context(&self) -> crate::voice::ear::BarVoiceContext {
         let active: Vec<&super::tasks::Work> = self.tasks.running.iter().filter(|w| !w.cancelled).collect();
@@ -818,11 +841,12 @@ impl Bar {
                     wake_ctx.request_repaint();
                 }));
                 let actions = self.ear.turn_on(self.started.elapsed().as_secs_f64());
-                if self.voice_enrollment.is_none() { self.apply_voice_actions(actions, ctx); }
+                if self.voice_enrollment.is_none() && self.dictation.is_none() { self.apply_voice_actions(actions, ctx); }
             }
         }
     }
     fn stop_listening(&mut self) {
+        if self.dictation.take().is_some_and(|m| m.launch.is_some()) { self.bind_typing(); }
         #[cfg(feature = "mic")]
         {
             self.ear_worker = None;
@@ -908,6 +932,7 @@ impl Bar {
                     }
                     _ => {}
                 }
+                if self.typing_event(&ev) { continue; }
                 let vctx = self.voice_context();
                 let now = self.started.elapsed().as_secs_f64();
                 let actions = self.ear.on_event(ev, now, &vctx);
@@ -919,6 +944,7 @@ impl Bar {
         use crate::voice::ear::BarVoiceAction;
         for action in actions {
             match action {
+                BarVoiceAction::Dictate => self.begin_typing(ctx,false,None),
                 BarVoiceAction::Ignore => {}
                 BarVoiceAction::Prewarm => self.prewarm_now(),
                 BarVoiceAction::Early { line, begin } => {
@@ -1090,8 +1116,8 @@ impl Bar {
         let run_id = id.clone();
         std::thread::spawn(move || {
             let exec = || -> io::Result<Option<(End, Option<String>)>> {
-                let (mut child, mut input) = match warm {
-                    Some(w) => (w.child, w.input),
+                let (mut child, mut input) = match warm.and_then(Warm::claim) {
+                    Some(pair) => pair,
                     None => spawn(&key.0, &key.1, auto, checks, starts, &run_id, &dir)?,
                 };
                 if fired {
@@ -1364,7 +1390,7 @@ impl Drop for Bar {
             live.stop();
         }
         drop(self._bar_lock.take());
-        if self.resident && self.shortcut != "Off" {
+        if self.resident && (self.shortcut != "Off" || self.dictate) {
             super::shortcut::spawn_agent();
         }
     }
@@ -1445,7 +1471,15 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                     .map_or(SHORTCUTS[0], |value| shortcut(&value));
             let mut summon = super::summon::Shortcut::new(cc.egui_ctx.clone());
             if !review { summon.set(shortcut); }
+            let dictate = !review && !dir.as_ref().is_some_and(|d| d.join("dictation-off").exists());
+            let mut typing_key = super::summon::Shortcut::new(cc.egui_ctx.clone());
+            let typing_launch = if std::env::args().nth(1).as_deref() == Some("--dictation") {
+                std::env::args().nth(2).and_then(|v| v.parse().ok()).zip(std::env::args().nth(3).and_then(|v| v.parse().ok()))
+            } else { None };
+            if dictate && typing_launch.is_none() && shortcut != "Ctrl-Alt-Space" { typing_key.set("Ctrl-Alt-Space"); }
             Ok(Box::new(Bar {
+                typing_key, typing_launch, dictate, dictation: None,
+                tidy: !review && typing::tidy_enabled(),
                 shortcut, summon,
                 resident,
                 pending_summon: summoned && !review,

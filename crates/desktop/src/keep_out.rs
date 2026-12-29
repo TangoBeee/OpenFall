@@ -223,6 +223,11 @@ impl Desktop for Guard<'_> {
     fn reveal(&mut self, index: usize) -> Result<bool> { self.here()?; self.inner.reveal(index) }
     fn gesture(&mut self, kind: Gesture, from: Point, to: Option<Point>, gate: &dyn Gate) -> Result<()> { self.here()?; self.inner.gesture(kind, from, to, gate) }
     fn hit(&mut self, x: f64, y: f64) -> Option<Node> { self.here().ok()?; self.inner.hit(x, y) }
+    #[cfg(any(test,windows,target_os="linux"))]
+    fn dictation_keys(&mut self, field: Option<usize>, words: &str, erase: usize) -> Result<usize> {
+        self.here()?;
+        self.inner.dictation_keys(field, words, erase)
+    }
     fn focused_text(&mut self) -> Option<FocusedText> { self.here().ok()?; self.inner.focused_text() }
     fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> { self.here()?; self.inner.set_text_range(before, range) }
     fn text_format(&mut self, field: &FocusedText, range: std::ops::Range<usize>) -> Result<crate::engine::session::TextFormat> { self.here()?; self.inner.text_format(field, range) }

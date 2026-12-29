@@ -110,6 +110,7 @@ impl Watchdog {
 /// Events produced by the background audio + whisper worker.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EarEvent {
+    Drained,
     SpeechStarted,
     UnverifiedSpeech(u64),
     CheckedSpeech(u64, String),
@@ -141,6 +142,7 @@ pub struct BarVoiceContext {
 pub enum BarVoiceAction {
     /// Ambient talk not meant for Openfall: ignored with no trace of its words.
     Ignore,
+    Dictate,
     Prewarm,
     Early { line: String, begin: bool },
     DropWarm,
@@ -256,6 +258,7 @@ impl Listener {
             EarEvent::VoiceNotice(msg) => vec![BarVoiceAction::Status(msg.into())],
             #[cfg(all(feature = "mic", not(any(target_os = "macos", target_os = "android"))))]
             EarEvent::VoiceSample(..) => Vec::new(),
+            EarEvent::Drained => Vec::new(),
             EarEvent::Level(l) => {
                 self.level = l;
                 Vec::new()
@@ -307,6 +310,8 @@ impl Listener {
         if ctx.running_count == 0 && (moment.together() || meant::named(trimmed)) {
             out.push(BarVoiceAction::Prewarm);
         }
+        #[cfg(any(test,windows,target_os="linux"))]
+        if super::typing::command(meant::bare(trimmed)) == Some(super::typing::Command::Start) { return out; }
         match meant::meaning(trimmed, &moment) {
             Meaning::Stop => {
                 let plain = meant::words(trimmed).join(" ");
@@ -348,6 +353,14 @@ impl Listener {
             return out;
         }
         let moment = self.moment(now, ctx);
+
+        #[cfg(any(test,windows,target_os="linux"))]
+        if super::typing::command(meant::bare(trimmed)) == Some(super::typing::Command::Start) {
+            if self.held { self.held = false; out.push(BarVoiceAction::Go); }
+            if self.fed_warm { self.fed_warm = false; out.push(BarVoiceAction::DropWarm); }
+            out.push(BarVoiceAction::Dictate);
+            return out;
+        }
 
         // Confirmation question open: plain yes/no/all answers it; in a call, name is required.
         if let Some((owner_id, n, question)) = &ctx.asking {
@@ -511,11 +524,14 @@ fn one_line(s: &str, most: usize) -> String {
 pub struct Worker {
     pub events: std::sync::mpsc::Receiver<EarEvent>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    finish: std::sync::mpsc::Sender<Vec<i16>>,
     _mic: super::mic::ContinuousMic,
 }
 
 #[cfg(all(feature = "mic", not(any(target_os = "macos", target_os = "android"))))]
 impl Worker {
+    pub fn finish(&self) { let _ = self.finish.send(Vec::new()); }
+
     pub fn start(
         cli: std::path::PathBuf,
         model: std::path::PathBuf,
@@ -533,6 +549,7 @@ impl Worker {
         let stop = Arc::new(AtomicBool::new(false));
         let (ev_tx, ev_rx) = mpsc::channel::<EarEvent>();
         let (audio_tx, audio_rx) = mpsc::channel::<Vec<i16>>();
+        let finish = audio_tx.clone();
         let (job_tx, job_rx) = mpsc::channel::<(Option<u64>, bool, Vec<i16>)>();
         let wake = Arc::new(wake);
 
@@ -540,7 +557,7 @@ impl Worker {
         let trouble_tx = ev_tx.clone();
         let trouble_wake = Arc::clone(&wake);
         let mic = super::mic::ContinuousMic::start(
-            move |chunk| audio_tx.send(chunk).is_ok(),
+            move |chunk| chunk.is_empty() || audio_tx.send(chunk).is_ok(),
             move |trouble| {
                 let _ = trouble_tx.send(EarEvent::Trouble(trouble.map(str::to_owned)));
                 trouble_wake();
@@ -558,7 +575,8 @@ impl Worker {
             while !gate_stop.load(Ordering::Relaxed) {
                 match audio_rx.recv_timeout(std::time::Duration::from_millis(100)) {
                     Ok(chunk) => {
-                        let events = gate.push(&chunk);
+                        let finishing = chunk.is_empty();
+                        let events = if finishing { gate.push(&[0; 16000]) } else { gate.push(&chunk) };
                         if (gate.level - last_level).abs() > 0.08 || (gate.level == 0.0 && last_level > 0.0) {
                             last_level = gate.level;
                             let _ = gate_ev.send(EarEvent::Level(gate.level));
@@ -605,6 +623,10 @@ impl Worker {
                                 }
                             }
                         }
+                        if finishing {
+                            let _ = job_tx.send((None, true, Vec::new()));
+                            break;
+                        }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -624,13 +646,15 @@ impl Worker {
             while !tx_stop.load(Ordering::Relaxed) {
                 match job_rx.recv_timeout(std::time::Duration::from_millis(150)) {
                     Ok((mut number, mut is_final, mut samples)) => {
-                        // Coalesce queued jobs so a slow CPU never falls behind live speech.
-                        while let Ok((next_number, next_final, next_samples)) = job_rx.try_recv() {
-                            if !is_final || next_final {
-                                number = next_number;
-                                is_final = next_final;
-                                samples = next_samples;
-                            }
+                        // Only a partial can be superseded. Every finished sentence matters.
+                        while !is_final {
+                            let Ok(next) = job_rx.try_recv() else { break };
+                            (number, is_final, samples) = next;
+                        }
+                        if samples.is_empty() {
+                            let _ = tx_ev.send(EarEvent::Drained);
+                            tx_wake();
+                            break;
                         }
                         if tx_stop.load(Ordering::Relaxed) {
                             break;
@@ -669,7 +693,7 @@ impl Worker {
             }
         });
 
-        Self { events: ev_rx, stop, _mic: mic }
+        Self { events: ev_rx, stop, finish, _mic: mic }
     }
 }
 
@@ -753,6 +777,19 @@ mod tests {
         assert_eq!(late, vec![BarVoiceAction::AskAgain("Please answer yes or no.".into())]);
         let current = ear.on_event(EarEvent::CheckedSpeech(2, "yes".into()), 14.0, &ctx);
         assert!(matches!(current.as_slice(), [BarVoiceAction::Answer { id, n: 1, .. }] if id == "task"));
+    }
+
+    #[test]
+    fn dictation_reserves_only_the_command() {
+        let mut ear = Listener::default();
+        let ctx = BarVoiceContext { inside: true, ..Default::default() };
+        ear.turn_on(10.0);
+        let start = "Type what I say.";
+        assert!(ear.on_event(EarEvent::Partial(start.into()),11.,&ctx).iter().all(|a| *a == BarVoiceAction::Prewarm));
+        assert_eq!(ear.on_event(EarEvent::Final(start.into()),12.,&ctx),[BarVoiceAction::Dictate]);
+        let line = "type what is on the list into the note";
+        let early = ear.on_event(EarEvent::Partial(line.into()),13.,&ctx);
+        assert!(early.contains(&BarVoiceAction::Early { line: line.into(), begin: false }), "{early:?}");
     }
 
     #[test]

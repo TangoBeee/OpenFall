@@ -11,3 +11,7 @@ pub(crate) mod realtime;
 #[cfg(all(feature = "mic", not(target_os = "android"), any(test, not(target_os = "macos"))))]
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) mod print;
+#[cfg(any(test, windows, target_os = "linux"))]
+pub(crate) mod typing;
+#[cfg(not(target_os="android"))]
+pub(crate) mod tidy;

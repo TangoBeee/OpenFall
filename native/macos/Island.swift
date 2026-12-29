@@ -238,6 +238,18 @@ final class Island: NSView {
       watchMark = dot
     }
   }
+  private let meter = NSView()
+  func typingLevel(_ level: Double) { meter.frame.size.width = Self.still() ? 14 : 4 + 18 * level }
+  func dictating(_ on: Bool) {
+    guard meter.isHidden == on else { return }
+    if on { near(false) }
+    mark.isHidden = on
+    mic.isHidden = on
+    watchMark?.isHidden = on
+    meter.isHidden = !on
+    line.lineBreakMode = on ? .byTruncatingHead : .byTruncatingTail
+    if !on { line.stringValue = "" }
+  }
   private let rim = Rim(), bolt = NSImageView()
   private let body = NSView(), middle = NSView(), line = NSTextField(labelWithString: "")
   /// The click between its buttons, and the pointer leaving it.
@@ -284,7 +296,11 @@ final class Island: NSView {
     (field.cell as? NSTextFieldCell)?.sendsActionOnEndEditing = false
     field.setAccessibilityLabel("Ask Openfall to control your computer")
     addSubview(body)
-    for view in [middle, bolt, mark, mic] { body.addSubview(view) }
+    meter.wantsLayer = true
+    meter.layer?.backgroundColor = NSColor.white.cgColor
+    meter.frame = NSRect(x: 11, y: 17, width: 4, height: 2)
+    meter.isHidden = true
+    for view in [middle, bolt, mark, mic, meter] { body.addSubview(view) }
     // On top of it and not in it: the round end would cut off its corner.
     addSubview(shut)
     for view in [line, field] { view.isHidden = true; middle.addSubview(view) }
@@ -504,6 +520,10 @@ extension Composer {
     guard let screen = barScreen else { return }
     // Below the menu bar; where that hides itself, below the camera.
     let top = min(screen.visibleFrame.maxY, screen.frame.maxY - screen.safeAreaInsets.top) - 6
+    if let typingLine {
+      island.take(.line, typingLine, top: NSPoint(x: screen.visibleFrame.midX.rounded(), y: top), pointer: .zero)
+      return
+    }
     let line = line
     island.wear(auto: autoWorks && live == nil)
     island.take(typing || heardAt > 0 && !works ? .open : line.isEmpty ? .small : .line, line,
@@ -582,4 +602,37 @@ extension Composer {
   /// The middle of the island, and a place in the sky from where the bird comes.
   var nest: NSPoint { NSPoint(x: panel.frame.midX, y: panel.frame.midY) }
   var sky: NSPoint { NSPoint(x: nest.x - 430, y: nest.y - 30) }
+}
+
+extension Composer {
+  func showTyping(_ text: String) {
+    #if !CHECK_UI
+    typingHide?.cancel()
+    if typingLine == nil {
+      typingRaised = !panel.isVisible
+      panel.ignoresMouseEvents = true
+      island.dictating(true)
+    }
+    typingLine = text
+    layout()
+    if !panel.isVisible { panel.orderFrontRegardless(); island.arrive() }
+    #endif
+  }
+  func flashTyping(_ text: String) { showTyping(text); hideTypingSoon() }
+  func hideTypingSoon() {
+    typingHide?.cancel()
+    let hide = DispatchWorkItem { [weak self] in self?.clearTypingLine() }
+    typingHide = hide
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: hide)
+  }
+  func clearTypingLine() {
+    typingHide?.cancel()
+    typingHide = nil
+    guard typingLine != nil else { return }
+    typingLine = nil
+    if typingRaised { panel.orderOut(nil) }
+    panel.ignoresMouseEvents = false
+    island.dictating(false)
+    layout()
+  }
 }

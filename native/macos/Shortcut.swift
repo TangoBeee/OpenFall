@@ -9,6 +9,8 @@ enum ShortcutAgent {
   static let path = "openfall.shortcut.path", build = "openfall.shortcut.build"
   static let enabled = "openfall.shortcut.afterQuit"
   static let microphone = "openfall.shortcut.microphone"
+  static let dictationOff = "openfall.dictation.off"
+  static let dictate = "--dictate"
   static let flag = "--summoned"
 
   static func available(console: Bool, locked: Bool, secure: Bool) -> Bool {
@@ -51,6 +53,8 @@ final class SummonShortcut {
     ("Control-Option-Space", [controlKey | optionKey]), ("Shift-Option-Space", [shiftKey | optionKey]), ("Off", [])]
   var name = "Option-Space"
   var action: () -> Void = {}
+  var dictation = false, dictationBound = false
+  var dictate: (Bool, Double) -> Void = { _, _ in }
   var press = ShortcutPress()
   private var keys: [EventHotKeyRef] = []
   private var handler: EventHandlerRef?
@@ -65,17 +69,18 @@ final class SummonShortcut {
     let other = name == "Control-Option-Space" ? "Shift-Option-Space" : "Control-Option-Space"
     return "Shortcut in use. Check Input Sources or try " + other
   }
-  var failed: Bool { keys.count < wanted.count }
+  var failed: Bool { keys.count < wanted.count + (dictationBound ? 1 : 0) }
 
   func remove() {
     keys.forEach { UnregisterEventHotKey($0) }
     keys = []
+    dictationBound = false
     press = ShortcutPress()
     if let handler { RemoveEventHandler(handler); self.handler = nil }
   }
   func register() {
     remove()
-    guard !wanted.isEmpty else { return }
+    guard dictation || !wanted.isEmpty else { return }
     var spec = [kEventHotKeyPressed, kEventHotKeyReleased].map { EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0)) }
     let target = GetApplicationEventTarget()
     guard InstallEventHandler(target, { _, event, context in
@@ -84,7 +89,11 @@ final class SummonShortcut {
         nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr, id.signature == 0x4F46414C
       else { return OSStatus(eventNotHandledErr) }
       let shortcut = Unmanaged<SummonShortcut>.fromOpaque(context).takeUnretainedValue()
-      if shortcut.press.receive(id.id, pressed: GetEventKind(event) == UInt32(kEventHotKeyPressed)), ShortcutAgent.availableHere {
+      let down = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+      let fresh = shortcut.press.receive(id.id, pressed: down)
+      if id.id == 100 {
+        if !down || fresh { shortcut.dictate(down, GetEventTime(event)) }
+      } else if fresh, ShortcutAgent.availableHere {
         shortcut.action()
       }
       return noErr
@@ -97,6 +106,15 @@ final class SummonShortcut {
       var key: EventHotKeyRef?
       let id = EventHotKeyID(signature:0x4F46414C,id:UInt32(i + 1))
       if RegisterEventHotKey(UInt32(kVK_Space),UInt32(flags),id,target,0,&key) == noErr, let key { keys.append(key) }
+    }
+    let flags = controlKey | optionKey
+    if dictation, !wanted.contains(flags), !Self.reserved(flags, in: reserved) {
+      var key: EventHotKeyRef?
+      let id = EventHotKeyID(signature:0x4F46414C,id:100)
+      if RegisterEventHotKey(UInt32(kVK_Space),UInt32(flags),id,target,0,&key) == noErr, let key {
+        keys.append(key)
+        dictationBound = true
+      }
     }
     if keys.isEmpty { remove() }
   }

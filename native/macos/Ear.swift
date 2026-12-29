@@ -38,6 +38,7 @@ final class Ear {
   /// no voice.
   var onLevel: (Double) -> Void = { _ in }
   /// Names it should expect: what the window in front shows.
+  var typingHints: [String]?
   var names: [String] = [] { didSet { if names != oldValue { known = nil; if text.isEmpty, timer != nil, !closing, now - voiceAt > 1 { renew() } } } }
   /// The same and all the others it knows, by their sound.
   private var known: [Vocabulary.Name]?
@@ -49,7 +50,7 @@ final class Ear {
 
   /// What writes the words down, how finished a voice sounds, a second opinion on the words, and
   /// the time: the checks put their own here.
-  var writer: (_ hints: [String], _ fresh: Bool, _ told: @escaping (_ words: String?, _ others: [String], _ final: Bool, _ failed: Bool) -> Void) -> Writer? = Dictation.init
+  var writer: (_ hints: [String], _ fresh: Bool, _ punctuation: Bool, _ told: @escaping (_ words: String?, _ others: [String], _ final: Bool, _ failed: Bool) -> Void) -> Writer? = Dictation.init
   lazy var finished: ([Float]) -> Double? = { [voice = Turn()] in voice.finished($0) }
   lazy var hearAgain: ([Float], @escaping (Heard) -> Void) -> Bool = { [second = Second()] in second.hear($0, $1) }
   /// Seconds without any sound from the microphone, and how to put a new one in its place.
@@ -213,7 +214,7 @@ final class Ear {
       schedule()
       return
     }
-    let next = writer(Vocabulary.hints(names), fresh) { [weak self] words, others, final, failed in
+    let next = writer(Vocabulary.hints((typingHints ?? []) + names), fresh, typingHints != nil) { [weak self] words, others, final, failed in
       guard let self, self.turn == current else { return }
       self.others = others
       self.receive(words, final: final, failed: failed)
@@ -288,7 +289,7 @@ final class Ear {
     let first = text.trimmingCharacters(in: .whitespacesAndNewlines)
     // The second engine gets far fewer words wrong. When it heard all of the sentence, that is the
     // sentence; and else it is still worth knowing.
-    let whole = !pause.heard.isEmpty && (closing ? voiceEnd : voiceAt) - pause.upTo <= 0.25
+    let whole = (typingHints == nil || first.isEmpty) && !pause.heard.isEmpty && (closing ? voiceEnd : voiceAt) - pause.upTo <= 0.25
     let said = whole ? pause.heard : first, sure = whole ? pause.sure : nil
     let also = Self.different(said, [pause.heard, pause.plain, first].filter { !$0.isEmpty } + others)
     if checksVoice {
@@ -420,6 +421,8 @@ final class Ear {
     return paused >= 0.7 || quiet >= 1.5
   }
   /// No more sound for this sentence: its final words come next.
+  func finishTyping() { if !closing { close() } }
+  func deliverTyping() { if closing { deliver() } }
   private func close() {
     // In a room that is never quiet there was no pause to hear it at.
     if spokeAt > 0, voiceAt - pause.upTo > 0.25 { hearOnceMore() }

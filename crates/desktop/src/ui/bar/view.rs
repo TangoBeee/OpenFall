@@ -4,6 +4,7 @@ impl eframe::App for Bar {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll(ctx);
         self.poll_phone(ctx);
+        self.poll_typing(ctx);
         self.poll_ear(ctx);
         if self.edit.as_ref().is_some_and(|(until,_)| *until <= Instant::now()) { self.edit = None; }
         let signal = crate::providers::config_dir()
@@ -113,7 +114,14 @@ impl eframe::App for Bar {
                             if self.expanded { 260. } else { 46. },
                         )));
                     }
-                    if self.voice_download.is_some() {
+                    if let Some(mode) = &self.dictation {
+                        ui.vertical(|ui| {
+                            ui.set_width(212.);
+                            ui.add(egui::Label::new(&mode.line).truncate());
+                            ui.add(egui::ProgressBar::new(self.ear.level).desired_width(212.).desired_height(3.));
+                        });
+                        if ui.button("Stop").clicked() { self.finish_typing(); }
+                    } else if self.voice_download.is_some() {
                         ui.label("Downloading local speech model…");
                         ctx.request_repaint_after(Duration::from_millis(200));
                     } else if self.practice.is_some() || self.preview.is_some() {
@@ -260,12 +268,26 @@ impl eframe::App for Bar {
                                 self.save_failed = save_shortcut(self.shortcut).is_err();
                                 if self.save_failed {
                                     self.shortcut = previous;
-                                } else { self.summon.set(self.shortcut); }
+                                } else { self.bind_typing(); self.summon.set(self.shortcut); }
                             }
                             if self.save_failed {
                                 ui.label("Could not save shortcut.");
                             }
                             ui.small(&self.summon.status);
+                            if ui.checkbox(&mut self.dictate,"Type by voice · Ctrl-Alt-Space").changed() {
+                                if preference("dictation-off",!self.dictate).is_err() { self.dictate = !self.dictate; }
+                                if !self.dictate && self.dictation.is_some() { self.stop_listening(); }
+                                self.bind_typing();
+                            }
+                            if ui.checkbox(&mut self.tidy,"Tidy up long dictation").on_hover_text("Send pieces over 40 words to the selected model for punctuation.").changed()
+                                && preference("tidy-dictation",self.tidy).is_err() {
+                                self.tidy = !self.tidy;
+                            }
+                            if self.dictate && self.shortcut == "Ctrl-Alt-Space" {
+                                ui.small("Ctrl-Alt-Space opens the bar");
+                            } else if self.dictate && !self.typing_key.status.starts_with("Global shortcut active") {
+                                ui.small("Shortcut unavailable · Say “type what I say”");
+                            }
                             if ui.checkbox(&mut self.resident, "Keep shortcut active after closing & at login").changed() {
                                 let saved = preference("shortcut-after-quit", self.resident).is_ok()
                                     && crate::ui::shortcut::set_autostart(self.resident).is_ok();

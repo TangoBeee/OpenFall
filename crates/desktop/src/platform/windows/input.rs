@@ -63,6 +63,12 @@ pub(super) fn click(el: &UIElement) -> Result<()> {
 }
 
 impl Native {
+    pub(super) fn voice_field(&self) -> Option<usize> {
+        let el = self.ui().ok()?.get_focused_element().ok()?;
+        if el.get_process_id().ok()? != self.pid || is_password_or_unknown(el.is_password()) { return None; }
+        Some(field_hash(&key(&el)?))
+    }
+
     fn focused_editable(&self) -> Option<(UIElement, bool)> {
         let el = self.ui().ok()?.get_focused_element().ok()?;
         if el.get_process_id().ok() != Some(self.pid) { return None; }

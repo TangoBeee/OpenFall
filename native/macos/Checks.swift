@@ -36,7 +36,7 @@ private final class Room {
 
   init() {
     Ear.clock = { [unowned self] in time }
-    ear.writer = { [unowned self] _, fresh, tell in
+    ear.writer = { [unowned self] _, fresh, _, tell in
       guard works else { return nil }
       writers.append(Scripted(fresh, tell))
       return writer
@@ -727,6 +727,20 @@ extension Composer {
     listenOn()
     precondition(listening && ear != nil && text == "Listening…")
 
+    var cursor = VoiceTyping.Field(value: "", selection: NSRange(location: 0, length: 0))
+    let dictating = VoiceTyping(cursor, now: now, read: { .here(cursor) }, replace: { _, target, words in
+      cursor = target.replacing(words)
+      return .direct
+    }, copy: { _ in preconditionFailure() })
+    voiceTyping = dictating
+    let originalEar = ear!
+    originalEar.onWords("open the document")
+    originalEar.onPause("open the document", 1)
+    originalEar.onOpening("open the document")
+    originalEar.onSaid("open the document", [], 1)
+    precondition(cursor.value == "Open the document" && ear === originalEar && run == nil && !fed && !held)
+    voiceTyping = nil
+
     // A task ends, by itself, with an error, or because someone said so: it still listens.
     for (message, status, stopped) in [("Opened Amazon.", Int32(0), false), ("", 1, false), ("Stopped.", 0, true)] {
       running()
@@ -1173,6 +1187,9 @@ extension Composer {
     precondition(!fed && warm?.process === started[0])
     heardSoFar("open example.org and")
     precondition(fed && told(0) == "\u{1}early open example.org and\n", told(0))
+    shortcut.dictation = true
+    heardSoFar("type what is on the list into the note")
+    precondition(told(0).hasSuffix("early type what is on the list into the note\n"), told(0))
     // Words it was told, and then it was not for it: another one takes the next request.
     self.heard("I see")
     precondition(warm == nil && !fed && started.count == 1)
@@ -3138,5 +3155,100 @@ func checkTurn(_ paths: [String]) {
     let samples = Array(UnsafeBufferPointer(start: out.floatChannelData![0], count: Int(out.frameLength))), begun = Date()
     print(String(format: "%.2f %.1f ms %@", turn.finished(samples) ?? -1, Date().timeIntervalSince(begun) * 1000, (path as NSString).lastPathComponent))
   }
+}
+#endif
+
+#if CHECK_UI
+func checkVoiceTyping() {
+  var board = [["plain": "old", "formatted": "bold"], ["picture": "dots"]]
+  let saved = board
+  var change = 1, later: (() -> Void)?
+  func paste() -> Bool {
+    TemporaryPaste.send(board, stage: { board = [["plain": "new"]]; change += 1; return change },
+      change: { change }, restore: { board = $0 }, later: { later = $0 }, post: { board == [["plain": "new"]] })
+  }
+  precondition(paste())
+  later?()
+  precondition(board == saved)
+  precondition(paste())
+  board = [["plain": "newer"]]
+  change += 1
+  later?()
+  precondition(board == [["plain": "newer"]])
+  let latest = board
+  precondition(!TemporaryPaste.send(board, stage: { board = []; change += 1; return change },
+    change: { change }, restore: { board = $0 }, later: { _ in preconditionFailure() }, post: { false }))
+  precondition(board == latest)
+  precondition(!VoiceTyping.long(String(repeating: "word ", count: 40)))
+  precondition(VoiceTyping.long(String(repeating: "word ", count: 41)))
+  typealias Field = VoiceTyping.Field
+  let original = Field(value: "🌻 old tail", selection: NSRange(location: 3, length: 3))
+  var field = original, other = false, forbidden = false, writes = 0
+  var clipboard = "kept"
+  let mode = VoiceTyping(original, now: 0, read: {
+    if forbidden { return .forbidden }
+    return other ? .moved : .here(field)
+  }, replace: { expected, selected, words in
+    precondition(expected == field && !other && !forbidden)
+    field = selected.replacing(words)
+    writes += 1
+    return .direct
+  }, copy: { clipboard = $0; return true })
+  mode.pressed = 1
+  precondition(!mode.released(1.299) && !mode.silent(9) && mode.silent(9.3))
+  mode.pressed = 10
+  precondition(!mode.silent(21) && mode.released(21))
+  mode.pressed = 1
+  precondition(mode.released(1.3))
+  precondition(mode.receive("uh open the document") == .wrote("open the document"))
+  precondition(field.value == "🌻 open the document tail" && clipboard == "kept")
+  precondition(mode.receive("scratch that.") == .wrote("Removed") && field.value == original.value)
+  precondition(mode.receive("scratch that") == .ignored && writes == 2)
+  precondition(mode.receive("new paragraph") == .wrote("\n\n"))
+  precondition(mode.receive("um, hello.") == .wrote("Hello."))
+  precondition(mode.receive("there") == .wrote(" There"))
+  precondition(mode.receive("stop typing today") == .wrote(" stop typing today"))
+  precondition(mode.receive("Stop typing!") == .stop)
+  forbidden = true
+  precondition(mode.receive("private") == .failed && clipboard == "kept" && writes == 6)
+  forbidden = false
+  other = true
+  precondition(mode.receive("outside") == .copied && clipboard == " outside" && writes == 6)
+  let stale = VoiceTyping(original, now: 0, read: { .here(original) },
+    replace: { _, _, _ in writes += 1; return .direct }, copy: { _ in preconditionFailure() })
+  precondition(stale.receive("once") == .failed && writes == 7)
+  stale.read = { .unavailable }
+  precondition(stale.receive("missing") == .failed && writes == 7)
+  stale.read = { .here(field) }
+  stale.copy = { clipboard = $0; return true }
+  precondition(stale.receive("moved") == .failed && clipboard == " outside" && writes == 8)
+  precondition(VoiceTyping.format("hello\nworld", after: "") == "Hello\nworld")
+  precondition(VoiceTyping.format("你 好 日 本 ก ข", after: "文") == "你好日本กข")
+  precondition(!VoiceCommand.starts("type what is on the list into the note"))
+  let hidden = Field(value: "", selection: .init(location: 0, length: 0), opaque: true)
+  var events: UInt32 = 0, edits: [String] = []
+  let blind = VoiceTyping(hidden, now: 0, read: { .here(hidden) }, replace: { _, target, words in
+    edits.append(words.isEmpty ? (target.value as NSString).substring(with: target.selection) : words)
+    return .pasted
+  }, copy: { _ in preconditionFailure() })
+  blind.activity = { [events] }
+  precondition(blind.receive("hello") == .wrote("Hello") && !blind.pasted)
+  precondition(blind.receive("world") == .wrote(" world"))
+  precondition(blind.receive("scratch that") == .wrote("Removed") && edits == ["Hello"," world"," world"])
+  precondition(blind.receive("again") == .wrote(" again"))
+  events += 1
+  precondition(blind.receive("scratch that") == .ignored && edits.count == 4)
+  precondition(blind.receive("next") == .wrote("Next"))
+  precondition(VoiceTyping.format("blue", after: "(") == "blue")
+  precondition(VoiceTyping.format("blue", after: "a\n  ") == "Blue")
+  precondition(VoiceTyping.format("uh, um.", after: "a") == "")
+  precondition(VoiceTyping.format("次", after: "文。") == "次")
+  precondition(VoiceTyping.format("umbrella", after: "") == "Umbrella")
+  precondition(VoiceCommand.parse("Type what I say.") == .start)
+  precondition(VoiceCommand.parse("please type what I say tomorrow") == nil)
+  precondition(VoiceCommand.parse("arrête d'écrire") == .stop)
+  precondition(VoiceTyping.hints(Data(#"{"facts":[null,"my project is called Sky Pond."]}"#.utf8)) == ["Sky Pond"])
+  precondition(VoiceTyping.hints(Data(#"{"off":true,"facts":["named Stone"]}"#.utf8)).isEmpty)
+  precondition(VoiceTyping.hints(Data("{".utf8)).isEmpty)
 }
 #endif

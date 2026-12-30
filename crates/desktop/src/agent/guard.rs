@@ -996,6 +996,15 @@ pub fn idle(result: &Value) -> bool {
     result["verified"] != true && result["note"].as_str().is_some_and(|n| n.starts_with("No visible change"))
 }
 
+/// A step that only shows another part of the page.
+pub fn turns_page(step: &Step) -> bool {
+    match step {
+        Step::Scroll { .. } => true,
+        Step::Key { keys } => matches!(keys.to_lowercase().as_str(), "pagedown" | "pageup" | "page_down" | "page_up" | "end" | "home"),
+        _ => false,
+    }
+}
+
 /// Does what came of a press say no more than that the pressed control has the focus now? What it did
 /// then shows in the picture alone.
 pub fn only_focus(result: &Value) -> bool {

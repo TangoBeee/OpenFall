@@ -1323,6 +1323,10 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                 (useful, did) = (useful + usize::from(v["quiet"] == true), did || v["quiet"] == true);
                                 feedback.push(format!("· {label}: {what}"));
                                 return Ok(());
+                            // It moved nothing: that is the end of the page, which is an answer and no failure.
+                            } else if guard::turns_page(&step) && guard::idle(&v) && !crafts.0 && !session.thin() {
+                                feedback.push(format!("· {label}: nothing moved, so there is no more that way. The elements show all there is. (A list inside the page scrolls with the id of something in it.)"));
+                                return Ok(());
                             } else {
                                 if matches!(step, Step::Sketch { .. }) { if v["drew"] == true { (drew, sketched) = (true, true); } else { blank = true; } }
                                 unverified += 1;

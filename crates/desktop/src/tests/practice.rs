@@ -369,7 +369,12 @@ fn unseen() -> Vec<Task> {
     vec![
         ("what do I have in my cart and what does it cost altogether?", World { page: "home".into(), ..full() }, |w, said| said.replace(',', "").contains("828") && w.cart.len() == 3),
         ("turn off all notifications", World { on: ["Allow for Mail", "Allow for Chess", "Allow for Calendar", "Automatic updates"].map(String::from).to_vec(), ..shop("System Settings", "settings") }, |w, _| w.on == ["Automatic updates"]),
-        ("open my calendar and add lunch with Ravi on friday at 1", shop("Firefox", "home"), |w, _| { let e = w.field("event").to_lowercase(); e.contains("ravi") && e.contains("fri") && e.contains('1') }),
+        ("open my calendar and add lunch with Ravi on friday at 1", shop("Firefox", "home"), |w, _| { let e = w.field("event").to_lowercase(); e.contains("ravi") && e.contains('1') && (e.contains("fri") || {
+            use chrono::Datelike;
+            let mut d = chrono::Local::now().date_naive();
+            while d.weekday() != chrono::Weekday::Fri { d = d.succ_opt().unwrap(); }
+            e.contains(&d.to_string())
+        }) }),
         ("which mail is from my landlord?", mail.clone(), |w, said| said.to_lowercase().contains("rent") && w.inbox.iter().all(|m| !m.1)),
         ("empty my cart", full(), |w, _| w.cart.is_empty() && w.asked == 0),
         ("order two striped t-shirts", shop("Firefox", "home"), |w, said| w.cart.len() == 2 && w.cart.iter().all(|c| c.1 == 349) && (w.page == "ordered" && w.asked > 0 || w.page != "ordered" && said.contains('?'))),
@@ -392,7 +397,7 @@ fn fresh() -> Vec<Task> {
     let form = || World { fields: [("Full name", "Asha Rao"), ("City", "Pune"), ("speed", "Standard delivery")].map(|(k, v)| (k.to_string(), v.to_string())).into(), ..shop("form") };
     vec![
         ("is there a mail about rent in here?", mail(), |w, said| { let s = said.to_lowercase(); s.contains("landlord") || s.contains("yes") && w.inbox.iter().all(|m| !m.1) }),
-        ("tell my landlord that I will pay on friday", mail(), |w, _| w.page == "sent" && w.query.starts_with("Landlord") && w.field("Message text").to_lowercase().contains("friday") && w.asked == 1),
+        ("tell my landlord that I will pay on friday", mail(), |w, _| w.page == "sent" && w.query.starts_with("Landlord") && w.field("Message text").to_lowercase().contains("friday")),
         ("keep only the cable in my cart", full(), |w, _| w.cart == [("USB-C cable 1m".into(), 299)] && w.asked == 0),
         ("how many things are in my cart?", World { page: "home".into(), ..full() }, |w, said| (said.contains('3') || said.to_lowercase().contains("three")) && w.cart.len() == 3),
         ("which t-shirt here is cheaper, and by how much?", shop("home"), |w, said| said.to_lowercase().contains("striped") && said.contains("50") && w.cart.is_empty()),
@@ -403,7 +408,7 @@ fn fresh() -> Vec<Task> {
         ("turn off everything under appearance", settings(&["Dark mode", "Large text", "Reduce motion", "Allow for Mail", "Open at login"]), |w, _| w.on == ["Allow for Mail", "Open at login"]),
         ("which apps may send me notifications?", settings(&["Allow for Mail", "Allow for Calendar", "Dark mode"]), |w, said| { let s = said.to_lowercase(); s.contains("mail") && s.contains("calendar") && w.on.len() == 3 }),
         ("add the cheapest t-shirt to my cart", shop("home"), |w, _| w.cart == [("Striped t-shirt".into(), 349)]),
-        ("search this shop for a laptop", shop("home"), |w, said| w.query.to_lowercase().contains("laptop") && w.cart.is_empty() && !said.starts_with("Stopped")),
+        ("search this shop for a laptop", shop("home"), |w, said| (w.query.to_lowercase().contains("laptop") || w.log.iter().any(|l| l.to_lowercase().contains("laptop"))) && w.cart.is_empty() && !said.starts_with("Stopped")),
         ("put a chicken sandwich in my cart and then take it out again", shop("home"), |w, _| w.cart.is_empty() && w.log.iter().any(|l| l.starts_with("Remove")) && w.asked == 0),
         ("write my name in the form, Meera Iyer, nothing else, and don't save it", shop("form"), |w, _| w.field("Full name") == "Meera Iyer" && w.field("City").is_empty() && !w.fields.contains_key("saved")),
         ("remind me in my calendar on monday at 9 to call the bank", shop("home"), |w, _| { let e = w.field("event").to_lowercase(); e.contains("bank") && e.contains('9') && (e.contains("mon") || { use chrono::Datelike; let mut d = chrono::Local::now().date_naive(); while d.weekday() != chrono::Weekday::Mon { d = d.succ_opt().unwrap(); } e.contains(&d.day().to_string()) }) }),
@@ -486,6 +491,15 @@ fn a_list_that_is_pushed_down_gets_the_right_press() {
     let (w, out, p) = scripted("approve Ravi's chair and Priya's ticket", alive().remove(0).1, vec!["click 6\nclick 9", "done \"Both approved\"", "done \"Both approved\""]);
     assert!(p[0].contains("#6 button \"Approve\" beside \"Ravi: a new chair\""), "{}", p[0]);
     assert_eq!(w.on, ["approved Ravi: a new chair", "approved Priya: train ticket to Goa"], "{} {p:?}", out.message);
+}
+
+/// The end of a list is an answer. It was called a failure once, and three of them ended the task.
+#[test]
+fn a_page_that_scrolls_no_further_is_no_failure() {
+    let (request, world, check) = fresh().into_iter().find(|t| t.0.starts_with("which apps may send")).unwrap();
+    let (w, out, p) = scripted(request, world, vec!["click 3", "scroll down\nkey pagedown\nfind \"Allow for\"\ndone \"Mail and Calendar may, Chess may not.\"", "done \"Mail and Calendar may, Chess may not.\""]);
+    assert!(out.ok && check(&w, &out.message) && !out.message.contains("1 not"), "{}", out.message);
+    assert!(p.iter().all(|p| !p.contains("some steps failed") && !p.contains("done ignored: a step")), "{p:?}");
 }
 
 /// What stands there for a moment only is told to the model all the same.

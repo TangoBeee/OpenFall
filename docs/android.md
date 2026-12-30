@@ -67,7 +67,7 @@ While idle, the service listens for window changes so it can identify protected
 activities. It subscribes to content, scroll and input changes during work.
 
 Every press and text entry goes through the same consent rules as on desktop
-(paying, sending, deleting, calling and buying ask first). Controls that move,
+(paying and buying ask first; what you ask for in plain words, such as a message to Ana, is done). Controls that move,
 change text or belong to another window are refused until observed again.
 
 Offline commands use exact matches: “open settings”, “go home”, “go back”,

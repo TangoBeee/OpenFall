@@ -2,13 +2,28 @@
 //! the bar keeps only what is needed at once.
 use super::{activity::{Activity, Press}, *};
 
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub(super) enum Page { #[default] Activity, Agent, Voice, Look, Tasks, Memory, Tools, System }
 impl Page {
     const ALL: [(Page, &'static str); 8] = [(Page::Activity, "Activity"), (Page::Agent, "Agent"), (Page::Voice, "Voice"), (Page::Look, "Shortcut and look"), (Page::Tasks, "Tasks"), (Page::Memory, "Memory"), (Page::Tools, "Connections"), (Page::System, "Updates and bar")];
 }
 #[derive(Default)]
 pub(super) struct Window { pub open: bool, pub page: Page, pub activity: Activity, busy: bool }
+
+/// "Open Openfall settings", "show my Openfall activity": the page that is meant, when the sentence says nothing else.
+pub(super) fn wish(text: &str) -> Option<Page> {
+    const POLITE: &str = " please now the me hey hi ok okay can could you open show your my openfall openfall's of in and to go ";
+    const SETTINGS: &str = " settings setting preferences options ";
+    const REST: &str = " activity history dashboard window ";
+    let text = text.to_lowercase().replace('\u{2019}', "'");
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    let is = |list: &str, w: &str| list.contains(&format!(" {w} "));
+    // Settings of what? Only Openfall's own open this window.
+    if words.len() > 10 || !words.iter().any(|w| is(" openfall openfall's ", w)) || !words.iter().any(|w| is(" open show go ", w)) { return None; }
+    let rest: Vec<&str> = words.into_iter().filter(|w| !is(POLITE, w)).collect();
+    if rest.is_empty() || !rest.iter().all(|w| is(SETTINGS, w) || is(REST, w)) { return None; }
+    Some(if rest.iter().any(|w| is(SETTINGS, w)) { Page::Agent } else { Page::Activity })
+}
 
 /// A part of a page: its name, and what belongs to it.
 pub(super) fn part(ui: &mut egui::Ui, name: impl Into<String>, add: impl FnOnce(&mut egui::Ui)) {
@@ -67,6 +82,8 @@ impl Bar {
     }
     fn page(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // The faint words are made from this colour: from the usual one they would be too faint to read.
+        ui.visuals_mut().override_text_color = Some(egui::Color32::from_gray(if ui.visuals().dark_mode { 228 } else { 38 }));
         let free = self.procs.is_empty() && self.live.is_none() && !self.is_listening();
         let mut start = None;
         match self.window.page {
@@ -117,5 +134,16 @@ impl Bar {
             let cmds = self.tasks.start_task(&line, false);
             self.apply_cmds(cmds);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_its_own_settings_open_the_window() {
+        for said in ["Open Openfall settings", "show me the Openfall settings please", "open your settings in Openfall"] { assert_eq!(wish(said), Some(Page::Agent), "{said}"); }
+        for said in ["show my Openfall activity", "open the Openfall window", "Openfall, show your history"] { assert_eq!(wish(said), Some(Page::Activity), "{said}"); }
+        for said in ["open settings", "open the display settings", "open Openfall", "show my history", "open Openfall settings and turn on auto mode", "Openfall, open the settings of Firefox", ""] { assert_eq!(wish(said), None, "{said}"); }
     }
 }

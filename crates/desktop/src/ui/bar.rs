@@ -1187,6 +1187,7 @@ impl Bar {
         if doubtful.is_none() && self.movie_request(&text, spoken) { return; }
         let text = if doubtful.is_none() && self.tasks.asking.is_none() { self.movie.followup(&text).unwrap_or(text) } else { text };
         if crate::link::words(&text).is_some() { self.linked.open = true; return; }
+        if let Some(page) = window::wish(&text) { self.open_window(page); return; }
         if let Some(on) = auto_wish(&text) {
             if on && !self.auto { (self.offers, self.expanded) = (true, true); return; }
             if !on { self.set_auto(false); }

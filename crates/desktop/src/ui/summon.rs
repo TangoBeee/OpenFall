@@ -114,7 +114,7 @@ mod worker {
         }
     }
 
-    const BUSY: &str = "Shortcut in use. Pick another one in the menu.";
+    const BUSY: &str = "Shortcut in use. Pick another one in the settings.";
 
     pub fn bind_global(name: &str) -> Result<(Poll, String), String> {
         let pair = super::modifiers(name).ok_or_else(|| "Global shortcut off.".to_owned())?;

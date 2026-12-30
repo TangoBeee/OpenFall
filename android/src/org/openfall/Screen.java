@@ -583,6 +583,17 @@ final class Screen {
         afterScroll = true;
         AccessibilityAction vertical = down ? AccessibilityAction.ACTION_SCROLL_DOWN : AccessibilityAction.ACTION_SCROLL_UP;
         AccessibilityAction step = down ? AccessibilityAction.ACTION_SCROLL_FORWARD : AccessibilityAction.ACTION_SCROLL_BACKWARD;
+        // A browser tells of the whole page, also of what is out of view: straight to its last or first thing.
+        if (String.valueOf(best.getClassName()).endsWith("WebView")) {
+            AccessibilityNodeInfo last = best;
+            for (int deep = 0; deep < 60 && last.getChildCount() > 0; deep++) {
+                AccessibilityNodeInfo next = last.getChild(down ? last.getChildCount() - 1 : 0);
+                if (next == null) break;
+                last = next;
+            }
+            long before = service.changes;
+            if (last != best && last.performAction(AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId())) service.changed(before, stopped);
+        }
         long until = SystemClock.uptimeMillis() + 6000;
         int still = 0;
         while (SystemClock.uptimeMillis() < until) {
@@ -593,7 +604,7 @@ final class Screen {
             AccessibilityAction use = can.contains(vertical) ? vertical : can.contains(step) ? step : null;
             long before = service.changes;
             // The end is where it can go no further, asked twice: a list may still be moving or loading.
-            if (use != null && best.performAction(use.getId())) { still = 0; service.changed(before, stopped); continue; }
+            if (use != null && best.performAction(use.getId()) && service.changed(before, stopped)) { still = 0; continue; }
             if (++still > 2) return told.put("end", true);
             SystemClock.sleep(150);
         }

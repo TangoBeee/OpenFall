@@ -372,7 +372,7 @@ final class PhoneSettings {
                     long before = service.changes;
                     if (found.click.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                         service.changed(before, stopped);
-                        long waitEnd = SystemClock.uptimeMillis() + 1500;
+                        long waitEnd = SystemClock.uptimeMillis() + 2500;
                         while (!stopped.getAsBoolean() && SystemClock.uptimeMillis() < waitEnd) {
                             AccessibilityWindowInfo cur = service.activeWindow();
                             AccessibilityNodeInfo r = cur == null ? null : cur.getRoot();

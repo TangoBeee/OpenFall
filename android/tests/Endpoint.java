@@ -177,6 +177,34 @@ final class Endpoint {
         } catch (Exception disconnected) { }
     }
 
+    // A release that is this very app, with a list that was signed outside.
+    private static byte[] list = {}, seal = {};
+    static void sealed(String l, String s) {
+        list = bytes(l);
+        seal = s.getBytes(StandardCharsets.UTF_8);
+    }
+    private static byte[] bytes(String hex) {
+        byte[] b = new byte[hex.length() / 2];
+        for (int i = 0; i < b.length; i++) b[i] = (byte)Integer.parseInt(hex.substring(2 * i,2 * i + 2),16);
+        return b;
+    }
+    private static void releases(ServerSocket socket, String apk) {
+        while (!socket.isClosed()) try (Socket s = socket.accept()) {
+            BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream()));
+            String asked = in.readLine();
+            for (String line; (line = in.readLine()) != null && !line.isEmpty();) { }
+            OutputStream out = s.getOutputStream();
+            boolean app = asked.contains(".apk");
+            byte[] body = asked.contains("releases/latest") ? "{\"tag_name\":\"v9.0.0\",\"assets\":[{\"name\":\"Openfall-Android.apk\"}]}".getBytes(StandardCharsets.UTF_8)
+                : asked.contains("update.txt") ? list : asked.contains("update.sig") ? seal : app ? java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(apk)) : new byte[0];
+            // Another file under the same name.
+            if (app && mode.equals("update-other")) body[body.length / 2] ^= 1;
+            out.write(("HTTP/1.1 200 OK\r\nContent-Length: " + body.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+            out.write(body);
+            out.flush();
+        } catch (IOException gone) { }
+    }
+
     private static volatile long playedAt;
     private static volatile boolean sawPicture;
     // What a model would say to these two games.
@@ -328,6 +356,19 @@ final class Endpoint {
             if (s.running() || PlayScreen.current != null || !s.reply.contains("Finished") || !sawPicture) return false;
             return mode.equals("play-fast") ? now[0] >= 5 && now[0] + now[1] == 6 : now[0] >= 8 && now[1] == 0;
         }
+        if (test.equals("update-look")) {
+            if (server != null) server.close();
+            server = new ServerSocket(0,4,InetAddress.getByName("127.0.0.1"));
+            ServerSocket socket = server;
+            new Thread(() -> releases(socket,s.app.getApplicationInfo().sourceDir)).start();
+            Update.look(s,true);
+            return true;
+        }
+        if (test.equals("update-kept")) return Hands.connected() && String.valueOf(new Vault(s.app).ai()).equals("OPENAI");
+        if (test.equals("update-found")) return Update.ready(s.app).equals("v9.0.0") && !Update.busy;
+        if (test.equals("update-other") || test.equals("update-good")) { mode = test; Update.install(s); return Update.busy; }
+        if (test.equals("update-refused")) return !Update.busy && Update.problem.equals(Update.DAMAGED);
+        if (test.equals("update-asked")) return !Update.busy && Update.problem.isEmpty();
         if (test.equals("live-off")) { s.setLiveVoice(false); return s.live == null; }
         if (test.equals("end")) { s.end(); return true; }
         if (!test.matches("rest|listening|words|working|reply|question|text|dot|clear")) return false;

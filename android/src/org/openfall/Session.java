@@ -101,6 +101,7 @@ final class Session {
         liveFailed = false;
         if (listening) refreshSpeech();
         if (!running()) dismiss();
+        Update.look(this,false);
         try { app.startForegroundService(new Intent(app,Work.class)); }
         catch (RuntimeException denied) { end(); }
         draw();

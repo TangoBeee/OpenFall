@@ -109,6 +109,12 @@ What it cannot do: two fingers at once, turning the view in 3D games, and readin
 
 [All functions by system](features.md#on-which-system).
 
+## Updates
+
+A build that names its repository (`OPENFALL_REPOSITORY`) and the public update key (`OPENFALL_UPDATE_KEY`) looks once a day whether there is a newer version, and shows **Update to …** at the top of the settings; one press fetches and installs it. **Look for new versions** switches that off. The list of files is signed, a file that does not match is thrown away, and Android itself accepts only an app with the same signing key. Your key, settings and permissions stay.
+
+The first time, Android asks whether Openfall may install apps and whether you want the update. Google Play Protect may ask as well, whether it may scan an app that it has not seen before. A build of your own has neither value and never asks.
+
 ## Emulator check
 
 To verify reading, actions, secure windows and screenshots against a fresh,

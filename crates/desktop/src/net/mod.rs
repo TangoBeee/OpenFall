@@ -8,5 +8,4 @@ pub(crate) mod search;
 pub(crate) mod local_server;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) mod update;
-#[cfg(not(target_os = "android"))]
 pub(crate) mod upgrade;

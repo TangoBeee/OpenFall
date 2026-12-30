@@ -86,6 +86,6 @@ The same words work everywhere. Where a system cannot do something, it says so.
 | Live voice session (OpenAI Realtime, Gemini Live) | yes | yes | yes | yes, off until you switch it on |
 | Shared memory between your devices, tasks sent to your computer | yes | yes | yes | yes |
 | Asks before paying and other real risks; auto mode; keep-out list | yes | yes | yes | yes |
-| Update from within the app | yes | yes | AppImage only | not yet |
+| Update from within the app | yes | yes | AppImage only | yes |
 
 How far this is proven: version 0.3.1 has been used on a real Mac; what came after it has passed the automatic checks there, not yet daily use. The Android version passes its test set on an emulator and has not been through a real phone in full. For Windows and Linux the code compiles without warnings, but the newer parts (voice typing, recording, learning by watching, menus) have not run on a real desktop yet.

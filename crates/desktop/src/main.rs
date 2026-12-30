@@ -137,7 +137,6 @@ fn run() -> Result<(), String> {
             args.iter().any(|a| a == "--mic"),
         )?,
         Some("key") => cli::key::command(&args)?,
-        #[cfg(not(target_os = "android"))]
         Some("update") => net::upgrade::command(&args[1..])?,
         Some("plan") if args.get(1).is_some_and(|a| a == "open") => if let Err(e) = providers::plan::open() { println!("{e}") }, // the bar shows what stands here
         Some("plan") => println!("{}", providers::plan::status()?),

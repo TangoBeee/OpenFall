@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 refuse() { echo "Use a fresh, unlocked ARM64 Android emulator (API 34+) with no accessibility services enabled." >&2; exit 1; }
 [ "$#" -le 2 ] && [ "$#" -ge 1 ] || refuse
-case ${2:-all} in all|record|record-saved) ;; *) refuse ;; esac
+case ${2:-all} in all|record|record-saved|update) ;; *) refuse ;; esac
 serial=$1
 printf '%s\n' "$serial" | grep -Eq '^emulator-[0-9]+$' || refuse
 device() { adb -s "$serial" "$@"; }
@@ -17,6 +17,9 @@ verify() {
 }
 verify
 t0=$(date +%s)
+mkdir -p build
+OPENFALL_UPDATE_KEY=$(java android/tests/Seal.java key build/update-check.key)
+export OPENFALL_UPDATE_KEY OPENFALL_REPOSITORY=somebody/openfall
 sh scripts/package-android.sh --device-test
 verify
 packages=$(device shell pm list packages)
@@ -33,6 +36,7 @@ restore() {
 cleanup() {
     verify
     device shell input keyevent KEYCODE_HOME >/dev/null || :
+    device shell pm enable com.android.vending >/dev/null 2>&1 || :
     restore enabled_accessibility_services "$old"
     restore accessibility_enabled "$enabled"
     device uninstall org.openfall.fixture >/dev/null || :
@@ -170,6 +174,7 @@ if [ "${2:-}" = record ]; then record; exit; fi
 if [ "${2:-}" = record-saved ]; then record_saved list && record_saved long; exit; fi
 failed=0
 failures=
+if [ "${2:-}" != update ]; then
 if ! record; then failed=1; failures="$failures record"; fi
 if ! record_saved list; then failed=1; failures="$failures record-saved"; fi
 if ! record_saved long; then failed=1; failures="$failures record-long"; fi
@@ -189,7 +194,7 @@ for page in list web form touch password secure dialog toast clock number double
         *'result=71'*) echo "$page passed (${dt}s)" ;;
         *) echo "$page failed (${dt}s)" >&2; failed=1; failures="$failures $page" ;;
     esac
-done
+done; fi
 look() { device shell am broadcast -n org.openfall/.Check --es screen "$1" | grep -q 'result=71'; }
 keypath() {
     for right in POST_NOTIFICATIONS RECORD_AUDIO; do device shell pm grant org.openfall android.permission.$right; done
@@ -283,7 +288,35 @@ one() {
     fi
     echo "key path $test passed"
 }
+# The app replaces itself by the same one, offered as a newer version. Android asks once.
+renew() {
+    keep sk-pretend OPENAI || return 1
+    seal=$(java android/tests/Seal.java sign build/update-check.key v9.0.0 build/openfall-check.apk)
+    installed() { device shell dumpsys package org.openfall | grep -m1 lastUpdateTime; }
+    # Google's scan asks whether the app may be sent to it; not from here.
+    device shell pm disable-user com.android.vending >/dev/null 2>&1 || :
+    device shell appops set org.openfall REQUEST_INSTALL_PACKAGES allow
+    device shell am start -W -n org.openfall/.Main --ei page 5 >/dev/null
+    before=$(installed)
+    device shell am broadcast -n org.openfall/.Check --es island update-look --es list "${seal% *}" --es seal "${seal#* }" | grep -q 'result=71' || return 1
+    await update-found && island update-other && await update-refused || return 1
+    [ "$(installed)" = "$before" ] || { echo "a changed file was installed" >&2; return 1; }
+    island update-good && await update-asked || return 1
+    n=0
+    while [ "$(installed)" = "$before" ]; do
+        n=$((n+1))
+        if [ "$n" -ge 20 ]; then echo "the update was not installed" >&2; return 1; fi
+        sleep 1
+        # The last button of the question: Update.
+        if [ $((n%5)) = 2 ]; then for key in TAB TAB ENTER; do device shell input keyevent KEYCODE_$key; done; fi
+    done
+    # Its key, settings and rights are still there.
+    await update-kept || return 1
+    echo "update passed"
+}
+if [ "${2:-}" = update ]; then renew; exit; fi
 if ! keypath; then failed=1; failures="$failures keypath"; fi
+if ! renew; then failed=1; failures="$failures update"; fi
 echo "total $(( $(date +%s) - t0 ))s"
 device logcat -d -s 'OpenfallCheck:*' AndroidRuntime:E | awk '
     /OpenfallCheck: CASE [a-z]+ FAIL [0-9]+ ms at Check[.]java:-?[0-9]+$/ { failures[++count] = $0; next }

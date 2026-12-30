@@ -23,7 +23,7 @@ public final class Main extends Activity {
     private SharedPreferences prefs;
     private LinearLayout column;
     private int page, ink, paper, soft, quiet;
-    private boolean away, connected;
+    private boolean away, connected, updating;
     private Ai maker = Ai.OPENROUTER;
     private String problem = "";
     private boolean linking, linkShare;
@@ -67,6 +67,7 @@ public final class Main extends Activity {
             return;
         }
         if (Endpoint.preview() && intent.hasExtra("page")) page = intent.getIntExtra("page",0);
+        else if ("org.openfall.UPDATE".equals(intent.getAction()) && prefs.getBoolean("ready",false)) page = 5;
         else if ("org.openfall.KEY".equals(intent.getAction()) && prefs.getBoolean("ready",false)) page = 3;
         else if ("org.openfall.LINKED".equals(intent.getAction())) { openLinks(); return; }
         show(session.saving || session.saved != null ? 6 : page);
@@ -112,6 +113,9 @@ public final class Main extends Activity {
         away = false;
         session.draw();
         session.linkedReady();
+        if (updating && getPackageManager().canRequestPackageInstalls()) Update.install(session);
+        updating = false;
+        Update.look(session,false);
         if (new File(getFilesDir(),"linked.db").isFile()) loadLinks();
         if (page >= 8 && page != 12) loadEnginePage(null);
     }
@@ -383,6 +387,21 @@ public final class Main extends Activity {
         }
     }
 
+    private void update() {
+        if (Update.busy) return;
+        // It ends what is going on here.
+        if (session.running()) { Toast.makeText(this,"Finish the current task first.",Toast.LENGTH_SHORT).show(); return; }
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            updating = away = true;
+            Toast.makeText(this,"Allow Openfall to install its update.",Toast.LENGTH_LONG).show();
+            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,android.net.Uri.parse("package:"+getPackageName())));
+            return;
+        }
+        Update.install(session);
+    }
+
+    void updated() { if (page == 5 && !isDestroyed()) show(5); }
+
     // What it is, shown rather than told.
     private void demo() {
         LinearLayout stage = new LinearLayout(this);
@@ -636,6 +655,11 @@ public final class Main extends Activity {
     }
 
     private void options() {
+        String waits = Update.ready(this);
+        if (!waits.isEmpty() || Update.busy) {
+            row(group(),"Update to "+Update.name(waits),Update.busy ? "Getting it…" : "Install",this::update);
+            if (!Update.problem.isEmpty()) label(Update.problem);
+        }
         LinearLayout first = group();
         Ai ai = new Vault(this).ai();
         row(first,"AI",ai != null ? ai.title : "None",() -> show(3));
@@ -727,6 +751,10 @@ public final class Main extends Activity {
             away = true;
             settings(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS);
         });
+        if (Update.able()) {
+            boolean look = Update.on(this);
+            row(phone,"Look for new versions",look,() -> { prefs.edit().putBoolean("updates",!look).apply(); show(5); });
+        }
         boolean hasResume = ResumeFile.has(this);
         row(phone,"Resume",hasResume ? ResumeFile.name(this) : "Not set",() -> {
             if (!hasResume) {

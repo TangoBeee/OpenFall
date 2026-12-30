@@ -57,10 +57,12 @@ public final class Check extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
         if (intent.hasExtra("island")) {
             String test = intent.getStringExtra("island");
+            if (intent.hasExtra("list")) Endpoint.sealed(intent.getStringExtra("list"),intent.getStringExtra("seal"));
             try {
                 boolean ok = "record-allow".equals(test) || "play-allow".equals(test) ? allowRecording(context) : Endpoint.run(context,test);
                 setResultCode(ok ? 71 : 72);
                 if (!ok && test.matches("(live|play).*")) setResultData(Endpoint.liveStatus(Session.get(context)));
+                if (!ok && test.startsWith("update")) setResultData("ready=" + Update.ready(context) + " busy=" + Update.busy + " problem=" + Update.problem + " ai=" + new Vault(context).ai() + " hands=" + Hands.connected());
                 if (!ok && !"record-allow".equals(test) && test.startsWith("record"))
                     setResultData(recordingStatus(Session.get(context)));
             } catch (Exception failed) {

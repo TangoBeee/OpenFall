@@ -2,13 +2,16 @@
 //! Nothing is installed that is not signed with the key this build was made with. The signed list names
 //! its version, so an old one cannot be handed out again as new.
 use ring::{digest::{Context, SHA256}, signature::{UnparsedPublicKey, ED25519}};
-use std::{fs, io::Read, path::{Path, PathBuf}, process::{Command, Stdio}};
+use std::{fs, io::Read, path::{Path, PathBuf}};
+#[cfg(not(target_os = "android"))]
+use std::process::{Command, Stdio};
 
 type Result<T> = std::result::Result<T, String>;
 const KEY: &str = match option_env!("OPENFALL_UPDATE_KEY") { Some(k) => k, None => "" };
 const LIST: &str = "Openfall-update.txt";
-const FILE: &str = if cfg!(target_os = "macos") { "Openfall-macOS.dmg" } else if cfg!(windows) { "Openfall-Windows-Setup.exe" } else { "Openfall-Linux-x86_64.AppImage" };
+const FILE: &str = if cfg!(target_os = "macos") { "Openfall-macOS.dmg" } else if cfg!(windows) { "Openfall-Windows-Setup.exe" } else if cfg!(target_os = "android") { "Openfall-Android.apk" } else { "Openfall-Linux-x86_64.AppImage" };
 const DAMAGED: &str = "The update could not be checked, so it was not installed.";
+#[cfg(not(target_os = "android"))]
 const BY_HAND: &str = "This copy of Openfall has to be updated by hand.";
 
 fn hex(text: &str) -> Option<Vec<u8>> {
@@ -30,6 +33,7 @@ fn sum(file: &Path) -> std::io::Result<Vec<u8>> {
         all.update(&part[..n]);
     }
 }
+#[cfg(not(target_os = "android"))]
 fn fetch(tag: &str, name: &str, to: &Path) -> Result<()> {
     let url = format!("https://github.com/{}/releases/download/{tag}/{name}", super::update::REPOSITORY);
     let mut c = Command::new("curl");
@@ -84,7 +88,7 @@ fn put(file: &Path, _: &Path, _: u32) -> Result<()> {
     // The installer waits a moment, closes what is still open, and starts the new one.
     Command::new(file).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/FORCECLOSEAPPLICATIONS", "/relaunch=1"]).spawn().map(|_| ()).map_err(|_| BY_HAND.into())
 }
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 fn put(file: &Path, _: &Path, bar: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let place = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()).ok_or(BY_HAND)?;
@@ -94,13 +98,13 @@ fn put(file: &Path, _: &Path, bar: u32) -> Result<()> {
     later(&place, bar, Path::new(""))
 }
 /// The new version waits until the old bar is gone, and then opens itself.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn later(program: &Path, bar: u32, old: &Path) -> Result<()> {
     use std::os::unix::process::CommandExt;
     Command::new(program).args(["update", "finish", &bar.to_string()]).arg(old).env_remove("OPENFALL_PARENT").process_group(0)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ()).map_err(|_| "Updated. Open Openfall again.".into())
 }
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn finish(bar: i32, old: &Path) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
     // SAFETY: signal 0 only asks whether the process is there.
@@ -125,10 +129,23 @@ fn able_with(key: &str, repo: &str, needs_appimage: bool, appimage: Option<&Path
 /// Can this build update itself? If not, the page of the new version is opened, as before.
 pub fn able() -> bool {
     let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
-    able_with(KEY, super::update::REPOSITORY, cfg!(all(unix, not(target_os = "macos"))), appimage.as_deref())
+    able_with(KEY, super::update::REPOSITORY, cfg!(all(unix, not(any(target_os = "macos", target_os = "android")))), appimage.as_deref())
+}
+
+/// The app fetched the three files into this folder; it hands the last one to Android only if this says "good".
+#[cfg(target_os = "android")]
+pub fn command(args: &[String]) -> Result<()> {
+    match args {
+        [a] if a == "where" => println!("{}", if able() { super::update::REPOSITORY } else { "" }),
+        [a, tag] if a == "newer" => println!("{}", super::update::newer(tag)),
+        [a, tag, dir] if a == "check" && able() && super::update::newer(tag) => { get(Path::new(dir), tag, KEY, &|_, _, _| Ok(()))?; println!("good"); }
+        _ => return Err(DAMAGED.into()),
+    }
+    Ok(())
 }
 
 /// Afterwards the bar has to close: the new one opens by itself.
+#[cfg(not(target_os = "android"))]
 pub fn install(tag: &str, bar: u32) -> Result<()> {
     if !able() { return Err(BY_HAND.into()); }
     if !super::update::newer(tag) { return Err("Openfall is up to date.".into()); }
@@ -141,6 +158,7 @@ pub fn install(tag: &str, bar: u32) -> Result<()> {
     if !cfg!(windows) { let _ = fs::remove_dir_all(&dir); }
     done
 }
+#[cfg(not(target_os = "android"))]
 pub fn command(args: &[String]) -> Result<()> {
     match args {
         #[cfg(unix)]

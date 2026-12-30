@@ -188,10 +188,11 @@ impl Session {
                 Some(w) => w.over(need(self)),
                 None => last.as_ref().is_some_and(|l| unchanged(l, &now, &base, &flicker)),
             };
-            // A small window of an app is no page that is still empty, and a page to sign in on may be
-            // that short: then it is there once it has held still for a second.
+            // A field to fill in and the button for it are a page, however short: one to sign in on. Of what else
+            // is that short, it is known only after it has held still for a second.
+            let form = || self.truncation.loading == Some(false) && { let page = |f: fn(&Node) -> bool| now.iter().any(|n| !n.toolbar && !n.name.trim().is_empty() && f(n) && !before.iter().any(|b| b.key == n.key)); page(|n| n.edit && !load::searches(n)) && page(|n| n.role == "button") };
             let short = || self.truncation.loading != Some(true) && watch.as_ref().is_some_and(|w| w.over(1000)) && now.iter().any(|n| !n.toolbar && !n.name.trim().is_empty());
-            let loaded = !nav || has_content(&now) || !web && named(&now) >= named(before) || failed(&now).is_some() || short();
+            let loaded = !nav || has_content(&now) || !web && named(&now) >= named(before) || failed(&now).is_some() || form() || short();
             if changed && stable && loaded && expect.is_none() && !matches!(op, Op::Fill(_) | Op::Focus) {
                 // `catch_up` goes on from there.
                 if let Some(left) = &mut self.left { left.watch = watch; }

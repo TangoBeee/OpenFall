@@ -556,7 +556,7 @@ fn results_that_are_there_already_are_not_waited_for() {
 fn a_short_page_and_the_same_search_twice_are_not_waited_for() {
     let took = |request, replies: Vec<&'static str>| { let begun = Instant::now(); (scripted(request, World { popup: false, ..world(9) }, replies), begun.elapsed()) };
     let ((w, ..), time) = took("sign in to my account", vec!["click \"Sign in\"", "ask \"Please type your password, then say continue.\""]);
-    assert!(w.page == "signin" && time < Duration::from_millis(2500), "{} {time:?}", w.page);
+    assert!(w.page == "signin" && time < Duration::from_millis(900), "{} {time:?}", w.page);
     let again = "fill \"Search products\" \"pizza\"\nclick \"Search\"";
     let ((_, _, p), time) = took("is there a pizza in this shop?", vec![again, again, "done \"No\"", "done \"There is no pizza in this shop\""]);
     assert!(p[1].contains("0 results for pizza") && p[2].contains("the results of this search are on the page already"), "{p:?}");

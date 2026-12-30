@@ -54,7 +54,8 @@ jobs:
         include:
           - { name: Mac, os: macos-26 }
           - { name: Windows, os: windows-2025 }
-          - { name: Linux, os: ubuntu-24.04 }
+          # The oldest one there is: what is built here runs on it and on everything newer.
+          - { name: Linux, os: ubuntu-22.04 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -113,12 +114,17 @@ jobs:
           $flags = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
           $setup = Start-Process dist/Openfall-Windows-Setup.exe -ArgumentList $flags -Wait -PassThru
           if ($setup.ExitCode) { throw 'Install failed' }
-          foreach ($file in 'openfall.exe','openfall-runner.exe') {
+          foreach ($file in 'openfall.exe','openfall-runner.exe','openfall-start.exe') {
             if (!(Test-Path "build/check-zip/$file")) { throw "Missing $file" }
             if (!(Test-Path "$install/$file")) { throw "Failed to install $file" }
+            $bytes = [IO.File]::ReadAllBytes("$install/$file")
+            if ([Text.Encoding]::ASCII.GetString($bytes) -match 'VCRUNTIME140') { throw "$file needs a runtime that a new Windows does not have" }
+            $kind = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 92)
+            if ($file -eq 'openfall-start.exe' -and $kind -ne 2) { throw 'The Start menu would open a console window' }
           }
           $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Openfall.lnk'
           if (!(Test-Path $shortcut)) { throw 'Missing Start menu shortcut' }
+          if ((New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath -notlike '*openfall-start.exe') { throw 'Wrong Start menu shortcut' }
           $remove = Start-Process "$install/unins000.exe" -ArgumentList $flags -Wait -PassThru
           if ($remove.ExitCode -or (Test-Path "$install/openfall.exe") -or (Test-Path $shortcut)) {
             throw 'Uninstall failed'
@@ -136,6 +142,11 @@ jobs:
           for file in openfall openfall-runner; do
             test -x "build/test ü/$file"
             cmp "target/release/$file" "build/test ü/$file"
+          done
+          # Ubuntu 22.04, Debian 12 and Mint 21 have no newer one than this.
+          for file in openfall openfall-runner; do
+            need=$(objdump -T "target/release/$file" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+            [ "$(printf '%s\n' "$need" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35 ] || { echo "$file needs $need"; exit 1; }
           done
           ./dist/Openfall-Linux-x86_64.AppImage --appimage-extract
           desktop-file-validate squashfs-root/openfall.desktop

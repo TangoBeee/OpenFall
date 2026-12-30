@@ -509,6 +509,21 @@ fn what_is_nowhere_on_the_page_is_said_at_once() {
     }
 }
 
+/// A step beside the answer that was refused takes nothing from it.
+#[test]
+fn a_refused_step_beside_the_answer_is_no_reason_to_ask_again() {
+    let (w, out, p) = scripted("delete Asha's request", alive().remove(0).1, vec!["menu \"Asha: three days off\" \"Delete\"", "right_click 2\ndone \"I couldn't find a delete option for Asha's request. The only buttons on it are Approve and Decline.\""]);
+    assert!(w.on.is_empty() && p.len() == 2 && out.message.contains("delete option"), "{} {p:?}", out.message);
+}
+
+/// A button that is not there is looked for once, and then it is said. "Act now" only made it try anything.
+#[test]
+fn a_button_that_is_not_there_is_looked_for_once() {
+    let ask = "ask \"I don't see an export button on this Requests page. Do you want me to look for it in another app or page?\"";
+    let (w, out, p) = scripted("press the export button", alive().remove(0).1, vec![ask, "scroll down\nfind \"Export\"", "done \"There is no export button here, and I pressed nothing else.\""]);
+    assert!(w.on.is_empty() && p.len() == 3 && p[1].contains("look around once") && out.message.contains("no export button"), "{} {p:?}", out.message);
+}
+
 /// "0 results" is an answer. One more try with fewer words, and it counts.
 #[test]
 fn a_search_that_finds_nothing_is_an_answer() {

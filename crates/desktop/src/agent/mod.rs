@@ -1812,7 +1812,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         }
         // "There is no delete here. Shall I decline it instead?" Another deed is never taken in its place. Its own menu
         // is looked for once. Is it not there either, on a page that is wholly in view, that is the answer.
-        if let Some(text) = ending.as_ref().map(|(_, text)| text.clone()).filter(|text| !halted && !gate.waiting() && session.mode == Mode::Run && session.deeds == deeds && !each.a_list() && (guard::only_another(request, text) || guard::another_offered(text, request))) {
+        if let Some(text) = ending.as_ref().map(|(_, text)| text.clone()).filter(|text| (!halted || session.nowhere) && !gate.waiting() && session.mode == Mode::Run && session.deeds == deeds && !each.a_list() && (guard::only_another(request, text) || guard::another_offered(text, request))) {
             if session.nowhere {
                 trace(started, "it is nowhere here");
                 let text = crate::providers::redact::scrub(text);
@@ -1886,12 +1886,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         }
         looked_for |= ran > 0;
         // "There is no request from Meera." One real look around, then it is believed: who is pushed on takes another one.
-        if let Some((done, text)) = ending.clone().filter(|(_, text)| (!halted || told_to_look > 0) && !guard::lacks_date(text) && !gate.waiting() && session.mode == Mode::Run && session.deeds == deeds && !show_only && !each.a_list() && !(guard::asks(request) && guard::parts(request) == 0) && !guard::of_the_computer(request)) {
+        if let Some((done, text)) = ending.clone().filter(|(done, text)| (!halted || told_to_look > 0) && !(if *done || !guard::own_call(text, request) { guard::lacks_date(text) } else { guard::lacks_date(&text.replace('?', ".")) }) && !gate.waiting() && session.mode == Mode::Run && session.deeds == deeds && !show_only && !each.a_list() && !(guard::asks(request) && guard::parts(request) == 0) && !guard::of_the_computer(request)) {
             // "Only Approve and Decline are here", where it is to be deleted.
             other_deed |= guard::only_another(request, &text);
             if let Some(name) = guard::not_here(request, &text, &session.rows()).or_else(|| (other_deed && (guard::gave_up(&text) || guard::none(&text))).then(|| "that".into())).filter(|_| session.leads_on().is_none()) {
                 if !other_deed { lacks = Some(name.clone()); }
-                if !done && !other_deed && told_to_look == 0 {
+                if !done && !other_deed && told_to_look == 0 && !guard::own_call(&text, request) {
                     // A question has its own rules for when it may be asked.
                 } else if session.emptied.len() < 2 && (told_to_look == 0 && searched == 0 || told_to_look < 2 && !looked_for) {
                     (told_to_look, looked_for, ending, aimed) = (told_to_look + 1, false, None, true);

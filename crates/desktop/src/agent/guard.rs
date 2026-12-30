@@ -925,12 +925,16 @@ fn what_is_not_here_is_told_by_its_name() {
 pub fn none(text: &str) -> bool {
     let t = format!(" {}", own(text).trim_start());
     ["there is no ", "there are no ", "there's no ", "there isn't a", "there isn't one", "there aren't any", "none of ", " no visible ", "no matching ", "nothing from ", "nothing like "].iter().any(|k| t.contains(k))
+        // "The row has no delete option", but not "it has no effect".
+        || [" has no ", " have no ", " found no ", " see no "].iter().any(|k| t.split(k).skip(1).any(|rest| words(rest).take(4).any(|w| matches!(w, "option" | "options" | "button" | "buttons" | "control" | "link" | "menu" | "command" | "way" | "results" | "match" | "matches"))))
         // "No mail from Ana", but not "No, it is on Thursday".
         || t.starts_with(" no ") || first(&t) == "none"
 }
 #[test]
 fn nothing_like_it_is_an_answer_only_at_the_end() {
     for t in ["No mail from your landlord is shown.", "None of the visible emails is from a landlord", "There are no messages from Ana.", "I see no visible mail from your landlord."] { assert!(none(t), "{t}"); }
+    for t in ["Asha's request has no Delete option, only Approve and Decline.", "I found no delete option.", "This page has no way to export."] { assert!(none(t), "{t}"); }
+    for t in ["It has no effect on the others.", "They have no mail for you to approve."] { assert!(!none(t), "{t}"); }
     for t in ["There isn't one on this site.", "No, there is no mail from Ana."] { assert!(none(t), "{t}"); }
     for t in ["The rent mail is from your landlord.", "Your landlord wrote on Monday: no need to call.", "\"No\", said Ana.", "Nora wrote it.", "No, it's on Thursday.", "No. The meeting is on Thursday."] { assert!(!none(t), "{t}"); }
 }

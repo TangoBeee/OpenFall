@@ -27,7 +27,7 @@ impl Gemini {
         }
         // On Android the app adds the key, which never comes here.
         let key = if cfg!(target_os = "android") { String::new() } else { std::env::var("GEMINI_API_KEY").ok().filter(|k| !k.trim().is_empty())
-            .or_else(|| providers::stored_key("gemini")).ok_or("Run openfall key gemini first.")? };
+            .or_else(|| providers::stored_key("gemini")).ok_or("No Gemini key. Run `openfall key gemini` or set GEMINI_API_KEY.")? };
         Ok(Self {
             model: model.into(),
             system: system.into(),
@@ -178,5 +178,13 @@ fn stream() {
         "data: {",
     ] {
         assert!(parse(line, &mut usage, &mut false).is_err());
+    }
+}
+
+#[test]
+fn missing_key_names_the_problem_and_the_way_out() {
+    let err = Gemini::new("", "rules").err().unwrap_or_default();
+    if !cfg!(target_os = "android") && std::env::var("GEMINI_API_KEY").ok().filter(|k| !k.trim().is_empty()).is_none() && providers::stored_key("gemini").is_none() {
+        assert!(err.contains("No Gemini key") && err.contains("openfall key gemini") && err.contains("GEMINI_API_KEY"), "{err}");
     }
 }

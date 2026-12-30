@@ -40,7 +40,7 @@ It is a small local program, free and open source. The thinking is done by the A
 - **A job for hours.** "Your job today is to sort my inbox and update the notes, until 6 pm". It works through it piece by piece and tells you what needs you.
 - **For other agents too.** `openfall mcp` gives any MCP agent the same hands.
 
-More in [What Openfall does](docs/features.md), with a table of [what works on which system](docs/features.md#on-which-system). An [Android version](docs/android.md) is being built. What is still missing is in [Coverage and open gaps](docs/coverage.md), and measured times are in [Speed notes](docs/comparison.md).
+More in [What Openfall does](docs/features.md), with a table of [what works on which system](docs/features.md#on-which-system). An [Android version](docs/android.md) is being built. Optional extras: [browser extension](docs/extension.md) and [linked memory](docs/linked-memory.md). What is still missing is in [Coverage and open gaps](docs/coverage.md), and measured times are in [Speed notes](docs/comparison.md).
 
 ## Get started
 

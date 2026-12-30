@@ -608,7 +608,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
         collected.finish()
         replied.finish()
         try? FileManager.default.removeItem(at: dir)
-        return (Data("Could not start the agent.".utf8), true, Int32(1))
+        return (Data("Could not start openfall-runner. Reinstall Openfall or rebuild the app.".utf8), true, Int32(1))
       }
       let data = await replied.wait()
       p.waitUntilExit()
@@ -800,7 +800,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       DispatchQueue.main.async {
         guard self.token == current else { return }
         self.endSpeech()
-        guard granted else { self.show("Enable Microphone in System Settings."); return }
+        guard granted else { self.show("Microphone access is off. Allow Openfall in System Settings → Privacy & Security → Microphone."); return }
         self.beginLive(resources)
       }
     }
@@ -1071,7 +1071,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     guard let (p, input) = fresh else {
       log("request: launch failed")
       if let retry = repeatRequest, !recovered.contains("silent") { retry("silent") }
-      else { repeatRequest = nil; missed("unavailable", "Could not start the agent.") }
+      else { repeatRequest = nil; missed("unavailable", "Could not start openfall-runner. Reinstall Openfall or rebuild the app.") }
       return
     }
     started = ProcessInfo.processInfo.systemUptime
@@ -1267,7 +1267,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
         guard self.token == current else { return }
         guard status == .authorized else {
           self.endSpeech()
-          self.show("Enable Speech Recognition in System Settings.")
+          self.show("Speech Recognition is off. Allow Openfall in System Settings → Privacy & Security → Speech Recognition.")
           return
         }
         AVCaptureDevice.requestAccess(for: .audio) { granted in
@@ -1275,7 +1275,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
             guard self.token == current else { return }
             guard granted else {
               self.endSpeech()
-              self.show("Enable Microphone in System Settings.")
+              self.show("Microphone access is off. Allow Openfall in System Settings → Privacy & Security → Microphone.")
               return
             }
             if handsFree { self.endSpeech(); self.listenOn() } else { self.listen(current) }

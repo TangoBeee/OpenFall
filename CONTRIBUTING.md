@@ -21,7 +21,7 @@ BENCH=openai TIMES=3 cargo test --release -p openfall practice_tasks -- --ignore
 
 For offline checks, use the same populated `CARGO_HOME` for tests and cross-checks. Run `cargo tree --offline --locked -p openfall --target x86_64-pc-windows-gnu` and repeat with `x86_64-unknown-linux-gnu` to check dependency resolution before compiling. If Cargo only lists prereleases for a locked stable dependency, check the cache and index used by that job.
 
-`OPENFALL_E2E=1 cargo test -p openfall --test windows_e2e` (or `linux_e2e` under Xvfb) drives a real test app through `openfall mcp`; CI runs these in `.github/workflows/app.yml`.
+`OPENFALL_E2E=1 cargo test -p openfall --test windows_e2e -- --ignored` (or `linux_e2e` under Xvfb) drives a real test app through `openfall mcp`; CI runs these in `.github/workflows/app.yml`.
 
 `sh scripts/check-mac-bar.sh` checks the Mac bar, its listening and its welcome window, unseen and without a microphone. `sh scripts/check-mac-bar.sh look film tour` draws them into `build/look`, the animations moment by moment.
 

@@ -59,7 +59,7 @@ const PHONE: &[&str] = &[
     "The answer was interrupted, check your connection and try again.",
     "The model refused the reasoning effort.",
     "Check your internet connection and try again.",
-    "Your AI account has no credit left or reached its limit.",
+    "Your AI account has no credit left or reached its limit. Add credit with your provider or change your key in settings.",
     "The provider refused your key, change it in settings.",
     "This model isn’t available, check your provider access.",
     "The provider’s rate limit was reached, try again shortly.",
@@ -322,4 +322,11 @@ fn long_task_mixed_wait() {
     assert_eq!(soon("retry in 1 hour 30 minutes 5 seconds"), Some(5405));
     assert_eq!(soon("retry in 2 seconds 300 milliseconds"), Some(3));
     assert_eq!(soon("retry in 1 millisecond"), Some(1));
+}
+
+#[test]
+fn phone_quota_error_tells_what_to_do() {
+    let msg = phone(Failure { status: Some(429), quota: true, ..Default::default() }, "");
+    assert!(msg.contains("credit") && msg.contains("settings"), "{msg}");
+    assert_eq!(phone_error(&msg), ("key", msg.as_str()));
 }

@@ -33,7 +33,7 @@ const USAGE: &str = concat!("Openfall ", env!("CARGO_PKG_VERSION"), " — let yo
   openfall log [NUMBER|all|clear]        what it did for the last tasks, on this computer only
   openfall run [--provider P] [--model M] [--demo] [--dry-run|--guide]
                                          read one request on stdin and do it
-                                         P: codex | realtime | gemini-live | anthropic | openai | openrouter | ollama | lmstudio | gemini | NAME | local
+                                         P: codex | claude | realtime | gemini-live | anthropic | openai | openrouter | ollama | lmstudio | gemini | NAME | local
   openfall dictate                       speak once; prints the text (needs whisper.cpp)
   openfall workflow list|show|run|save|forget   saved tasks with parameters
   openfall browser open https://…        open a page in Openfall's own browser profile

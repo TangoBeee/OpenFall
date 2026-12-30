@@ -334,9 +334,22 @@ impl Drop for WindowWatchProc {
     }
 }
 
+fn runner_spawn_error(err: io::Error, runner: &str) -> io::Error {
+    if err.kind() == io::ErrorKind::NotFound {
+        let exe = if cfg!(windows) { "openfall.exe" } else { "openfall" };
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{runner} is missing. Keep {exe} and {runner} in the same folder, or reinstall Openfall."),
+        )
+    } else {
+        err
+    }
+}
+
 fn spawn(provider: &str, model: &str, auto: bool, checks: bool, starts: bool, id: &str, dir: &Path) -> io::Result<(Child, ChildStdin)> {
     let bridge = std::env::current_exe()?;
-    let agent = bridge.with_file_name(if cfg!(windows) { "openfall-runner.exe" } else { "openfall-runner" });
+    let runner = if cfg!(windows) { "openfall-runner.exe" } else { "openfall-runner" };
+    let agent = bridge.with_file_name(runner);
     let mut cmd = Command::new(agent);
     #[cfg(windows)]
     {
@@ -357,7 +370,8 @@ fn spawn(provider: &str, model: &str, auto: bool, checks: bool, starts: bool, id
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(|e| runner_spawn_error(e, runner))?;
     let mut input = child.stdin.take().ok_or_else(|| io::Error::other("No runner input"))?;
     // The first thing it hears. It believes this only from the bar that started it.
     if starts { writeln!(input, "\u{1}starts")?; }
@@ -1667,4 +1681,11 @@ fn preview_preserves_engine_rows() {
         "warning":"Review"
     });
     assert_eq!(preview_text(&view), "App: Practice Notes\n#1 field  Hello!\n#2 button Save\nWARNING: Review");
+}
+
+#[test]
+fn missing_runner_error_names_the_helper_and_fix() {
+    let runner = if cfg!(windows) { "openfall-runner.exe" } else { "openfall-runner" };
+    let msg = runner_spawn_error(io::Error::new(io::ErrorKind::NotFound, "missing"), runner).to_string();
+    assert!(msg.contains(runner) && msg.contains("same folder"), "{msg}");
 }

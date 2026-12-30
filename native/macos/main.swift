@@ -260,6 +260,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var shortcutScreen: NSScreen?
   var shortcutHint = false
   var agentProblem: String?
+  /// The helper has said that it runs.
+  var agentAnswers = false
   var leaving = false
   var readyForShortcut = false
   var conflictShown = false

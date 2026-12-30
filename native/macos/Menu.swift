@@ -1317,6 +1317,7 @@ extension Composer {
     #endif
   }
   @objc func takeKeys() {
+    agentAnswers = true
     guard !leaving, shortcut.failed || shortcut.dictation && !shortcut.dictationBound else { return }
     shortcut.register()
     warnShortcut()
@@ -1331,35 +1332,52 @@ extension Composer {
 
   func configureAgent() {
     #if !CHECK_UI
-    let service = shortcutService
+    let service = shortcutService, status = service.status
     agentProblem = nil
-    do {
-      let home = Bundle.main.bundleURL.path
-      let build = Bundle.main.object(forInfoDictionaryKey: "ShortcutBuild") as? String ?? ""
-      let changed = setupDefaults.string(forKey: ShortcutAgent.path) != home || setupDefaults.string(forKey: ShortcutAgent.build) != build
-      let status = service.status
-      switch ShortcutAgent.registration(wanted: afterQuit, approved: status != .requiresApproval,
-        registered: status == .enabled, changed: changed) {
-      case .wait, .keep: return
-      case .remove:
+    let home = Bundle.main.bundleURL.path
+    let build = Bundle.main.object(forInfoDictionaryKey: "ShortcutBuild") as? String ?? ""
+    let changed = setupDefaults.string(forKey: ShortcutAgent.path) != home || setupDefaults.string(forKey: ShortcutAgent.build) != build
+    switch ShortcutAgent.registration(wanted: afterQuit, approved: status != .requiresApproval,
+      registered: status == .enabled, changed: changed) {
+    case .wait: return
+    case .keep: if afterQuit { checkAgent() }
+    case .remove:
+      do {
         try service.unregister()
         setupDefaults.removeObject(forKey: ShortcutAgent.build)
         setupDefaults.removeObject(forKey: ShortcutAgent.path)
-        return
-      case .replace: try service.unregister()
-      case .register: break
-      }
-      setupDefaults.set(true, forKey: ShortcutAgent.enabled)
-      setupDefaults.set(home, forKey: ShortcutAgent.path)
-      setupDefaults.set(build, forKey: ShortcutAgent.build)
-      setupDefaults.synchronize()
-      try service.register()
-      claimKeys()
-    } catch {
-      agentProblem = afterQuit ? "Shortcut works until Quit. Use Close to keep it." : "Remove Openfall in Login Items"
+      } catch { agentProblem = "Remove Openfall in Login Items" }
+    case .replace: replaceAgent()
+    case .register: putAgent()
     }
     #endif
   }
+  #if !CHECK_UI
+  /// The old helper has to be gone first: macOS would go on expecting its signature, and refuse to start the new one.
+  private func replaceAgent(last: Bool = false) {
+    shortcutService.unregister { [weak self] _ in
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if let self, self.afterQuit, !self.leaving { self.putAgent(last: last) } }
+    }
+  }
+  private func putAgent(last: Bool = false) {
+    setupDefaults.set(true, forKey: ShortcutAgent.enabled)
+    setupDefaults.set(Bundle.main.bundleURL.path, forKey: ShortcutAgent.path)
+    setupDefaults.set(Bundle.main.object(forInfoDictionaryKey: "ShortcutBuild") as? String ?? "", forKey: ShortcutAgent.build)
+    setupDefaults.synchronize()
+    do { try shortcutService.register() } catch { agentProblem = "Shortcut works until Quit. Use Close to keep it."; return }
+    checkAgent(last: last)
+  }
+  /// Registered is not yet running: it is asked, and put in anew once if it does not answer.
+  private func checkAgent(last: Bool = false) {
+    agentAnswers = false
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.claimKeys() }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+      guard let self, !self.agentAnswers, self.afterQuit, !self.leaving, self.shortcutService.status == .enabled else { return }
+      self.log("shortcut helper does not answer")
+      if last { self.agentProblem = "Shortcut works until Quit. Use Close to keep it." } else { self.replaceAgent(last: true) }
+    }
+  }
+  #endif
   @objc func toggleAfterQuit() {
     setupDefaults.set(!afterQuit, forKey: ShortcutAgent.enabled)
     claimKeys()

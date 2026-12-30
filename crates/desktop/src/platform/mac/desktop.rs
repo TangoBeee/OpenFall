@@ -524,7 +524,7 @@ impl Desktop for Native {
         pointer(kind, from, to, gate, |at| {
             // Browsers keep extra transparent windows of their own over the page; those are the
             // same app. Another app's window on top is not.
-            if self.on_top(at) { Ok(()) } else { Err("Another window covers that point".into()) }
+            self.uncovered(at)
         }, |event, (x, y), count| self.mouse(code(event), CGPoint { x, y }, count), || unsafe {
             let status = CGWarpMouseCursorPosition(CGPoint { x: back.0, y: back.1 });
             CGAssociateMouseAndMouseCursorPosition(true);
@@ -554,9 +554,7 @@ impl Desktop for Native {
             return self.own_mouse_event(2, at, &win, front, 1);
         }
         // A real click lands on whatever is on top: only when that is this app.
-        if !self.on_top((x, y)) {
-            return Err("Another window covers that point".into());
-        }
+        self.uncovered((x, y))?;
         glide::wait_free()?;
         glide::to((x, y), Duration::from_millis(if crate::platform::rhythm::slow() { 220 } else { 40 }))?;
         self.mouse(5, at, 0)?;

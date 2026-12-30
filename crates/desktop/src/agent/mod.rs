@@ -97,7 +97,7 @@ impl Drop for Privacy {
 
 pub(crate) fn public_text(text: &str) -> &str {
     if !is_private() || matches!(text, "" | "Waiting for your approval" | "Thinking" | "Listening" | "Listening…" | "Continuing" |
-        "Waiting for the page" | "Waiting for it to finish" | "Waiting for a new message" | "Trying the controls" | "Their move" |
+        "Waiting for the page" | "Waiting for it to finish" | "Waiting for a new message" | "Trying the controls" | "Their move" | "Your move" |
         "Playing" | "Preview only · would require approval" | "Please do the human check, then I'll carry on" |
         "Paused — you're using this window" | "Looking on screen" | "Looking it up" | "Working in a private window" |
         "Working in a private window." | "Stopped" | "Done." | stands::TIRED) { text }
@@ -476,6 +476,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     let (mut certain, mut untold) = (ranked.as_ref().and_then(|r| r.sure).filter(|_| plain(session, request)), None::<String>);
     // A game that draws itself is played live, without being told to; not again where that just ended.
     let (mut to_play, mut played_at) = (false, None::<String>);
+    // A sketch did not come about, so what is drawn is looked at before it counts as finished.
+    let mut refused = false;
     // How often a start was left to what plays.
     let mut begun_there = 0;
     // It could not be begun by itself: then the model is asked, as for anything else.
@@ -1395,6 +1397,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                             // What nobody asked for was left out: that is no failure.
                             } else if !crate::engine::session::left_out(&e) { (unverified, failed) = (unverified + 1, turn); }
                             feedback.push(format!("✗ {label}: {e}"));
+                            // A part of the picture is missing now, whatever is drawn after it.
+                            refused |= matches!(step, Step::Sketch { .. });
                             halted = true;
                             if e.starts_with("Denied") || e.starts_with("Paused") {
                                 return Err(crate::providers::redact::scrub(e));
@@ -1474,7 +1478,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             first_reply = false;
             let mut asked = Instant::now();
             let mut notified = false;
-            let _stretch = crate::ui::show::stretch("Waiting for reply");
+            let _stretch = crate::ui::show::thinking(turn == 0);
             let mut retried_empty = false;
             let (reply, began, mut row) = loop {
                 let mut row = crate::engine::session::KeyRow::default();
@@ -1723,9 +1727,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         }
         // All of a new picture is there, each part in its colour, and by its own word nothing is missing. A
         // second look has never made such a one better: it was done again, or drawn twice.
-        let all_there = drew && pure && !looked_over && !halted && unverified == 0 && !gate.waiting() && matches!(&ending, Some((true, text)) if !guard::unfinished(text) && !guard::gave_up(text) && !guard::next_step(text)) && session.unpainted().is_empty();
+        let all_there = drew && pure && !refused && !looked_over && !halted && unverified == 0 && !gate.waiting() && matches!(&ending, Some((true, text)) if !guard::unfinished(text) && !guard::gave_up(text) && !guard::next_step(text)) && session.unpainted().is_empty();
         // Any other is looked at once before it counts as finished, and touched up once at most.
-        if sketched && !all_there && !looked_over && model.sees() && session.mode == Mode::Run && ending.as_ref().is_none_or(|(done, _)| *done) && !gate.waiting() {
+        if (sketched || drew && refused) && !all_there && !looked_over && model.sees() && session.mode == Mode::Run && ending.as_ref().is_none_or(|(done, _)| *done) && !gate.waiting() {
             (ending, looked_over) = (None, true);
             let white = session.unpainted();
             let white = if white.is_empty() { String::new() } else if session.recolours() { format!(" Parts that have no colour yet, as x y w h: {}. If one of them belongs to what is meant, give it a colour now, with sketch and that box.", white.join("; ")) } else { format!(" Closed shapes that are still white, at these pixels: {}. If one should have a colour, sketch a small box there with \"dot 50 50 red\".", white.join(", ")) };

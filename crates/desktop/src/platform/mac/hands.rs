@@ -119,7 +119,19 @@ impl Hands for Quick {
         let to = CGPoint { x: at.0, y: at.1 };
         let Some((_, last)) = &mut self.lent else { return self.post(kind, to, (0, 0)) };
         // What lies on top there would get it. The button always goes up again.
-        if what != Mouse::Up && !on_top_of(self.pid, self.number, at) { return Err("Another window covers that point".into()); }
+        // On the way there it presses nothing, so nothing is in its way.
+        if matches!(what, Mouse::Down | Mouse::Drag) {
+            if let Some(name) = covered_by(self.pid, self.number, at) {
+                // A window that came up over it since: its own is brought up once more, but never in the middle of a line.
+                if what == Mouse::Down {
+                    if let Some(w) = Element::app(self.pid).and_then(|a| a.elements("AXWindows").into_iter().find(|w| self.bound.window.split_once(':').is_some_and(|(_, k)| unsafe { CFHash(w.0.as_CFTypeRef()) }.to_string() == k))) {
+                        w.act("AXRaise");
+                        thread::sleep(Duration::from_millis(150));
+                    }
+                }
+                if what == Mouse::Drag || !on_top_of(self.pid, self.number, at) { return Err(covered(&name)); }
+            }
+        }
         *last = at;
         unsafe {
             let ev = CGEventCreateMouseEvent(ptr::null(), kind, to, matches!(kind, 3 | 4 | 7) as u32);

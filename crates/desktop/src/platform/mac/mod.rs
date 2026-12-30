@@ -248,13 +248,12 @@ pub fn has_window(name: &str) -> bool {
 fn contains(r: &[f64; 4], x: f64, y: f64) -> bool {
     x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]
 }
-fn frontmost() -> Option<i32> {
+fn everywhere() -> Option<Element> {
     let raw = unsafe { AXUIElementCreateSystemWide() };
-    if raw.is_null() {
-        return None;
-    }
-    let sys = Element(unsafe { CFType::wrap_under_create_rule(raw.cast()) });
-    Element::from(sys.get("AXFocusedApplication")?)?.pid()
+    (!raw.is_null()).then(|| Element(unsafe { CFType::wrap_under_create_rule(raw.cast()) }))
+}
+fn frontmost() -> Option<i32> {
+    Element::from(everywhere()?.get("AXFocusedApplication")?)?.pid()
 }
 /// Windows a real click goes through: Openfall's own, and the Dock's invisible
 /// full-screen layer (the Dock bar itself is a small window and still counts).
@@ -272,11 +271,28 @@ fn what_flies_over_the_screen_takes_no_click_and_the_island_does() {
 }
 /// Would a click of the real pointer at this point go to this app?
 fn on_top_of(pid: i32, number: u32, at: Point) -> bool {
-    reaches(window_list(), pid, number, at, crate::engine::acting_lock::shared())
+    covered_by(pid, number, at).is_none()
 }
+/// The app whose window would get that click instead, by its name.
+fn covered_by(pid: i32, number: u32, at: Point) -> Option<String> {
+    let shared = crate::engine::acting_lock::shared();
+    let all = window_list();
+    let over = all.iter().find(|w| in_the_way(w) && contains(&w.rect, at.0, at.1)).map(|w| (w.name.clone(), w.layer, is_openfall(&w.name)));
+    if reaches(all, pid, number, at, shared) { return None; }
+    let (name, layer, own) = over.unwrap_or_default();
+    // Notifications and the like have windows far larger than what they show: the empty part takes no click. The
+    // system says what a click there would meet.
+    if layer > 0 && !own && everywhere().and_then(|e| e.under(at.0, at.1)).and_then(|e| e.pid()) == Some(pid)
+        && reaches(window_list().into_iter().filter(|w| w.layer <= 0 || is_openfall(&w.name)).collect(), pid, number, at, shared) { return None; }
+    Some(name)
+}
+fn covered(name: &str) -> String {
+    if name.is_empty() { "Another window covers that point".into() } else { format!("Another window covers that point: one of {}", name.chars().filter(|c| !c.is_control()).take(40).collect::<String>()) }
+}
+fn in_the_way(w: &Win) -> bool { w.layer >= 0 && (w.layer < 25 || is_openfall(&w.name)) && !passes_clicks(w) && w.rect[2] > 1. }
 fn reaches(windows: Vec<Win>, pid: i32, number: u32, (x, y): Point, shared: bool) -> bool {
     windows.into_iter()
-        .filter(|w| w.layer >= 0 && (w.layer < 25 || is_openfall(&w.name)) && !passes_clicks(w) && w.rect[2] > 1.)
+        .filter(in_the_way)
         .find(|w| contains(&w.rect, x, y))
         .is_some_and(|w| w.pid == pid && (!shared || w.number == number))
 }
@@ -439,6 +455,11 @@ impl Native {
     fn on_top(&self, at: Point) -> bool {
         self.bound.as_ref().and_then(|id| id.place_id().2.parse().ok())
             .is_some_and(|number| on_top_of(self.pid, number, at))
+    }
+
+    fn uncovered(&self, at: Point) -> Result<()> {
+        let number = self.bound.as_ref().and_then(|id| id.place_id().2.parse().ok()).ok_or("Attach first")?;
+        covered_by(self.pid, number, at).map_or(Ok(()), |name| Err(covered(&name)))
     }
 
     fn raise_bound(&self) -> Result<()> {
@@ -646,6 +667,8 @@ mod shell;
 pub(crate) use shell::run as run_line;
 pub use apps::*;
 
+mod apart;
+pub use apart::start_apart;
 mod landmarks;
 mod desktop;
 

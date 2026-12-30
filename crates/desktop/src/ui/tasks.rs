@@ -39,7 +39,7 @@ pub fn opens_behind(text: &str) -> bool {
 /// "What time is it in Tokyo?" while a game is played: a question of its own, answered beside it.
 /// Anything that may be about the task goes to the task. The Mac's bar has the same rule in Tasks.swift.
 pub fn asks_aside(line: &str, jobs: &[&str]) -> bool {
-    const OWN: &str = "win winning won lose losing lost score move moves turn round level stuck doing going progress left done far status next last this that these those them there here he she they his her their another other you your cart total page tab window about if instead openfall";
+    const OWN: &str = "win winning won lose losing lost score move moves turn round level stuck doing going progress left done status next last this that these those them there here he she they his her their another other you your cart total page tab window about if instead openfall";
     let mut raw: Vec<&str> = line.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’')).filter(|w| !w.is_empty()).collect();
     for lead in [&["please"][..], &["hey"], &["and"], &["by", "the", "way"], &["can", "you", "tell", "me"], &["tell", "me"]] {
         if raw.len() >= lead.len() && raw.iter().zip(lead).all(|(a, b)| a.eq_ignore_ascii_case(b)) { raw.drain(..lead.len()); }

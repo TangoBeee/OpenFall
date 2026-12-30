@@ -646,8 +646,74 @@ pub fn say_now(text: &str) {
     }
 }
 
-/// Guard that ticks elapsed seconds onto the bar during a quiet stretch (long model reply or command).
-/// Fast calls (< 2s) emit nothing extra and finish immediately on drop.
+/// The bar's line changes calmly: each one stands long enough to be read, and of several that came at once only the
+/// newest is shown. What the person has to do is shown at once.
+#[derive(Default)]
+struct Pace { at: Option<Instant>, last: String, next: Option<String>, busy: bool }
+const LEAST: Duration = Duration::from_millis(900);
+static PACE: std::sync::Mutex<Pace> = std::sync::Mutex::new(Pace { at: None, last: String::new(), next: None, busy: false });
+impl Pace {
+    /// The line to show now, if it is not to wait.
+    fn take(&mut self, line: String, now: Instant) -> Option<String> {
+        let urgent = ["Waiting for you", "Paused", "Please "].iter().any(|k| line.starts_with(k));
+        if !urgent && self.at.is_some_and(|at| now.duration_since(at) < LEAST) { self.next = Some(line); return None; }
+        self.next = None;
+        if self.last == line { return None; }
+        (self.at, self.last) = (Some(now), line.clone());
+        Some(line)
+    }
+}
+fn tell(line: &str) {
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_none() { return; }
+    let line = line.chars().filter(|c| !c.is_control()).take(120).collect::<String>();
+    let mut pace = PACE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(line) = pace.take(line, Instant::now()) { eprintln!("\u{1}status {line}"); }
+    if pace.next.is_none() || std::mem::replace(&mut pace.busy, true) { return; }
+    drop(pace);
+    thread::spawn(|| loop {
+        let left = PACE.lock().unwrap_or_else(|e| e.into_inner()).at.map_or(Duration::ZERO, |at| LEAST.saturating_sub(at.elapsed()));
+        if !left.is_zero() { thread::sleep(left); continue; }
+        let mut pace = PACE.lock().unwrap_or_else(|e| e.into_inner());
+        pace.busy = false;
+        if let Some(line) = pace.next.take().and_then(|l| pace.take(l, Instant::now())) { eprintln!("\u{1}status {line}"); }
+        return;
+    });
+}
+#[test]
+fn the_line_changes_calmly() {
+    let (mut p, t) = (Pace::default(), Instant::now());
+    let at = |ms| t + Duration::from_millis(ms);
+    assert_eq!(p.take("Thinking".into(), at(0)).as_deref(), Some("Thinking"));
+    assert_eq!(p.take("Clicking".into(), at(200)), None);
+    assert_eq!(p.take("Typing".into(), at(500)), None);
+    assert_eq!(p.next.as_deref(), Some("Typing"));
+    let next = p.next.take().unwrap();
+    assert_eq!(p.take(next, at(900)).as_deref(), Some("Typing"));
+    assert_eq!(p.take("Waiting for you".into(), at(950)).as_deref(), Some("Waiting for you"));
+    assert_eq!(p.take("Waiting for you".into(), at(3000)), None);
+}
+
+/// What stands there while the model thinks: a few small words that change slowly, no clock.
+fn pondering(first: bool, ms: u64) -> Option<&'static str> {
+    Some(match ms {
+        0..1200 => return None,
+        1200..4000 => if first { "Thinking" } else { "Looking it over" },
+        4000..9000 => "Thinking it through",
+        9000..18000 => "Still thinking",
+        18000..45000 => "Taking a bit longer",
+        _ => "Still waiting for the AI",
+    })
+}
+pub fn thinking(first: bool) -> Stretch { quiet("Thinking", move |ms| pondering(first, ms)) }
+#[test]
+fn it_thinks_in_small_words() {
+    assert_eq!((pondering(true, 0), pondering(true, 1500), pondering(false, 1500)), (None, Some("Thinking"), Some("Looking it over")));
+    let all: Vec<_> = [2000, 5000, 10_000, 20_000, 60_000].into_iter().filter_map(|t| pondering(false, t)).collect();
+    assert!(all.windows(2).all(|w| w[0] != w[1]) && all.iter().all(|w| w.len() <= 24 && !w.contains(char::is_numeric)));
+}
+
+/// Guard that keeps the bar's line alive during a quiet stretch (long model reply or command).
+/// Fast calls emit nothing extra and finish immediately on drop.
 pub struct Stretch {
     done: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -659,11 +725,15 @@ impl Drop for Stretch {
     }
 }
 
-/// Start a quiet-stretch ticker for `what` (e.g. "Waiting for reply", "Running command in the background").
+/// The same for a command that runs: what it does, and after a while that it still does.
 pub fn stretch(what: &str) -> Stretch {
-    let private = crate::agent::private_flag();
     let label = plain_step(what);
-    set_live(&label);
+    let shown = label.clone();
+    quiet(&label, move |ms| match ms { 0..2000 => None, 2000..20_000 => Some(shown.clone()), _ => Some("Still running".into()) })
+}
+fn quiet<T: Into<String>>(label: &str, words: impl Fn(u64) -> Option<T> + Send + 'static) -> Stretch {
+    let private = crate::agent::private_flag();
+    set_live(label);
     let done = Arc::new(AtomicBool::new(false));
     if std::env::var_os("OPENFALL_BAR_STATUS").is_none() {
         return Stretch { done, thread: None };
@@ -672,16 +742,13 @@ pub fn stretch(what: &str) -> Stretch {
     let handle = thread::spawn(move || {
         let _privacy = crate::agent::Privacy::share(private);
         let begun = Instant::now();
-        let mut last = 0u64;
-        while !flag.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(200));
+        let mut last = String::new();
+        loop {
+            thread::sleep(Duration::from_millis(100));
             if flag.load(Ordering::SeqCst) { break; }
-            let secs = begun.elapsed().as_secs();
-            if secs >= 2 && secs >= last + 2 {
-                last = secs;
-                let text = if crate::agent::is_private() { "Working in a private window" } else { &label };
-                eprintln!("\u{1}status {} ({secs}s)", text.chars().filter(|c| !c.is_control()).take(100).collect::<String>());
-            }
+            let Some(text) = words(begun.elapsed().as_millis() as u64) else { continue };
+            let text = if crate::agent::is_private() { "Working in a private window".into() } else { text.into() };
+            if text != last { tell(&text); last = text; }
         }
     });
     Stretch { done, thread: Some(handle) }
@@ -782,9 +849,10 @@ pub(crate) fn update_bar_line(text: &str) -> Option<String> {
 
 /// The Mac bar shows one line of progress text. It reads these marked lines from stderr.
 fn bar_line(text: &str) {
-    let Some(line) = update_bar_line(text) else { return };
-    if std::env::var_os("OPENFALL_BAR_STATUS").is_none() { return; }
-    eprintln!("\u{1}status {}", line.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
+    update_bar_line(text);
+    // Between two steps it thinks for a moment each time: that is told only when it takes longer (`thinking`).
+    if text.trim().is_empty() || text == "Thinking about the next step" { return; }
+    tell(&plain_step(text));
 }
 
 #[test]

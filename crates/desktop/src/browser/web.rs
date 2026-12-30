@@ -227,18 +227,11 @@ impl Web {
         let _ = fs::remove_file(dir.join("DevToolsActivePort"));
         let mut arg = std::ffi::OsString::from("--user-data-dir=");
         arg.push(&dir);
-        let mut cmd = Command::new(&exe);
-        cmd.arg(arg)
-            .args(["--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check"])
-            .args(std::env::var_os("OPENFALL_WEB_HEADLESS").map(|_| "--headless=new"))
-            .arg(url)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        // Its own process group: the window stays when Openfall exits or is stopped.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let child = cmd.spawn().map_err(|_| format!("{name} did not start"))?;
-        let pid = child.id() as i32;
-        drop(child);
+        let mut args = vec![arg];
+        args.extend(["--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check"].map(Into::into));
+        args.extend(std::env::var_os("OPENFALL_WEB_HEADLESS").map(|_| "--headless=new".into()));
+        args.push(url.into());
+        let pid = start_apart(&exe, &args).map_err(|_| format!("{name} did not start"))?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
             thread::sleep(Duration::from_millis(50));
@@ -274,16 +267,10 @@ impl Web {
         let _ = fs::remove_file(dir.join("DevToolsActivePort"));
         let mut arg = std::ffi::OsString::from("--user-data-dir=");
         arg.push(&dir);
-        let mut cmd = Command::new(&exe);
-        cmd.arg(arg)
-            .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
-                "--window-size=1280,900", "--mute-audio", "--use-mock-keychain", "--password-store=basic", "about:blank"])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let child = cmd.spawn().map_err(|_| format!("{name} did not start"))?;
-        let pid = child.id() as i32;
-        drop(child);
+        let mut args = vec![arg];
+        args.extend(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
+            "--window-size=1280,900", "--mute-audio", "--use-mock-keychain", "--password-store=basic", "about:blank"].map(Into::into));
+        let pid = start_apart(&exe, &args).map_err(|_| format!("{name} did not start"))?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
             thread::sleep(Duration::from_millis(50));
@@ -1099,5 +1086,20 @@ document.getElementById('fake').addEventListener('click', e => {
         fs::write(d.join("DevToolsActivePort"), "4321\nws://evil\n").unwrap();
         assert_eq!(endpoint(&d), None);
         let _ = fs::remove_dir_all(d);
+    }
+}
+
+/// Start a browser that stands on its own: its window stays when Openfall exits or is stopped, and the system asks
+/// about it by its own name. Otherwise a browser that renews itself looks as if Openfall changed another app.
+fn start_apart(exe: &std::path::Path, args: &[std::ffi::OsString]) -> std::io::Result<i32> {
+    #[cfg(target_os = "macos")]
+    return crate::platform::start_apart(exe, args);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = Command::new(exe);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        Ok(cmd.spawn()?.id() as i32)
     }
 }

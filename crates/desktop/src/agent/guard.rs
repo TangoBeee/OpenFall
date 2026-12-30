@@ -2317,6 +2317,20 @@ pub fn surely_by_turns(text: &str) -> bool {
 pub fn against(text: &str) -> bool {
     text.to_lowercase().split(|c: char| !c.is_alphanumeric() && !('\u{900}'..='\u{97f}').contains(&c)).any(|w| matches!(w, "chess" | "schach" | "ajedrez" | "échecs" | "scacchi" | "xadrez" | "шахматы" | "शतरंज" | "checkers" | "draughts" | "reversi" | "othello" | "bot" | "bots" | "opponent"))
 }
+/// "Play chess with me", "your turn now": the other side is the person, on the same screen. They take the time they need,
+/// and their hand on the mouse is their move.
+pub fn with_person(request: &str) -> bool {
+    let r = format!(" {} ", request.to_lowercase().replace(['’', '\''], "").replace(|c: char| !c.is_alphanumeric(), " ").split_whitespace().collect::<Vec<_>>().join(" "));
+    let any = |k: &[&str]| k.iter().any(|k| r.contains(k));
+    (any(&[" play ", " playing ", " game ", " match "]) && any(&[" with me ", " against me ", " vs me ", " versus me ", " me vs ", " me versus ", " me against you ", " you and me ", " you and i ", " me and you ",
+        " with us ", " against us ", " both of us ", " the two of us ", " i am white ", " im white ", " i am black ", " im black ", " i play white ", " i play black ", " ill play white ", " ill play black ", " ill be ", " i go first ", " ill go first ", " ill start ", " i start ", " you go first ", " you start ", " take turns ", " my turn ", " your turn "]))
+        || any(&[" lets play ", " let us play "]) && (by_turns(&r) || against(&r))
+}
+#[test]
+fn a_game_with_the_person() {
+    for r in ["play chess with me", "let's play chess", "open chess and play against me", "Let’s play tic tac toe", "play checkers, I'll go first", "play this game, me vs you", "play chess, you are black and I am white"] { assert!(with_person(r), "{r}"); }
+    for r in ["play chess", "play chess and try to win", "play chess against the computer", "play the song you and me", "play 2048 until you get 512", "let's play some music", "message Ana to play with me"] { assert_eq!(with_person(r), r.contains("Ana") || r.contains("song"), "{r}"); }
+}
 /// "Keep playing", "until you win": then nothing but a win is its end, and nothing in between stops it.
 pub fn keeps_on(request: &str) -> bool {
     let plain = |s: &str| format!(" {} ", s.to_lowercase().replace(['’', '\''], "").replace(|c: char| !c.is_alphanumeric(), " ").split_whitespace().collect::<Vec<_>>().join(" "));

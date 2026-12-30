@@ -119,7 +119,7 @@ enum Destination: Equatable {
     for lead in [["please"], ["hey"], ["and"], ["by", "the", "way"], ["can", "you", "tell", "me"], ["tell", "me"]] where raw.prefix(lead.count).map({ $0.lowercased() }) == lead { raw.removeFirst(lead.count) }
     let w = raw.map { $0.lowercased() }
     guard w.count > 2, ["what","what's","what’s","whats","when","where","who","who's","who’s","why","how"].contains(w[0]) else { return false }
-    let own = Set("win winning won lose losing lost score move moves turn round level stuck doing going progress left done far status next last this that these those them there here he she they his her their another other you your cart total page tab window about if instead openfall".split(separator: " ").map(String.init))
+    let own = Set("win winning won lose losing lost score move moves turn round level stuck doing going progress left done status next last this that these those them there here he she they his her their another other you your cart total page tab window about if instead openfall".split(separator: " ").map(String.init))
     guard own.isDisjoint(with: w), matches(line, jobs).isEmpty else { return false }
     let s = " " + w.joined(separator: " ") + " "
     if [" what time is it ", " what day is ", " what date is ", " weather ", " the capital of ", " the meaning of ", " who invented ", " who wrote ", " who discovered "].contains(where: s.contains) { return true }

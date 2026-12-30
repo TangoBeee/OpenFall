@@ -300,7 +300,7 @@ final class BgCardPanel: NSPanel {
     }
     if let ans = card.answer {
       let srcLine = card.sources.isEmpty ? "" : "\n" + card.sources.joined(separator: "\n")
-      answerLabel.stringValue = ans + srcLine
+      answerLabel.stringValue = Bubble.words(ans) + srcLine
       answerLabel.isHidden = false
       previewImage.isHidden = true
     } else {
@@ -348,6 +348,8 @@ final class BgCardController {
   private let onTakeOver: (String, String) -> Void
   private let onGiveBack: (String) -> Void
   private let clockMs: () -> UInt64
+  /// A task works in front: what is finished steps aside until it is over, and the rest lets its clicks through.
+  private(set) var aside = false
 
   init(
     onStop: @escaping (String) -> Void,
@@ -394,6 +396,17 @@ final class BgCardController {
     syncPanels()
   }
 
+  func stepAside(_ on: Bool) {
+    guard aside != on else { return }
+    aside = on
+    syncPanels()
+  }
+  /// Work in progress stays in sight. What is finished is a window like any other, and covers nothing for long.
+  static func level(_ state: BgCardState, aside: Bool) -> NSWindow.Level {
+    let over = [.done, .stopped, .blocked].contains(state)
+    return over ? .normal : aside ? .screenSaver : .floating
+  }
+
   func closeAll() {
     deck.cards.removeAll()
     syncPanels()
@@ -403,12 +416,13 @@ final class BgCardController {
     #if !CHECK_UI
     let screen = NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
     let rects = deck.layoutRects(in: screen)
-    let activeIds = Set(rects.map(\.0))
+    let shown = rects.filter { id, _ in !aside || ![.done, .stopped, .blocked].contains(deck.card(id)?.state) }
+    let activeIds = Set(shown.map(\.0))
     for (id, panel) in panels where !activeIds.contains(id) {
       panel.orderOut(nil)
       panels.removeValue(forKey: id)
     }
-    for (id, rect) in rects {
+    for (id, rect) in shown {
       guard let card = deck.card(id) else { continue }
       let panel = panels[id] ?? {
         let p = BgCardPanel()
@@ -420,6 +434,8 @@ final class BgCardController {
         return p
       }()
       panel.update(card)
+      panel.level = Self.level(card.state, aside: aside)
+      panel.ignoresMouseEvents = aside
       panel.setFrame(rect, display: true)
       if !panel.isVisible { panel.orderFrontRegardless() }
     }

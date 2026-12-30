@@ -594,6 +594,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
           if status == "Taking turns during pauses" { self.mention(status); return }
           if status == "\u{1}acted" {
             self.work.acted = self.now
+            self.bgCards.stepAside(true)
             if self.running.first !== self.work {
               self.running.removeAll { $0 === self.work }
               self.running.insert(self.work, at: 0)
@@ -680,6 +681,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       if finished.run == nil {
         finishRecordingTask(finished.id)
         bgCards.ended(finished.id)
+        if !running.contains(where: { $0.acted > 0 }) { bgCards.stepAside(false) }
         if finished.asked && !finished.cancelled && (finished.group != nil || !running.isEmpty || !unanswered.isEmpty) {
           finished.pendingSince = Date()
           unanswered.append(finished)

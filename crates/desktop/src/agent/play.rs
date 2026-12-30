@@ -343,6 +343,8 @@ struct Other {
     /// The own move is made, so that it is to move; and how often it was waited for when it was not.
     due: bool,
     idle: u32,
+    /// It is the person, at the same screen.
+    person: bool,
 }
 
 /// Play what is in front. The person's words may change on the way (`whole`).
@@ -359,7 +361,8 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
         gate.check()?;
     }
     session.playing = true;
-    let mut keeps = super::guard::keeps_on(&own(session, whole));
+    let person = super::guard::with_person(&own(session, whole));
+    let mut keeps = person || super::guard::keeps_on(&own(session, whole));
     let mut live = Live::start(hands, session.fences(), session.in_browser());
     super::trace(started, "live control began");
     session.show.status("Looking at the game");
@@ -416,7 +419,7 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
     // In a game by turns: the other side, replies that came too late for their picture, ends that were
     // none, and replies that never came.
     let mut notified = false;
-    let (mut other, mut stale, mut early, mut failed_ones) = (Other::default(), 0, 0, 0);
+    let (mut other, mut stale, mut early, mut failed_ones) = (Other { person, ..Default::default() }, 0, 0, 0);
     // The board, once two places on it were pressed, and the place that was pressed last.
     let (mut table, mut pressed_last) = (None::<Table>, None::<(f64, f64)>);
     loop {
@@ -436,7 +439,7 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
             session.memory.notice(&more);
             prompt = format!("The person now says: {more}\n(Heard while you play. If it is about this, it changes or adds to the request; the newest words win.)\n{prompt}");
             let had = keeps;
-            keeps = super::guard::keeps_on(&own(session, whole));
+            keeps = person || super::guard::keeps_on(&own(session, whole));
             // They have had enough. Nothing of the game is asked about any more: the usual commands close it.
             if super::guard::gives_up(&more) {
                 live.halt();
@@ -976,10 +979,13 @@ fn answered(session: &mut Session, live: &Live, gate: &dyn Gate, mut after: Afte
                     let settled = news > *then && rest >= 0.25;
                     // The game took it back.
                     if settled && after.acted && own.len() > 1 && differs(&after.before).is_some_and(|all| all.is_empty()) { other.due = false; return Ok((Why::Acted, vain(other, undone))); }
-                    if settled && differs(seen).is_none_or(|all| all.iter().any(|c| !own.contains(c))) { *other = Other { slowest: other.slowest.max(since), vain: 0, ours: true, ..Default::default() }; return Ok((Why::Acted, "(The other side has moved: it is your turn.)\n".into())); }
+                    if settled && differs(seen).is_none_or(|all| all.iter().any(|c| !own.contains(c))) { *other = Other { slowest: other.slowest.max(since), ours: true, person: other.person, ..Default::default() }; return Ok((Why::Acted, "(The other side has moved: it is your turn.)\n".into())); }
                     // Some answer in the same moment, together with the own move: that is learnt soon.
                     // Asked to wait again without a move, it takes longer.
+                    // A person takes the time they need once the own move is made; before that it may be ours after all.
                     let most = match (after.acted, other.slowest == 0., other.vain) {
+                        _ if other.person && !other.ours && (after.acted && !stays || other.due) => 3600.,
+                        _ if other.person && !after.acted && !other.ours => 60.,
                         (false, ..) => if other.due { 20. } else { (if other.ours { 1. } else { 3. } * 2f64.powi(other.idle as i32)).min(20.) },
                         (_, true, 0) if after.two && !more => 20.,
                         (_, true, 1) => 1.,

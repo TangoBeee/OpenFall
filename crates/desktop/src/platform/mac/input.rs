@@ -477,7 +477,7 @@ impl Native {
     pub(super) fn mouse(&self, kind: u32, at: CGPoint, count: i64) -> Result<()> {
         if matches!(kind, 1 | 3) {
             if crate::engine::acting_lock::shared() { self.input_here()?; }
-            if !self.on_top((at.x, at.y)) { return Err("Another window covers that point".into()); }
+            self.uncovered((at.x, at.y))?;
         }
         unsafe {
             let ev = CGEventCreateMouseEvent(ptr::null(), kind, at, matches!(kind, 3 | 4) as u32);

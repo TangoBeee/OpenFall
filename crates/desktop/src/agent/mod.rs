@@ -614,7 +614,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             session.show.status("Please do the human check, then I'll carry on");
             session.show.state("asking");
             let mut clear = 0;
-            while clear < 2 && begun.elapsed() < Duration::from_secs(600) && !gate.waiting() {
+            let limit = Duration::from_secs(if session.for_job { 0 } else { 600 });
+            while clear < 2 && begun.elapsed() < limit && !gate.waiting() {
                 gate.sleep(Duration::from_millis(500))?;
                 session.catch_up(false, gate)?;
                 clear = if session.human_check() { 0 } else { clear + 1 };
@@ -1752,7 +1753,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             feedback.push("(not asked here: go on to the checkout, up to the button that places the order. Pressing it asks the person by itself, with the total.)".into());
         }
         // The computer wants a press or a password that only they can give: they are told, and it goes on by itself then.
-        if !halted && pressed_by_them < 3 && session.mode == Mode::Run && !gate.waiting() && ending.as_ref().is_some_and(|(_, text)| (guard::for_the_computer(text) || guard::for_a_person(text) && !guard::never_submits(request)) && !guard::starts_anew(text)) {
+        // In a job for hours the person is not watching, so put it aside as State::Person immediately.
+        if !halted && !session.for_job && pressed_by_them < 3 && session.mode == Mode::Run && !gate.waiting() && ending.as_ref().is_some_and(|(_, text)| (guard::for_the_computer(text) || guard::for_a_person(text) && !guard::never_submits(request)) && !guard::starts_anew(text)) {
             let text = scrub(ending.as_ref().unwrap().1.clone());
             let begun = Instant::now();
             session.show.say(&clip(&text, 160));

@@ -688,6 +688,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // So does a press whose effect the list does not tell.
         let (mut aimed, mut untold_press) = (false, false);
         let mut did = false;
+        // What stood there, and what had gone out, before the steps of this turn.
+        let (rows_then, sent_then) = (session.rows(), session.deeds);
         // A step aimed at something that is no longer there.
         let mut stale = false;
         // The last step may still be loading a page.
@@ -1798,6 +1800,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         if arrived { trace(started, "it went out and stands there"); }
         let over = arrived && guard::sends_last(request);
         if over { missed.clear(); }
+        // The page itself says what the model could only believe when it wrote it.
+        let over = over || !halted && ran > 0 && unverified == 0 && missed.is_empty() && !followed && !gate.waiting() && session.mode == Mode::Run && !each.a_list()
+            && ending.as_ref().is_some_and(|(done, text)| *done && guard::stands_done(request, text, &rows_then, &session.rows(), session.deeds > sent_then, session.all_in_sight()));
         // "Keep replying" is not over with one answer, and what "when she answers" waits for has not come yet: then
         // its end is no end, and code looks out for what comes.
         if awaits { halted = false; }
@@ -1936,7 +1941,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 return Ok(Outcome { message: text, ok: true });
             } else if done && big && !halted && !(by_code && proof) && !over {
                 feedback.push("(done ignored: the screen changed after your steps. Check the new elements below; finish with done only if the request is complete.)".into());
-            } else if done && !halted && !all_there && !(unverified == 0 && ran > 0 && gone_home(session)) && session.mode == Mode::Run && (followed || new_place && ran > 0 && !over || counted == Some(turn) || ran > 0 && (guard::unfinished(&text) || items > 0 && !proof || guard::many(request) || guard::finds_out(request)
+            } else if done && !halted && !all_there && !over && !(unverified == 0 && ran > 0 && gone_home(session)) && session.mode == Mode::Run && (followed || new_place && ran > 0 && !over || counted == Some(turn) || ran > 0 && (guard::unfinished(&text) || items > 0 && !proof || guard::many(request) || guard::finds_out(request)
                 || opened && guard::parts(request) > 1 || useful == 0)) {
                 feedback.push(format!("(done ignored: you have not seen what the last step showed. The request was: {request:?}. If the elements now show all of it is done, call done with no steps; otherwise do the rest.)"));
             // What lay under a notice when it was to be pressed is there again, and was forgotten.
@@ -2034,7 +2039,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 idle = true;
                 feedback.push(format!("(done ignored: nothing has been done yet. The request was: {request:?}. Do it now; only if the elements show that all of it is already so, call done again.)"));
             } else if done && !halted && !carted && tried && items > 0 && !guard::wants_order(request) && !nothing
-                && (!added && !guard::already_in_cart(request, &session.rows(), items) || items > 1 && guard::cart_short(&session.rows(), items))
+                && (!added && !guard::already_in_cart(request, &session.rows(), items) || items > 1 && guard::cart_short(request, &session.rows(), items))
                 && session.mode == Mode::Run {
                 carted = true;
                 feedback.push(if added { "(done ignored: the cart does not hold all of the requested items yet. Add the remaining ones now. If the elements show all of them in the cart already, call done again.)".into() }

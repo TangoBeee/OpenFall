@@ -1858,6 +1858,8 @@ impl Session {
         let icon = n.role == "text" && !n.name.trim().is_empty() && n.name.chars().all(|c| c.is_whitespace() || ('\u{e000}'..='\u{f8ff}').contains(&c));
         icon || page_only && n.toolbar && n.layer.is_none()
     }
+    /// Is all there is of this window in the list, with nothing above, below or still to come?
+    pub fn all_in_sight(&self) -> bool { !self.truncation.truncated && self.truncation.above + self.truncation.below == 0 && self.truncation.loading != Some(true) }
     /// What the model sees.
     pub fn rows(&self) -> Vec<String> {
         self.control_rows().into_iter().chain(self.seen_rows()).collect()

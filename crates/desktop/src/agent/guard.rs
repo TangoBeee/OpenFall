@@ -1346,9 +1346,48 @@ pub fn already_in_cart(request: &str, rows: &[String], items: usize) -> bool {
     })
 }
 
-/// Does the page show a cart count lower than the number of items requested?
-pub fn cart_short(rows: &[String], items: usize) -> bool {
-    items > 1 && rows.iter().filter_map(|r| count(r)).max().is_some_and(|n| n < items)
+/// Does the page show a cart count lower than the number of items requested? Only where all it asks for is
+/// to put several things in: "... and then take it out again" and what was said later count otherwise.
+pub fn cart_short(request: &str, rows: &[String], items: usize) -> bool {
+    items > 1 && !request.trim().contains('\n') && clauses(request).len() <= items
+        && !words(&request.to_lowercase()).any(|w| matches!(w, "take" | "remove" | "delete" | "out" | "back" | "again" | "instead" | "then" | "or" | "empty"))
+        && rows.iter().filter_map(|r| count(r)).max().is_some_and(|n| n < items)
+}
+
+/// Is what it calls done in the same breath to be seen on the screen, as it is now? Then nobody has to look again.
+/// `was` are the rows from before its steps, all of which worked; `sent` says that something went out with them.
+pub fn stands_done(request: &str, text: &str, was: &[String], rows: &[String], sent: bool, whole: bool) -> bool {
+    let low = text.to_lowercase().replace('’', "'");
+    // "Opening it now, I'll look for the price" is on the way, not at the end.
+    if request.trim().contains('\n') || asks(request) || unfinished(text) || next_step(text) || none(text) || gave_up(text) || undone(text) || pending(text) || text.contains('?')
+        || ["i'll ", "i will ", "i'm ", "let me ", " next", "ready to", " before ", " still ", " yet"].iter().any(|k| low.contains(k)) { return false; }
+    let fresh = |r: &&String| !was.contains(r) && matches!(r.split_whitespace().nth(1), Some("text" | "heading" | "alert" | "status"));
+    let told = |r: &String| r.split('"').nth(1).unwrap_or_default().trim_end_matches(['.', '!']).to_lowercase();
+    if sent && parts(request) < 2 {
+        let says = |list: &[&str]| rows.iter().filter(fresh).map(told).any(|t| t.chars().count() < 60 && list.iter().any(|k| t.starts_with(k)));
+        if wants_order(request) && says_ordered(text) { return says(&["order placed", "order confirmed", "your order is placed", "your order has been placed", "your order is confirmed", "order received", "thank you for your order", "thanks for your order", "pedido realizado", "pedido confirmado", "commande confirmée", "bestellung aufgegeben", "bestellung bestätigt", "ऑर्डर हो गया"]); }
+        if sends_last(request) && says_sent(text) { return says(&["message sent", "your message was sent", "your message has been sent", "reply sent", "email sent", "mail sent", "mensaje enviado", "message envoyé", "nachricht gesendet", "मैसेज भेजा गया"]); }
+    }
+    // Three were to go in, and the shop counts three where there were fewer.
+    if let Some(n) = copies(request).filter(|_| wants_cart(request) && !wants_order(request) && parts(request) < 2) {
+        let holds = |rows: &[String]| rows.iter().filter_map(|r| count(r)).max();
+        return holds(rows) == Some(n) && holds(was).unwrap_or(0) == 0;
+    }
+    all_switched(request, was, rows, whole)
+}
+/// "Turn off everything under appearance": each switch there is off now, and at least one of them was not.
+fn all_switched(request: &str, was: &[String], rows: &[String], whole: bool) -> bool {
+    let r = request.to_lowercase();
+    if !whole || !many(request) || parts(request) > 1 || words(&r).any(|w| matches!(w, "except" | "but" | "besides" | "only" | "unless" | "without" | "not")) { return false; }
+    let off = words(&r).any(|w| matches!(w, "off" | "disable"));
+    if !off && !words(&r).any(|w| matches!(w, "on" | "enable")) { return false; }
+    let kind = |r: &String| r.split_whitespace().nth(1).unwrap_or_default().to_string();
+    let state = |r: &String| if r.contains("=\"on\"") { Some(true) } else if r.contains("=\"off\"") { Some(false) } else { None };
+    let switches: Vec<&String> = rows.iter().filter(|r| matches!(kind(r).as_str(), "switch" | "checkbox")).collect();
+    // What it is about is the heading of this page, or the tab that is chosen: "Notifications", "Appearance".
+    let named = telling(request).iter().map(|w| stem(w)).filter(|w| !matches!(w.as_str(), "turn" | "switch" | "disable" | "enable" | "off" | "everything" | "every" | "all" | "each" | "under" | "setting")).collect::<Vec<_>>();
+    !switches.is_empty() && switches.iter().all(|r| state(r) == Some(!off)) && was.iter().any(|r| kind(r) == "switch" && state(r) == Some(off))
+        && !named.is_empty() && named.iter().all(|w| rows.iter().any(|r| (kind(r) == "heading" || matches!(kind(r).as_str(), "tab" | "row" | "listitem" | "treeitem") && r.contains("selected")) && words(r).any(|h| stem(h) == *w)))
 }
 
 /// Is this a question about the screen, which is answered without doing anything?
@@ -2628,4 +2667,36 @@ fn already_so_does_not_hide_what_failed() {
     assert!(kept("The first is already on, but I could not change the second."));
     assert!(kept("Wi-Fi is already on, but I didn't change Bluetooth."));
     assert!(!spared("Dark mode is already on, so I didn't need to toggle it.").contains("need"));
+}
+#[test]
+fn what_stands_there_needs_no_second_look() {
+    let v = |r: &[&str]| r.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+    let done = |req: &str, say: &str, was: &[&str], now: &[&str], sent: bool| stands_done(req, say, &v(was), &v(now), sent, true);
+    let on = ["#1 heading \"Notifications\"", "#2 switch \"Mail\" =\"on\"", "#3 switch \"Chess\" =\"on\""];
+    let off = ["#1 heading \"Notifications\"", "#2 switch \"Mail\" =\"off\"", "#3 switch \"Chess\" =\"off\""];
+    let half = ["#1 heading \"Notifications\"", "#2 switch \"Mail\" =\"off\"", "#3 switch \"Chess\" =\"on\""];
+    let said = "All notifications are off now.";
+    assert!(done("turn off all notifications", said, &on, &off, false));
+    assert!(!done("turn off all notifications", said, &on, &half, false));
+    assert!(!done("turn off all notifications except chess", said, &on, &off, false));
+    assert!(!done("turn off all notifications", "Turning them off now.", &on, &off, false));
+    // Another page than the one that was meant, one that goes on below, and what was so all along.
+    assert!(!done("turn off everything under appearance", "All off.", &on, &off, false));
+    assert!(!stands_done("turn off all notifications", said, &v(&on), &v(&off), false, false));
+    assert!(!done("turn off all notifications", said, &off, &off, false));
+    let paid = ["#4 text \"Order placed\""];
+    assert!(done("buy the raspberry pi board", "Your board is ordered.", &["#1 button \"Place order\""], &paid, true));
+    // Nothing went out, it stood there before, it only says that it is on its way, or more was asked for.
+    assert!(!done("buy the raspberry pi board", "Your board is ordered.", &["#1 button \"Place order\""], &paid, false));
+    assert!(!done("buy the raspberry pi board", "Your board is ordered.", &paid, &paid, true));
+    assert!(!done("buy the raspberry pi board", "Your board is ordered.", &["#1 button \"Place order\""], &["#4 text \"Processing your payment\""], true));
+    assert!(!done("buy the raspberry pi board and send ana the receipt", "Your board is ordered.", &[], &paid, true));
+    let (two, three) = (["#7 link \"Cart, 2 items\""], ["#7 link \"Cart, 3 items\""]);
+    assert!(done("put 3 usb-c cables in my cart", "Added 3 cables.", &["#7 link \"Cart, 0 items\""], &three, false));
+    assert!(!done("put 3 usb-c cables in my cart", "Added 3 cables.", &["#7 link \"Cart, 0 items\""], &two, false));
+    // There was something else in it before: three may be one of that and two of these.
+    assert!(!done("put 3 usb-c cables in my cart", "Added 3 cables.", &["#7 link \"Cart, 1 items\""], &three, false));
+    let rows = v(&["#7 link \"Cart, 0 items\""]);
+    assert!(cart_short("add a cable and a sandwich to my cart", &v(&["#7 link \"Cart, 1 items\""]), 2));
+    assert!(!cart_short("put a chicken sandwich in my cart and then take it out again", &rows, 2) && !cart_short("put a t-shirt in my cart\nno wait, make it the black one", &rows, 2));
 }

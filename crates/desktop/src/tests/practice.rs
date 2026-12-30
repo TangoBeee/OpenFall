@@ -631,10 +631,10 @@ fn as_many_go_in_as_were_asked_for() {
     let (w, out, p) = scripted("add two striped t-shirts to my cart", page(), vec!["click \"Add to cart\"\ndone \"Added\"", "click \"Add to cart\"", "done \"Both are in the cart\""]);
     assert!(p[1].contains("the request says 2 of these") && !p[2].contains("the request says 2 of these") && !p[2].contains("already did"), "{p:?}");
     assert!(out.ok && w.cart.len() == 2, "{} {:?}", out.message, w.cart);
-    // Three in one go, and not a fourth by accident.
+    // Three in one go, and not a fourth by accident. The shop counts three: nobody has to look again.
     let three = "click \"Add to cart\"\nclick \"Add to cart\"\nclick \"Add to cart\"\ndone \"Added 3\"";
     let (w, out, p) = scripted("put 3 striped t-shirts in my cart", page(), vec![three, "done \"Added 3\"", "done \"Added 3\""]);
-    assert!(out.ok && w.cart.len() == 3 && p.len() == 2 && !p[1].contains("refused") && !p[1].contains("already did"), "{} {:?} {p:?}", out.message, w.cart);
+    assert!(out.ok && w.cart.len() == 3 && p.len() == 1, "{} {:?} {p:?}", out.message, w.cart);
     // One was asked for: a second press is an accident.
     let (w, ..) = scripted("add a striped t-shirt to my cart", page(), vec!["click \"Add to cart\"\nclick \"Add to cart\"\ndone \"Added\"", "done \"Added\""]);
     assert_eq!(w.cart.len(), 1);
@@ -643,8 +643,11 @@ fn as_many_go_in_as_were_asked_for() {
 #[test]
 fn notifications_are_switched_off_without_a_question() {
     let all = ["Allow for Mail", "Allow for Chess", "Allow for Calendar"];
-    let (w, out, _) = scripted("turn off all notifications", World { on: all.map(String::from).to_vec(), at: 2, ..world(7) }, vec!["click \"Allow for Mail\"\nclick \"Allow for Chess\"\nclick \"Allow for Calendar\"\ndone \"All are off\"", "done \"All are off\""]);
-    assert!(out.ok && w.on.is_empty() && w.asked == 0, "{:?} asked {} {}", w.on, w.asked, out.message);
+    let (w, out, p) = scripted("turn off all notifications", World { on: all.map(String::from).to_vec(), at: 2, ..world(7) }, vec!["click \"Allow for Mail\"\nclick \"Allow for Chess\"\nclick \"Allow for Calendar\"\ndone \"All are off\"", "done \"All are off\""]);
+    assert!(out.ok && w.on.is_empty() && w.asked == 0 && p.len() == 1, "{:?} asked {} {} {p:?}", w.on, w.asked, out.message);
+    // One is left on: it is told to look.
+    let (_, _, p) = scripted("turn off all notifications", World { on: all.map(String::from).to_vec(), at: 2, ..world(7) }, vec!["click \"Allow for Mail\"\nclick \"Allow for Chess\"\ndone \"All are off\"", "click \"Allow for Calendar\"\ndone \"All are off\""]);
+    assert!(p.len() == 2, "{p:?}");
 }
 
 /// The date of a weekday is known, and an app that is not in front can be opened: neither is an end.

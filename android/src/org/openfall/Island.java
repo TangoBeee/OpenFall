@@ -416,12 +416,12 @@ final class Island {
         send.setVisibility(focus ? View.VISIBLE : View.GONE);
         bird.setVisibility(dot ? View.GONE : View.VISIBLE);
         String runMode = prefs.getString("run_mode", "run");
-        String modeWord = "preview".equals(runMode) ? "Preview" : "guide".equals(runMode) ? "Guide" : "";
+        String modeWord = s.dictating ? "Typing" : "preview".equals(runMode) ? "Preview" : "guide".equals(runMode) ? "Guide" : "";
         boolean showMode = !dot && !modeWord.isEmpty();
         modeTag.setVisibility(showMode ? View.VISIBLE : View.GONE);
         if (showMode) {
             modeTag.setText(modeWord);
-            modeTag.setTextColor("preview".equals(runMode) ? 0xffffb53d : 0xff86e09d);
+            modeTag.setTextColor(s.dictating ? 0xff8fe09e : "preview".equals(runMode) ? 0xffffb53d : 0xff86e09d);
         }
         label.setVisibility(dot || focus ? View.GONE : View.VISIBLE);
         label.setText(words);
@@ -459,7 +459,7 @@ final class Island {
     private void showBubble(String message,int max) {
         int n = s.turn.pending;
         Session.Job job = s.job;
-        String key = message.isEmpty() ? "" : message+s.expanded+s.action+s.offeringAuto+System.identityHashCode(s.picture);
+        String key = message.isEmpty() ? "" : message+s.expanded+s.action+s.offeringAuto+s.copyable+System.identityHashCode(s.picture);
         if (shown.equals(key) && asked == job && number == n) return;
         shown = key;
         asked = job;
@@ -492,7 +492,7 @@ final class Island {
         ScrollView scroll = new ScrollView(service);
         scroll.addView(body);
         bubble.addView(scroll,new LinearLayout.LayoutParams(MATCH_PARENT,WRAP_CONTENT,1));
-        if (question || s.recordingReply != null || !s.action.isEmpty() && !"none".equals(s.action)) {
+        if (question || s.recordingReply != null || s.copyable || !s.action.isEmpty() && !"none".equals(s.action)) {
             LinearLayout row = new LinearLayout(service);
             row.setPadding(0,dp(16),0,0);
             if (s.offeringAuto) {
@@ -516,6 +516,8 @@ final class Island {
                 LinearLayout.LayoutParams share = new LinearLayout.LayoutParams(0,WRAP_CONTENT,1);
                 share.leftMargin = dp(8);
                 row.addView(button("Share",() -> Recording.file(s,file,true)),share);
+            } else if (s.copyable) {
+                row.addView(button("Copy",s::copyReply),MATCH_PARENT,WRAP_CONTENT);
             } else row.addView(button("key".equals(s.action) ? "AI settings" : "Try again",s::recover),MATCH_PARENT,WRAP_CONTENT);
             bubble.addView(row,MATCH_PARENT,WRAP_CONTENT);
         }

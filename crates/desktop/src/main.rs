@@ -101,6 +101,8 @@ fn run() -> Result<(), String> {
             let rules = keep_out::current();
             if args[1..].iter().any(|name| rules.app(name).is_err()) { std::process::exit(2); }
         }
+        #[cfg(target_os = "android")]
+        Some("phone-typing-starts") => println!("{}", serde_json::json!(voice::typing::start_phrases())),
         Some("relay") => link::serve(&args[1..])?,
         Some("link") => link::command(&args[1..])?,
         Some("agents") => cli::agents::command(),

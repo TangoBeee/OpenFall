@@ -38,8 +38,22 @@ fn key(text: &str) -> String {
 pub fn command(text: &str) -> Option<Command> {
     use Command::*;
     static WORDS: std::sync::OnceLock<std::collections::HashMap<String, Command>> = std::sync::OnceLock::new();
-    WORDS.get_or_init(|| ROWS.iter().flat_map(|row| row.split('|').map(key)
-        .zip([Start, Stop, Line, Paragraph, Scratch])).collect()).get(&key(text)).copied()
+    WORDS.get_or_init(|| {
+        let mut map: std::collections::HashMap<String, Command> = ROWS.iter().flat_map(|row| row.split('|').map(key)
+            .zip([Start, Stop, Line, Paragraph, Scratch])).collect();
+        for alias in ["type for me", "start typing"] {
+            map.insert(key(alias), Start);
+        }
+        map
+    }).get(&key(text)).copied()
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub fn start_phrases() -> Vec<String> {
+    let mut out: Vec<String> = ROWS.iter().filter_map(|row| row.split('|').next().map(key)).collect();
+    out.push(key("type for me"));
+    out.push(key("start typing"));
+    out
 }
 
 fn joined(c: char) -> bool {
@@ -83,12 +97,16 @@ impl Writer {
         let (field,blind) = match desk.focused_text() {
             Some(f) if f.secure => return Err("Typing unavailable".into()),
             Some(f) => (f.field,None),
+            #[cfg(any(test, windows, target_os = "linux"))]
             None => (desk.dictation_keys(None,"",0)?,Some((String::new(),None))),
+            #[cfg(target_os = "android")]
+            None => return Err("Tap a text field first.".into()),
         };
         Ok(Self { field, blind, undo: None })
     }
 
     pub fn write(&mut self, desk: &mut dyn Desktop, said: &str) -> Result<String> {
+        #[cfg(any(test, windows, target_os = "linux"))]
         if let Some((prefix, last)) = &mut self.blind {
             if !desk.in_front() { return Err("Focus changed".into()); }
             let idle = desk.user_idle();
@@ -117,6 +135,8 @@ impl Writer {
             }
             return Ok(words);
         }
+        #[cfg(target_os = "android")]
+        let _ = &self.blind;
         let mut field = focused(desk)?;
         if field.field != self.field { return Err("Focus changed".into()); }
         let start = field.range.start;
@@ -173,6 +193,10 @@ mod tests {
             for (i,word) in row.split('|').enumerate() { assert_eq!(command(word).unwrap() as usize, i); }
         }
         assert_eq!(command("Type what I say."), Some(Command::Start));
+        assert_eq!(command("Type for me."), Some(Command::Start));
+        assert_eq!(command("Start typing!"), Some(Command::Start));
+        assert!(start_phrases().contains(&"type for me".to_string()));
+        assert!(start_phrases().contains(&"start typing".to_string()));
         assert_eq!(command("arrête d'écrire"), Some(Command::Stop));
         assert_eq!(command("type what is on the list into the note"), None);
         for (said, after, expected) in [("hello\nworld","","Hello\nworld"),("你 好 日 本 ก ข","文","你好日本กข"),

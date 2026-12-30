@@ -811,7 +811,15 @@ impl Bar {
         let voice_notice = self.voice_notice.is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4));
         #[cfg(not(feature = "mic"))]
         let voice_notice = false;
+        #[cfg(feature = "mic")]
+        let enrolling = self.voice_enrollment.is_some();
+        #[cfg(not(feature = "mic"))]
+        let enrolling = false;
         let has_content = self.offers
+            || self.voice_consent
+            || self.late_question.is_some()
+            || enrolling
+            || !self.tasks.backlog.is_empty()
             || !self.result.is_empty()
             || !self.tasks.running.is_empty()
             || self.tasks.asking.is_some()

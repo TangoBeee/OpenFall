@@ -198,6 +198,30 @@ impl Desktop for Native {
         self.screen.as_ref().ok_or(BLOCK)?.picture_rgb(call)
     }
     fn hit(&mut self,x:f64,y:f64) -> Option<Node> { self.screen.as_ref()?.hit((x,y)).cloned() }
+    fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
+        let bound = self.bound.as_ref()?;
+        let package = bound.executable.to_str()?;
+        let window: i32 = bound.window.parse().ok()?;
+        let v = call(json!({"op":"focused_text","package":package,"window":window})).ok()?;
+        parse_focused_text(&v)
+    }
+    fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
+        let bound = self.bound.as_ref().ok_or(BLOCK)?;
+        let package = bound.executable.to_str().ok_or(BLOCK)?;
+        let window: i32 = bound.window.parse().map_err(|_| BLOCK)?;
+        call(focused_select_request(package, window, before, range)?).map(drop)
+    }
+    fn replace_selection(&mut self, field: &crate::engine::session::FocusedText, with: &str, method: crate::engine::session::Replacement) -> Result<bool> {
+        if method != crate::engine::session::Replacement::Selected { return Ok(false); }
+        self.replace_text_range(field, field.range.clone(), with)?;
+        Ok(true)
+    }
+    fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
+        let bound = self.bound.as_ref().ok_or(BLOCK)?;
+        let package = bound.executable.to_str().ok_or(BLOCK)?;
+        let window: i32 = bound.window.parse().map_err(|_| BLOCK)?;
+        call(focused_replace_request(package, window, before, range, with)?).map(drop)
+    }
     fn user_idle(&self) -> Option<Duration> { parse_idle(&call(json!({"op":"idle"})).ok()?) }
     fn local_fact(&self, fact: crate::platform::facts::Fact, stop: &dyn Fn() -> bool) -> Option<String> {
         if stop() { return None; }
@@ -248,7 +272,35 @@ impl Desktop for Native {
     fn home(&self) -> Option<std::path::PathBuf> { None }
 }
 
+pub(crate) fn edit_selection(
+    session: &mut Session,
+    gate: &dyn Gate,
+    text: &str,
+    model: &mut dyn crate::providers::Model,
+) -> Result<Option<agent::Outcome>> {
+    if !selection_edit_wish(text) { return Ok(None); }
+    session.attach(None, gate)?;
+    let (app, window) = front()?;
+    let data = call(json!({"op": "selection", "package": app.package, "window": window}))?;
+    let Some(selected) = parse_selection(&data) else { return Ok(None); };
+    if matches!(selected, SelectedText::Editable(_)) {
+        let _ = session.observe(None, gate);
+    }
+    apply_selection_edit(session, selected, text, gate, model).map(Some)
+}
+
 pub(crate) fn direct(session:&mut Session, gate:&dyn Gate, text:&str) -> Result<Option<agent::Outcome>> {
+    if crate::voice::typing::command(text) == Some(crate::voice::typing::Command::Start) {
+        let message = session.dictate(gate)?;
+        session.finish(&message);
+        return Ok(Some(agent::Outcome { message, ok: true }));
+    }
+    if let Some(what) = crate::platform::setting::requested(text) {
+        session.begin_acting()?;
+        let message = run_setting(&what, gate, call)?;
+        session.finish(&message);
+        return Ok(Some(agent::Outcome { message, ok: true }));
+    }
     let request = if let Some(command) = shortcut(text) {
         if keep_out::rules().active() { return Err(keep_out::BLOCKED.into()); }
         command

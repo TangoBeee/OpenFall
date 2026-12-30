@@ -148,6 +148,13 @@ public class Page extends Activity {
             unlabeled.setText("9999");
             Button save = button("Save");
             save.setOnClickListener(v -> save.setText("Qty " + qty.getText()));
+        } else if ("select_edit".equals(screen)) {
+            EditText topic = field("Topic", 0);
+            topic.setText("Dear Sam, hello wrld. Best,");
+            topic.requestFocus();
+            topic.setSelection(10, 20);
+            TextView ro = label("Read only sample text");
+            ro.setTextIsSelectable(true);
         } else if ("back".equals(screen)) {
             label("First page");
             Button go = button("Open second");

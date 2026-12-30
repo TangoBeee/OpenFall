@@ -11,6 +11,17 @@ pub fn requested(words: &str) -> Option<String> {
 fn requested_for(words: &str, os: &str) -> Option<String> {
     let words = words.trim().trim_end_matches(['.','!']).to_ascii_lowercase();
     let s = words.strip_prefix("please ").unwrap_or(&words);
+    if os == "android" {
+        match s {
+            "volume up" | "turn up the volume" | "turn the volume up" | "turn volume up"
+                | "raise the volume" | "raise volume" | "increase the volume" | "increase volume" | "louder" => return Some("volume up".into()),
+            "volume down" | "turn down the volume" | "turn the volume down" | "turn volume down"
+                | "lower the volume" | "lower volume" | "decrease the volume" | "decrease volume" | "quieter" => return Some("volume down".into()),
+            "mute" | "mute volume" | "mute the volume" | "mute sound" | "mute the sound" => return Some("volume mute".into()),
+            "unmute" | "unmute volume" | "unmute the volume" | "unmute sound" | "unmute the sound" => return Some("volume unmute".into()),
+            _ => {}
+        }
+    }
     let (name,on) = if let Some(s) = s.strip_prefix("turn on ") { (s,true) }
         else if let Some(s) = s.strip_prefix("turn off ") { (s,false) }
         else {
@@ -18,18 +29,20 @@ fn requested_for(words: &str, os: &str) -> Option<String> {
             let (what,n) = s.strip_prefix("the ").unwrap_or(s).split_once(" to ")?;
             let n = n.strip_suffix('%').or_else(|| n.strip_suffix(" percent")).unwrap_or(n).parse::<u8>().ok()?;
             return match what {
-                "brightness" | "screen brightness" if n > 0 && n <= 100 && matches!(os,"macos"|"linux"|"windows") => Some(format!("brightness {n}")),
-                "volume" | "system volume" if n <= 100 && matches!(os,"linux"|"windows") => Some(format!("volume {n}")),
+                "brightness" | "screen brightness" if n > 0 && n <= 100 && matches!(os,"macos"|"linux"|"windows"|"android") => Some(format!("brightness {n}")),
+                "volume" | "system volume" if n <= 100 && matches!(os,"linux"|"windows"|"android") => Some(format!("volume {n}")),
                 _ => None,
             };
         };
     let name = name.strip_prefix("the ").unwrap_or(name);
     let state = if on { "on" } else { "off" };
     match name.strip_prefix("system ").unwrap_or(name) {
-        "dark mode" if matches!(os,"macos"|"linux"|"windows") => Some(format!("dark {state}")),
-        "do not disturb" if os == "linux" => Some(format!("quiet {state}")),
-        "wi-fi" | "wifi" if on && matches!(os,"macos"|"linux") => Some("wifi on".into()),
-        "bluetooth" if on && os == "linux" => Some("bluetooth on".into()),
+        "dark mode" | "dark theme" if matches!(os,"macos"|"linux"|"windows"|"android") => Some(format!("dark {state}")),
+        "do not disturb" if matches!(os,"linux"|"android") => Some(format!("quiet {state}")),
+        "dnd" if os == "android" => Some(format!("quiet {state}")),
+        "flashlight" | "torch" if os == "android" => Some(format!("torch {state}")),
+        "wi-fi" | "wifi" if os == "android" || on && matches!(os,"macos"|"linux") => Some(format!("wifi {state}")),
+        "bluetooth" if os == "android" || on && os == "linux" => Some(format!("bluetooth {state}")),
         _ => None,
     }
 }
@@ -215,6 +228,20 @@ fn only_named_settings_and_verified_changes() {
     assert_eq!(requested_for("turn on dark mode", "windows").as_deref(), Some("dark on"));
     assert_eq!(requested_for("turn off dark mode", "windows").as_deref(), Some("dark off"));
     assert_eq!(requested_for("set volume to 35%", "macos"), None);
+    for (words, expected) in [
+        ("volume up", "volume up"), ("turn down the volume.", "volume down"),
+        ("mute", "volume mute"), ("unmute the volume", "volume unmute"),
+        ("set volume to 50%", "volume 50"), ("set brightness to 70%", "brightness 70"),
+        ("turn on the flashlight", "torch on"), ("turn off torch", "torch off"),
+        ("turn on do not disturb", "quiet on"), ("turn off dnd", "quiet off"),
+        ("turn on dark mode", "dark on"), ("turn off dark mode", "dark off"),
+        ("turn on Wi-Fi", "wifi on"), ("turn off wifi", "wifi off"),
+        ("turn on bluetooth", "bluetooth on"), ("turn off bluetooth", "bluetooth off"),
+    ] {
+        assert_eq!(requested_for(words, "android").as_deref(), Some(expected), "{words}");
+    }
+    assert_eq!(requested_for("set brightness to 0%", "android"), None);
+    assert_eq!(requested_for("turn on wifi and send", "android"), None);
     for (os,what,answer,expected_calls) in [
         ("linux","dark on","'prefer-dark'",2),("linux","wifi on","enabled",2),("linux","quiet on","false",2),
         ("linux","bluetooth on","Powered: yes",2),("linux","volume 40","Volume: 0.40",2),("linux","brightness 40","panel,backlight,4,40%,10",2),

@@ -112,6 +112,69 @@ pub(super) fn parse_idle(v: &Value) -> Option<std::time::Duration> {
 }
 
 #[cfg(any(test, target_os = "android"))]
+pub(super) fn utf16_to_byte(text: &str, u16_off: usize) -> Option<usize> {
+    let mut units = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if units == u16_off { return Some(idx); }
+        units += ch.len_utf16();
+        if units > u16_off { return None; }
+    }
+    (units == u16_off).then_some(text.len())
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn byte_to_utf16(text: &str, byte_off: usize) -> Option<usize> {
+    text.get(..byte_off).map(|s| s.encode_utf16().count())
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn parse_focused_text(v: &Value) -> Option<crate::engine::session::FocusedText> {
+    if v.is_null() { return None; }
+    if v["secure"].as_bool() == Some(true) {
+        return Some(crate::engine::session::FocusedText {
+            field: 0, text: String::new(), range: 0..0, secure: true, plain_edit: false,
+        });
+    }
+    if v["editable"].as_bool() == Some(false) { return None; }
+    let field = usize::try_from(v["field"].as_u64()?).ok().filter(|&f| f != 0)?;
+    let text = v["text"].as_str()?.to_owned();
+    let start_u16 = usize::try_from(v["start"].as_u64()?).ok()?;
+    let end_u16 = usize::try_from(v["end"].as_u64()?).ok()?;
+    if start_u16 > end_u16 { return None; }
+    let start = utf16_to_byte(&text, start_u16)?;
+    let end = utf16_to_byte(&text, end_u16)?;
+    Some(crate::engine::session::FocusedText { field, text, range: start..end, secure: false, plain_edit: true })
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn focused_select_request(
+    package: &str, window: i32, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>,
+) -> Result<Value> {
+    if before.secure { return Err("Never edit password fields.".into()); }
+    if range.start > range.end || range.end > before.text.len() { return Err("Text range is out of bounds.".into()); }
+    let start = byte_to_utf16(&before.text, range.start).ok_or("Text range is out of bounds.")?;
+    let end = byte_to_utf16(&before.text, range.end).ok_or("Text range is out of bounds.")?;
+    Ok(json!({
+        "op": "focused_select", "package": package, "window": window,
+        "field": before.field, "expected": before.text, "start": start, "end": end
+    }))
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn focused_replace_request(
+    package: &str, window: i32, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str,
+) -> Result<Value> {
+    if before.secure { return Err("Never edit password fields.".into()); }
+    if range.start > range.end || range.end > before.text.len() { return Err("Text range is out of bounds.".into()); }
+    let start = byte_to_utf16(&before.text, range.start).ok_or("Text range is out of bounds.")?;
+    let end = byte_to_utf16(&before.text, range.end).ok_or("Text range is out of bounds.")?;
+    Ok(json!({
+        "op": "focused_replace", "package": package, "window": window,
+        "field": before.field, "expected": before.text, "start": start, "end": end, "with": with
+    }))
+}
+
+#[cfg(any(test, target_os = "android"))]
 pub(super) fn format_fact(fact: crate::platform::facts::Fact, data: &Value) -> Option<String> {
     use crate::platform::facts::Fact;
     match fact {
@@ -140,6 +203,162 @@ pub(super) fn format_fact(fact: crate::platform::facts::Fact, data: &Value) -> O
             let clean: String = scrubbed.split_whitespace().take(400).collect::<Vec<_>>().join(" ")
                 .chars().filter(|c| !c.is_control()).take(400).collect();
             Some(format!("Clipboard text: {clean}"))
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn setting_reply(what: &str) -> String {
+    match what.split_once(' ') {
+        Some(("volume", "up")) => "Turned the volume up.".into(),
+        Some(("volume", "down")) => "Turned the volume down.".into(),
+        Some(("volume", "mute")) => "Muted the volume.".into(),
+        Some(("volume", "unmute")) => "Unmuted the volume.".into(),
+        Some(("volume", n)) => format!("Volume set to {n}%."),
+        Some(("brightness", n)) => format!("Brightness set to {n}%."),
+        Some(("torch", s)) => format!("Flashlight is {s}."),
+        Some(("quiet", s)) => format!("Do Not Disturb is {s}."),
+        Some(("dark", s)) => format!("Dark mode is {s}."),
+        Some(("wifi", s)) => format!("Wi-Fi is {s}."),
+        Some(("bluetooth", s)) => format!("Bluetooth is {s}."),
+        _ => "Updated the setting.".into(),
+    }
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn run_setting(what: &str, gate: &dyn Gate, mut call: impl FnMut(Value) -> Result<Value>) -> Result<String> {
+    let (key, value) = what.split_once(' ').ok_or("Could not change that setting.")?;
+    gate.check()?;
+    let mut res = call(json!({"op": "setting", "key": key, "value": value}))?;
+    if let Some(right) = res["need_right"].as_str() {
+        let prompt = match right {
+            "write_settings" => "Allow Openfall to modify system settings so it can change brightness?",
+            "dnd_access" => "Allow Openfall Do Not Disturb access so it can switch it for you?",
+            _ => return Err("That setting needs a permission in Android Settings.".into()),
+        };
+        gate.confirm(prompt, "", prompt)?;
+        gate.check()?;
+        call(json!({"op": "setting_right", "right": right}))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut granted = false;
+        while std::time::Instant::now() < deadline {
+            gate.check()?;
+            if call(json!({"op": "setting_right_check", "right": right}))?.as_bool() == Some(true) {
+                granted = true;
+                break;
+            }
+            gate.sleep(std::time::Duration::from_millis(400))?;
+        }
+        if !granted {
+            return Err("Permission was not enabled yet.".into());
+        }
+        let _ = call(json!({"op": "back"}));
+        res = call(json!({"op": "setting", "key": key, "value": value}))?;
+    }
+    if res["confirmed"].as_bool() == Some(false) {
+        return Err("Could not confirm that setting.".into());
+    }
+    Ok(setting_reply(what))
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(crate) fn selection_edit_wish(text: &str) -> bool {
+    let low = text.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
+    let s = ["please ", "can you ", "could you ", "just "]
+        .iter().fold(low.as_str(), |acc, p| acc.strip_prefix(p).unwrap_or(acc)).trim();
+    if s.is_empty() || s.split_whitespace().count() > 12 { return false; }
+    if [" and then ", " then ", " send ", " delete ", " email ", " message "].iter().any(|w| s.contains(w)) {
+        return false;
+    }
+    matches!(s,
+        "fix the spelling" | "fix spelling" | "fix the grammar" | "fix grammar"
+        | "fix the typos" | "fix typos" | "proofread" | "proofread this" | "proofread it"
+        | "rewrite this" | "rewrite it" | "rephrase this" | "rephrase it" | "reword this" | "reword it"
+        | "shorten this" | "shorten it" | "polish this" | "polish it" | "clean this up" | "tighten this"
+        | "summarize this" | "summarize it" | "summarise this" | "summarise it"
+    ) || s.starts_with("make this ") || s.starts_with("make it ")
+        || s.starts_with("rewrite this ") || s.starts_with("rewrite it ")
+        || s.starts_with("translate this ") || s.starts_with("translate it ")
+        || s.starts_with("fix the spelling ") || s.starts_with("fix the grammar ")
+}
+
+#[cfg(any(test, target_os = "android"))]
+#[derive(Debug, PartialEq)]
+pub(super) enum SelectedText {
+    Editable(crate::engine::session::FocusedText),
+    ReadOnly(String),
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn parse_selection(v: &Value) -> Option<SelectedText> {
+    if v.is_null() || v["secure"].as_bool() == Some(true) { return None; }
+    if v["editable"].as_bool() == Some(true) {
+        let ft = parse_focused_text(v)?;
+        return (!ft.range.is_empty()).then_some(SelectedText::Editable(ft));
+    }
+    let text = v["text"].as_str()?;
+    let start_u16 = usize::try_from(v["start"].as_u64()?).ok()?;
+    let end_u16 = usize::try_from(v["end"].as_u64()?).ok()?;
+    if start_u16 >= end_u16 { return None; }
+    let start = utf16_to_byte(text, start_u16)?;
+    let end = utf16_to_byte(text, end_u16)?;
+    let slice = text.get(start..end)?;
+    (!slice.trim().is_empty()).then(|| SelectedText::ReadOnly(slice.to_owned()))
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn rewrite_prompt(request: &str, selected: &str) -> String {
+    format!(
+        "Edit the selected text according to the user's request. Reply with ONLY the replacement text, with no quotes, explanation, or markdown fences.\nRequest: {request}\nSelected text:\n{selected}"
+    )
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn clean_rewrite(raw: &str, original: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if let Some(inner) = s.strip_prefix("```").and_then(|t| t.strip_suffix("```")) {
+        let inner = inner.split_once('\n').map_or(inner, |(_, rest)| rest);
+        s = inner.trim();
+    }
+    for (open, close) in [('"', '"'), ('“', '”')] {
+        if s.starts_with(open) && s.ends_with(close) && s.len() > open.len_utf8() + close.len_utf8()
+            && !(original.starts_with(open) && original.ends_with(close)) {
+            s = &s[open.len_utf8()..s.len() - close.len_utf8()];
+        }
+    }
+    if s.is_empty() || s.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) { return None; }
+    Some(s.to_owned())
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn apply_selection_edit(
+    session: &mut crate::engine::session::Session,
+    selected: SelectedText,
+    request: &str,
+    gate: &dyn Gate,
+    model: &mut dyn crate::providers::Model,
+) -> Result<crate::agent::Outcome> {
+    match selected {
+        SelectedText::Editable(ft) => {
+            let slice = ft.text.get(ft.range.clone()).ok_or("Selection out of bounds.")?.to_owned();
+            let raw = model.turn(&rewrite_prompt(request, &slice), gate, &mut |_| true)?;
+            let rewritten = clean_rewrite(&raw, &slice).ok_or("Could not edit that selection.")?;
+            let range = ft.range.clone();
+            let proof = session.apply_text_range(ft, range, &rewritten, gate)?;
+            if proof["verified"] != true {
+                return Err("Could not verify the edited text.".into());
+            }
+            session.finish("Updated the selected text.");
+            Ok(crate::agent::Outcome { message: "Updated the selected text.".into(), ok: true })
+        }
+        SelectedText::ReadOnly(slice) => {
+            let raw = model.turn(&rewrite_prompt(request, &slice), gate, &mut |_| true)?;
+            let rewritten = clean_rewrite(&raw, &slice).ok_or("Could not edit that selection.")?;
+            if cfg!(target_os = "android") {
+                eprintln!("\u{1}copy");
+            }
+            session.finish(&rewritten);
+            Ok(crate::agent::Outcome { message: rewritten, ok: true })
         }
     }
 }
@@ -210,6 +429,151 @@ mod tests {
         assert_eq!(parse_idle(&json!(0)), Some(std::time::Duration::from_millis(0)));
         assert_eq!(parse_idle(&json!(-1)), None);
         assert_eq!(parse_idle(&json!("250")), None);
+    }
+
+    #[test]
+    fn focused_text_utf16_and_dictation_flow() {
+        // Emoji takes 2 UTF-16 code units and 4 UTF-8 bytes.
+        let ft = parse_focused_text(&json!({"field": 7, "text": "Hi 😀 ok", "start": 3, "end": 5})).unwrap();
+        assert_eq!(&ft.text[ft.range.clone()], "😀");
+        assert!(ft.plain_edit && !ft.secure);
+        let req = focused_replace_request("org.notes", 2, &ft, ft.range.clone(), "sun").unwrap();
+        assert_eq!((req["start"].as_u64(), req["end"].as_u64(), req["with"].as_str()), (Some(3), Some(5), Some("sun")));
+        let sel = focused_select_request("org.notes", 2, &ft, 0..3).unwrap();
+        assert_eq!((sel["op"].as_str(), sel["start"].as_u64(), sel["end"].as_u64()), (Some("focused_select"), Some(0), Some(3)));
+        let sec = parse_focused_text(&json!({"secure": true})).unwrap();
+        assert!(sec.secure);
+        assert!(focused_replace_request("org.notes", 2, &sec, 0..0, "x").is_err());
+        assert!(parse_focused_text(&json!({"editable": false, "text": "hi", "start": 0, "end": 2})).is_none());
+
+        // End-to-end Session::dictate with formatting, scratch that, and stop typing.
+        struct FieldDesk { ft: crate::engine::session::FocusedText }
+        impl crate::engine::session::Desktop for FieldDesk {
+            fn app(&self) -> String { "Notes".into() }
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+            fn read(&mut self) -> Result<Vec<Node>> { unreachable!() }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { unreachable!() }
+            fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> { Some(self.ft.clone()) }
+            fn set_text_range(&mut self, _: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
+                self.ft.range = range; Ok(())
+            }
+            fn replace_selection(&mut self, f: &crate::engine::session::FocusedText, with: &str, m: crate::engine::session::Replacement) -> Result<bool> {
+                if m != crate::engine::session::Replacement::Selected { return Ok(false); }
+                self.ft.text.replace_range(f.range.clone(), with);
+                let end = f.range.start + with.len();
+                self.ft.range = end..end;
+                Ok(true)
+            }
+        }
+        struct QueueGate(std::cell::RefCell<std::collections::VecDeque<String>>);
+        impl Gate for QueueGate {
+            fn check(&self) -> Result<()> { Ok(()) }
+            fn ask(&self, _: &str, _: &str) -> Result<()> { panic!() }
+            fn waiting(&self) -> bool { !self.0.borrow().is_empty() }
+            fn added(&self) -> Vec<String> { self.0.borrow_mut().pop_front().into_iter().collect() }
+        }
+        let desk = FieldDesk { ft: crate::engine::session::FocusedText { field: 9, text: String::new(), range: 0..0, secure: false, plain_edit: true } };
+        let mut s = crate::engine::session::Session::new(Box::new(desk), true);
+        let g = QueueGate(std::cell::RefCell::new(["um, hello world", "second sentence", "scratch that", "stop typing"].into_iter().map(String::from).collect()));
+        assert_eq!(s.dictate(&g).unwrap(), "Stopped typing.");
+        assert_eq!(s.focused_text().unwrap().text, "Hello world");
+    }
+
+    #[test]
+    fn android_setting_asks_once_and_resumes() {
+        struct AllowGate { asks: std::cell::Cell<usize> }
+        impl Gate for AllowGate {
+            fn check(&self) -> Result<()> { Ok(()) }
+            fn ask(&self, _: &str, _: &str) -> Result<()> { self.asks.set(self.asks.get() + 1); Ok(()) }
+        }
+        let gate = AllowGate { asks: std::cell::Cell::new(0) };
+        let mut granted = false;
+        let mut ops = vec![];
+        let msg = run_setting("brightness 70", &gate, |q| {
+            let op = q["op"].as_str().unwrap().to_owned();
+            ops.push(op.clone());
+            match op.as_str() {
+                "setting" if !granted => Ok(json!({"need_right": "write_settings"})),
+                "setting" => Ok(json!({"confirmed": true})),
+                "setting_right" => { granted = true; Ok(json!(true)) }
+                "setting_right_check" => Ok(json!(granted)),
+                "back" => Ok(json!(true)),
+                _ => panic!("unexpected op {op}"),
+            }
+        }).unwrap();
+        assert_eq!(msg, "Brightness set to 70%.");
+        assert_eq!(gate.asks.get(), 1);
+        assert_eq!(ops, vec!["setting", "setting_right", "setting_right_check", "back", "setting"]);
+    }
+
+    #[test]
+    fn selection_edit_replaces_only_selected_and_undoes() {
+        assert!(selection_edit_wish("make this shorter"));
+        assert!(selection_edit_wish("Fix the spelling."));
+        assert!(selection_edit_wish("Please rewrite this more politely"));
+        assert!(!selection_edit_wish("make this shorter and then send it"));
+        assert!(!selection_edit_wish("open settings"));
+        assert_eq!(clean_rewrite("\"Hello world\"", "Hello wrld").as_deref(), Some("Hello world"));
+        assert_eq!(clean_rewrite("```\nShort.\n```", "Very long text.").as_deref(), Some("Short."));
+
+        struct MockModel(&'static str);
+        impl crate::providers::Model for MockModel {
+            fn label(&self) -> String { "mock".into() }
+            fn turn(&mut self, _: &str, _: &dyn Gate, _: &mut dyn FnMut(&str) -> bool) -> Result<String> {
+                Ok(self.0.into())
+            }
+        }
+        struct EditDesk { ft: crate::engine::session::FocusedText }
+        impl crate::engine::session::Desktop for EditDesk {
+            fn app(&self) -> String { "Notes".into() }
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+            fn instance(&self) -> Result<Option<crate::platform::Identity>> {
+                Ok(Some(crate::platform::Identity::new(0, 0, "org.notes".into(), "7".into())))
+            }
+            fn read(&mut self) -> Result<Vec<Node>> {
+                Ok(vec![Node {
+                    key: "7/0.1".into(), role: "textfield".into(), name: "Topic".into(),
+                    value: self.ft.text.clone(), rect: Some([0., 0., 200., 40.]),
+                    enabled: true, focused: true, click: true, edit: true, ..Node::default()
+                }])
+            }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { unreachable!() }
+            fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> { Some(self.ft.clone()) }
+            fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
+                assert_eq!(before.text, self.ft.text);
+                self.ft.text.replace_range(range.clone(), with);
+                let end = range.start + with.len();
+                self.ft.range = end..end;
+                Ok(())
+            }
+        }
+        struct ReadyGate;
+        impl Gate for ReadyGate {
+            fn check(&self) -> Result<()> { Ok(()) }
+            fn ask(&self, _: &str, _: &str) -> Result<()> { Ok(()) }
+        }
+        let desk = EditDesk {
+            ft: crate::engine::session::FocusedText {
+                field: 5, text: "Dear Sam, hello wrld. Best,".into(), range: 10..20, secure: false, plain_edit: true,
+            },
+        };
+        let mut s = crate::engine::session::Session::new(Box::new(desk), true);
+        s.observe(None, &ReadyGate).unwrap();
+        let sel = parse_selection(&json!({"editable": true, "field": 5, "text": "Dear Sam, hello wrld. Best,", "start": 10, "end": 20})).unwrap();
+        let mut m = MockModel("hello world");
+        let out = apply_selection_edit(&mut s, sel, "fix the spelling", &ReadyGate, &mut m).unwrap();
+        assert!(out.ok);
+        let after = s.focused_text().unwrap();
+        assert_eq!(after.text, "Dear Sam, hello world. Best,");
+        assert!(s.verified_edit(&after).is_some());
+
+        // Read-only selection returns the rewritten text directly.
+        let ro = parse_selection(&json!({"editable": false, "text": "This is very long indeed.", "start": 0, "end": 25})).unwrap();
+        let mut m2 = MockModel("Too long.");
+        let out2 = apply_selection_edit(&mut s, ro, "make this shorter", &ReadyGate, &mut m2).unwrap();
+        assert_eq!(out2.message, "Too long.");
     }
 
     #[test]

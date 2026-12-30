@@ -446,6 +446,6 @@ pub(crate) fn layout_requested(said: &str) -> bool {
 }
 
 #[cfg(any(test, target_os = "android"))]
-mod android;
+pub(crate) mod android;
 #[cfg(target_os = "android")]
 pub use android::*;

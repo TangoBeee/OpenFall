@@ -1020,6 +1020,11 @@ impl Session {
     }
 
     /// Select or replace a byte range in the focused non-password field, leaving the rest and its formatting intact.
+    #[cfg(any(test, target_os = "android"))]
+    pub(crate) fn apply_text_range(&mut self, before_ft: FocusedText, range: std::ops::Range<usize>, with: &str, gate: &dyn Gate) -> Result<Value> {
+        self.text_range(before_ft, range, Some(with), false, "edit_range", gate)
+    }
+
     fn text_range(&mut self, before_ft: FocusedText, range: std::ops::Range<usize>, replace: Option<&str>, undo: bool, label: &str, gate: &dyn Gate) -> Result<Value> {
         if self.nodes.iter().any(|n| n.focused && n.role == "securefield") {
             return Err("Never edit password fields.".into());

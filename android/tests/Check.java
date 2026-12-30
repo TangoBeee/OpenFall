@@ -70,7 +70,7 @@ public final class Check extends BroadcastReceiver {
         }
         PendingResult result = goAsync();
         String screen = intent.getStringExtra("screen");
-        String label = screen != null && screen.matches("list|form|touch|password|secure|dialog|toast|clock|number|back|settings|engine|pressed|idle|touched|facts|fetch|doubletap|mini|reminder|emoji") ? screen : "unknown";
+        String label = screen != null && screen.matches("list|form|touch|password|secure|dialog|toast|clock|number|back|settings|engine|pressed|idle|touched|facts|fetch|doubletap|mini|reminder|emoji|typing|phone_settings|select_edit") ? screen : "unknown";
         new Thread(() -> {
             long start = SystemClock.uptimeMillis();
             try {
@@ -311,6 +311,23 @@ public final class Check extends BroadcastReceiver {
         if ("touched".equals(screen)) {
             JSONObject idle = call(new JSONObject().put("op", "idle"));
             need(idle.optBoolean("ok") && idle.getLong("data") < 2500, "a real touch beside the island was not noticed: " + idle);
+            return;
+        }
+        if ("phone_settings".equals(screen)) {
+            JSONObject v = call(new JSONObject().put("op", "setting").put("key", "volume").put("value", "50"));
+            need(v.optBoolean("ok") && v.getJSONObject("data").optBoolean("confirmed"), "volume 50 failed: " + v);
+            JSONObject vup = call(new JSONObject().put("op", "setting").put("key", "volume").put("value", "up"));
+            need(vup.optBoolean("ok"), "volume up failed: " + vup);
+            JSONObject b = call(new JSONObject().put("op", "setting").put("key", "brightness").put("value", "60"));
+            need(b.optBoolean("ok") && (b.getJSONObject("data").optBoolean("confirmed")
+                || "write_settings".equals(b.getJSONObject("data").optString("need_right"))), "brightness failed: " + b);
+            JSONObject qd = call(new JSONObject().put("op", "setting").put("key", "quiet").put("value", "on"));
+            need(qd.optBoolean("ok") && (qd.getJSONObject("data").optBoolean("confirmed")
+                || "dnd_access".equals(qd.getJSONObject("data").optString("need_right"))), "dnd failed: " + qd);
+            JSONObject darkOn = call(new JSONObject().put("op", "setting").put("key", "dark").put("value", "on"));
+            need(darkOn.optBoolean("ok") && darkOn.getJSONObject("data").optBoolean("confirmed"), "dark on failed: " + darkOn);
+            JSONObject darkOff = call(new JSONObject().put("op", "setting").put("key", "dark").put("value", "off"));
+            need(darkOff.optBoolean("ok") && darkOff.getJSONObject("data").optBoolean("confirmed"), "dark off failed: " + darkOff);
             return;
         }
         if ("facts".equals(screen)) {
@@ -589,6 +606,52 @@ public final class Check extends BroadcastReceiver {
                 read();
                 String v3 = call(request("values")).getJSONObject("data").getString(find("Topic").getString("id"));
                 need("Hi?".equals(v3), "caret misplaced after emoji delete, got: " + v3);
+                break;
+            }
+            case "typing": {
+                JSONObject ft = call(request("focused_text"));
+                need(ft.optBoolean("ok") && !ft.isNull("data"), "focused_text missing: " + ft);
+                JSONObject d0 = ft.getJSONObject("data");
+                need(!d0.getBoolean("secure") && d0.getBoolean("editable") && d0.getLong("field") > 0, "bad focused_text: " + d0);
+                long field = d0.getLong("field");
+                JSONObject r1 = call(request("focused_replace").put("field", field).put("expected", "")
+                    .put("start", 0).put("end", 0).put("with", "Hello world"));
+                need(r1.optBoolean("ok"), "first focused_replace failed: " + r1);
+                JSONObject d1 = call(request("focused_text")).getJSONObject("data");
+                need("Hello world".equals(d1.getString("text")) && d1.getInt("start") == 11 && d1.getInt("end") == 11, "after first type: " + d1);
+                JSONObject r2 = call(request("focused_replace").put("field", field).put("expected", "Hello world")
+                    .put("start", 11).put("end", 11).put("with", " again"));
+                need(r2.optBoolean("ok"), "second focused_replace failed: " + r2);
+                JSONObject d2 = call(request("focused_text")).getJSONObject("data");
+                need("Hello world again".equals(d2.getString("text")) && d2.getInt("start") == 17, "after second type: " + d2);
+                need(call(request("focused_select").put("field", field).put("expected", "Hello world again")
+                    .put("start", 11).put("end", 17)).optBoolean("ok"), "focused_select failed");
+                need(call(request("focused_replace").put("field", field).put("expected", "Hello world again")
+                    .put("start", 11).put("end", 17).put("with", "")).optBoolean("ok"), "scratch undo failed");
+                JSONObject d3 = call(request("focused_text")).getJSONObject("data");
+                need("Hello world".equals(d3.getString("text")) && d3.getInt("start") == 11, "after undo: " + d3);
+                need(!call(request("focused_replace").put("field", field).put("expected", "wrong")
+                    .put("start", 0).put("end", 0).put("with", "x")).optBoolean("ok"), "stale expected was accepted");
+                break;
+            }
+            case "select_edit": {
+                JSONObject sel = call(request("selection"));
+                need(sel.optBoolean("ok") && !sel.isNull("data"), "selection missing: " + sel);
+                JSONObject d0 = sel.getJSONObject("data");
+                need(d0.getBoolean("editable") && !d0.getBoolean("secure")
+                    && "Dear Sam, hello wrld. Best,".equals(d0.getString("text"))
+                    && d0.getInt("start") == 10 && d0.getInt("end") == 20, "bad selection: " + d0);
+                long field = d0.getLong("field");
+                need(call(request("focused_replace").put("field", field)
+                    .put("expected", "Dear Sam, hello wrld. Best,")
+                    .put("start", 10).put("end", 20).put("with", "hello world")).optBoolean("ok"), "partial replace failed");
+                JSONObject d1 = call(request("focused_text")).getJSONObject("data");
+                need("Dear Sam, hello world. Best,".equals(d1.getString("text")), "partial replace text mismatch: " + d1);
+                need(call(request("focused_replace").put("field", field)
+                    .put("expected", "Dear Sam, hello world. Best,")
+                    .put("start", 10).put("end", 21).put("with", "hello wrld")).optBoolean("ok"), "undo replace failed");
+                JSONObject d2 = call(request("focused_text")).getJSONObject("data");
+                need("Dear Sam, hello wrld. Best,".equals(d2.getString("text")), "undo text mismatch: " + d2);
                 break;
             }
             case "back": {

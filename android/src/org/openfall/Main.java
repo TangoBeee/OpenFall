@@ -695,6 +695,18 @@ public final class Main extends Activity {
         });
         boolean free = getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
         row(phone,"Battery",free ? "Always ready" : "Limited",() -> { away = true; settings(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS); });
+        row(phone,"Modify system settings",on(Settings.System.canWrite(this)),() -> {
+            away = true;
+            try { startActivity(new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, android.net.Uri.parse("package:" + getPackageName()))); }
+            catch (ActivityNotFoundException | SecurityException unavailable) {
+                Toast.makeText(this,"Open this switch in Android settings.",Toast.LENGTH_LONG).show();
+            }
+        });
+        android.app.NotificationManager nm = getSystemService(android.app.NotificationManager.class);
+        row(phone,"Do Not Disturb access",on(nm != null && nm.isNotificationPolicyAccessGranted()),() -> {
+            away = true;
+            settings(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS);
+        });
         if (!free) add(text("Some phones stop apps to save battery. Allow Openfall there if the dot goes away.",14,quiet),16);
     }
 

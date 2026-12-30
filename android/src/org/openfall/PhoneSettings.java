@@ -1,0 +1,300 @@
+package org.openfall;
+
+import android.accessibilityservice.AccessibilityService;
+import android.app.NotificationManager;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
+import android.media.AudioManager;
+import android.net.Uri;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+import java.util.Locale;
+import java.util.function.BooleanSupplier;
+import org.json.JSONObject;
+
+final class PhoneSettings {
+    private static JSONObject ok(Object data) throws Exception {
+        return new JSONObject().put("ok", true).put("data", data);
+    }
+
+    private static JSONObject error(String reason) throws Exception {
+        return new JSONObject().put("error", reason);
+    }
+
+    static boolean matchesLabel(String text, String[] keywords) {
+        if (text == null) return false;
+        String clean = text.trim().toLowerCase(Locale.ROOT).replace('’', '\'');
+        for (String kw : keywords) {
+            if (clean.equals(kw)) return true;
+        }
+        return false;
+    }
+
+    private static String textOf(CharSequence cs) { return cs == null ? "" : cs.toString(); }
+
+    static JSONObject handle(Hands service, JSONObject q, BooleanSupplier stopped) throws Exception {
+        if (stopped.getAsBoolean()) return error("protected");
+        String op = q.getString("op");
+        if ("setting_right_check".equals(op)) {
+            String right = q.getString("right");
+            if ("write_settings".equals(right)) return ok(Settings.System.canWrite(service));
+            if ("dnd_access".equals(right)) {
+                NotificationManager nm = service.getSystemService(NotificationManager.class);
+                return ok(nm != null && nm.isNotificationPolicyAccessGranted());
+            }
+            return error("unavailable");
+        }
+        if ("setting_right".equals(op)) {
+            String right = q.getString("right");
+            Intent intent;
+            if ("write_settings".equals(right)) {
+                intent = new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                    Uri.parse("package:" + service.getPackageName()));
+            } else if ("dnd_access".equals(right)) {
+                intent = new Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS);
+            } else {
+                return error("unavailable");
+            }
+            try {
+                service.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                return ok(true);
+            } catch (ActivityNotFoundException | SecurityException denied) {
+                return error("unavailable");
+            }
+        }
+        String key = q.getString("key");
+        String value = q.getString("value");
+        switch (key) {
+            case "volume": return volume(service, value);
+            case "brightness": return brightness(service, value);
+            case "torch": return torch(service, value);
+            case "quiet": return quiet(service, value);
+            case "wifi": return togglePanel(service, Settings.ACTION_WIFI_SETTINGS,
+                new String[]{"use wi-fi", "wi-fi", "wifi"}, "on".equals(value), stopped);
+            case "bluetooth": return togglePanel(service, Settings.ACTION_BLUETOOTH_SETTINGS,
+                new String[]{"use bluetooth", "bluetooth"}, "on".equals(value), stopped);
+            case "dark": return togglePanel(service, Settings.ACTION_DISPLAY_SETTINGS,
+                new String[]{"dark theme", "dark mode"}, "on".equals(value), stopped);
+            default: return error("unavailable");
+        }
+    }
+
+    private static JSONObject volume(Hands service, String value) throws Exception {
+        AudioManager am = service.getSystemService(AudioManager.class);
+        if (am == null) return error("unavailable");
+        int stream = AudioManager.STREAM_MUSIC;
+        switch (value) {
+            case "up":
+                am.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI);
+                return ok(new JSONObject().put("confirmed", true));
+            case "down":
+                am.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI);
+                return ok(new JSONObject().put("confirmed", true));
+            case "mute":
+                am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI);
+                return ok(new JSONObject().put("confirmed", true));
+            case "unmute":
+                am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI);
+                return ok(new JSONObject().put("confirmed", true));
+            default:
+                int pct;
+                try { pct = Integer.parseInt(value); }
+                catch (NumberFormatException bad) { return error("failed"); }
+                if (pct < 0 || pct > 100) return error("failed");
+                int max = am.getStreamMaxVolume(stream);
+                if (max <= 0) return error("unavailable");
+                int target = Math.round(max * pct / 100f);
+                if (pct > 0) am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0);
+                am.setStreamVolume(stream, target, AudioManager.FLAG_SHOW_UI);
+                boolean ok = am.getStreamVolume(stream) == target;
+                return ok(new JSONObject().put("confirmed", ok));
+        }
+    }
+
+    private static JSONObject brightness(Hands service, String value) throws Exception {
+        int pct;
+        try { pct = Integer.parseInt(value); }
+        catch (NumberFormatException bad) { return error("failed"); }
+        if (pct < 1 || pct > 100) return error("failed");
+        if (!Settings.System.canWrite(service)) {
+            return ok(new JSONObject().put("need_right", "write_settings"));
+        }
+        int target = Math.max(1, Math.min(255, Math.round(pct * 255f / 100f)));
+        Settings.System.putInt(service.getContentResolver(),
+            Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
+        Settings.System.putInt(service.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, target);
+        int got = Settings.System.getInt(service.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, -1);
+        return ok(new JSONObject().put("confirmed", Math.abs(got - target) <= 2));
+    }
+
+    private static JSONObject torch(Hands service, String value) throws Exception {
+        CameraManager cm = service.getSystemService(CameraManager.class);
+        if (cm == null) return error("unavailable");
+        String picked = null;
+        try {
+            for (String id : cm.getCameraIdList()) {
+                CameraCharacteristics c = cm.getCameraCharacteristics(id);
+                Boolean flash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                if (!Boolean.TRUE.equals(flash)) continue;
+                picked = id;
+                Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+                if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) break;
+            }
+            if (picked == null) return error("unavailable");
+            cm.setTorchMode(picked, "on".equals(value));
+            return ok(new JSONObject().put("confirmed", true));
+        } catch (Exception unavailable) {
+            return error("unavailable");
+        }
+    }
+
+    private static JSONObject quiet(Hands service, String value) throws Exception {
+        NotificationManager nm = service.getSystemService(NotificationManager.class);
+        if (nm == null) return error("unavailable");
+        if (!nm.isNotificationPolicyAccessGranted()) {
+            return ok(new JSONObject().put("need_right", "dnd_access"));
+        }
+        int target = "on".equals(value)
+            ? NotificationManager.INTERRUPTION_FILTER_PRIORITY
+            : NotificationManager.INTERRUPTION_FILTER_ALL;
+        nm.setInterruptionFilter(target);
+        int got = nm.getCurrentInterruptionFilter();
+        boolean confirmed = "on".equals(value)
+            ? got != NotificationManager.INTERRUPTION_FILTER_ALL
+            : got == NotificationManager.INTERRUPTION_FILTER_ALL;
+        return ok(new JSONObject().put("confirmed", confirmed));
+    }
+
+    private static final class SwitchPair {
+        final AccessibilityNodeInfo toggle;
+        final AccessibilityNodeInfo click;
+        SwitchPair(AccessibilityNodeInfo toggle, AccessibilityNodeInfo click) {
+            this.toggle = toggle;
+            this.click = click;
+        }
+    }
+
+    private static boolean hasLabel(AccessibilityNodeInfo node, String[] keywords, int depth) {
+        if (node == null || depth > 5) return false;
+        if (matchesLabel(textOf(node.getText()), keywords)
+                || matchesLabel(textOf(node.getContentDescription()), keywords)) return true;
+        int n = Math.min(node.getChildCount(), 16);
+        for (int i = 0; i < n; i++) {
+            if (hasLabel(node.getChild(i), keywords, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    private static AccessibilityNodeInfo findCheckable(AccessibilityNodeInfo node, int depth) {
+        if (node == null || depth > 5) return null;
+        if (node.isVisibleToUser() && node.isEnabled() && node.isCheckable()) return node;
+        int n = Math.min(node.getChildCount(), 16);
+        for (int i = 0; i < n; i++) {
+            AccessibilityNodeInfo found = findCheckable(node.getChild(i), depth + 1);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static SwitchPair findSwitch(AccessibilityNodeInfo node, String[] keywords, int depth) {
+        if (node == null || depth > 24) return null;
+        if (node.isVisibleToUser() && node.isEnabled()) {
+            if (node.isCheckable() && (matchesLabel(textOf(node.getText()), keywords)
+                    || matchesLabel(textOf(node.getContentDescription()), keywords))) {
+                return new SwitchPair(node, node);
+            }
+            if (node.isClickable() && hasLabel(node, keywords, 0)) {
+                AccessibilityNodeInfo sw = findCheckable(node, 0);
+                if (sw != null) return new SwitchPair(sw, sw.isClickable() ? sw : node);
+            }
+        }
+        int n = Math.min(node.getChildCount(), 40);
+        for (int i = 0; i < n; i++) {
+            SwitchPair found = findSwitch(node.getChild(i), keywords, depth + 1);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static AccessibilityNodeInfo findScrollable(AccessibilityNodeInfo node, int depth) {
+        if (node == null || depth > 16) return null;
+        if (node.isVisibleToUser() && node.isScrollable()) return node;
+        int n = Math.min(node.getChildCount(), 32);
+        for (int i = 0; i < n; i++) {
+            AccessibilityNodeInfo found = findScrollable(node.getChild(i), depth + 1);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static JSONObject togglePanel(Hands service, String action, String[] keywords, boolean wantOn,
+            BooleanSupplier stopped) throws Exception {
+        AccessibilityWindowInfo beforeWin = service.activeWindow();
+        int prevWin = beforeWin == null ? -1 : beforeWin.getId();
+        try {
+            service.startActivity(new Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            return error("unavailable");
+        }
+        AccessibilityWindowInfo panel = null;
+        long openEnd = SystemClock.uptimeMillis() + 3000;
+        while (!stopped.getAsBoolean() && SystemClock.uptimeMillis() < openEnd) {
+            AccessibilityWindowInfo w = service.activeWindow();
+            if (w != null && w.getId() != prevWin) {
+                String pkg = Hands.windowPackage(w);
+                if (pkg != null && service.allowed(pkg, service.activityOf(w.getId()), w)) {
+                    panel = w;
+                    break;
+                }
+            }
+            SystemClock.sleep(100);
+        }
+        if (panel == null) return error("unavailable");
+        boolean confirmed = false;
+        try {
+            for (int scroll = 0; scroll < 5 && !stopped.getAsBoolean(); scroll++) {
+                AccessibilityWindowInfo w = service.activeWindow();
+                AccessibilityNodeInfo root = w == null ? null : w.getRoot();
+                if (root == null || !root.refresh()) {
+                    SystemClock.sleep(100);
+                    continue;
+                }
+                SwitchPair found = findSwitch(root, keywords, 0);
+                if (found != null) {
+                    if (found.toggle.isChecked() == wantOn) {
+                        confirmed = true;
+                        break;
+                    }
+                    long before = service.changes;
+                    if (found.click.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        service.changed(before, stopped);
+                        long waitEnd = SystemClock.uptimeMillis() + 1200;
+                        while (!stopped.getAsBoolean() && SystemClock.uptimeMillis() < waitEnd) {
+                            AccessibilityWindowInfo cur = service.activeWindow();
+                            AccessibilityNodeInfo r = cur == null ? null : cur.getRoot();
+                            SwitchPair again = r != null && r.refresh() ? findSwitch(r, keywords, 0) : null;
+                            if (again != null && again.toggle.isChecked() == wantOn) {
+                                confirmed = true;
+                                break;
+                            }
+                            SystemClock.sleep(100);
+                        }
+                    }
+                    break;
+                }
+                AccessibilityNodeInfo scroller = findScrollable(root, 0);
+                if (scroller == null || !scroller.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) break;
+                SystemClock.sleep(200);
+            }
+        } finally {
+            long beforeBack = service.changes;
+            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
+            try { service.changed(beforeBack, stopped); } catch (InterruptedException ignored) {}
+        }
+        return ok(new JSONObject().put("confirmed", confirmed));
+    }
+}

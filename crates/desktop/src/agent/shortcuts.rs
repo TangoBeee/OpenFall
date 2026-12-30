@@ -615,7 +615,7 @@ fn text_range_act(edit: bool) -> Line {
 }
 
 pub(super) fn text_undo(request: &str) -> bool {
-    ["undo that", "undo the edit", "undo my last edit"].iter().any(|q| plain(request).eq_ignore_ascii_case(q))
+    ["undo that", "undo the edit", "undo my last edit", "scratch that"].iter().any(|q| plain(request).eq_ignore_ascii_case(q))
 }
 
 #[derive(Debug, PartialEq)]

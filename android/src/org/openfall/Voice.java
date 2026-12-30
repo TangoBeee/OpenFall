@@ -73,7 +73,7 @@ final class Voice {
         int match = VoicePrint.compare(profile,bands,frames);
         if (match < 0) { notice(VoicePrint.OTHER); return; }
         if (match == 0) notice(VoicePrint.UNSURE);
-        owner.heard(words);
+        if (!owner.dictateHeard(words)) owner.heard(words);
     }
 
     boolean live() { return audio != null ? audio.capturing : mic != null; }
@@ -176,6 +176,10 @@ final class Voice {
                 public void onPartialResults(Bundle b) {
                     if (!owner.turn.accept(id) || profile != null || enrollment != null) return;
                     String said = first(b);
+                    if (owner.dictating) {
+                        if (!said.isEmpty()) { owner.words = said; owner.draw(); }
+                        return;
+                    }
                     if (Turn.stop(said) && owner.running()) owner.stop();
                     else if (owner.first() && !said.isEmpty()) { owner.words = said; owner.draw(); }
                 }
@@ -186,7 +190,7 @@ final class Voice {
                     if (profile != null || enrollment != null) captured(words);
                     else {
                         reset(100);
-                        owner.heard(words);
+                        if (!owner.dictateHeard(words)) owner.heard(words);
                     }
                     listen();
                     owner.draw();

@@ -295,7 +295,7 @@ pub(crate) struct LastTextEdit {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Replacement { Selected, Typing, Page, #[cfg(any(test, windows, target_os = "linux"))] Dictation }
+pub enum Replacement { Selected, Typing, Page, #[cfg(any(test, windows, target_os = "linux", target_os = "android"))] Dictation }
 
 #[derive(PartialEq)]
 #[cfg_attr(not(feature = "realtime"), allow(dead_code))]
@@ -1330,6 +1330,41 @@ impl Session {
         self.attached = false;
         self.desk.attach(app)?;
         self.on_attached(gate)
+    }
+
+    #[cfg(any(test, target_os = "android"))]
+    pub(crate) fn dictate(&mut self, gate: &dyn Gate) -> Result<String> {
+        use crate::voice::typing::{command, Command, Writer};
+        self.attach(None, gate)?;
+        let mut writer = Writer::capture(&mut *self.desk)?;
+        if cfg!(target_os = "android") {
+            eprintln!("\u{1}typing on");
+            eprintln!("\u{1}status Typing…");
+        }
+        let res = (|| -> Result<String> {
+            loop {
+                gate.check()?;
+                if !gate.waiting() {
+                    gate.sleep(Duration::from_millis(25))?;
+                    continue;
+                }
+                for said in gate.added() {
+                    gate.check()?;
+                    if command(&said) == Some(Command::Stop) {
+                        return Ok("Stopped typing.".into());
+                    }
+                    let wrote = writer.write(&mut *self.desk, &said)?;
+                    if cfg!(target_os = "android") && !wrote.is_empty() {
+                        let clean: String = wrote.chars().map(|c| if c.is_control() { ' ' } else { c }).take(80).collect();
+                        eprintln!("\u{1}status {clean}");
+                    }
+                }
+            }
+        })();
+        if cfg!(target_os = "android") {
+            eprintln!("\u{1}typing off");
+        }
+        res
     }
     /// An engine is started before there is anything to do, so that nobody has to wait for it, and may stand
     /// ready for minutes. Where the person went meanwhile is what they mean now.

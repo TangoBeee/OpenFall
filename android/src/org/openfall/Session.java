@@ -33,6 +33,9 @@ final class Session {
     android.net.Uri recordingFile, recordingReply;
     String step = "", reply = "", question = "";
     boolean typing;
+    boolean dictating;
+    boolean copyable;
+    String lastEdit = "";
     boolean active, listening, expanded, computer, offeringAuto;
     private long addressedUntil, endedAt = -1000000;
     private Meaning meaning;
@@ -56,9 +59,17 @@ final class Session {
     void dismiss() {
         ui.removeCallbacks(hide);
         reply = action = retry = "";
+        copyable = false;
         picture = null;
         recordingReply = null;
         expanded = false;
+    }
+
+    void copyReply() {
+        if (reply.isEmpty()) return;
+        ClipboardManager cm = app.getSystemService(ClipboardManager.class);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("Openfall", reply));
+        android.widget.Toast.makeText(app, "Copied", android.widget.Toast.LENGTH_SHORT).show();
     }
 
     void expand() {
@@ -132,6 +143,7 @@ final class Session {
         stopRecording();
         boolean was = active;
         active = listening = typing = offeringAuto = false;
+        lastEdit = "";
         lifetime++;
         ui.removeCallbacks(due);
         ui.removeCallbacks(expireAutoOffer);
@@ -334,6 +346,11 @@ final class Session {
                 keys = new HashSet<>();
                 for (int i = 0; i < list.length(); i++) keys.add(list.getString(i));
             } catch (Exception unavailable) {}
+            try {
+                org.json.JSONArray starts = new org.json.JSONArray(setting("phone-typing-starts"));
+                if (keys == null) keys = new HashSet<>();
+                for (int i = 0; i < starts.length(); i++) keys.add(starts.getString(i));
+            } catch (Exception unavailable) {}
             Meaning result = model;
             Set<String> phrases = keys;
             ui.post(() -> {
@@ -444,6 +461,13 @@ final class Session {
             // In doubt: the agent, which knows what it is doing, finds out whether it was for it.
             submit(request,true,true);
         }
+    }
+
+    boolean dictateHeard(String text) {
+        if (!dictating || job == null || locked()) return false;
+        if (!Turn.valid(text)) return true;
+        job.write("\001type " + text.trim());
+        return true;
     }
 
     // They have just turned the microphone on: what comes now is for it, and is shown as it is said.
@@ -774,6 +798,16 @@ final class Session {
                 question = "";
                 voice.quiet();
                 voice.listen();
+            } else if (line.equals("\001typing on")) {
+                dictating = true;
+            } else if (line.equals("\001typing off")) {
+                dictating = false;
+            } else if (line.startsWith("\001edit ")) {
+                lastEdit = line.substring(6);
+                return;
+            } else if (line.equals("\001copy")) {
+                from.copyable = true;
+                return;
             } else if (line.startsWith("\001overlay ")) {
                 if (!locked()) Hands.overlay(line.substring(9));
                 return;
@@ -788,6 +822,7 @@ final class Session {
     void finish(String message) {
         Job old = job;
         job = null;
+        dictating = false;
         if (old != null && recording != null && recording.task == old) {
             if (recording.running()) recording.taskEnded();
             else if (recording.waiting() || recording.state.phase == RecordingState.Phase.STARTING) recording.stop();
@@ -805,6 +840,7 @@ final class Session {
         Hands.idle();
         if (!locked() && active && !message.isEmpty()) {
             reply = message;
+            copyable = old != null && old.copyable;
             if (old != null && message.equals(old.problem)) {
                 action = old.action;
                 if ("retry".equals(action) && !old.ambient) retry = old.request;
@@ -831,7 +867,7 @@ final class Session {
         final String request;
         final boolean remote;
         final boolean ambient;
-        boolean nothing, refreshShortcuts, noNotifications;
+        boolean nothing, refreshShortcuts, noNotifications, copyable;
 
         Job(String text,boolean spoken,boolean ambient,JSONObject dueTask) {
             this.ambient = ambient;
@@ -844,6 +880,7 @@ final class Session {
                 if (dueTask.has("place") && !dueTask.isNull("place")) write("\001place "+dueTask.optString("place"));
                 if (dueTask.has("question")) write("\001phone-late "+dueTask.optString("question"));
             }
+            if (dueTask == null && !lastEdit.isEmpty()) write("\001edit " + lastEdit);
             if (dueTask == null && autoMode()) write("\001auto on");
             if (ambient) write("\001heard");
             if (spoken) write("\001also ");

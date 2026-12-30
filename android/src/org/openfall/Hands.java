@@ -137,6 +137,8 @@ public final class Hands extends AccessibilityService {
     private Island island;
     private Overlay overlay;
     private volatile int secure = -1;
+    int secureWindow() { return secure; }
+    String activityOf(int id) { return activities.getOrDefault(id, ""); }
     static void overlay(String json) {
         Hands h = current;
         if (h != null && h.overlay != null && enabled(h)) h.getMainExecutor().execute(() -> h.overlay.handle(json));
@@ -175,6 +177,8 @@ public final class Hands extends AccessibilityService {
             if (s.running() && s.job.bridge != null) s.job.bridge.changed();
             if (off) {
                 s.stopRecording();
+                if (s.dictating) s.stop();
+                s.lastEdit = "";
                 s.voice.quiet();
                 s.laterChanged();
                 s.dismiss();
@@ -617,6 +621,15 @@ public final class Hands extends AccessibilityService {
                 }
                 return new JSONObject().put("error", "unavailable");
             }
+            case "selection":
+            case "focused_text":
+            case "focused_select":
+            case "focused_replace":
+                return FocusedField.handle(this, q, () -> blocked(stopped));
+            case "setting":
+            case "setting_right":
+            case "setting_right_check":
+                return PhoneSettings.handle(this, q, () -> blocked(stopped));
             case "fetch": {
                 return fetchPage(q, stopped, null);
             }

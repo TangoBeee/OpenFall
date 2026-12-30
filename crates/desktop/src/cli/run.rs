@@ -343,6 +343,10 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
                 }
                 continue;
             }
+            if let Some(typed) = line.trim_end().strip_prefix("\u{1}type ") {
+                if !typed.is_empty() { watcher.said.lock().unwrap().push(typed.to_owned()); }
+                continue;
+            }
             if switched(&watcher, &line) { continue; }
             if agent::words::is_stop(line.trim()) { break; }
             if watcher.deny_in_words(line.trim()) { continue; }
@@ -887,6 +891,13 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     #[cfg(target_os = "android")]
     if (native || session.starts.fired() && plain && early.is_empty()) && plainly && !session.placed() && !session.needs_access {
         if let Some(done) = platform::direct(session, gate, text)? { return Ok(done); }
+        if provider != "local" && platform::android::selection_edit_wish(text) {
+            let mut model = match ready.take() { Some(m) => m, None => joined(warm.take())? };
+            if let Some(done) = platform::android::edit_selection(session, gate, text, model.as_mut()).map_err(providers::redact::scrub)? {
+                return Ok(done);
+            }
+            ready = Some(model);
+        }
     }
     if plainly && !session.starts.fired() && !session.private_task {
         if !session.memory.notice_with_ticket(text, &mut session.ticket)? {

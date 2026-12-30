@@ -477,8 +477,19 @@ final class Island {
             ImageView picture = new ImageView(service);
             picture.setImageBitmap(s.picture);
             picture.setAdjustViewBounds(true);
-            picture.setMaxHeight(dp(210));
-            bubble.addView(picture,MATCH_PARENT,WRAP_CONTENT);
+            Drawing drawing = s.drawing;
+            picture.setMaxHeight(dp(drawing == null ? 210 : 420));
+            LinearLayout.LayoutParams room = new LinearLayout.LayoutParams(MATCH_PARENT,WRAP_CONTENT);
+            if (drawing != null) {
+                room.bottomMargin = dp(12);
+                picture.setContentDescription(drawing.alt[s.page]);
+                // On to the next one, or at its left edge back to the one before.
+                if (drawing.pages.length > 1) picture.setOnTouchListener((v,e) -> {
+                    if (e.getAction() == android.view.MotionEvent.ACTION_UP) { v.performClick(); s.turn(e.getX() < v.getWidth()/4f ? -1 : 1); }
+                    return true;
+                });
+            }
+            bubble.addView(picture,room);
         }
         TextView body = text(message);
         body.setGravity(Gravity.START);

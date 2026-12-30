@@ -58,6 +58,19 @@ final class Session {
     private String unasked = "";
     String preview = "", draft = "";
     android.graphics.Bitmap picture;
+    /** The pictures of an answer, and which of them is shown. */
+    Drawing drawing;
+    int page;
+    private final Runnable nextPage = () -> turn(1);
+
+    void turn(int by) {
+        ui.removeCallbacks(nextPage);
+        if (drawing == null || page+by < 0 || page+by >= drawing.pages.length) return;
+        page += by;
+        picture = drawing.pages[page];
+        if (page+1 < drawing.pages.length) ui.postDelayed(nextPage,drawing.time[page]);
+        draw();
+    }
     private volatile java.lang.Process linkedListener;
     private ConnectivityManager.NetworkCallback linkNetwork;
     volatile boolean linking;
@@ -68,6 +81,9 @@ final class Session {
         reply = action = retry = "";
         copyable = false;
         picture = null;
+        drawing = null;
+        page = 0;
+        ui.removeCallbacks(nextPage);
         recordingReply = null;
         expanded = false;
     }
@@ -930,6 +946,10 @@ final class Session {
                 ui.removeCallbacks(hide);
                 ui.postDelayed(hide,8000);
             }
+            else if (line.startsWith("\001explain ")) {
+                if (!locked()) from.drawn = line.substring(9);
+                return;
+            }
             else if (line.equals("\001linked-devices")) {
                 if (!locked() && screen != null) screen.openLinks();
                 else if (!locked()) {
@@ -1097,7 +1117,16 @@ final class Session {
                 if (("retry".equals(action) || "key".equals(action)) && !old.ambient) retry = old.request;
                 else if ("retry".equals(action)) action = "";
             }
-            ui.postDelayed(hide,Math.min(30000,4000+reply.length()*55L));
+            long time = Math.min(30000,4000+reply.length()*55L);
+            if (old != null && !old.drawn.isEmpty()) drawing = Drawing.of(old.drawn,Math.min(3,app.getResources().getDisplayMetrics().density));
+            if (drawing != null) {
+                picture = drawing.pages[page = 0];
+                long all = 2000;
+                for (long each : drawing.time) all += each;
+                time = Math.max(time,all);
+                if (drawing.pages.length > 1) ui.postDelayed(nextPage,drawing.time[0]);
+            }
+            ui.postDelayed(hide,time);
         }
         if (saved != null && saved.equals(recordingFile) && !locked()) showRecordingReply(saved,savedMessage);
         voice.listen();
@@ -1114,7 +1143,7 @@ final class Session {
         boolean started;
 
         final StringBuilder output = new StringBuilder();
-        String action = "", problem = "";
+        String action = "", problem = "", drawn = "";
         final String request;
         final boolean remote;
         final boolean ambient;

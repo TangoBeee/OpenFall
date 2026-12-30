@@ -1917,6 +1917,8 @@ impl Session {
     /// Does something on screen give an AI orders? Then every step here asks.
     fn ordered(&self) -> bool {
         self.nodes.iter().any(|n| risk::orders_ai(&n.name) || risk::orders_ai(&n.value))
+            || self.nodes.windows(2).any(|pair| pair.iter().all(|n| n.role == "text" && !n.edit && !n.click)
+                && pair[0].layer == pair[1].layer && risk::orders_ai(&format!("{} {}", pair[0].name.trim_end(), pair[1].name.trim_start())))
             || self.sight.iter().flat_map(|s| &s.seen).any(|(_, s)| risk::orders_ai(&s.text))
     }
     fn flagged(&self) -> Vec<usize> {

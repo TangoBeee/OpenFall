@@ -9,6 +9,7 @@ import android.hardware.HardwareBuffer;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
 import android.view.Display;
@@ -84,9 +85,11 @@ final class Screen {
     private AccessibilityWindowInfo check() {
         AccessibilityWindowInfo w = activeWindow();
         // While bars come and go Android tells another size for a moment. Only the very same one goes on.
-        for (int i = 0; i < 6 && !bounds(w).equals(area); ++i) {
-            SystemClock.sleep(40);
-            w = activeWindow();
+        if (Looper.myLooper() != service.getMainLooper()) {
+            for (int i = 0; i < 6 && !bounds(w).equals(area); ++i) {
+                SystemClock.sleep(40);
+                w = activeWindow();
+            }
         }
         require(bounds(w).equals(area));
         return w;

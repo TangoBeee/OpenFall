@@ -538,6 +538,12 @@ impl Session {
                 risk::asked_to_close(k, &self.desk.app(), s) || risk::asked_to_bin(k, &self.desk.app(), said)
             })) { verdict = Risk::Safe; }
         }
+        if subject.is_some_and(|n| n.role == "link" && self.url_carries_screen_text(&n.value, Some(n), flagged))
+            && (matches!(op, Op::Click) || matches!(&op, Op::Key(k) if matches!(k.as_str(), "space" | "enter" | "return")))
+            && !matches!(verdict, Risk::Block(_)) {
+            verdict = if self.alone() { Risk::Block("This address carries words from the screen.".into()) }
+                else { Risk::Ask("This address carries words from the screen".into()) };
+        }
         verdict = self.with_held(verdict);
         let shell = risk::is_terminal(&self.app_name().to_lowercase());
         // Into the conversation it was meant for, or not at all.
@@ -742,7 +748,7 @@ impl Session {
         if let (Op::Type(want), Some(n)) = (&op, node.as_ref().filter(|n| n.edit).or(focused.as_ref()).filter(|n| !soft && n.value.trim().is_empty())) {
             let (mut now, mut since) = (after.iter().position(|x| x.key == n.key), Instant::now());
             while now.is_some_and(|i| dropped(want, &after[i].value)) && since.elapsed() < Duration::from_millis(400) {
-                gate.sleep(Duration::from_millis(50))?;
+                self.wait_change(Duration::from_millis(50).min(Duration::from_millis(400).saturating_sub(since.elapsed())), gate)?;
                 let next = self.read(gate)?;
                 let at = next.iter().position(|x| x.key == n.key);
                 if at.map(|i| &next[i].value) != now.map(|i| &after[i].value) { since = Instant::now(); }

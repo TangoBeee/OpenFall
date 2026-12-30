@@ -104,17 +104,43 @@ fn finish_windows_radio(target: RadioTarget, on: bool, outcome: RadioOutcome, op
     }
 }
 
+#[cfg(any(test, windows))]
+fn confirm_windows_radio(
+    mut check: impl FnMut() -> std::result::Result<bool, ()>,
+    stop: impl Fn() -> bool,
+    timeout: Duration,
+    mut sleep: impl FnMut(Duration),
+) -> RadioOutcome {
+    let begun = std::time::Instant::now();
+    loop {
+        match check() {
+            Ok(true) => return RadioOutcome::Confirmed,
+            Ok(false) => {}
+            Err(()) => return RadioOutcome::Failed,
+        }
+        if stop() || begun.elapsed() >= timeout { return RadioOutcome::Failed; }
+        sleep(Duration::from_millis(50));
+    }
+}
+
 #[cfg(windows)]
-fn set_windows_radio(target: RadioTarget, on: bool) -> RadioOutcome {
+fn set_windows_radio(target: RadioTarget, on: bool, stop: &dyn Fn() -> bool) -> RadioOutcome {
+    use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
     use windows::{
         Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState},
         Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
     };
     let kind = match target { RadioTarget::Wifi => RadioKind::WiFi, RadioTarget::Bluetooth => RadioKind::Bluetooth };
     let want = if on { RadioState::On } else { RadioState::Off };
-    // Run WinRT radio calls on a fresh MTA thread so COM apartment state never collides.
-    std::thread::scope(|scope| scope.spawn(move || {
-        if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() { return RadioOutcome::Failed; }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel = cancelled.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+    // Run WinRT radio calls on a fresh MTA thread so COM apartment state never collides and timeouts still work.
+    std::thread::spawn(move || {
+        if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+            let _ = tx.send(RadioOutcome::Failed);
+            return;
+        }
         let res = (|| -> windows::core::Result<RadioOutcome> {
             if Radio::RequestAccessAsync()?.join()? != RadioAccessStatus::Allowed {
                 return Ok(RadioOutcome::Denied);
@@ -125,24 +151,47 @@ fn set_windows_radio(target: RadioTarget, on: bool) -> RadioOutcome {
                 let radio = radios.GetAt(i)?;
                 if radio.Kind()? != kind { continue; }
                 found = true;
-                if radio.SetStateAsync(want)?.join()? != RadioAccessStatus::Allowed {
+                if radio.State()? != want && radio.SetStateAsync(want)?.join()? != RadioAccessStatus::Allowed {
                     return Ok(RadioOutcome::Denied);
                 }
             }
             if !found { return Ok(RadioOutcome::Missing); }
-            let radios = Radio::GetRadiosAsync()?.join()?;
-            let mut confirmed = false;
-            for i in 0..radios.Size()? {
-                let radio = radios.GetAt(i)?;
-                if radio.Kind()? != kind { continue; }
-                if radio.State()? != want { return Ok(RadioOutcome::Failed); }
-                confirmed = true;
-            }
-            Ok(if confirmed { RadioOutcome::Confirmed } else { RadioOutcome::Failed })
+            Ok(confirm_windows_radio(
+                || {
+                    let radios = Radio::GetRadiosAsync().and_then(|op| op.join()).map_err(|_| ())?;
+                    let (mut seen, mut any_want, mut all_want) = (false, false, true);
+                    for i in 0..radios.Size().map_err(|_| ())? {
+                        let radio = radios.GetAt(i).map_err(|_| ())?;
+                        if radio.Kind().map_err(|_| ())? != kind { continue; }
+                        seen = true;
+                        let matches = radio.State().map_err(|_| ())? == want;
+                        any_want |= matches;
+                        all_want &= matches;
+                    }
+                    Ok(seen && if on { any_want } else { all_want })
+                },
+                || cancel.load(Ordering::Acquire),
+                Duration::from_secs(2),
+                std::thread::sleep,
+            ))
         })();
         unsafe { RoUninitialize() };
-        res.unwrap_or(RadioOutcome::Failed)
-    }).join().unwrap_or(RadioOutcome::Failed))
+        let _ = tx.send(res.unwrap_or(RadioOutcome::Failed));
+    });
+    let begun = std::time::Instant::now();
+    while begun.elapsed() < Duration::from_secs(5) {
+        if stop() {
+            cancelled.store(true, Ordering::Release);
+            return RadioOutcome::Failed;
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(outcome) => return outcome,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return RadioOutcome::Failed,
+        }
+    }
+    cancelled.store(true, Ordering::Release);
+    RadioOutcome::Failed
 }
 
 #[cfg(windows)]
@@ -276,9 +325,9 @@ pub fn run(what: &str,stop: &dyn Fn() -> bool) -> Result<Ran> {
     #[cfg(windows)]
     if matches!(what, "wifi on" | "bluetooth on") {
         let target = if what.starts_with("wifi") { RadioTarget::Wifi } else { RadioTarget::Bluetooth };
-        let outcome = set_windows_radio(target, true);
+        let outcome = set_windows_radio(target, true, stop);
         return finish_windows_radio(target, true, outcome, |page| {
-            Command::new("explorer.exe").arg(page).spawn().map(|_| ()).map_err(|_| FAILED.into())
+            Command::new(r"C:\Windows\explorer.exe").arg(page).spawn().map(|_| ()).map_err(|_| FAILED.into())
         });
     }
     #[cfg(target_os = "macos")]
@@ -360,4 +409,11 @@ fn only_named_settings_and_verified_changes() {
     assert_eq!(String::from_utf8(ran.out).unwrap(), "Opened Bluetooth settings because no Bluetooth radio was found.");
 
     assert!(finish_windows_radio(RadioTarget::Wifi, true, RadioOutcome::Failed, |_| panic!()).is_err());
+
+    let mut checks = 0;
+    let mut sleeps = 0;
+    assert_eq!(confirm_windows_radio(|| { checks += 1; Ok(checks >= 3) }, || false, Duration::from_secs(2), |_| sleeps += 1), RadioOutcome::Confirmed);
+    assert_eq!((checks, sleeps), (3, 2));
+    assert_eq!(confirm_windows_radio(|| Ok(false), || true, Duration::from_secs(2), |_| panic!("should stop")), RadioOutcome::Failed);
+    assert_eq!(confirm_windows_radio(|| Err(()), || false, Duration::from_secs(2), |_| panic!("should fail")), RadioOutcome::Failed);
 }

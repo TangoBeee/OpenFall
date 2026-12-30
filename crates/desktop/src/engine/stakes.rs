@@ -753,7 +753,8 @@ pub fn destroys(line: &str) -> bool {
 /// One that only looks.
 fn harmless(line: &str) -> bool {
     const LOOKS: &[&str] = &["git status", "git log", "git diff", "git branch", "git show", "git remote -v", "clear", "history", "node -v", "node --version", "python --version", "python3 --version", "npm -v", "npm ls", "npm list", "ps", "top", "env", "which", "man", "whoami", "code .", "cargo --version", "docker ps", "docker images"];
-    let l = line.trim().trim_end_matches(['\n', '\r']);
+    let l = line.trim();
+    if l.contains(['\n', '\r']) { return false; }
     LOOKS.iter().any(|k| l == *k || l.strip_prefix(k).is_some_and(|r| r.starts_with(' ') && !r.contains([';', '|', '&', '>', '`', '$'])))
         || super::shell::plan(l).is_ok_and(|p| p.unknown.is_none() && p.changes.is_none() && p.writes.is_empty() && p.targets.is_empty() && !p.moves && !p.trashes)
 }
@@ -1057,7 +1058,7 @@ pub fn question(kind: Kind, step: &Step, sum: Option<&str>) -> String {
             _ if step.why.starts_with("Pasting") => "Paste into the terminal? It can run whatever was copied.".into(),
             _ => match &quote { Some(q) => format!("It says: “{q}” Allow it?"), None if !step.label.trim().is_empty() => format!("“{}”: really allow that?", clip(step.label, 60)), None => "Allow this?".into() },
         },
-        Account => match deed { "removes an account" => "Remove this account?".into(), "erases everything" => "Erase everything on it?".into(), "closes an account" | "changes your account" => "Close this account?".into(), _ => asks.map(str::to_string).unwrap_or_else(|| format!("“{}”: really do that?", clip(step.label, 60))) },
+        Account => match deed { "removes an account" => "Remove this account?".into(), "erases everything" => "Erase everything on it?".into(), "closes an account" => "Close this account?".into(), "changes your account" => "Change this account setting?".into(), _ => asks.map(str::to_string).unwrap_or_else(|| format!("“{}”: really do that?", clip(step.label, 60))) },
         Send => format!("Send this{}{}?", to().map(|to| format!(" to {to}")).unwrap_or_default(), if step.again { " once more" } else { "" }),
         Call => to().map_or("Start this call?".into(), |to| format!("Call {to}?")),
         Access => match &quote { Some(q) => format!("It says: “{q}” Allow it?"), None => format!("“{}”: allow that?", clip(step.label, 60)) },

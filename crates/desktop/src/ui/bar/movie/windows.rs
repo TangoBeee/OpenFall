@@ -116,8 +116,13 @@ fn front_monitor() -> Result<Monitor, String> {
 }
 
 pub(super) fn capture(req: Request) -> Result<PathBuf, String> {
-    use ::windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+    use ::windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| e.to_string())?;
+    struct RoGuard;
+    impl Drop for RoGuard {
+        fn drop(&mut self) { unsafe { RoUninitialize() }; }
+    }
+    let _ro = RoGuard;
     let mut privacy = crate::platform::RecordingPrivacy::default();
     let target = if req.window {
         Some(front_window().ok_or("No window to record.")?)

@@ -51,6 +51,30 @@ pub enum Wish { New { words: String, until: Option<i64> }, Go, Back(String), Add
 #[derive(Debug, PartialEq)]
 enum Next { Work, Wait(i64), End(String) }
 
+#[cfg(test)]
+pub(crate) mod test_fixture {
+    use super::*;
+
+    fn job(words: &str, note: &str, now: DateTime<Local>) -> Job {
+        Job { words: words.into(), began: now.timestamp(), pieces: vec![Piece {
+            text: "Read the draft".into(), note: note.into(), state: State::Done, tries: 1, at: now.timestamp(),
+        }], ..Default::default() }
+    }
+
+    pub(crate) fn request(words: &str, note: &str) -> String {
+        let mut job = job(words, note, Local::now());
+        job.pieces.push(Piece { text: "Review the findings".into(), state: State::Todo, tries: 0, note: String::new(), at: 0 });
+        job.request(1)
+    }
+
+    pub(crate) fn planned(words: &str, note: &str, model: &mut dyn Model, gate: &dyn Gate) -> Result<bool> {
+        let now = Local::now();
+        let mut job = job(words, note, now);
+        let reply = model.turn(&job.ask(now), gate, &mut |_| true)?;
+        Ok(job.plan(&reply, now) == Next::Work)
+    }
+}
+
 // ---- What the person says.
 
 const LEADS: &[&str] = &["your job is", "your job today is", "your job for today is", "your job for the day is", "your job tonight is", "your job now is", "your job from now on is", "your job today", "your job", "here is your job", "here's your job", "heres your job", "start a job", "new job", "do this job", "work for me"];

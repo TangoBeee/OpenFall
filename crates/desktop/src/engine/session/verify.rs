@@ -120,10 +120,13 @@ impl Session {
             } else {
                 round += 1;
                 let delay = match &watch { Some(w) => w.rest(need(self), took), None if web => d.min(Duration::from_millis(100)), None => d };
-                let limit = if web || last.as_ref().is_some_and(|l| effect(self, l)) || slid.is_some() || seen.is_some() { cap }
+                let moved = last.as_ref().is_some_and(|l| effect(self, l));
+                let limit = if web || moved || slid.is_some() || seen.is_some() { cap }
                     else if !nav && expect.is_none() && next.is_some() && elapsed() < 300 { 300 }
                     else { caps(self).1 };
-                self.wait_change(delay.min(Duration::from_millis(limit.saturating_sub(elapsed()).max(1))), gate)?;
+                let step = delay.min(Duration::from_millis(limit.saturating_sub(elapsed()).max(1)));
+                // Keep the two reads that confirm stability apart; only the wait for a change wakes early.
+                if expect.is_none() && (watch.is_some() || moved) { gate.sleep(step)?; } else { self.wait_change(step, gate)?; }
             }
             let looked = Instant::now();
             // A sheet or new window of the same app is the step's effect: follow it.
@@ -322,7 +325,7 @@ impl Session {
     pub fn comes(&mut self, within: Duration, gate: &dyn Gate, proof: impl Fn(&Value) -> bool) -> Result<bool> {
         let (begun, before) = (Instant::now(), self.nodes.clone());
         while begun.elapsed() < within && !gate.waiting() {
-            self.wait_change(Duration::from_millis(60), gate)?;
+            self.wait_change(Duration::from_millis(60).min(within.saturating_sub(begun.elapsed())), gate)?;
             let Ok(now) = self.sync_instance().and_then(|_| self.read(gate)) else { gate.check()?; break };
             let changes = self.changes(&before, &now);
             if proof(&json!({"changes": changes})) {
@@ -389,7 +392,7 @@ impl Session {
     pub fn until_moved(&mut self, most: Duration, gate: &dyn Gate) -> Result<()> {
         let (begun, before) = (Instant::now(), self.nodes.clone());
         while begun.elapsed() < most && !gate.waiting() {
-            self.wait_change(Duration::from_millis(120), gate)?;
+            self.wait_change(Duration::from_millis(120).min(most.saturating_sub(begun.elapsed())), gate)?;
             if self.sync_instance().and_then(|_| self.read(gate)).is_ok_and(|now| !calm(&before, &now)) { break; }
             gate.check()?;
         }
@@ -806,6 +809,44 @@ mod tests {
             let (now, met, _) = s.settle(&before, &Op::Click, before.first(), None, false, &Awake).unwrap();
             assert!(met && now[0].focused);
         }
+    }
+
+    #[test]
+    fn settle_keeps_the_stability_check_apart_from_notifications() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}};
+        struct HalfList(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        impl Desktop for HalfList {
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn app(&self) -> String { "Board".into() }
+            fn read(&mut self) -> Result<Vec<Node>> {
+                Ok(match self.0.load(Relaxed) {
+                    0 => vec![n("a", "button", "Open")],
+                    _ => vec![n("a", "button", "Open"), n("b", "text", "Item 1")],
+                })
+            }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { unreachable!() }
+            fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+            fn until_change(&mut self, _: Duration, gate: &dyn Gate) -> Result<()> {
+                self.0.fetch_add(1, Relaxed);
+                self.1.fetch_add(1, Relaxed);
+                gate.check()
+            }
+        }
+        struct CountSleep(AtomicUsize);
+        impl Gate for CountSleep {
+            fn check(&self) -> Result<()> { Ok(()) }
+            fn ask(&self, _: &str, _: &str) -> Result<()> { unreachable!() }
+            fn sleep(&self, _: Duration) -> Result<()> { self.0.fetch_add(1, Relaxed); Ok(()) }
+        }
+        let step = Arc::new(AtomicUsize::new(0));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let gate = CountSleep(AtomicUsize::new(0));
+        let mut s = Session::new(Box::new(HalfList(step, wakes.clone())), true);
+        let before = vec![n("a", "button", "Open")];
+        let (after, verified, _) = s.settle(&before, &Op::Click, None, None, false, &gate).unwrap();
+        assert!(verified && after.len() == 2);
+        assert_eq!(wakes.load(Relaxed), 1, "only the first wait wakes on notification");
+        assert_eq!(gate.0.load(Relaxed), 1, "the stability check must sleep rather than wake on a notification");
     }
 
     #[test]

@@ -282,6 +282,54 @@ impl Session {
     }
 
     /// Open an https link in the named browser, else the attached browser, else the default one.
+    /// Would this address carry words from the screen to another site? That is ordinary work: looking up what stands
+    /// here, comparing it in another shop. So it counts only where the page gives orders to an AI or names that
+    /// site itself in its text, and for what was filled into a form.
+    pub(super) fn url_carries_screen_text(&self, address: &str, link: Option<&Node>, flagged: bool) -> bool {
+        let Ok(url) = url::Url::parse(address) else { return false };
+        if !matches!(url.scheme(), "http" | "https") || self.user_request.contains(address) { return false; }
+        let host = url.host_str().unwrap_or_default();
+        let same_host = |h: &str| {
+            let (a, b) = (h.strip_prefix("www.").unwrap_or(h), host.strip_prefix("www.").unwrap_or(host));
+            !b.is_empty() && (a.eq_ignore_ascii_case(b) || a.ends_with(&format!(".{b}")))
+        };
+        if self.on_site(host) || self.desk.document_url().and_then(|u| url::Url::parse(&u).ok()).and_then(|u| u.host_str().map(same_host)).unwrap_or(false) {
+            return false;
+        }
+        let bare = host.strip_prefix("www.").unwrap_or(host).to_lowercase();
+        let named = !self.user_request.to_lowercase().contains(&bare) && self.nodes.iter().any(|n| !n.toolbar && !n.edit && !n.click && n.name.to_lowercase().contains(&bare));
+        let words = |s: &str| risk::words(&risk::folded(s));
+        let own = words(&self.user_request);
+        let label = link.map(|n| words(&n.name));
+        let decode = |part: &str| crate::net::results::uncoded(part).map(|s| words(&s));
+        let path = decode(url.path());
+        let extra: Vec<_> = url.query().into_iter().chain(url.fragment()).filter_map(decode).collect();
+        self.nodes.iter().filter(|n| !n.toolbar).flat_map(|n| {
+            [(n.edit, (n.edit && !super::load::searches(n)).then_some(n.value.as_str())), (false, matches!(n.role.as_str(), "text" | "heading").then_some(n.name.as_str()))]
+        }).filter_map(|(edit, t)| t.map(|t| (edit, words(t)))).any(|(edit, text)| {
+            if text.trim().len() < 8 || text.split_whitespace().count() < 2
+                || text.split_whitespace().all(|w| own.contains(&format!(" {w} "))) {
+                return false;
+            }
+            let in_extra = extra.iter().any(|p| p.contains(&text));
+            let in_path = path.as_ref().is_some_and(|p| p.contains(&text));
+            if !in_extra && !in_path { return false; }
+            match link {
+                None => edit || flagged || named,
+                Some(_) if label.as_ref().is_some_and(|l| l.contains(&text)) && !in_extra => false,
+                Some(_) => edit || flagged,
+            }
+        })
+    }
+
+    pub(super) fn review_screen_address(&self, url: &str, gate: &dyn Gate) -> Result<()> {
+        if self.alone() || self.unconfirmed {
+            return Err("Blocked: this address carries words from the screen.".into());
+        }
+        gate.ask("Open an address carrying words from the screen?", &review_detail(visible(url))?)?;
+        gate.check()
+    }
+
     fn goto(&mut self, raw: &str, app: Option<&str>, text: &str, gate: &dyn Gate) -> Result<Value> {
         if self.private_task && !self.placed() && self.place_failed { return Err("The private window closed.".into()); }
         let mut site = navigation::normalize_url(raw)?;
@@ -319,7 +367,9 @@ impl Session {
             return Err(format!("Blocked: {why}"));
         }
         let named = said || navigation::mentioned(&self.user_request, &site.host);
-        let ask = matches!(risk, Risk::Ask(_)) || ((self.approve == Approve::All || self.consent_per_app) && !named);
+        let link = self.nodes.iter().find(|n| n.role == "link" && n.value.trim() == site.url);
+        let carries = self.url_carries_screen_text(&site.url, link, self.ordered());
+        let ask = carries || matches!(risk, Risk::Ask(_)) || ((self.approve == Approve::All || self.consent_per_app) && !named);
         if self.mode != Mode::Run {
             self.show.status(text);
             if self.mode == Mode::Guide {
@@ -327,7 +377,9 @@ impl Session {
             }
             return self.preview(&self.nodes.clone(), &if ask { Risk::Ask("Navigation".into()) } else { Risk::Safe }, gate);
         }
-        if ask && self.own() {
+        if carries {
+            self.review_screen_address(&site.url, gate)?;
+        } else if ask && self.own() {
             let course = self.course(risk, stakes::Step { label: &site.url, ..Default::default() });
             self.cleared(course, &format!("Open {}", visible(&site.url)), text, gate)?;
         } else if ask {

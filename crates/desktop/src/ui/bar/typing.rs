@@ -59,10 +59,12 @@ impl Dictation {
                     if stopped.load(Ordering::Acquire) { break; }
                     if !crate::link::awake() { return Err("Typing unavailable".into()); }
                     let words = if words.split_whitespace().nth(40).is_some() && tidy_enabled() {
-                        if !desk.in_front() || desk.focused_text().is_some_and(|f| f.secure) { return Err("Focus changed".into()); }
-                        let cleaned = crate::voice::tidy::tidy(&words,key.0.clone(),key.1.clone());
-                        if !crate::link::awake() { return Err("Typing unavailable".into()); }
-                        cleaned.unwrap_or(words)
+                        if desk.focused_text().is_some_and(|f| f.secure) { return Err("Focus changed".into()); }
+                        if desk.in_front() {
+                            let cleaned = crate::voice::tidy::tidy(&words,key.0.clone(),key.1.clone());
+                            if !crate::link::awake() { return Err("Typing unavailable".into()); }
+                            cleaned.unwrap_or(words)
+                        } else { words }
                     } else { words };
                     let rules = crate::keep_out::current();
                     let app = desk.app();

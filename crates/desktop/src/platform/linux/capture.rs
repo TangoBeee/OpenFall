@@ -28,10 +28,7 @@ impl Native {
 
 pub fn displays() -> Vec<(String, [f64; 4])> {
     use x11rb::{connection::Connection, protocol::{randr::ConnectionExt as _, xproto::ConnectionExt as _}};
-    if wayland() {
-        // The compositor owns placement and does not expose global coordinates.
-        return vec![];
-    }
+    // Under Wayland this is what its X11 side knows; without one there is nothing to ask.
     let Ok((c, screen)) = x11rb::connect(None) else { return vec![] };
     let root = c.setup().roots[screen].root;
     let Some(reply) = c.randr_get_monitors(root, true).ok().and_then(|q| q.reply().ok()) else { return vec![] };

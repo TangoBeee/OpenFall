@@ -188,7 +188,7 @@ pub fn alsa_capture_running(status: &str) -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
-    let exe = launcher().map_err(|e| e.to_string())?;
+    let exe = at_login().map_err(|e| e.to_string())?;
     #[cfg(target_os = "linux")]
     {
         let config_home = std::env::var_os("XDG_CONFIG_HOME")
@@ -331,6 +331,32 @@ pub fn spawn_agent() {
     let _ = cmd.spawn();
 }
 
+/// Is the desktop that this belongs to still there?
+#[cfg(target_os = "linux")]
+fn session_here() -> bool {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    match wayland_socket(var("WAYLAND_DISPLAY"), var("XDG_RUNTIME_DIR")) {
+        Some(socket) => socket.exists(),
+        None => x11rb::connect(None).is_ok(),
+    }
+}
+#[cfg(windows)]
+fn session_here() -> bool { true }
+
+/// The name may be a whole path; otherwise it is in the folder of the session.
+#[allow(dead_code)]
+fn wayland_socket(display: Option<std::ffi::OsString>, runtime: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let display = PathBuf::from(display?);
+    if display.is_absolute() { Some(display) } else { Some(PathBuf::from(runtime?).join(display)) }
+}
+
+/// What the login starts. On Windows that is the one that opens no console window.
+#[cfg(not(target_os = "macos"))]
+fn at_login() -> io::Result<PathBuf> {
+    let exe = launcher()?;
+    Ok(Some(exe.with_file_name("openfall-start.exe")).filter(|p| cfg!(windows) && p.is_file()).unwrap_or(exe))
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn run_agent() -> Result<(), String> {
     use std::time::Duration;
@@ -340,8 +366,14 @@ pub fn run_agent() -> Result<(), String> {
     let mut typing = super::summon::Shortcut::new(Default::default());
     let mut bound = None;
     let mut held = None;
+    let mut looked = std::time::Instant::now();
     loop {
         if !dir.join("shortcut-after-quit").exists() { return Ok(()); }
+        // One left over from before a log-out would keep the next one from starting.
+        if looked.elapsed() > Duration::from_secs(5) {
+            looked = std::time::Instant::now();
+            if !session_here() { return Ok(()); }
+        }
         let running = bar_running();
         if running && held.is_none() { return Ok(()); }
         let wanted = if running { "Off" } else {
@@ -440,6 +472,9 @@ mod tests {
         assert!(wayland_hint(Path::new("/bin/openfall")).contains("/bin/openfall --summoned"));
         assert!(!wayland_hint(Path::new("/bin/openfall")).contains("portal"));
         assert_eq!(windows_run_value(Path::new(r"C:\openfall.exe")), r#""C:\openfall.exe" --shortcut-agent"#);
+        assert_eq!(wayland_socket(Some("wayland-0".into()), Some("/run/user/7".into())), Some(PathBuf::from("/run/user/7/wayland-0")));
+        assert_eq!(wayland_socket(Some("/tmp/w".into()), None), Some(PathBuf::from("/tmp/w")));
+        assert_eq!(wayland_socket(None, Some("/run/user/7".into())), None);
         assert!(alsa_capture_running("state: RUNNING\nowner_pid : 42\n"));
         assert!(!alsa_capture_running("closed\n"));
 

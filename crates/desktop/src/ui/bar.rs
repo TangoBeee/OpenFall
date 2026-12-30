@@ -474,7 +474,7 @@ impl Bar {
             return;
         }
         #[cfg(target_os = "linux")]
-        if crate::platform::wayland() { return; }
+        if super::kept_in_place() { return; }
         match crate::ui::overlay::bar_monitor(&dir.join("bar-monitor"), selection) {
             Ok([x,y,_,_]) => {
                 let scale = ctx.pixels_per_point();
@@ -727,7 +727,7 @@ impl Bar {
         if ui.button("Linked devices…").clicked() { self.linked.open = true; }
         ui.menu_button("Bar monitor", |ui| {
             #[cfg(target_os = "linux")]
-            if crate::platform::wayland() {
+            if super::kept_in_place() {
                 ui.small("Move the bar with your desktop’s window controls on Wayland.");
                 return;
             }
@@ -1729,6 +1729,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
         "Openfall",
         eframe::NativeOptions {
             viewport,
+            event_loop_builder: super::event_loop(),
             ..Default::default()
         },
         Box::new(move |cc| {

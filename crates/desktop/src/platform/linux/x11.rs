@@ -190,6 +190,15 @@ pub fn close_pid(pid: u32) -> Option<usize> {
     (sent > 0).then_some(sent)
 }
 
+pub fn work_area() -> Option<[f64; 4]> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let area = c.intern_atom(true, b"_NET_WORKAREA").ok()?.reply().ok()?.atom;
+    if area == 0 { return None; }
+    let r = c.get_property(false, c.setup().roots[screen].root, area, AtomEnum::CARDINAL, 0, 4).ok()?.reply().ok()?;
+    let area: Vec<f64> = r.value32()?.map(f64::from).collect();
+    area.try_into().ok()
+}
+
 /// Where on the screen the window of a process with this title is.
 pub fn place(pid: u32, title: &str) -> Option<[f64; 4]> {
     let (c, screen) = x11rb::connect(None).ok()?;

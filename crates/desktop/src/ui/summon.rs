@@ -8,6 +8,14 @@ fn modifiers(name: &str) -> Option<(u32, u16)> {
     })
 }
 
+/// Soon at first, later less and less often.
+fn wait_again(failed: u32) -> std::time::Duration { std::time::Duration::from_secs(1 << failed.min(5)) }
+
+#[test]
+fn a_lost_shortcut_is_asked_for_again_and_again() {
+    assert_eq!([1, 2, 3, 5, 6, 400].map(|n| wait_again(n).as_secs()), [2, 4, 8, 32, 32, 32]);
+}
+
 #[cfg(not(target_os = "macos"))]
 mod worker {
     use std::{sync::mpsc, time::Duration};
@@ -28,6 +36,8 @@ mod worker {
             std::thread::spawn(move || {
                 let mut poll: Option<Poll> = None;
                 let mut retry = None;
+                // How often in a row it did not come back after it was lost.
+                let mut lost: Option<u32> = None;
                 let mut current = "Off";
                 loop {
                     let incoming = rx.recv_timeout(Duration::from_millis(25));
@@ -35,15 +45,18 @@ mod worker {
                         Err(mpsc::RecvTimeoutError::Timeout) if retry.is_some_and(|(_,at)| std::time::Instant::now() >= at) => {
                             let (name,_) = retry.take().unwrap();
                             match bind_global(name) {
-                                Ok((read,note)) => { poll = Some(read); Err(note) }
+                                Ok((read,note)) => { poll = Some(read); lost = None; Err(note) }
                                 Err(reason) => {
-                                    if reason == BUSY { retry = Some((name,std::time::Instant::now()+Duration::from_secs(5))); }
+                                    // It worked before: after sleep the desktop may need a while itself.
+                                    let wait = if let Some(n) = &mut lost { *n += 1; Some(super::wait_again(*n)) } else { (reason == BUSY).then_some(Duration::from_secs(5)) };
+                                    retry = wait.map(|w| (name,std::time::Instant::now()+w));
                                     Err(reason)
                                 }
                             }
                         }
                         Ok(name) => {
                             current = name;
+                            lost = None;
                             retry = None;
                             drop(poll.take());
                             if name == "Off" {
@@ -66,6 +79,7 @@ mod worker {
                                 Ok(Some(down)) => Ok((down,std::time::Instant::now())),
                                 Err(_) => {
                                     drop(poll.take());
+                                    lost = Some(0);
                                     retry = Some((current,std::time::Instant::now()+Duration::from_secs(1)));
                                     Err("Shortcut connection lost. Reconnecting…".into())
                                 }

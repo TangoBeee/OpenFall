@@ -11,7 +11,7 @@ if (!$desktop.version) { throw 'Missing package version' }
 $out = New-Item -ItemType Directory -Force dist
 $stage = New-Item -ItemType Directory "build/windows-$([guid]::NewGuid())" -Force
 try {
-    Copy-Item target/release/openfall.exe,target/release/openfall-runner.exe,LICENSE,THIRD-PARTY.md,README.md,SECURITY.md $stage.FullName
+    Copy-Item target/release/openfall.exe,target/release/openfall-runner.exe,target/release/openfall-start.exe,packaging/windows/openfall.ico,LICENSE,THIRD-PARTY.md,README.md,SECURITY.md $stage.FullName
     Compress-Archive "$stage/*" "$out/Openfall-Windows.zip" -Force
     $compiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue
     if (!$compiler) { $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }

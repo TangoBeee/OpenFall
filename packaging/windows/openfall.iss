@@ -4,13 +4,14 @@ AppVersion={#Version}
 DefaultDirName={localappdata}\Programs\Openfall
 PrivilegesRequired=lowest
 OutputBaseFilename=Openfall-Windows-Setup
-UninstallDisplayIcon={app}\openfall.exe
+UninstallDisplayIcon={app}\openfall.ico
+SetupIconFile=openfall.ico
 
 [Files]
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion
 
 [Run]
-Filename: "{app}\openfall.exe"; WorkingDir: "{app}"; Flags: nowait; Check: StartBar
+Filename: "{app}\openfall-start.exe"; WorkingDir: "{app}"; Flags: nowait; Check: StartBar
 
 [Code]
 function Relaunch: Boolean;
@@ -29,4 +30,4 @@ begin
 end;
 
 [Icons]
-Name: "{userprograms}\Openfall"; Filename: "{app}\openfall.exe"; WorkingDir: "{app}"
+Name: "{userprograms}\Openfall"; Filename: "{app}\openfall-start.exe"; IconFilename: "{app}\openfall.ico"; WorkingDir: "{app}"

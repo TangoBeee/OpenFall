@@ -65,6 +65,9 @@ struct Overlay {
     base_flight: Duration,
     flight: Duration,
     esc: (bool, Option<Instant>),
+    /// The window an app under Wayland told of, and where on the screen it begins.
+    #[cfg(target_os = "linux")]
+    stands: Option<([f64; 4], Option<[f64; 2]>)>,
     #[cfg(target_os = "linux")]
     x11_esc: Option<(x11rb::rust_connection::RustConnection, u8)>,
     #[cfg(windows)]
@@ -157,6 +160,8 @@ impl Overlay {
             flight,
             esc: (false, None),
             #[cfg(target_os = "linux")]
+            stands: None,
+            #[cfg(target_os = "linux")]
             x11_esc: init_x11_escape(),
             #[cfg(windows)]
             hidden: false,
@@ -171,8 +176,18 @@ impl Overlay {
         let [r, g, b] = self.look.color.ink_rgb();
         Color32::from_rgb(r, g, b)
     }
-    fn apply(&mut self, ctx: &egui::Context, v: Value) {
+    fn apply(&mut self, ctx: &egui::Context, #[allow(unused_mut)] mut v: Value) {
         self.last = Instant::now();
+        #[cfg(target_os = "linux")]
+        if !cfg!(test) && crate::platform::wayland() {
+            if let Ok(window) = serde_json::from_value::<[f64; 4]>(v["window"].clone()) {
+                // Asked once for each window, not for each move.
+                if self.stands.as_ref().is_none_or(|(of, _)| *of != window) {
+                    self.stands = Some((window, stands_at(window, &crate::platform::displays(), crate::platform::work_area())));
+                }
+                v = put_at(v, self.stands.as_ref().and_then(|(_, at)| *at));
+            }
+        }
         let ev = v["ev"].as_str().unwrap_or_default();
         if ev == "colour" {
             let task = v["task"].as_str().unwrap_or_default();
@@ -562,7 +577,7 @@ pub fn run() -> Result<(), String> {
         .with_inner_size([1280., 800.]);
     eframe::run_native(
         TITLE,
-        eframe::NativeOptions { viewport, ..Default::default() },
+        eframe::NativeOptions { viewport, event_loop_builder: super::event_loop(), ..Default::default() },
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             std::thread::spawn(move || {
@@ -692,6 +707,66 @@ fn local([x,y,w,h]: [f64; 4], display: Option<Rect>, scale: f32) -> Option<Rect>
     let at = (pos2(x as f32, y as f32) - origin) / scale;
     let r = Rect::from_min_size(at.to_pos2(), vec2(w as f32, h as f32) / scale);
     (r.is_positive() && r.is_finite()).then_some(r)
+}
+
+/// An app under Wayland does not know where its window is and says it begins at 0,0. It is certain only of one
+/// that fills the screen, or all that the panels leave free. An X11 app beside them knows its place.
+#[cfg(any(target_os = "linux", test))]
+fn stands_at([x, y, w, h]: [f64; 4], screens: &[(String, [f64; 4])], free: Option<[f64; 4]>) -> Option<[f64; 2]> {
+    if (x, y) != (0., 0.) { return Some([0., 0.]); }
+    let fills = |r: &[f64; 4]| (w - r[2]).abs() <= 2. && (h - r[3]).abs() <= 2.;
+    // On one of several screens it could be any of them.
+    let [(_, only)] = screens else { return None };
+    [Some(*only), free].into_iter().flatten().find(fills).map(|r| [r[0], r[1]])
+}
+
+/// Everything in this event goes to where the window really is. A pointer in the wrong place would mislead, so
+/// where that is unknown only the words are left.
+#[cfg(any(target_os = "linux", test))]
+fn put_at(mut v: Value, at: Option<[f64; 2]>) -> Value {
+    let Some([dx, dy]) = at else {
+        if ["aim", "click", "at", "badges", "draw"].iter().any(|e| v["ev"] == *e) {
+            return serde_json::json!({"ev": if v["text"].as_str().is_some_and(|t| !t.is_empty()) { "status" } else { "" }, "text": v["text"]});
+        }
+        v["window"] = Value::Null;
+        return v;
+    };
+    if (dx, dy) == (0., 0.) { return v; }
+    fn point(v: &mut Value, d: [f64; 2]) {
+        for (i, d) in d.into_iter().enumerate() {
+            if let Some(n) = v.get(i).and_then(Value::as_f64) { v[i] = (n + d).into(); }
+        }
+    }
+    fn shape(v: &mut Value, d: [f64; 2]) {
+        for (key, d) in [("x", d[0]), ("y", d[1])] {
+            if let Some(n) = v.get(key).and_then(Value::as_f64) { v[key] = (n + d).into(); }
+        }
+        for key in ["rect", "window", "from", "to", "center", "at"] {
+            if let Some(p) = v.get_mut(key) { point(p, d); }
+        }
+        for key in ["rects", "points"] {
+            if let Some(all) = v.get_mut(key).and_then(Value::as_array_mut) { all.iter_mut().for_each(|p| point(p, d)); }
+        }
+    }
+    shape(&mut v, [dx, dy]);
+    if let Some(all) = v.get_mut("shapes").and_then(Value::as_array_mut) { all.iter_mut().for_each(|s| shape(s, [dx, dy])); }
+    v
+}
+
+#[test]
+fn under_wayland_the_pointer_shows_only_where_the_window_is_known() {
+    let screen = [("one".to_string(), [0., 0., 1920., 1080.])];
+    let free = Some([72., 32., 1848., 1048.]);
+    assert_eq!(stands_at([0., 0., 1920., 1080.], &screen, free), Some([0., 0.]));
+    assert_eq!(stands_at([0., 0., 1848., 1048.], &screen, free), Some([72., 32.]));
+    assert_eq!(stands_at([0., 0., 800., 600.], &screen, free), None);
+    assert_eq!(stands_at([300., 90., 800., 600.], &screen, free), Some([0., 0.]));
+    assert_eq!(stands_at([0., 0., 1848., 1048.], &[screen[0].clone(), ("two".into(), [1920., 0., 1920., 1080.])], free), None);
+    let aim = serde_json::json!({"ev":"aim","rect":[10., 20., 30., 40.],"text":"Save","window":[0., 0., 1848., 1048.]});
+    let there = put_at(aim.clone(), Some([72., 32.]));
+    assert_eq!((&there["rect"], &there["window"]), (&serde_json::json!([82., 52., 30., 40.]), &serde_json::json!([72., 32., 1848., 1048.])));
+    assert_eq!(put_at(serde_json::json!({"ev":"at","x":1.,"y":2.}), Some([72., 32.])), serde_json::json!({"ev":"at","x":73.,"y":34.}));
+    assert_eq!(put_at(aim, None), serde_json::json!({"ev":"status","text":"Save"}));
 }
 
 /// Persist only the display name. Resolve fresh bounds every time the bar is placed.

@@ -60,7 +60,7 @@ public final class Work extends Service {
                 session.work = this;
                 session.ready();
             } catch (RuntimeException denied) {
-                session.end();
+                session.blocked();
                 stopSelf(id);
             } finally { Launch.ready(); }
         }

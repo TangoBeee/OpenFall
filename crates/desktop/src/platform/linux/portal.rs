@@ -16,7 +16,7 @@ const PATH: &str = "/org/freedesktop/portal/desktop";
 const REMOTE: &str = "org.freedesktop.portal.RemoteDesktop";
 const CAST: &str = "org.freedesktop.portal.ScreenCast";
 const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
-const ERROR: &str = "Wayland requires a desktop portal supporting window sharing and remote input.";
+const ERROR: &str = "This Wayland desktop does not support window sharing and remote control.";
 type Options<'a> = HashMap<&'a str, Value<'a>>;
 type Props = HashMap<String, OwnedValue>;
 
@@ -53,7 +53,7 @@ fn request_until(p: &Proxy, method: &str, args: &(impl serde::Serialize + Dynami
                     continue;
                 }
                 let (code, props): (u32, Props) = msg.body().deserialize().map_err(error)?;
-                return if code == 0 { Ok(props) } else { Err(format!("Wayland portal declined {method}")) };
+                return if code == 0 { Ok(props) } else { Err("Screen sharing was declined. Allow it when Wayland asks, then try again.".into()) };
             }
             Err(ERROR.into())
         },
@@ -65,7 +65,7 @@ fn request_until(p: &Proxy, method: &str, args: &(impl serde::Serialize + Dynami
                 }
                 async_io::Timer::after(Duration::from_millis(100)).await;
             }
-            Err(format!("Wayland portal timed out during {method}"))
+            Err("Screen sharing timed out. Try again and allow it when Wayland asks.".into())
         },
     ))
 }
@@ -153,9 +153,9 @@ impl Remote {
             .stdin(Stdio::from(OwnedFd::from(fd)))
             .stderr(Stdio::null())
             .output()
-            .map_err(|_| "Wayland window capture requires timeout and GStreamer with PipeWire")?;
+            .map_err(|_| "Cannot see windows on Wayland without GStreamer and PipeWire installed.")?;
         if !out.status.success() || out.stdout.len() != len {
-            return Err("Wayland window frame unavailable. Check GStreamer PipeWire support and window size.".into());
+            return Err("Could not capture the window on Wayland. Check that the window is open, then try again.".into());
         }
         Rgb::from_bgra(w as usize, h as usize, &out.stdout).ok_or_else(|| ERROR.into())
     }

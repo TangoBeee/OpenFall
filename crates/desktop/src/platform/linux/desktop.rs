@@ -351,7 +351,7 @@ impl Desktop for Native {
             Op::Click => {
                 let h = self.handle(index)?;
                 if h.action.is_none() && h.edit { return self.focus(&h.id); }
-                let n = h.action.ok_or("This element has no click action in AT-SPI")?;
+                let n = h.action.ok_or("This control cannot be clicked through accessibility.")?;
                 let ok: bool = proxy(&bus, &h.id, ACTION)?.call("DoAction", &(n,)).map_err(e)?;
                 if ok {
                     Ok(())
@@ -558,7 +558,7 @@ impl Desktop for Native {
                 return self.bind();
             }
         }
-        Err(format!("Started {name}, but its window did not appear in AT-SPI.{}", hint()))
+        Err(format!("Started {name}, but its window did not appear.{}", hint()))
     }
 }
 

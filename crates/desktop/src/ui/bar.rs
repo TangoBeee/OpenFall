@@ -143,6 +143,13 @@ struct Bar {
     resident: bool,
     pending_summon: bool,
     summon_seen: String,
+    show_seen: String,
+    conflict_shown: bool,
+    screen_locked: bool,
+    last_lock_poll: Instant,
+    /// Asked beside the bar, for the answer may take its time.
+    lock_seen: Option<mpsc::Receiver<bool>>,
+    resume_after_lock: bool,
     focus_input: bool,
     _bar_lock: Option<std::fs::File>,
     save_failed: bool,
@@ -626,6 +633,7 @@ impl Bar {
         let idle = self.procs.is_empty()
             && self.live.is_none()
             && !self.is_listening()
+            && !self.screen_locked
             && self.tasks.asking.is_none()
             && self.late_question.is_none()
             && self.draft.is_empty()
@@ -917,9 +925,15 @@ impl Bar {
             return;
         }
         #[cfg(feature = "mic")]
+        if !super::shortcut::mic_available() {
+            self.result = "No microphone found. Plug one in or allow microphone access, then try again.".into();
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+            return;
+        }
+        #[cfg(feature = "mic")]
         match crate::voice::whisper::model_status() {
             crate::voice::whisper::ModelStatus::MissingCli => {
-                self.result = "No verified whisper.cpp download for this system yet. Use an installed whisper-cli or type your request.".into();
+                self.result = "Local speech is not available for this system. Type your request instead.".into();
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
             }
             crate::voice::whisper::ModelStatus::NeedsConsent => {
@@ -1121,6 +1135,7 @@ impl Bar {
         if text.trim().is_empty() {
             return;
         }
+        self.practice = None;
         self.keys.settled();
         self.drop_check();
         self.stop_phone();
@@ -1490,7 +1505,52 @@ impl Bar {
         { false }
     }
 
+    fn poll_lock(&mut self, ctx: &egui::Context) {
+        let care = self.screen_locked || !self.procs.is_empty() || self.is_listening()
+            || self.live.is_some() || self.movie.running() || self.automatic || !self.waiting_tasks.is_empty();
+        if care { ctx.request_repaint_after(Duration::from_secs(1)); }
+        if let Some(answer) = &self.lock_seen {
+            let locked = match answer.try_recv() {
+                Ok(locked) => locked,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(_) => self.screen_locked,
+            };
+            self.lock_seen = None;
+            self.locked(locked, ctx);
+            return;
+        }
+        if !care || self.last_lock_poll.elapsed() < Duration::from_secs(2) { return; }
+        self.last_lock_poll = Instant::now();
+        let (tell, answer) = mpsc::channel();
+        self.lock_seen = Some(answer);
+        std::thread::spawn(move || { let _ = tell.send(screen_locked()); });
+    }
+
+    fn locked(&mut self, locked: bool, ctx: &egui::Context) {
+        if locked == self.screen_locked { return; }
+        self.screen_locked = locked;
+        if locked {
+            self.drop_warm();
+            if self.movie.running() { self.movie.stop(); }
+            if self.is_listening() {
+                self.resume_after_lock = true;
+                self.stop_listening();
+            }
+            for proc in self.procs.values() {
+                let _ = proc.tx.send(Tell::Wire("\u{1}desk away".into()));
+            }
+        } else {
+            for proc in self.procs.values() {
+                let _ = proc.tx.send(Tell::Wire("\u{1}desk back".into()));
+            }
+            if std::mem::take(&mut self.resume_after_lock) {
+                self.start_listening(ctx);
+            }
+        }
+    }
+
     fn on_summon(&mut self, ctx: &egui::Context) {
+        if self.screen_locked { return; }
         self.linked.ready(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -1522,9 +1582,9 @@ impl Bar {
                                 self.result = "Listening…".into();
                                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
                             }
-                            Err(e) => {
+                            Err(_) => {
                                 self.focus_input = true;
-                                self.result = format!("Could not start voice: {e}");
+                                self.result = "Could not start live voice.".into();
                                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
                             }
                         }
@@ -1600,8 +1660,22 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
     } else {
         None
     };
-    let bar_lock = if review { None } else { super::shortcut::try_lock("bar.lock") };
     let dir = crate::providers::config_dir();
+    let mut bar_lock = if review { None } else { super::shortcut::try_lock("bar.lock") };
+    if !review && dir.is_some() && bar_lock.is_none() {
+        if let Some(d) = &dir {
+            let _ = if summoned { super::shortcut::signal_summon(d) } else { super::shortcut::signal_show(d) };
+        }
+        // After an update the old one may still be closing.
+        let end = Instant::now() + Duration::from_secs(3);
+        while bar_lock.is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+            bar_lock = super::shortcut::try_lock("bar.lock");
+        }
+        // Where no such file can be made, nobody holds it either.
+        let held = dir.as_ref().is_some_and(|d| std::fs::OpenOptions::new().read(true).write(true).open(d.join("bar.lock")).is_ok());
+        if bar_lock.is_none() && held { return Ok(()); }
+    }
     let first = !review && dir.as_ref().is_some_and(|d| !d.join("practiced").exists());
     let auto = !review && dir.as_ref().is_some_and(|d| d.join("auto-mode").exists());
     let automatic = !review && dir.as_ref().is_some_and(|d| d.join("automatic-tasks").exists());
@@ -1648,6 +1722,12 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 resident,
                 pending_summon: summoned && !review,
                 summon_seen: String::new(),
+                show_seen: String::new(),
+                conflict_shown: false,
+                screen_locked: false,
+                last_lock_poll: Instant::now(),
+                lock_seen: None,
+                resume_after_lock: false,
                 focus_input: false,
                 _bar_lock: bar_lock,
                 save_failed: false,
@@ -1723,6 +1803,31 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
         }),
     )
     .map_err(|e| e.to_string())
+}
+
+/// Whether the screen is currently locked or inactive. Returns false when unknown.
+fn screen_locked() -> bool {
+    #[cfg(windows)]
+    { !crate::link::awake() }
+    #[cfg(target_os = "linux")]
+    {
+        crate::link::login_state().is_some_and(|info| parse_linux_locked(&info))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    { false }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_locked(info: &str) -> bool {
+    info.lines().any(|l| l == "LockedHint=yes" || l == "Active=no")
+}
+
+#[test]
+fn linux_lock_state_is_parsed() {
+    assert!(parse_linux_locked("Active=yes\nLockedHint=yes\n"));
+    assert!(parse_linux_locked("Active=no\nLockedHint=no\n"));
+    assert!(!parse_linux_locked("Active=yes\nLockedHint=no\n"));
+    assert!(!parse_linux_locked(""));
 }
 
 #[test]

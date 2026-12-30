@@ -23,8 +23,9 @@ use zbus::{
 };
 
 type Id = (String, OwnedObjectPath);
-const ERR: &str = "AT-SPI is unavailable. Turn on desktop accessibility (GNOME: gsettings set org.gnome.desktop.interface toolkit-accessibility true), then sign out and in.";
-const OFF: &str = " Accessibility is off on this desktop, and then browsers and many other apps stay silent. Turn it on (GNOME: gsettings set org.gnome.desktop.interface toolkit-accessibility true), then start the app again.";
+const ERR: &str = "Openfall cannot reach the accessibility service of this desktop (at-spi2-core). Install it, or sign out and in, then try again.";
+const OFF: &str = " Accessibility is off on this desktop. Run `gsettings set org.gnome.desktop.interface toolkit-accessibility true`, then open the app again.";
+const TURNED_ON: &str = " Accessibility was off on this desktop. I turned it on, so close the app and open it again.";
 const ACCESS: &str = "org.a11y.atspi.Accessible";
 const TEXT: &str = "org.a11y.atspi.Text";
 const ACTION: &str = "org.a11y.atspi.Action";

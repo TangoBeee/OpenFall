@@ -995,5 +995,8 @@ extension Composer: NSWindowDelegate {
     if typing { startTyping() }
     // The microphone may just have been allowed again.
     if !listening { listenAgain() }
+    #if !CHECK_UI
+    warnShortcut()
+    #endif
   }
 }

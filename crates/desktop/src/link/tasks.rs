@@ -107,11 +107,15 @@ fn picture() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn awake() -> bool {
-    Command::new("loginctl").args(["show-session","self","-p","LockedHint","-p","Active"])
-        .output().is_ok_and(|out| {
-            let info = String::from_utf8_lossy(&out.stdout);
-            out.status.success() && info.lines().any(|l| l == "Active=yes") && info.lines().any(|l| l == "LockedHint=no")
-        })
+    login_state().is_some_and(|info| info.lines().any(|l| l == "Active=yes") && info.lines().any(|l| l == "LockedHint=no"))
+}
+/// What the system says of this session. None where it knows of none.
+#[cfg(target_os = "linux")]
+pub(crate) fn login_state() -> Option<String> {
+    let id = std::env::var("XDG_SESSION_ID").ok().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())).unwrap_or_else(|| "self".into());
+    let out = Command::new("loginctl").args(["show-session", &id, "-p", "LockedHint", "-p", "Active"])
+        .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(windows)]

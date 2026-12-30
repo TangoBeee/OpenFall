@@ -1,6 +1,8 @@
 mod tasks;
 #[cfg(any(windows,target_os="linux"))]
 pub(crate) use tasks::awake;
+#[cfg(target_os = "linux")]
+pub(crate) use tasks::login_state;
 use openfall_link::{
     hex, key,
     local::Local,

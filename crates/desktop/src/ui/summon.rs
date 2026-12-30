@@ -76,6 +76,9 @@ mod worker {
         pub fn pressed(&mut self) -> bool {
             self.changes().iter().any(|e| e.0)
         }
+        pub fn busy(&self) -> bool {
+            self.status == BUSY
+        }
         pub fn changes(&mut self) -> Vec<(bool,std::time::Instant)> {
             let mut changes = Vec::new();
             for event in self.events.try_iter() {
@@ -88,7 +91,7 @@ mod worker {
         }
     }
 
-    const BUSY: &str = "Shortcut unavailable or already in use. Try another combination.";
+    const BUSY: &str = "Shortcut in use. Pick another one in the menu.";
 
     pub fn bind_global(name: &str) -> Result<(Poll, String), String> {
         let pair = super::modifiers(name).ok_or_else(|| "Global shortcut off.".to_owned())?;

@@ -7,10 +7,22 @@ impl eframe::App for Bar {
         self.poll_typing(ctx);
         self.poll_ear(ctx);
         self.poll_movie(ctx);
+        self.poll_lock(ctx);
         if self.edit.as_ref().is_some_and(|(until,_)| *until <= Instant::now()) { self.edit = None; }
+        let show_signal = crate::providers::config_dir()
+            .is_some_and(|d| crate::ui::shortcut::take_show_signal(&d, &mut self.show_seen));
+        if show_signal && self.request.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
         let signal = crate::providers::config_dir()
             .is_some_and(|d| crate::ui::shortcut::take_summon_signal(&d, &mut self.summon_seen));
         let summoned = self.summon.pressed() || signal || std::mem::take(&mut self.pending_summon);
+        if self.summon.busy() && !self.conflict_shown && self.procs.is_empty() && self.result.is_empty() {
+            self.conflict_shown = true;
+            self.result = self.summon.status.clone();
+            self.sync_height(ctx);
+        }
         if summoned && self.request.is_none() {
             self.on_summon(ctx);
         }
@@ -194,7 +206,7 @@ impl eframe::App for Bar {
                                             self.result = "Starting…".into();
                                             ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
                                         }
-                                        Err(e) => self.result = format!("Could not start voice: {e}"),
+                                        Err(_) => self.result = "Could not start live voice.".into(),
                                     }},
                                 }
                             }
@@ -317,7 +329,7 @@ impl eframe::App for Bar {
                                 self.save_failed = save_shortcut(self.shortcut).is_err();
                                 if self.save_failed {
                                     self.shortcut = previous;
-                                } else { self.bind_typing(); self.summon.set(self.shortcut); }
+                                } else { self.conflict_shown = false; self.bind_typing(); self.summon.set(self.shortcut); }
                             }
                             if self.save_failed {
                                 ui.label("Could not save shortcut.");
@@ -398,8 +410,7 @@ impl eframe::App for Bar {
                     if self.voice_consent {
                         ui.separator();
                         ui.label(format!(
-                            "Download {} and whisper.cpp if needed ({})? Each download is checked with SHA-256.",
-                            crate::voice::whisper::MODEL_NAME,
+                            "Download the local speech model ({})? It stays on this computer.",
                             crate::voice::whisper::MODEL_SIZE_LABEL
                         ));
                         ui.horizontal(|ui| {

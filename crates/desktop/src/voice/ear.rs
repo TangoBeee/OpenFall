@@ -14,6 +14,7 @@ pub struct Watchdog {
     signal_at: f64,
     backoff: f64,
     error_seen: bool,
+    denied: bool,
     device_name: Option<String>,
     last_trouble: Option<&'static str>,
 }
@@ -34,6 +35,7 @@ impl Watchdog {
             signal_at: now,
             backoff: 0.2,
             error_seen: false,
+            denied: false,
             device_name: None,
             last_trouble: None,
         }
@@ -43,12 +45,21 @@ impl Watchdog {
         self.has_stream = true;
         self.opened_at = now;
         self.error_seen = false;
+        self.denied = false;
         self.device_name = device;
     }
 
     pub fn on_open_failed(&mut self, now: f64) {
         self.has_stream = false;
         self.opened_at = now;
+        self.denied = false;
+        self.backoff = (self.backoff * 2.0).min(5.0);
+    }
+
+    pub fn on_open_denied(&mut self, now: f64) {
+        self.has_stream = false;
+        self.opened_at = now;
+        self.denied = true;
         self.backoff = (self.backoff * 2.0).min(5.0);
     }
 
@@ -87,7 +98,13 @@ impl Watchdog {
             false
         };
 
-        let trouble = if !self.has_stream || mute > 4.0 {
+        let trouble = if !self.has_stream && self.denied {
+            Some(if cfg!(windows) {
+                "Microphone access is off. Allow Openfall in Settings → Privacy & security → Microphone."
+            } else {
+                "Microphone access is off. Allow Openfall in your system settings."
+            })
+        } else if !self.has_stream || mute > 4.0 {
             Some("Waiting for the microphone…")
         } else {
             None
@@ -956,6 +973,17 @@ mod tests {
         let back = wd.tick(8.3, Some("Desk Mic"));
         assert!(!back.reopen);
         assert_eq!(back.trouble_changed, Some(None));
+    }
+
+    #[test]
+    fn watchdog_reports_denied_microphone_clearly() {
+        let mut wd = Watchdog::new(0.0);
+        wd.on_open_denied(0.0);
+        let step = wd.tick(0.1, None);
+        assert!(step.trouble_changed.flatten().is_some_and(|m| m.contains("Microphone access is off")));
+        wd.on_open(1.0, Some("Mic".into()));
+        wd.on_audio(1.1, true);
+        assert_eq!(wd.tick(1.2, Some("Mic")).trouble_changed, Some(None));
     }
 
     #[test]

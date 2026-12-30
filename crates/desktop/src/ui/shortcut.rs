@@ -42,7 +42,7 @@ pub fn portal_trigger(name: &str) -> Option<&'static str> {
 #[allow(dead_code)]
 pub fn wayland_hint(exe: &Path) -> String {
     format!(
-        "Wayland shortcut portal unavailable. Bind `{} --summoned` in your desktop's keyboard shortcuts.",
+        "Your desktop does not let Openfall set a shortcut. Bind `{} --summoned` in your desktop’s keyboard shortcuts.",
         exe.display()
     )
 }
@@ -103,7 +103,7 @@ pub fn summon_mode(mic_compiled: bool, has_mic: bool, in_call: bool, voice_ready
         return SummonMode::Type { reason: "Microphone is in use by a call. Type your request." };
     }
     if !voice_ready {
-        return SummonMode::Type { reason: "Voice needs Realtime or whisper.cpp. Type your request." };
+        return SummonMode::Type { reason: "Voice is not set up yet. Click the microphone to set it up, or type your request." };
     }
     SummonMode::Listen
 }
@@ -131,7 +131,26 @@ pub fn signal_summon(dir: &Path) -> io::Result<()> {
 
 /// Consume a summon signal if a new one arrived.
 pub fn take_summon_signal(dir: &Path, last_seen: &mut String) -> bool {
-    let path = dir.join("summon.signal");
+    take_signal(dir, "summon.signal", last_seen)
+}
+
+/// Signal an already-running bar to come to the front without changing listening state.
+pub fn signal_show(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::fs::write(dir.join("show.signal"), now.to_string())
+}
+
+/// Consume a show signal if a new one arrived.
+pub fn take_show_signal(dir: &Path, last_seen: &mut String) -> bool {
+    take_signal(dir, "show.signal", last_seen)
+}
+
+fn take_signal(dir: &Path, file: &str, last_seen: &mut String) -> bool {
+    let path = dir.join(file);
     let Ok(content) = std::fs::read_to_string(&path) else {
         return false;
     };
@@ -362,7 +381,7 @@ mod tests {
         assert_eq!(summon_mode(true, true, false, true), SummonMode::Listen);
         assert!(matches!(summon_mode(true, false, false, true), SummonMode::Type { reason } if reason.contains("No microphone")));
         assert!(matches!(summon_mode(true, true, true, true), SummonMode::Type { reason } if reason.contains("call")));
-        assert!(matches!(summon_mode(true, true, false, false), SummonMode::Type { reason } if reason.contains("whisper.cpp")));
+        assert!(matches!(summon_mode(true, true, false, false), SummonMode::Type { reason } if reason.contains("not set up yet")));
         assert!(matches!(summon_mode(false, true, false, true), SummonMode::Type { reason } if reason.contains("not enabled")));
     }
 
@@ -396,6 +415,7 @@ mod tests {
         assert_eq!(portal_trigger("Ctrl-Alt-Space"), Some("CTRL+ALT+space"));
         assert_eq!(portal_trigger("Off"), None);
         assert!(wayland_hint(Path::new("/bin/openfall")).contains("/bin/openfall --summoned"));
+        assert!(!wayland_hint(Path::new("/bin/openfall")).contains("portal"));
         assert_eq!(windows_run_value(Path::new(r"C:\openfall.exe")), r#""C:\openfall.exe" --shortcut-agent"#);
         assert!(alsa_capture_running("state: RUNNING\nowner_pid : 42\n"));
         assert!(!alsa_capture_running("closed\n"));
@@ -406,6 +426,11 @@ mod tests {
         signal_summon(&tmp).unwrap();
         assert!(take_summon_signal(&tmp, &mut seen));
         assert!(!take_summon_signal(&tmp, &mut seen));
+        let mut show_seen = String::new();
+        assert!(!take_show_signal(&tmp, &mut show_seen));
+        signal_show(&tmp).unwrap();
+        assert!(take_show_signal(&tmp, &mut show_seen));
+        assert!(!take_show_signal(&tmp, &mut show_seen));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

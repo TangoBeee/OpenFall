@@ -157,9 +157,9 @@ fn fetch(part: &Path, url: &str) -> Result<()> {
         .arg(part)
         .arg(url)
         .status()
-        .map_err(|e| format!("Cannot start curl to download local speech: {e}"))?;
+        .map_err(|_| "Could not download local speech. Check your internet connection and try again.")?;
     if !status.success() {
-        return Err("Could not download local speech.".into());
+        return Err("Could not download local speech. Check your internet connection and try again.".into());
     }
     Ok(())
 }

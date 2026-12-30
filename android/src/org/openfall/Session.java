@@ -106,7 +106,7 @@ final class Session {
         if (!running()) dismiss();
         Update.look(this,false);
         try { app.startForegroundService(new Intent(app,Work.class)); }
-        catch (RuntimeException denied) { end(); }
+        catch (RuntimeException denied) { blocked(); }
         draw();
     }
 
@@ -146,6 +146,14 @@ final class Session {
         typing = false;
         if (listening) { voice.listen(); draw(); }
         else toggle();
+    }
+
+    void blocked() {
+        if (!locked()) android.widget.Toast.makeText(app,
+            "Android blocked Openfall in the background. Allow it under Battery in Settings.",
+            android.widget.Toast.LENGTH_LONG).show();
+        active = false;
+        end();
     }
 
     void end() {
@@ -204,11 +212,12 @@ final class Session {
         boolean allowEmpty = ai == Ai.CUSTOM && Ai.isLocalBase(root);
         new Thread(() -> {
             String result = "";
+            boolean offline = false;
             try {
                 if (!root.isEmpty() && (!value.isEmpty() || allowEmpty)
                     && Provider.wrong(Endpoint.open(root + ai.probe), ai, value.getBytes(StandardCharsets.UTF_8)))
                     result = ai.title + " doesn’t know this key. Copy it again and paste all of it.";
-            } catch (IOException offline) { }
+            } catch (IOException lost) { offline = true; }
             try {
                 if (result.isEmpty()) {
                     new Vault(app).save(ai, value, allowEmpty);
@@ -221,11 +230,18 @@ final class Session {
                 result = "Android couldn’t save the key, unlock your phone and try again.";
             }
             String told = result;
+            boolean unchecked = offline;
             ui.post(() -> {
                 saving = false;
                 saved = told;
                 if (screen != null) screen.saved();
-                if (told.isEmpty()) offerAgain();
+                if (told.isEmpty()) {
+                    if (unchecked && !locked()) android.widget.Toast.makeText(app,
+                        ai == Ai.CUSTOM ? "Saved, but your server doesn’t answer yet."
+                            : "Saved the " + ai.title + " key, but there is no internet connection to check it yet.",
+                        android.widget.Toast.LENGTH_LONG).show();
+                    offerAgain();
+                }
             });
         }).start();
     }

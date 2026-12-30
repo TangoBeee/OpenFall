@@ -15,8 +15,10 @@ pub(super) fn connect() -> Result<Connection> {
 /// nothing on it. That is what to tell someone whose app is not found.
 pub(super) fn hint() -> &'static str {
     let Ok(session) = Connection::session() else { return "" };
-    let on = plain(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status").and_then(|p| p.get_property::<bool>("IsEnabled").map_err(e));
-    if on == Ok(false) { OFF } else { "" }
+    let Ok(status) = plain(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status") else { return "" };
+    if status.get_property::<bool>("IsEnabled") != Ok(false) { return ""; }
+    // Any program that helps to use the computer may switch it on. Apps look at it when they start.
+    if status.set_property("IsEnabled", true).is_ok() && status.get_property::<bool>("IsEnabled") == Ok(true) { TURNED_ON } else { OFF }
 }
 /// Each property is asked for alone. The usual way asks for all of them at once first, and where an
 /// app has no answer to that, as with Qt, nothing has a name.

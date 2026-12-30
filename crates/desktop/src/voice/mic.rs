@@ -71,6 +71,7 @@ impl ContinuousMic {
                             wd.on_open(now(), opened.4);
                             active = Some((opened.0, opened.1, opened.2, opened.3, opened.5));
                         }
+                        Err(e) if is_denied(&e) => wd.on_open_denied(now()),
                         Err(_) => wd.on_open_failed(now()),
                     }
                 }
@@ -139,10 +140,28 @@ pub fn start(sink: AudioSink) -> Result<cpal::Stream> {
     })
 }
 
+/// Whether an audio backend error indicates OS microphone permission denial.
+fn is_denied(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("access is denied") || low.contains("e_accessdenied") || low.contains("0x80070005") || low.contains("permission denied")
+}
+
+fn plain_mic_error(err: &str) -> String {
+    if is_denied(err) {
+        if cfg!(windows) {
+            "Microphone access is off. Allow Openfall in Settings → Privacy & security → Microphone, then try again.".into()
+        } else {
+            "Microphone access is off. Allow Openfall in your system settings, then try again.".into()
+        }
+    } else {
+        "Could not open the microphone. Check your microphone settings and try again.".into()
+    }
+}
+
 /// Convert to mono PCM at the requested sample rate until the receiver stops.
 pub fn capture(output: u32, mut send: impl FnMut(Vec<i16>) -> bool + Send + 'static) -> Result<cpal::Stream> {
     let device = cpal::default_host().default_input_device().ok_or("No microphone found. Plug one in or allow microphone access, then try again.")?;
-    let config = device.default_input_config().map_err(|e| format!("The microphone is unavailable: {e}"))?;
+    let config = device.default_input_config().map_err(|e| plain_mic_error(&e.to_string()))?;
     let channels = config.channels() as usize;
     let rate = config.sample_rate().0;
     // The audio callback only hands samples over; conversion and sending run elsewhere.
@@ -174,7 +193,18 @@ pub fn capture(output: u32, mut send: impl FnMut(Vec<i16>) -> bool + Send + 'sta
         ),
         other => return Err(format!("The microphone uses an unsupported sample format ({other:?}).")),
     }
-    .map_err(|e| format!("Could not open the microphone: {e}"))?;
-    stream.play().map_err(|e| format!("Could not start the microphone: {e}"))?;
+    .map_err(|e| plain_mic_error(&e.to_string()))?;
+    stream.play().map_err(|e| plain_mic_error(&e.to_string()))?;
     Ok(stream)
+}
+
+#[test]
+fn denied_microphone_error_is_plain() {
+    assert!(is_denied("A backend-specific error has occurred: Access is denied. (0x80070005)"));
+    assert!(is_denied("Permission denied"));
+    assert!(!is_denied("Device disconnected"));
+    let denied = plain_mic_error("0x80070005");
+    assert!(denied.contains("Microphone access is off") && !denied.contains("0x80070005"));
+    let other = plain_mic_error("AUDCLNT_E_DEVICE_INVALIDATED");
+    assert!(other.contains("Could not open the microphone") && !other.contains("AUDCLNT"));
 }

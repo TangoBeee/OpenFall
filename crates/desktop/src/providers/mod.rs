@@ -295,8 +295,17 @@ fn keep_key(provider: &str, key: &str) -> Result<String> {
         return Err("Expected a valid key name".into());
     }
     let key = key.trim();
-    if key.len() < 8 || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("That does not look like a key".into());
+    if key.is_empty() {
+        return Err("Paste your key first.".into());
+    }
+    if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Remove spaces or line breaks from the key and paste it whole.".into());
+    }
+    if key.len() < 8 {
+        return Err("That does not look like a key.".into());
+    }
+    if let Some(other) = whose::mismatch(provider, key) {
+        return Err(format!("That is a key for {other}, not for {provider}."));
     }
     if USE_STORE && !cfg!(test) && credentials::save(provider, key) {
         return Ok(format!("Saved the {provider} key in the OS credential store."));

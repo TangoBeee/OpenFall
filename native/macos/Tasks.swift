@@ -49,6 +49,8 @@ final class Work {
   var task = "", question = "", lastText = "", progress = "Thinking…"
   var added: [(line: String, unsure: Bool)] = []
   var repeatRequest: ((String) -> Void)?
+  /// The AI has to be set right first; and whether nothing was done yet, so that all of it can be asked again.
+  var needsAI: Bool?
   var recovered = Set<String>()
   var confirmation: String?
   var shared = false

@@ -830,8 +830,8 @@ fn without_a_model_a_shortcut_says_what_it_missed() {
     let mut c = Command::new();
     c.provider = "local";
     let e = c.say("click sign in").0.err().unwrap();
-    assert!(e.contains("sign in") && !e.contains("AI agent"), "{e}");
-    assert!(c.say("order a pizza").0.err().unwrap().contains("AI agent"));
+    assert!(e.contains("sign in") && !e.contains("needs an AI"), "{e}");
+    assert!(c.say("order a pizza").0.err().unwrap().contains("needs an AI"));
 }
 
 /// Pages come from top to bottom: with only their head there, the model would have to scroll or

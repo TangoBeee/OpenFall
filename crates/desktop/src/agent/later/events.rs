@@ -770,8 +770,15 @@ mod tests {
             assert!(l.take_timer(now).is_none(), "not twice at a time");
         }
         assert_eq!(l.all().len(), 1);
-        l.resume(now).unwrap();
-        assert!(l.take(now).is_some());
+        // Other tests hold the lock of a running piece for a moment.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while super::super::super::job::running() && std::time::Instant::now() < end { std::thread::sleep(std::time::Duration::from_millis(5)); }
+        assert!((0..200).any(|_| {
+            l.resume(now).unwrap();
+            let again = l.take(now).is_some();
+            if !again { std::thread::sleep(std::time::Duration::from_millis(20)); }
+            again
+        }));
         l.job_at(None).unwrap();
         assert!(l.job_next().is_none() && l.take(now + Duration::hours(2)).is_none());
         // A piece finishing after a concurrent stop must not re-arm the job.

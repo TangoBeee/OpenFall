@@ -53,6 +53,8 @@ final class Session {
     private long waitingSince;
     private final java.util.Map<String, JSONObject> miniPending = new java.util.HashMap<>();
     String action = "", retry = "", words = "";
+    // What was asked when the AI could not go on. It is offered again once that is set right.
+    private String unasked = "";
     String preview = "", draft = "";
     android.graphics.Bitmap picture;
     private volatile java.lang.Process linkedListener;
@@ -86,6 +88,7 @@ final class Session {
     void recover() {
         if ("retry".equals(action)) submit(retry,false);
         else if ("key".equals(action)) {
+            unasked = retry;
             dismiss();
             pause();
             app.startActivity(new Intent(app,Main.class).setAction("org.openfall.KEY").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -146,6 +149,7 @@ final class Session {
     }
 
     void end() {
+        unasked = "";
         voice.abandonEnrollment();
         stopRecording();
         learnWatch.abort();
@@ -221,8 +225,21 @@ final class Session {
                 saving = false;
                 saved = told;
                 if (screen != null) screen.saved();
+                if (told.isEmpty()) offerAgain();
             });
         }).start();
+    }
+
+    private void offerAgain() {
+        String again = unasked;
+        unasked = "";
+        if (again.isEmpty() || !active || running() || locked()) return;
+        dismiss();
+        reply = "Saved. Shall I go on with what you asked?";
+        action = "retry";
+        retry = again;
+        ui.postDelayed(hide,30000);
+        draw();
     }
 
     boolean running() { return job != null; }
@@ -671,6 +688,7 @@ final class Session {
         if (locked()) return;
         if (Turn.stop(text)) { if (!learnWatch.stopped(this)) stop(); return; }
         if (!Turn.valid(text) || !active || work == null) return;
+        if (!ambient) unasked = "";
         if (!ambient && learnWatch.handleCommand(this, text)) return;
         if (!ambient && recordingCommand(text,speech)) return;
         Boolean autoWish = Turn.autoWish(text);
@@ -1042,7 +1060,7 @@ final class Session {
             copyable = old != null && old.copyable;
             if (old != null && message.equals(old.problem)) {
                 action = old.action;
-                if ("retry".equals(action) && !old.ambient) retry = old.request;
+                if (("retry".equals(action) || "key".equals(action)) && !old.ambient) retry = old.request;
                 else if ("retry".equals(action)) action = "";
             }
             ui.postDelayed(hide,Math.min(30000,4000+reply.length()*55L));

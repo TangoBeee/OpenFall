@@ -17,7 +17,7 @@ pub(crate) fn owns(url: &str) -> bool {
 }
 
 fn headers() -> Result<Vec<String>> {
-    let key = stored_key(NAME).ok_or("No Openfall licence yet. Add it in the menu under Agent.")?;
+    let key = stored_key(NAME).ok_or("No Openfall licence yet. Add it in the menu.")?;
     Ok(vec![format!("authorization: Bearer {key}")])
 }
 

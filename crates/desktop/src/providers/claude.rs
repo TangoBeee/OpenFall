@@ -7,7 +7,7 @@ use crate::mcp::join::Door;
 use std::{path::Path, sync::{Arc, Mutex}};
 
 const FAIL: &str = "Claude Code failed. Check that it is installed and signed in: run claude once in a terminal.";
-const SIGN_IN: &str = "Claude Code is not signed in. Open a terminal, type claude and sign in there. Then try again.";
+pub(super) const SIGN_IN: &str = "Claude Code is not signed in. Open a terminal, type claude and sign in there. Then try again.";
 const MISSING: &str = "Claude Code not found. Install it and sign in, or pick another agent.";
 const SILENT_NOW: &str = "Claude Code stopped answering. Try again, or pick another agent or model in the Openfall menu.";
 /// What the instructions for every model leave open: how the commands get to the engine.

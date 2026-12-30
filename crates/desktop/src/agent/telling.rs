@@ -39,7 +39,9 @@ pub(crate) fn plain_error(e: &str) -> String {
     if e.contains("No attached window") || e.trim() == "Not attached" {
         "There is no open window in front right now. Tell me which app or site to open.".into()
     } else {
-        e.to_string()
+        // Who works with it in a terminal can use the error as it is.
+        let bar = std::env::var_os("OPENFALL_BAR_STATUS").is_some();
+        crate::providers::failure::told(e).filter(|_| bar).map_or_else(|| e.to_string(), |(_, words)| words)
     }
 }
 

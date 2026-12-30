@@ -2736,12 +2736,15 @@ extension Composer {
     let local = ai("local", "Direct commands only")
     // An engine for these checks: it says how a request ends, after a moment.
     let runner = checkRunner(), paper = runner.path + ".asked"
+    for left in [paper, paper + ".ai"] { try? FileManager.default.removeItem(atPath: left) }
     installRunner("""
       #!/bin/sh
       while IFS= read -r line; do
         case "$line" in
           "What is"*) echo "$line" >> '\(paper)'; sleep 0.4; printf '\\001from \\n' >&2; echo 441; exit 0;;
           "Open Calc"*) echo "$line" >> '\(paper)'; sleep 0.2; echo "That did not work"; exit 1;;
+          "Paint"*) echo "$line" >> '\(paper)'; [ -f '\(paper).ai' ] && { echo "Painted"; exit 0; }; printf '\\001needs-ai again\n' >&2; echo "OpenAI refused your key. Put in a new one, or pick another AI." >&2; exit 1;;
+          "Send"*) echo "$line" >> '\(paper)'; printf '\\001needs-ai\n' >&2; echo "OpenAI refused your key. Put in a new one, or pick another AI." >&2; exit 1;;
           "type"*) echo "$line" >> '\(paper)'; echo "Enable Accessibility for desktop control." >&2; exit 77;;
         esac
       done
@@ -2842,6 +2845,31 @@ extension Composer {
     field.stringValue = ""
     stopTyping()
 
+    // The AI does not go on: that page says why, and what was asked goes on when it is set right.
+    func asked(_ what: String) -> Int { ((try? String(contentsOfFile: paper, encoding: .utf8)) ?? "").components(separatedBy: what).count - 1 }
+    sendRequest("Paint a door", spoken: false)
+    patient { run == nil }
+    settle(0.05)
+    precondition(step == .brain && touring && opened && guide.page.subtitle!.stringValue.contains("refused your key") && label(guide.next) == "Try again" && asked("Paint") == 1, label(guide.next))
+    precondition(guide.page.subviews.map(\.frame.maxY).max()! <= guide.page.frame.height)
+    // One that is no good says so there, and nothing goes on.
+    keyCame(nil, "Gemini refused this key. Copy it again and paste it whole.")
+    precondition(step == .brain && guide.page.subtitle!.stringValue.contains("Copy it again") && run == nil && afterBrain != nil)
+    FileManager.default.createFile(atPath: paper + ".ai", contents: nil)
+    defer { try? FileManager.default.removeItem(atPath: paper + ".ai") }
+    press(guide.next)
+    patient { run == nil && asked("Paint") == 2 }
+    settle(0.05)
+    precondition(step == .trial && brainTrouble == nil && afterBrain == nil && bubble.text.contains("Painted"), bubble.text)
+    // Something of it was done already: it is not asked a second time.
+    sendRequest("Send the drawing", spoken: false)
+    patient { run == nil }
+    settle(0.05)
+    precondition(step == .brain && afterBrain == nil && label(guide.next) == "Continue", "\(label(guide.next)) \(asked("Send")) \(bubble.text) | \(running.count) \(owner == nil) \(away) \(cancelled) \(notice.text)")
+    press(guide.next)
+    settle(0.1)
+    precondition(step == .trial && run == nil && asked("Send") == 1)
+
     // Back, and on again. What it said comes back with it.
     press(guide.back)
     precondition(step == .brain && settingUp && !panel.isVisible && !freeForLater)
@@ -2920,7 +2948,7 @@ extension Composer {
     precondition(gone == nil)
     precondition(film == nil)
     let asked = (try? String(contentsOfFile: paper, encoding: .utf8)) ?? ""
-    precondition(asked == "What is 18% of 2450?\nOpen Calculator\ntype hello\n", asked)
+    precondition(asked == "What is 18% of 2450?\nOpen Calculator\ntype hello\nPaint a door\nPaint a door\nSend the drawing\n", asked)
   }
   func checkResume() {
     restoreSetup()

@@ -426,6 +426,8 @@ pub struct Work {
     pub plan: Option<crate::agent::parts::Plan>,
     pub success: bool,
     pub asks: bool,
+    /// The AI has to be set right first; and whether nothing was done yet, so that all of it can be asked again.
+    pub needs_ai: Option<bool>,
     pub question: Option<String>,
     reply: Option<String>,
     pub colour: usize,
@@ -445,7 +447,7 @@ impl Work {
     pub fn new(id: String, text: String, spoken: bool) -> Self {
         Self {
             id,
-            last_text: text, slot:None, plan:None, success:false, colour:0, asks:false, question:None, reply:None,
+            last_text: text, slot:None, plan:None, success:false, colour:0, asks:false, needs_ai:None, question:None, reply:None,
             progress: "Working…".into(),
             spoken,
             cancelled: false,

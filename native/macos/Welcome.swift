@@ -720,6 +720,28 @@ extension Composer: NSWindowDelegate {
     return true
   }
 
+  /// Only the page with the AIs: something is wrong with the one that thinks.
+  func setupBrain() -> Bool {
+    guard canPresent else { return false }
+    touring = touring && accessPanel != nil
+    present(.brain)
+    return true
+  }
+  /// A key was put in on that page. A good one is taken, and what was asked goes on.
+  func keyCame(_ id: String?, _ said: String) {
+    guard step == .brain, accessPanel != nil else { return }
+    guard let id, agents.contains(where: { $0.id == id && $0.available }) else { brainTrouble = said; present(.brain); return }
+    if agent != id { let item = NSMenuItem(); item.representedObject = id; chooseAgent(item) }
+    brainWorks()
+  }
+  /// The way back from that page: to the last one of the first start, or out of the window.
+  private func brainWorks() {
+    let resume = afterBrain
+    (brainTrouble, afterBrain) = (nil, nil)
+    if touring { present(.trial) } else { finishAccess() }
+    resume?()
+  }
+
   private var canPresent: Bool { run == nil && captureID == nil && !recording && selection == nil && dragHelp == nil }
 
   func present(_ next: Step) {
@@ -750,7 +772,7 @@ extension Composer: NSWindowDelegate {
     guide.back.isHidden = !touring
     guide.back.say(next == .hello ? "Skip" : "Back")
     let waits = next == .brain && brains.isEmpty
-    guide.onward(next == .hello ? "Let’s go" : next == .trial || !touring ? "Done" : waits ? "Later" : "Continue", bright: !waits)
+    guide.onward(next == .hello ? "Let’s go" : next == .brain && afterBrain != nil && !waits ? "Try again" : next == .trial || !touring ? "Done" : waits ? "Later" : "Continue", bright: !waits)
     // What they do elsewhere shows here by itself: a switch in System Settings, or a sign-in.
     if next == .access { refreshAccess(); watch(every: 0.35) { [weak self] in self?.refreshAccess() } }
     if next == .brain { refreshBrain(); watch(every: 3) { [weak self] in self?.refreshBrain() } }
@@ -823,7 +845,8 @@ extension Composer: NSWindowDelegate {
   /// The AIs that are ready to think for it.
   private var brains: [AgentChoice] { agents.filter { $0.available && $0.id != "local" && !$0.isLive } }
   private func brain(_ page: Page) {
-    page.head("Pick my brain", "Which AI should think for me?\nYou can change it any time in the menu bar.")
+    if let brainTrouble { page.head(brains.isEmpty ? "I need an AI" : "My AI can’t go on", brainTrouble) }
+    else { page.head("Pick my brain", "Which AI should think for me?\nYou can change it any time in the menu bar.") }
     let icons = ["codex": "terminal", "claude": "terminal", "ollama": "desktopcomputer", "lmstudio": "desktopcomputer", "local": "command"]
     let why = ["openfall": "The AI is included in your plan", "openai": "Your API key", "anthropic": "Your API key", "gemini": "Your API key", "gemini-live": "Your Gemini key, live voice", "openrouter": "Your API key, with many models", "realtime": "Your OpenAI key, live voice", "codex": "On this Mac, with your ChatGPT plan",
                "claude": "On this Mac, with your own sign-in", "ollama": "On this Mac: nothing leaves it", "lmstudio": "On this Mac: nothing leaves it", "agy": "Your Antigravity", "local": "No AI, only simple commands"]
@@ -907,7 +930,10 @@ extension Composer: NSWindowDelegate {
       guard let found = Self.catalog(paths) else { return }
       DispatchQueue.main.async { [weak self] in
         guard let self, self.step == .brain, self.accessPanel != nil, self.run == nil, found != self.agents else { return }
+        let had = Set(self.brains.map(\.id))
         self.know(found)
+        // They signed in, or put in a key, somewhere else.
+        if self.brainTrouble != nil, let new = self.brains.first(where: { !had.contains($0.id) }) { self.keyCame(new.id, ""); return }
         self.present(.brain)
       }
     }
@@ -925,6 +951,7 @@ extension Composer: NSWindowDelegate {
     if missingAccess { present(.access) } else { finishAccess() }
   }
   @objc func nextSetup() {
+    if step == .brain, brainTrouble != nil, !brains.isEmpty { brainWorks(); return }
     if touring, let next = Step(rawValue: step.rawValue + 1) { present(next) } else { finishAccess() }
   }
   func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -934,7 +961,7 @@ extension Composer: NSWindowDelegate {
   /// The window goes, and with it what was still to do in it.
   func endSetup() {
     if afterAccess != nil { log("request: permission panel closed") }
-    (neededAccess, afterAccess) = (nil, nil)
+    (neededAccess, afterAccess, brainTrouble, afterBrain) = (nil, nil, nil, nil)
     accessTimer?.invalidate()
     (accessTimer, tried, onAuto) = (nil, nil, {})
     if let window = accessPanel {

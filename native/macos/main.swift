@@ -455,6 +455,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var recovered: Set<String> { get { work.recovered } set { work.recovered = newValue } }
   var sentEarly: Bool { get { work.sentEarly } set { work.sentEarly = newValue } }
   var writeFailed: Bool { get { work.writeFailed } set { work.writeFailed = newValue } }
+  /// What is wrong with the AI, and the request that goes on when that is set right.
+  var brainTrouble: String?
+  var afterBrain: (() -> Void)?
   var neededAccess: String?
   var afterAccess: (until: Date, resume: () -> Void)?
   func canResumeAccess(_ key: String, untouched: Bool) -> Bool {
@@ -563,6 +566,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
             return
           }
           if status == "\u{1}asks" { self.asks = true; return }
+          if status.hasPrefix("\u{1}needs-ai") { self.work.needsAI = status.hasSuffix(" again"); return }
           if status == "\u{1}tick" { self.plain = true; return }
           if status == "\u{1}nothing" { self.overheard = true; return }
           // The agent says that it was meant for Openfall: it is a request like any other from here on.
@@ -682,6 +686,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
     if cancelled && !leaving, let checkpoint { engine(["checkpoint", "cancel", checkpoint]) }
     let retry = repeatRequest
     repeatRequest = nil
+    let needsAI = finished.needsAI
+    finished.needsAI = nil
     let failedWrite = writeFailed
     writeFailed = false
     let silent = result.isEmpty && code != 77 && !cancelled && !overheard
@@ -764,6 +770,14 @@ final class Composer: NSObject, NSTextFieldDelegate {
       let name = status == 77 ? "Accessibility" : "Screen Recording"
       reply("Turn on Openfall in System Settings → Privacy & Security → " + name + ".")
       return
+    }
+    // The AI cannot go on: the page where that is set right, and what was asked goes on from there.
+    if running.isEmpty, owner == nil, !cancelled, !away, status != 0, later.isEmpty, finished.phoneID == nil, let needsAI {
+      let text = finished.lastText, spoken = finished.spokenRun
+      brainTrouble = message
+      afterBrain = needsAI && !text.isEmpty ? { [weak self] in self?.route(text, spoken: spoken) } : nil
+      if setupBrain() { return }
+      (brainTrouble, afterBrain) = (nil, nil)
     }
     let words = Bubble.words(message)
     // Talk in the room takes nothing away: an answer that is being read stays, and so does a question.

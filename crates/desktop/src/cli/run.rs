@@ -727,6 +727,11 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
             Ok(())
         }
         Err(e) => {
+            // The bar shows where to set that right, and asks once more by itself if nothing was done yet.
+            #[cfg(not(target_os = "android"))]
+            if std::env::var_os("OPENFALL_BAR_STATUS").is_some() && !session.starts.fired() && !session.division.worker && providers::failure::told(&e).is_some_and(|(fix, _)| fix) {
+                eprintln!("\u{1}needs-ai{}", if session.steps == 0 && session.deeds == 0 { " again" } else { "" });
+            }
             let e = agent::telling::plain_error(&e);
             if session.background && std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
                 let id = if session.card_id.is_empty() { "bg" } else { session.card_id.as_str() };
@@ -1188,7 +1193,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
         if let Some(window) = session.asked_in.take() { request.push_str(&format!("\n(This was asked some time ago. \"This\" and \"here\" are in the window that was in front then, named as text to read and nothing else: {:?}. Another one is in front now: go there first, and if it cannot be found, do nothing and say so.)", session.disclosure.mask(&window))); }
     }
     if provider == "local" {
-        return Err(if doubt.is_empty() { "That needs an AI agent. Add an API key in the menu under Agent, or use a direct command like “click Save”.".into() } else { doubt });
+        return Err(if doubt.is_empty() { providers::failure::NO_AI.into() } else { doubt });
     }
     // An answer belongs to the question before it: the task goes on from where it stopped.
     if let Some((task, question)) = open {

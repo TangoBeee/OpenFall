@@ -277,7 +277,7 @@ impl eframe::App for Bar {
                                 }
                             }
                             // Without an AI there is one thing to do first.
-                            let first = self.practice.is_none() && !keys::thinks(&self.agents);
+                            let first = self.keys.wrong() || self.practice.is_none() && !keys::thinks(&self.agents);
                             if first { self.keys(ui); ui.separator(); }
                             if self.procs.is_empty() && self.live.is_none() && !self.is_listening() {
                                 self.tools(ui);

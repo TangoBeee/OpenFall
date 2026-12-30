@@ -83,6 +83,7 @@ enum TaskEvent {
     Continuing(crate::agent::parts::Plan),
     Success,
     Asks,
+    NeedsAi(bool),
     Status(String),
     Acted,
     Confirm(Confirm),
@@ -411,12 +412,15 @@ impl Bar {
             match event {
                 Event::Preview(text) => { if self.preview.is_some() { self.preview = Some(text); } }
                 Event::Key(got) => {
-                    self.keys.done(&got);
+                    let again = self.keys.done(&got);
                     if let Ok((id, _)) = got {
+                        // One that stands ready has the old key.
+                        self.drop_warm();
                         self.agents = crate::providers::models::catalog();
                         // Who has just added it wants to use it.
                         (self.provider, self.model) = (id.into(), String::new());
                     }
+                    if let Some(text) = again { self.submit_text(text, false); }
                 }
                 Event::Said(text) => {
                     self.result = text.clone();
@@ -1117,6 +1121,7 @@ impl Bar {
         if text.trim().is_empty() {
             return;
         }
+        self.keys.settled();
         self.drop_check();
         self.stop_phone();
         if doubtful.is_none() && self.movie_request(&text, spoken) { return; }
@@ -1275,6 +1280,8 @@ impl Bar {
                                 let _ = updates.send(TaskEvent::Status(msg.to_owned()));
                             } else if line == "\u{1}asks" {
                                 let _ = updates.send(TaskEvent::Asks);
+                            } else if let Some(again) = line.strip_prefix("\u{1}needs-ai") {
+                                let _ = updates.send(TaskEvent::NeedsAi(again == " again"));
                             } else if line == "\u{1}acted" {
                                 let _ = updates.send(TaskEvent::Acted);
                             } else if line == "\u{1}awaits" {
@@ -1373,6 +1380,7 @@ impl Bar {
                     }
                     TaskEvent::Plan(plan) => if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id==id) { w.plan = Some(plan); },
                     TaskEvent::Asks => if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id==id) { w.asks = true; },
+                    TaskEvent::NeedsAi(again) => if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id==id) { w.needs_ai = Some(again); },
                     TaskEvent::Success => if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id==id) { w.success = true; },
                     TaskEvent::Status(s) => {
                         if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id == id) {
@@ -1415,6 +1423,8 @@ impl Bar {
             }
         }
         for (id, done, checking, proof) in finished {
+            let needs_ai = self.tasks.running.iter().find(|w| w.id==id && !w.cancelled && self.linked.name(&id).is_none())
+                .and_then(|w| w.needs_ai.map(|again| again.then(|| w.last_text.clone())));
             self.linked.finish(&id,&done);
             self.minis.end(&id);
             let proc = self.procs.remove(&id);
@@ -1446,6 +1456,12 @@ impl Bar {
             }
             self.ticked = (done == End::Tick && self.procs.is_empty()).then(Instant::now);
             if let End::Words(text) = done {
+                // The place where that is set right opens, and what was asked goes on from there.
+                if let Some(again) = needs_ai.filter(|_| self.procs.is_empty()) {
+                    self.keys.trouble(again);
+                    self.expanded = true;
+                    self.sync_height(ctx);
+                }
                 self.result = text;
             } else if self.procs.is_empty() {
                 self.result.clear();

@@ -495,7 +495,7 @@ fn a_wrong_key_is_told_in_plain_words_and_without_the_key() {
     let told = error_text(&ev("invalid_api_key"));
     assert_eq!(told, "OpenAI rejected the API key.");
     assert_eq!(crate::providers::failure::phone_error(&told).0, "key");
-    assert_eq!(crate::providers::failure::phone_error(&error_text(&ev("model_not_found"))).1, "This model isn’t available, check your provider access.");
+    assert_eq!(crate::providers::failure::phone_error(&error_text(&ev("model_not_found"))), ("key", "This model is no longer there. Pick another one in settings."));
     assert_eq!(crate::providers::failure::phone_error("Cannot reach OpenAI Realtime: refused").0, "retry");
 }
 

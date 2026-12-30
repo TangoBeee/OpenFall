@@ -915,8 +915,12 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     DispatchQueue.global(qos: .userInitiated).async { [self] in
       let told = (try? JSONSerialization.jsonObject(with: Data(engine(["key", "auto"], input: pasted + "\n").utf8))) as? [String: Any]
       DispatchQueue.main.async { [self] in
-        show(told?["said"] as? String ?? "The key could not be saved.")
+        let said = told?["said"] as? String ?? "The key could not be saved.", id = told?["id"] as? String
+        show(said)
+        // One that stands ready has the old key.
+        if run == nil { dropWarm() }
         loadAgents()
+        if brainTrouble != nil { keyCame(id, said) }
       }
     }
   }

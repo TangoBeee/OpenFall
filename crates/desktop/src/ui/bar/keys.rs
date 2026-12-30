@@ -2,18 +2,33 @@
 use super::*;
 
 #[derive(Default)]
-pub(super) struct Keys { open: bool, text: String, said: String, busy: bool, asked: bool }
+pub(super) struct Keys { open: bool, text: String, said: String, busy: bool, asked: bool,
+    /// The AI could not go on, and what was asked then, if nothing of it was done.
+    trouble: Option<Option<String>> }
 
 impl Keys {
-    pub(super) fn done(&mut self, got: &Result<(&'static str, String), String>) {
+    pub(super) fn trouble(&mut self, again: Option<String>) {
+        (self.trouble, self.asked, self.open) = (Some(again), true, true);
+        self.said.clear();
+    }
+    pub(super) fn wrong(&self) -> bool { self.trouble.is_some() }
+    /// Something else is asked now.
+    pub(super) fn settled(&mut self) { self.trouble = None; }
+    /// Gives back what is to be asked once more.
+    pub(super) fn done(&mut self, got: &Result<(&'static str, String), String>) -> Option<String> {
         self.busy = false;
         self.said = match got { Ok((_, said)) => { self.open = false; said.clone() } Err(e) => e.clone() };
-        if got.is_ok() { self.text.clear(); }
+        if got.is_err() { return None; }
+        self.text.clear();
+        self.trouble.take().flatten()
     }
 }
 /// Something that can think, not only direct commands.
 pub(super) fn thinks(agents: &serde_json::Value) -> bool {
     agents.as_array().into_iter().flatten().any(|a| a["available"] == true && a["id"] != "local")
+}
+fn first_that_thinks(agents: &serde_json::Value) -> Option<String> {
+    agents.as_array()?.iter().find(|a| a["available"] == true && a["id"] != "local")?["id"].as_str().map(str::to_owned)
 }
 impl Bar {
     pub(super) fn keys(&mut self, ui: &mut egui::Ui) {
@@ -43,18 +58,30 @@ impl Bar {
             });
         }
         if !self.keys.said.is_empty() { ui.label(&self.keys.said); }
+        // They signed in somewhere else, or take another AI from the list below.
+        if self.keys.trouble.as_ref().is_some_and(|t| t.is_some()) && !self.keys.busy && self.procs.is_empty() && ui.button("Try again").clicked() {
+            self.agents = crate::providers::models::catalog();
+            if self.provider == "local" { if let Some(id) = first_that_thinks(&self.agents) { (self.provider, self.model) = (id, String::new()); } }
+            if self.provider == "local" { self.keys.said = "There is still no AI. Add a key, or sign in to Codex or Claude Code.".into(); return; }
+            self.keys.open = false;
+            if let Some(text) = self.keys.trouble.take().flatten() { self.submit_text(text, false); }
+        }
     }
 }
 #[test]
 fn direct_commands_alone_do_not_count_as_an_ai() {
     let with = |id: &str, on: bool| serde_json::json!([{"id":"local","available":true},{"id":id,"available":on}]);
-    assert!(!thinks(&with("codex", false)) && thinks(&with("openai", true)) && !thinks(&serde_json::Value::Null));
+    assert!(!thinks(&with("codex", false)) && thinks(&with("openai", true)) && first_that_thinks(&with("codex", true)).as_deref() == Some("codex") && first_that_thinks(&with("codex", false)).is_none() && !thinks(&serde_json::Value::Null));
 }
 #[test]
 fn a_refused_key_stays_in_the_field_and_a_good_one_leaves_it() {
     let mut keys = Keys { open: true, text: "sk-made-up".into(), busy: true, ..Default::default() };
-    keys.done(&Err("no".into()));
+    keys.trouble(Some("paint a door".into()));
+    (keys.text, keys.busy) = ("sk-made-up".into(), true);
+    assert_eq!(keys.done(&Err("no".into())), None);
+    assert!(keys.wrong(), "what was asked still waits");
     assert!(keys.open && !keys.busy && keys.said == "no" && !keys.text.is_empty());
-    keys.done(&Ok(("openai", "works".into())));
+    assert_eq!(keys.done(&Ok(("openai", "works".into()))).as_deref(), Some("paint a door"));
+    assert!(!keys.wrong() && keys.done(&Ok(("openai", "works".into()))).is_none(), "once, not twice");
     assert!(!keys.open && keys.said == "works" && keys.text.is_empty());
 }

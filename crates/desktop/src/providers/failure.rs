@@ -60,8 +60,8 @@ const PHONE: &[&str] = &[
     "The model refused the reasoning effort.",
     "Check your internet connection and try again.",
     "Your AI account has no credit left or reached its limit. Add credit with your provider or change your key in settings.",
-    "The provider refused your key, change it in settings.",
-    "This model isn’t available, check your provider access.",
+    "The provider refused your key. Put in a new one in settings.",
+    "This model is no longer there. Pick another one in settings.",
     "The provider’s rate limit was reached, try again shortly.",
     "The provider is busy, try again shortly.",
     "The provider refused this request, try a shorter one.",
@@ -73,14 +73,14 @@ const PHONE: &[&str] = &[
 pub(crate) fn phone_error(error: &str) -> (&'static str,&'static str) {
     for &words in PHONE {
         if error.contains(words) {
-            let action = if words.contains("key") { "key" }
+            let action = if words.contains("key") || words.contains("settings") { "key" }
                 else if words.contains("try again") { "retry" } else { "none" };
             return (action,words);
         }
     }
     // The live voice connection, which says it in the computer's words.
     if error.contains("rejected the API key") { ("key",PHONE[6]) }
-    else if error.contains("is not available to this key") { ("none",PHONE[7]) }
+    else if error.contains("is not available to this key") { ("key",PHONE[7]) }
     else if error.contains("refused the connection (429") { ("retry",PHONE[8]) }
     else if error.contains("refused the connection (5") { ("retry",PHONE[9]) }
     else if error.contains("Cannot reach") { ("retry",PHONE[4]) }
@@ -112,6 +112,76 @@ pub(crate) fn phone(f: Failure, kind: &str) -> String {
     };
     record(Some(f));
     words.into()
+}
+
+/// Said when nothing is there that could think. The phone knows it by these words too.
+pub(crate) const NO_AI: &str = "That needs an AI. Add a key, or sign in to Codex or Claude Code.";
+
+/// What went wrong with the AI, for somebody who never saw a status code, and whether something about the AI
+/// has to be set right before it can go on. Only the beginnings that are written in this program count: how a
+/// task ended can hold any word. The error as it came is in the task log.
+pub(crate) fn told(e: &str) -> Option<(bool, String)> {
+    let fix = |words: &str| Some((true, words.to_string()));
+    let wait = |words: &str| Some((false, words.to_string()));
+    let whose = || e.rsplit_once("(openfall key ").map_or("The provider", |(_, p)| super::whose::title(p.trim_end_matches(')')));
+    let code = |start: &str| e.strip_prefix(start).and_then(|r| r.get(..3)).and_then(|n| n.parse::<u16>().ok());
+    if e == NO_AI || e.starts_with("This API key has reached its own spending limit.") { return fix(e); }
+    if e.starts_with("No Anthropic credentials.") || e.starts_with("No ") && e.contains(" key. Run `openfall key") { return fix(NO_AI); }
+    if e.starts_with("Network error: ") {
+        return if e.ends_with("(start the model server on this computer)") { fix("The AI on this computer is not running. Start it, then try again.") } else { wait("I can’t reach the AI. Check your internet, then try again.") };
+    }
+    let used_up = "Your AI account has no credit left or reached its limit. Add credit there, or pick another AI.";
+    if let Some(n) = code("The provider rejected the key (") {
+        return fix(&if n == 401 { format!("{} refused your key. Put in a new one, or pick another AI.", whose()) } else { format!("{} doesn’t allow this with your key. Put in another one, or pick another AI.", whose()) });
+    }
+    if code("Rate limited or out of quota (").is_some() {
+        if e.contains("(today's limit of this key") { return fix("Today’s limit of your key is used up. Pick another AI, or try again tomorrow."); }
+        return if e.contains("(the key's credit or spending limit") { fix(used_up) } else { wait("The AI gets too many requests just now. Try again in a minute.") };
+    }
+    if let Some(n) = code("Provider error ") {
+        return match n {
+            402 => fix(used_up),
+            404 => fix("This model is no longer there. Pick another one."),
+            400 if e.to_lowercase().contains("api key") => fix("The provider refused your key. Put in a new one, or pick another AI."),
+            500..=599 => wait("The AI has trouble just now. Try again in a minute."),
+            _ => wait("The AI did not take this. Try again, or pick another model."),
+        };
+    }
+    if e.starts_with("Claude Code is not signed in.") || e.starts_with("Claude Code failed.") || e.starts_with("Codex failed.") { return fix(e); }
+    let (name, why) = e.split_once(": ").filter(|(name, _)| matches!(*name, "Codex" | "Claude Code"))?;
+    let low = why.to_lowercase();
+    if ["not logged in", "log in again", "login again", "sign in again", "logged out", "401", "unauthorized", "refresh token", "token expired", "token has expired"].iter().any(|w| low.contains(w)) {
+        return fix(&if name == "Codex" { "Codex is not signed in. Open a terminal, type codex login and sign in there. Then try again.".into() } else { super::claude::SIGN_IN.to_string() });
+    }
+    // When it starts again stands in its own words.
+    if low.contains("usage limit") || low.contains("hit your limit") || quota_text(why) { return fix(why); }
+    None
+}
+#[test]
+fn an_error_of_the_ai_in_plain_words() {
+    let openai = "https://api.openai.com/v1/x";
+    let http = |code: u16, msg: &str, body: &str, url: &str| {
+        let hint = of(url, code, msg, body, None).hint(url);
+        let hint = if hint.is_empty() { String::new() } else { format!(" ({hint})") };
+        match code { 401 | 403 => format!("The provider rejected the key ({code}). {msg}{hint}"), 429 => format!("Rate limited or out of quota ({code}). {msg}{hint}"), _ => format!("Provider error {code}: {msg}{hint}") }
+    };
+    for (raw, sets, says) in [
+        (http(401, "Incorrect API key provided: sk-…", "", openai), true, "OpenAI refused your key."), (http(403, "Country not supported", "", openai), true, "OpenAI doesn’t allow this"),
+        (http(401, "x", "", "http://127.0.0.1:1234"), true, "The provider refused your key."), (http(429, "You exceeded your current quota", "", openai), true, "no credit left"),
+        (http(429, "Rate limit reached", "", openai), false, "in a minute"), (http(429, "x", "PerDay", "https://generativelanguage.googleapis.com/x"), true, "tomorrow"),
+        (http(402, "more credits", "", "https://openrouter.ai/x"), true, "no credit left"), (http(404, "no such model", "", openai), true, "no longer there"),
+        (http(400, "API key not valid. Please pass a valid API key.", "", "https://generativelanguage.googleapis.com/x"), true, "refused your key"), (http(400, "bad image", "", openai), false, "did not take this"),
+        (http(503, "overloaded", "", openai), false, "trouble"), ("Network error: curl: (6) Could not resolve host (check the connection)".into(), false, "internet"),
+        ("Network error: refused (start the model server on this computer)".into(), true, "not running"), ("No OpenAI key. Run `openfall key openai` or set the environment variable.".into(), true, "needs an AI"),
+        ("Codex: unexpected status 401 Unauthorized".into(), true, "codex login"), ("Codex: You've hit your usage limit. Try again at 5:17 PM.".into(), true, "5:17 PM"),
+    ] {
+        let (fix, said) = told(&raw).unwrap_or_else(|| panic!("{raw}"));
+        assert!(fix == sets && said.contains(says), "{raw} => {fix} {said}");
+        for technical in ["401", "403", "429", "curl", "openfall key", "Provider error", "status"] { assert!(!said.contains(technical), "{said}"); }
+        assert!(!sets || told(&said).is_none_or(|(_, again)| again == said), "said twice it stays the same: {said}");
+    }
+    // What a task came to is no failure of the AI, whatever words are in it.
+    for other in ["The login page says your card has no credit left.", "I found the model, but its price limit is 401 dollars.", "No key fits: Run is not on the page.", "Codex: the window is open", "Denied. Nothing was sent."] { assert_eq!(told(other), None, "{other}"); }
 }
 
 pub fn provider_of(url: &str) -> Option<&'static str> {

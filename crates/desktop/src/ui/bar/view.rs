@@ -280,146 +280,14 @@ impl eframe::App for Bar {
                             if self.live.is_none() {
                                 self.auto_mode(ui);
                                 if self.offers { return; }
-                                self.automatic_mode(ui);
-                                if self.offers_automatic { return; }
-                            }
-                            if !self.waiting_tasks.is_empty() {
-                                ui.separator();
-                                ui.small("Waiting tasks & timers:");
-                                let now = chrono::Local::now();
-                                let mut cancel_id = None;
-                                for t in &self.waiting_tasks {
-                                    ui.horizontal(|ui| {
-                                        let short: String = t.text.chars().take(36).collect();
-                                        ui.small(drawable(ctx, &format!("{} · {short}", t.label(now))));
-                                        if ui.small_button("Cancel").clicked() {
-                                            cancel_id = Some(t.id);
-                                        }
-                                    });
-                                }
-                                if let Some(id) = cancel_id {
-                                    let _ = crate::agent::later::Later::load().cancel(id);
-                                    self.refresh_waiting();
-                                }
                             }
                             // Without an AI there is one thing to do first.
                             let first = self.keys.wrong() || self.practice.is_none() && !keys::thinks(&self.agents);
                             if first { self.keys(ui); ui.separator(); }
-                            if self.procs.is_empty() && self.live.is_none() && !self.is_listening() {
-                                self.tools(ui);
-                                if self.practice.is_some() || self.preview.is_some() || self.pulling { return; }
-                            }
-                            self.voice_setting(ui);
-                            self.look_setting(ui);
-                            if ui.button("My instructions…").clicked() {
-                                self.instructions_draft = crate::agent::instructions::load();
-                                self.memory_facts = crate::agent::memory::Memory::load().all_facts();
-                                self.instructions_open = true;
-                            }
-                            let mut start_task = None;
-                            let mut mctx = super::menu::MenuCtx {
-                                result: &mut self.result,
-                                diary: &mut self.diary,
-                                memory_facts: &mut self.memory_facts,
-                                start_task: &mut start_task,
-                            };
-                            self.extras.draw(ui, &mut mctx);
-                            self.watch.draw_menu(ui, &mut self.result, &self.send, ctx, &mut start_task);
-                            if let Some(line) = start_task {
-                                self.expanded = false;
-                                let cmds = self.tasks.start_task(&line, false);
-                                self.apply_cmds(cmds);
-                                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
-                            }
-                            let previous = self.shortcut;
-                            egui::ComboBox::from_label("Summon shortcut")
-                                .selected_text(self.shortcut)
-                                .show_ui(ui, |ui| {
-                                    for key in SHORTCUTS {
-                                        ui.selectable_value(&mut self.shortcut, key, key);
-                                    }
-                                });
-                            if previous != self.shortcut {
-                                self.save_failed = save_shortcut(self.shortcut).is_err();
-                                if self.save_failed {
-                                    self.shortcut = previous;
-                                } else { self.conflict_shown = false; self.bind_typing(); self.summon.set(self.shortcut); }
-                            }
-                            if self.save_failed {
-                                ui.label("Could not save shortcut.");
-                            }
-                            ui.small(&self.summon.status);
-                            if ui.checkbox(&mut self.dictate,"Type by voice · Ctrl-Alt-Space").changed() {
-                                if preference("dictation-off",!self.dictate).is_err() { self.dictate = !self.dictate; }
-                                if !self.dictate && self.dictation.is_some() { self.stop_listening(); }
-                                self.bind_typing();
-                            }
-                            if ui.checkbox(&mut self.tidy,"Tidy up long dictation").on_hover_text("Send pieces over 40 words to the selected model for punctuation.").changed()
-                                && preference("tidy-dictation",self.tidy).is_err() {
-                                self.tidy = !self.tidy;
-                            }
-                            if self.dictate && self.shortcut == "Ctrl-Alt-Space" {
-                                ui.small("Ctrl-Alt-Space opens the bar");
-                            } else if self.dictate && !self.typing_key.status.starts_with("Global shortcut active") {
-                                ui.small("Shortcut unavailable · Say “type what I say”");
-                            }
-                            if ui.checkbox(&mut self.resident, "Keep shortcut active after closing & at login").changed() {
-                                let saved = preference("shortcut-after-quit", self.resident).is_ok()
-                                    && crate::ui::shortcut::set_autostart(self.resident).is_ok();
-                                if !saved {
-                                    self.resident = !self.resident;
-                                    let _ = preference("shortcut-after-quit", self.resident);
-                                    self.setup = "Could not update login shortcut setting.".into();
-                                }
-                            }
-                            ui.separator();
-                            if !first { self.keys(ui); }
-                            if let Some(agents) = self.agents.as_array() {
-                                for entry in agents {
-                                    let id = entry["id"].as_str().unwrap_or_default();
-                                    if entry["available"] != true {
-                                        continue;
-                                    }
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.provider,
-                                            id.into(),
-                                            entry["name"].as_str().unwrap_or_default(),
-                                        )
-                                        .changed()
-                                    {
-                                        self.model = if id == "ollama" {
-                                            entry["models"][0]
-                                                .as_str()
-                                                .unwrap_or_default()
-                                                .to_owned()
-                                        } else {
-                                            String::new()
-                                        };
-                                    }
-                                    if self.provider == id {
-                                        if id != "ollama" {
-                                            ui.selectable_value(
-                                                &mut self.model,
-                                                String::new(),
-                                                entry["usual"].as_str().map_or("Default".into(), |m| format!("Default ({m})")),
-                                            );
-                                        }
-                                        for model in entry["models"]
-                                            .as_array()
-                                            .into_iter()
-                                            .flatten()
-                                            .filter_map(|v| v.as_str())
-                                        {
-                                            ui.selectable_value(
-                                                &mut self.model,
-                                                model.to_owned(),
-                                                model,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
+                            // What was begun in the window goes on there.
+                            if ui.button("Settings and activity…").clicked() { self.open_window(window::Page::default()); }
+                            if self.updating || self.release.is_some() { self.update_now(ui); }
+                            if !self.summon.status.is_empty() { ui.small(&self.summon.status); }
                         });
                 } else {
                     if self.voice_consent {
@@ -525,8 +393,7 @@ impl eframe::App for Bar {
             }
         });
         self.linked.show(ctx);
-        self.show_diary(ctx);
-        self.show_instructions(ctx);
+        self.show_window(ctx);
         self.show_background_cards(ctx);
         self.minis.show(ctx);
     }
@@ -565,24 +432,184 @@ impl Bar {
         });
     }
 
-    fn look_setting(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn waiting(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
+            let now = chrono::Local::now();
+            let mut cancel_id = None;
+            for t in &self.waiting_tasks {
+                ui.horizontal(|ui| {
+                    let short: String = t.text.chars().take(36).collect();
+                    ui.small(drawable(ctx, &format!("{} · {short}", t.label(now))));
+                    if ui.small_button("Cancel").clicked() {
+                        cancel_id = Some(t.id);
+                    }
+                });
+            }
+            if let Some(id) = cancel_id {
+                let _ = crate::agent::later::Later::load().cancel(id);
+                self.refresh_waiting();
+            }
+    }
+
+    pub(super) fn shortcut_choice(&mut self, ui: &mut egui::Ui) {
+        super::window::part(ui, "Shortcut", |ui| {
+            let previous = self.shortcut;
+            egui::ComboBox::from_label("Summon shortcut")
+                .selected_text(self.shortcut)
+                .show_ui(ui, |ui| {
+                    for key in SHORTCUTS {
+                        ui.selectable_value(&mut self.shortcut, key, key);
+                    }
+                });
+            if previous != self.shortcut {
+                self.save_failed = save_shortcut(self.shortcut).is_err();
+                if self.save_failed {
+                    self.shortcut = previous;
+                } else { self.conflict_shown = false; self.bind_typing(); self.summon.set(self.shortcut); }
+            }
+            if self.save_failed {
+                ui.label("Could not save shortcut.");
+            }
+            ui.small(&self.summon.status);
+            if ui.checkbox(&mut self.resident, "Keep shortcut active after closing & at login").changed() {
+                let saved = preference("shortcut-after-quit", self.resident).is_ok()
+                    && crate::ui::shortcut::set_autostart(self.resident).is_ok();
+                if !saved {
+                    self.resident = !self.resident;
+                    let _ = preference("shortcut-after-quit", self.resident);
+                    self.setup = "Could not update login shortcut setting.".into();
+                }
+            }
+        });
+    }
+
+    pub(super) fn typing_choice(&mut self, ui: &mut egui::Ui) {
+        super::window::part(ui, "Type by voice", |ui| {
+            if ui.checkbox(&mut self.dictate,"Type by voice · Ctrl-Alt-Space").changed() {
+                if preference("dictation-off",!self.dictate).is_err() { self.dictate = !self.dictate; }
+                if !self.dictate && self.dictation.is_some() { self.stop_listening(); }
+                self.bind_typing();
+            }
+            if ui.checkbox(&mut self.tidy,"Tidy up long dictation").on_hover_text("Send pieces over 40 words to the selected model for punctuation.").changed()
+                && preference("tidy-dictation",self.tidy).is_err() {
+                self.tidy = !self.tidy;
+            }
+            if self.dictate && self.shortcut == "Ctrl-Alt-Space" {
+                ui.small("Ctrl-Alt-Space opens the bar");
+            } else if self.dictate && !self.typing_key.status.starts_with("Global shortcut active") {
+                ui.small("Shortcut unavailable · Say “type what I say”");
+            }
+        });
+    }
+
+    pub(super) fn agent_choice(&mut self, ui: &mut egui::Ui) {
+        if let Some(agents) = self.agents.as_array() {
+            for entry in agents {
+                let id = entry["id"].as_str().unwrap_or_default();
+                if entry["available"] != true {
+                    continue;
+                }
+                if ui
+                    .selectable_value(
+                        &mut self.provider,
+                        id.into(),
+                        entry["name"].as_str().unwrap_or_default(),
+                    )
+                    .changed()
+                {
+                    self.model = if id == "ollama" {
+                        entry["models"][0]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned()
+                    } else {
+                        String::new()
+                    };
+                }
+                if self.provider == id {
+                    if id != "ollama" {
+                        ui.selectable_value(
+                            &mut self.model,
+                            String::new(),
+                            entry["usual"].as_str().map_or("Default".into(), |m| format!("Default ({m})")),
+                        );
+                    }
+                    for model in entry["models"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str())
+                    {
+                        ui.selectable_value(
+                            &mut self.model,
+                            model.to_owned(),
+                            model,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Standing wishes, and what is remembered.
+    pub(super) fn instructions(&mut self, ui: &mut egui::Ui) {
+        use crate::agent::instructions::{self, MAX_CHARS};
+        let ctx = ui.ctx().clone();
+        super::window::part(ui, "My instructions", |ui| {
+            let edit = egui::TextEdit::multiline(&mut self.instructions_draft).hint_text("Use the mail app of this computer. Answer in German.").desired_width(f32::INFINITY).desired_rows(4);
+            if ui.add(edit).changed() && self.instructions_draft.chars().count() > MAX_CHARS { self.instructions_draft = self.instructions_draft.chars().take(MAX_CHARS).collect(); }
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    match instructions::save(&self.instructions_draft) {
+                        Ok(saved) => { self.instructions_draft = saved; self.result = "Instructions saved.".into(); }
+                        Err(_) => self.result = "Could not save instructions.".into(),
+                    }
+                }
+                ui.weak(format!("Sent with every task. They never approve a risky step. {} / {MAX_CHARS}", self.instructions_draft.chars().count()));
+            });
+        });
+        super::window::part(ui, "What it remembers", |ui| {
+            if self.memory_facts.is_empty() { ui.weak("Nothing yet. Say “remember that I am vegetarian”."); }
+            let mut forget = None;
+            for fact in &self.memory_facts {
+                ui.horizontal_wrapped(|ui| { if ui.small_button("Forget").clicked() { forget = Some(fact.clone()); } ui.label(drawable(&ctx, fact)); });
+            }
+            if let Some(fact) = forget {
+                let mut m = crate::agent::memory::Memory::load();
+                if m.forget_fact(&fact) { self.memory_facts = m.all_facts(); }
+            }
+            if !self.forgets { self.forgets = ui.button("Forget everything…").clicked(); return; }
+            ui.label("Everything it remembers and the log of your last tasks are deleted.");
+            ui.horizontal(|ui| {
+                if ui.button("Forget everything").clicked() {
+                    self.forgets = false;
+                    crate::agent::memory::Memory::load().clear();
+                    crate::agent::diary::clear();
+                    self.memory_facts.clear();
+                }
+                if ui.button("Keep").clicked() { self.forgets = false; }
+            });
+        });
+    }
+
+    pub(super) fn look_setting(&mut self, ui: &mut egui::Ui) {
         use crate::ui::look::{Color, CursorSpeed, WordSize};
-        ui.menu_button("Look", |ui| {
+        super::window::part(ui, "Cursor and drawings", |ui| {
             let before = self.look;
             ui.small("Colour");
-            for c in Color::ALL {
+            ui.horizontal_wrapped(|ui| for c in Color::ALL {
                 ui.selectable_value(&mut self.look.color, c, c.label());
-            }
+            });
             ui.separator();
             ui.small("Words on screen");
-            for s in WordSize::ALL {
+            ui.horizontal_wrapped(|ui| for s in WordSize::ALL {
                 ui.selectable_value(&mut self.look.size, s, s.label());
-            }
+            });
             ui.separator();
             ui.small("Cursor speed");
-            for sp in CursorSpeed::ALL {
+            ui.horizontal_wrapped(|ui| for sp in CursorSpeed::ALL {
                 ui.selectable_value(&mut self.look.speed, sp, sp.label());
-            }
+            });
             if self.look != before {
                 if self.look.save().is_err() {
                     self.result = "Could not save look settings.".into();
@@ -593,86 +620,11 @@ impl Bar {
         });
     }
 
-    fn show_instructions(&mut self, ctx: &egui::Context) {
-        if !self.instructions_open { return; }
-        let mut close = false;
-        let mut save = false;
-        let mut clear = false;
-        let mut forget_fact: Option<String> = None;
-        let mut forget_all = false;
-        let builder = egui::ViewportBuilder::default()
-            .with_title("My instructions").with_inner_size([520., 420.]);
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("my-instructions"), builder, |ctx, kind| {
-            close |= ctx.input(|i| i.viewport().close_requested());
-            let show = |ui: &mut egui::Ui| {
-                ui.label("Sent with every task as your own wishes. They never approve risky steps or turn off questions.");
-                let count = self.instructions_draft.chars().count();
-                ui.small(format!("{count} / {} characters", crate::agent::instructions::MAX_CHARS));
-                egui::ScrollArea::vertical().id_salt("inst-edit").max_height(150.).show(ui, |ui| {
-                    let edit = egui::TextEdit::multiline(&mut self.instructions_draft)
-                        .hint_text("Use the mail app of this computer. Answer in German.")
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(6);
-                    if ui.add(edit).changed() && self.instructions_draft.chars().count() > crate::agent::instructions::MAX_CHARS {
-                        self.instructions_draft = self.instructions_draft.chars().take(crate::agent::instructions::MAX_CHARS).collect();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() { save = true; }
-                    if ui.button("Clear").clicked() { clear = true; }
-                    if ui.button("Close").clicked() { close = true; }
-                });
-                if !self.memory_facts.is_empty() {
-                    ui.separator();
-                    ui.small("What Openfall remembers:");
-                    egui::ScrollArea::vertical().id_salt("inst-mem").max_height(120.).show(ui, |ui| {
-                        for fact in &self.memory_facts {
-                            ui.horizontal(|ui| {
-                                ui.label(drawable(ctx, fact));
-                                if ui.small_button("Remove").clicked() {
-                                    forget_fact = Some(fact.clone());
-                                }
-                            });
-                        }
-                    });
-                    if ui.small_button("Forget everything").clicked() { forget_all = true; }
-                }
-            };
-            if kind == egui::ViewportClass::Embedded {
-                egui::Window::new("My instructions").show(ctx, show);
-            } else {
-                egui::CentralPanel::default().show(ctx, show);
-            }
-        });
-        if save {
-            match crate::agent::instructions::save(&self.instructions_draft) {
-                Ok(saved) => { self.instructions_draft = saved; self.result = "Instructions saved.".into(); close = true; }
-                Err(_) => { self.result = "Could not save instructions.".into(); }
-            }
-        }
-        if clear {
-            self.instructions_draft.clear();
-            let _ = crate::agent::instructions::save("");
-            self.result = "Instructions cleared.".into();
-        }
-        if let Some(fact) = forget_fact {
-            let mut m = crate::agent::memory::Memory::load();
-            if m.forget_fact(&fact) { self.memory_facts = m.all_facts(); }
-        }
-        if forget_all {
-            let mut m = crate::agent::memory::Memory::load();
-            m.clear();
-            crate::agent::diary::clear();
-            self.memory_facts.clear();
-        }
-        if close { self.instructions_open = false; }
-    }
-
-    fn voice_setting(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn voice_setting(&mut self, ui: &mut egui::Ui) {
         #[cfg(not(feature = "mic"))]
         ui.label("Only my voice is unavailable in this build.");
         #[cfg(feature = "mic")]
-        ui.menu_button("Only my voice", |ui| {
+        super::window::part(ui, "Only my voice", |ui| {
             if let Some(samples) = &self.voice_enrollment {
                 ui.label(format!("Say short sentence {} of 3.", samples.len() + 1));
                 if ui.button("Cancel").clicked() {
@@ -713,38 +665,6 @@ impl Bar {
                 }
             }
         });
-    }
-
-    fn show_diary(&mut self, ctx: &egui::Context) {
-        let Some(text) = self.diary.as_deref() else { return };
-        let mut close = false;
-        let mut clear = false;
-        let builder = egui::ViewportBuilder::default()
-            .with_title("What Openfall did lately").with_inner_size([680., 450.]);
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("task-log"), builder, |ctx, kind| {
-            close |= ctx.input(|i| i.viewport().close_requested());
-            let show = |ui: &mut egui::Ui| {
-                ui.label("Your last tasks, their steps, and what happened. This log stays on this device.");
-                ui.horizontal(|ui| {
-                    if ui.button("Close").clicked() { close = true; }
-                    if ui.button("Copy").clicked() { ctx.copy_text(text.to_owned()); }
-                    if ui.button("Clear").clicked() { clear = true; }
-                });
-                egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(drawable(ctx, text)).monospace()).selectable(true));
-                });
-            };
-            if kind == egui::ViewportClass::Embedded {
-                egui::Window::new("What Openfall did lately").show(ctx, show);
-            } else {
-                egui::CentralPanel::default().show(ctx, show);
-            }
-        });
-        if clear {
-            crate::agent::diary::clear();
-            self.diary = Some(crate::agent::diary::show(30));
-        }
-        if close { self.diary = None; }
     }
 
     /// Draw stacked non-focusing live preview cards in the lower-right corner of the screen.

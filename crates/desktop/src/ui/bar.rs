@@ -190,9 +190,10 @@ struct Bar {
     #[cfg(feature = "mic")]
     ear_worker: Option<crate::voice::ear::Worker>,
     voice_consent: bool,
-    diary: Option<String>,
+    window: window::Window,
+    /// Asked once before everything is forgotten.
+    forgets: bool,
     look: crate::ui::look::Look,
-    instructions_open: bool,
     instructions_draft: String,
     memory_facts: Vec<String>,
     extras: menu::MenuExtras,
@@ -748,8 +749,7 @@ impl Bar {
         }
     }
 
-    fn tools(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Linked devices…").clicked() { self.linked.open = true; }
+    fn monitor_choice(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Bar monitor", |ui| {
             #[cfg(target_os = "linux")]
             if super::kept_in_place() {
@@ -763,6 +763,8 @@ impl Bar {
                 }
             }
         });
+    }
+    fn seeing(&mut self, ui: &mut egui::Ui) {
         if let Some(step) = self.practice {
             ui.heading("Practice Notes");
             ui.small("Local simulation · No files are changed.");
@@ -802,15 +804,22 @@ impl Bar {
             }
             return;
         }
-        if self.pulling {
-            ui.label(&self.setup);
-            return;
-        }
         if ui.button("Show what the agent sees").clicked() {
             self.preview = Some("Switch to the target window within 3 seconds…".into());
             self.preview_at = Some(Instant::now() + Duration::from_secs(3));
         }
         if ui.button("Practice").clicked() { self.practice = Some(0); }
+        if ui.checkbox(&mut self.checks, "Check uncertain actions with AI").changed() {
+            if preference("checks-off", !self.checks).is_err() { self.checks = !self.checks; }
+            self.drop_check();
+            self.drop_warm();
+        }
+    }
+    fn local_model(&mut self, ui: &mut egui::Ui) {
+        if self.pulling {
+            ui.label(&self.setup);
+            return;
+        }
         if ui.button("Set up a local model").clicked() {
             self.setup.clear();
             let tx = self.send.clone();
@@ -844,13 +853,10 @@ impl Bar {
         if self.setup == "Ollama is not installed." {
             ui.hyperlink_to("Download Ollama", "https://ollama.com/download");
         }
-        if ui.checkbox(&mut self.checks, "Check uncertain actions with AI").changed() {
-            if preference("checks-off", !self.checks).is_err() { self.checks = !self.checks; }
-            self.drop_check();
-            self.drop_warm();
-        }
-        #[cfg(feature = "realtime")]
-        if ui.checkbox(&mut self.ext, "Browser extension (optional)").changed() {
+    }
+    #[cfg(feature = "realtime")]
+    fn extension(&mut self, ui: &mut egui::Ui) {
+        if ui.checkbox(&mut self.ext, "Use the extension").changed() {
             let targets = crate::browser::bridge::default_targets();
             let res = crate::browser::bridge::state_dir().and_then(|dir| {
                 if self.ext {
@@ -866,6 +872,8 @@ impl Bar {
             });
             if res.is_err() { self.ext = !self.ext; }
         }
+    }
+    fn updates(&mut self, ui: &mut egui::Ui) {
         if ui.checkbox(&mut self.updates, "Check for updates daily").changed() {
             if preference("updates-off", !self.updates).is_err() {
                 self.updates = !self.updates;
@@ -875,6 +883,9 @@ impl Bar {
                 self.release = None;
             }
         }
+        self.update_now(ui);
+    }
+    fn update_now(&mut self, ui: &mut egui::Ui) {
         if self.updating { ui.label("Updating… Openfall opens again by itself."); }
         else if let Some(url) = self.release.clone() {
             let tag = url.rsplit('/').next().unwrap_or_default().to_owned();
@@ -886,7 +897,6 @@ impl Bar {
                 std::thread::spawn(move || { let _ = tx.send(Event::Updated(crate::net::upgrade::install(&tag, std::process::id()))); ctx.request_repaint(); });
             }
         }
-        ui.separator();
     }
 
     fn key(&self) -> (String, String) {
@@ -1696,6 +1706,8 @@ mod view;
 mod movie;
 mod picture;
 mod keys;
+mod activity;
+mod window;
 mod linked;
 pub(super) mod mini;
 
@@ -1854,9 +1866,9 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 #[cfg(feature = "mic")]
                 ear_worker: None,
                 voice_consent: false,
-                diary: None,
+                window: window::Window::default(),
+                forgets: false,
                 look: if review { crate::ui::look::Look::default() } else { crate::ui::look::Look::load() },
-                instructions_open: false,
                 instructions_draft: String::new(),
                 memory_facts: Vec::new(),
                 extras: {

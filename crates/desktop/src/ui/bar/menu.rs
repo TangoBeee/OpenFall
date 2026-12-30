@@ -1,4 +1,4 @@
-//! Extra menu rows for the Windows and Linux bar: Memory, Preview/Guide, API spending,
+//! Parts of the window of the Windows and Linux bar: Memory, Preview/Guide, API spending,
 //! External tools, App notes, and Workflows. Cached on menu open so update() never reads disk per frame.
 use crate::{
     agent::{app_notes, memory::Memory, workflows},
@@ -7,6 +7,7 @@ use crate::{
     mcp::client::config::{config_path, remove_server_in, split_command, ServerConfig, ToolsConfig},
     providers::limit,
 };
+use super::window::part;
 use eframe::egui;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -61,7 +62,6 @@ impl Default for MenuExtras {
 
 pub(super) struct MenuCtx<'a> {
     pub result: &'a mut String,
-    pub diary: &'a mut Option<String>,
     pub memory_facts: &'a mut Vec<String>,
     pub start_task: &'a mut Option<String>,
 }
@@ -79,20 +79,8 @@ impl MenuExtras {
         self.loaded = true;
     }
 
-    pub(super) fn draw(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
-        if !self.loaded {
-            self.refresh();
-        }
-        self.draw_memory(ui, m);
-        self.draw_preview_mode(ui, m);
-        self.draw_spending(ui, m);
-        self.draw_external_tools(ui, m);
-        self.draw_app_notes(ui, m);
-        self.draw_workflows(ui, m);
-    }
-
-    fn draw_memory(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
-        ui.menu_button("Memory", |ui| {
+    pub(super) fn draw_memory(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
+        part(ui, "Memory", |ui| {
             let mut on = self.memory_on;
             if ui.checkbox(&mut on, "Remember between tasks").changed() {
                 let mut mem = Memory::load();
@@ -104,24 +92,16 @@ impl MenuExtras {
                 self.memory_on = on;
                 *m.result = if on { "Memory is on.".into() } else { "Memory is off.".into() };
             }
-            if ui.add_enabled(self.memory_on, egui::Button::new("What Openfall did lately…")).clicked() {
-                *m.diary = Some(crate::agent::diary::show(30));
-                ui.close_menu();
-            }
+            ui.weak("What you told it and what it learned. It stays on this computer. Off also deletes the log.");
         });
     }
 
-    fn draw_preview_mode(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
-        let label = match self.run_mode {
-            Mode::Run => "Preview",
-            Mode::DryRun => "Preview · Dry run",
-            Mode::Guide => "Preview · Guide",
-        };
-        ui.menu_button(label, |ui| {
+    pub(super) fn draw_preview_mode(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
+        part(ui, "On a request, Openfall", |ui| {
             let before = self.run_mode;
-            ui.selectable_value(&mut self.run_mode, Mode::Run, "Off");
-            ui.selectable_value(&mut self.run_mode, Mode::DryRun, "Preview (dry run)");
-            ui.selectable_value(&mut self.run_mode, Mode::Guide, "Guide me");
+            ui.selectable_value(&mut self.run_mode, Mode::Run, "Does it");
+            ui.selectable_value(&mut self.run_mode, Mode::DryRun, "Only says what it would do");
+            ui.selectable_value(&mut self.run_mode, Mode::Guide, "Shows me how");
             if self.run_mode != before {
                 if cli_mem::save_bar_mode(self.run_mode).is_err() {
                     self.run_mode = before;
@@ -137,8 +117,10 @@ impl MenuExtras {
         });
     }
 
-    fn draw_spending(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
-        ui.menu_button(format!("API spending today · {}", self.spending), |ui| {
+    pub(super) fn draw_spending(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
+        part(ui, "API spending today", |ui| {
+            ui.label(&self.spending);
+            ui.weak("Daily limit in US dollars, or off");
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.limit_draft).desired_width(110.).hint_text("5.00 or off"));
                 if ui.button("Save").clicked() {
@@ -166,8 +148,8 @@ impl MenuExtras {
         });
     }
 
-    fn draw_external_tools(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
-        ui.menu_button("External tools", |ui| {
+    pub(super) fn draw_external_tools(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
+        part(ui, "Tools from others (MCP)", |ui| {
             let mut on = self.tools.enabled;
             if ui.checkbox(&mut on, "Enable external tools").changed() {
                 if let Some(path) = config_path() {
@@ -252,8 +234,8 @@ impl MenuExtras {
         });
     }
 
-    fn draw_app_notes(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
-        ui.menu_button("App notes", |ui| {
+    pub(super) fn draw_app_notes(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
+        part(ui, "For one app", |ui| {
             let mut remove: Option<String> = None;
             for (app, note) in &self.app_notes {
                 ui.horizontal(|ui| {
@@ -298,8 +280,8 @@ impl MenuExtras {
         });
     }
 
-    fn draw_workflows(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
-        ui.menu_button("Workflows", |ui| {
+    pub(super) fn draw_workflows(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
+        part(ui, "Saved workflows", |ui| {
             let mut forget: Option<String> = None;
             let mut run_req: Option<(String, Vec<(String, String)>)> = None;
             for (name, params) in &self.workflows {

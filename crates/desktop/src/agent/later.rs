@@ -33,6 +33,9 @@ pub struct Task {
     /// The next piece of the job (see `job`). It stays until the job is over or paused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub job: bool,
+    /// True while a piece is running on a lease, false while waiting between looks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) leased: bool,
     /// Seconds since 1970.
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -471,7 +474,7 @@ impl Later {
         let told = format!("Got it ⏰ {}: {}", told(&plan.when, now), crate::engine::session::clip(&plan.text, 90));
         let asleep = !plan.remind && plan.when.at - now >= Duration::minutes(10);
         let id = self.all.iter().map(|t| t.id).max().unwrap_or(0).saturating_add(1).max(Local::now().timestamp_micros() as u64);
-        self.all.push(Task { id, event, spoken, job: false, paused: false, recent: vec![], at: plan.when.at.timestamp(), every: plan.when.every, text: plan.text, remind: plan.remind, place });
+        self.all.push(Task { id, event, spoken, job: false, leased: false, paused: false, recent: vec![], at: plan.when.at.timestamp(), every: plan.when.every, text: plan.text, remind: plan.remind, place });
         self.save()?;
         #[cfg(target_os = "android")]
         if plan.remind && std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
@@ -481,19 +484,26 @@ impl Later {
             else if asleep { " (while the computer is awake and unlocked)." } else { "" })
     }
     /// When the job goes on, or that it does not for now.
-    pub fn job_at(&mut self, at: Option<i64>) -> Result<(), String> {
+    pub fn job_at(&mut self, at: Option<i64>) -> Result<(), String> { self.job_arm(at, false, false) }
+    pub fn job_lease(&mut self, at: i64) -> Result<(), String> { self.job_arm(Some(at), true, false) }
+    /// Reschedule after a piece ends without undoing a stop that happened meanwhile.
+    pub fn job_reschedule(&mut self, at: Option<i64>) -> Result<(), String> { self.job_arm(at, false, true) }
+    fn job_arm(&mut self, at: Option<i64>, leased: bool, only_if_armed: bool) -> Result<(), String> {
         let _lock = crate::engine::acting_lock::transaction("later.lock")?;
         self.read();
         match (at, self.all.iter().position(|t| t.job)) {
-            (Some(at), Some(i)) => self.all[i].at = at,
+            (Some(at), Some(i)) => { self.all[i].at = at; self.all[i].leased = leased; }
+            (Some(_), None) if only_if_armed => return Ok(()),
             (Some(at), None) => {
                 let id = self.all.iter().map(|t| t.id).max().unwrap_or(0).saturating_add(1).max(Local::now().timestamp_micros() as u64);
-                self.all.push(Task { id, event: None, spoken: true, job: true, paused: false, recent: vec![], at, every: None, text: super::job::GO.into(), remind: false, place: None });
+                self.all.push(Task { id, event: None, spoken: true, job: true, leased, paused: false, recent: vec![], at, every: None, text: super::job::GO.into(), remind: false, place: None });
             }
             (None, Some(i)) => { self.all.remove(i); }
             (None, None) => return Ok(()),
         }
-        self.save()
+        self.save()?;
+        if at.is_some() && std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}timer"); }
+        Ok(())
     }
     pub fn job_next(&self) -> Option<i64> { self.all.iter().find(|t| t.job).map(|t| t.at) }
     pub fn cancel(&mut self, id: u64) -> bool {

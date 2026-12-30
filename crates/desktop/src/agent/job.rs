@@ -19,6 +19,7 @@ const LONGEST: i64 = 240;
 const HOURLY: usize = 40;
 const TRIES: u8 = 2;
 const KEPT: usize = 120;
+const MORE: usize = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -41,63 +42,84 @@ pub struct Job {
     trouble: u32,
     #[serde(default)]
     ended: bool,
+    /// What the person said when they had done their part: what waited for them is taken up with the next piece.
+    #[serde(default)]
+    back: Option<String>,
 }
 #[derive(Debug, PartialEq)]
-pub enum Wish { New { words: String, until: Option<i64> }, Go, Add(String), Pause, End, Status }
+pub enum Wish { New { words: String, until: Option<i64> }, Go, Back(String), Add(String), Pause, End, Status }
 #[derive(Debug, PartialEq)]
 enum Next { Work, Wait(i64), End(String) }
 
 // ---- What the person says.
 
-const LEADS: &[&str] = &["your job is", "your job today is", "your job for today is", "your job now is", "your job from now on is", "your job today", "your job", "here is your job", "here's your job", "heres your job", "start a job", "new job", "do this job", "work for me"];
+const LEADS: &[&str] = &["your job is", "your job today is", "your job for today is", "your job for the day is", "your job tonight is", "your job now is", "your job from now on is", "your job today", "your job", "here is your job", "here's your job", "heres your job", "start a job", "new job", "do this job", "work for me"];
 /// Only with a word that it is for hours.
-const LONG: &[&str] = &["work", "act", "be", "handle", "manage", "take care of", "look after", "keep", "do my", "answer my", "run my", "watch over", "help me with"];
+const LONG: &[&str] = &["work", "act", "be my", "handle", "manage", "take care of", "look after", "keep", "do my", "answer my", "run my", "watch over", "help me with"];
 
 /// Could it become one with its last words? Nothing is begun before those are there.
 pub fn perhaps(text: &str) -> bool {
-    let low = start(text).to_lowercase();
-    LEADS.iter().chain(LONG).any(|l| begins(&low, l)) && !small(&low) || low.contains("the job")
+    let low = start(text).to_lowercase().replace('’', "'");
+    LEADS.iter().chain(LONG).any(|l| begins(&low, l)) && !small(&low)
+        || low.contains("the job") || low.contains("your job") || low.contains("my job")
+        || low.contains("job status") || low.starts_with("stop work")
 }
 fn start(text: &str) -> &str {
     let mut t = super::early::trim_fillers(text).trim();
-    for lead in ["okay ", "ok ", "so ", "now ", "please ", "i want you to ", "can you ", "could you "] {
-        if let Some(rest) = t.get(..lead.len()).filter(|b| b.eq_ignore_ascii_case(lead)).map(|_| &t[lead.len()..]) { t = rest.trim(); }
+    loop {
+        let before = t;
+        for lead in ["okay ", "ok ", "so ", "now ", "please ", "i want you to ", "can you ", "could you "] {
+            if let Some(rest) = t.get(..lead.len()).filter(|b| b.eq_ignore_ascii_case(lead)).map(|_| &t[lead.len()..]) {
+                t = rest.trim_start_matches([',', ' ']).trim();
+            }
+        }
+        if t == before { return t; }
     }
-    t
 }
 fn begins(low: &str, lead: &str) -> bool { low.strip_prefix(lead).is_some_and(|r| r.is_empty() || r.starts_with([' ', ':', ','])) }
-/// A game that is played on and a chat that is watched have a way of their own.
-fn small(low: &str) -> bool { ["keep playing", "keep replying", "keep an eye", "keep watching", "keep talking", "keep listening", "keep it", "be quiet", "be careful"].iter().any(|s| low.starts_with(s)) }
+/// A game that is played on, a chat that is watched, or a setting for the screen has a way of its own.
+fn small(low: &str) -> bool {
+    ["work out", "keep playing", "keep replying", "keep an eye", "keep watching", "keep talking", "keep listening",
+        "keep it", "keep this", "keep that", "keep me", "keep the screen", "keep my screen", "keep the computer", "keep my mac",
+        "be quiet", "be careful"].iter().any(|s| low.starts_with(s))
+}
 
 pub fn wish(text: &str, now: DateTime<Local>) -> Option<Wish> {
-    let text = start(text);
-    let low = text.to_lowercase().replace('’', "'");
+    let text = start(text).replace('’', "'");
+    let low = text.to_lowercase();
     let plain = low.trim_end_matches(['.', '!', '?']).trim();
     match plain {
-        "go on with the job" | "go on with my job" | "go on with your job" | "continue the job" | "continue with the job" | "resume the job" | "carry on with the job" | "keep going with the job" | "continue your job" | "go back to the job" => return Some(Wish::Go),
-        "pause the job" | "stop the job" | "stop your job" | "pause your job" | "stop working" | "stop work" | "stop working on the job" | "take a break from the job" => return Some(Wish::Pause),
-        "end the job" | "cancel the job" | "forget the job" | "the job is over" | "the job is done" | "drop the job" | "you can end the job" => return Some(Wish::End),
-        "how is the job going" | "how's the job going" | "how is the job" | "how's the job" | "how's your job going" | "how is your job going" | "job status" | "status of the job" | "what's left of the job" | "what is left of the job" | "how far is the job" | "how far are you with the job" => return Some(Wish::Status),
+        "go on with the job" | "go on with my job" | "go on with your job" | "continue the job" | "continue with the job" | "continue my job" | "resume the job" | "resume my job" | "resume your job" | "resume job" | "carry on with the job" | "keep going with the job" | "continue your job" | "go back to the job" => return Some(Wish::Go),
+        "pause the job" | "pause my job" | "pause job" | "stop the job" | "stop my job" | "stop job" | "stop your job" | "pause your job" | "stop working" | "stop work" | "stop working on the job" | "take a break from the job" => return Some(Wish::Pause),
+        "end the job" | "end my job" | "end your job" | "cancel the job" | "cancel my job" | "cancel your job" | "forget the job" | "the job is over" | "the job is done" | "drop the job" | "quit the job" | "done with the job" | "we're done with the job" | "you can end the job" => return Some(Wish::End),
+        "how is the job going" | "how's the job going" | "how is my job going" | "how's my job going" | "how is the job" | "how's the job" | "how's your job going" | "how is your job going" | "job status" | "what is the job status" | "what's the job status" | "whats the job status" | "status of the job" | "status of my job" | "what's the status of the job" | "what is the status of the job" | "what's left of the job" | "what is left of the job" | "how far is the job" | "how far are you with the job" => return Some(Wish::Status),
         _ => {}
     }
-    for lead in ["add to the job", "add this to the job", "also for the job", "for the job"] {
-        if begins(plain, lead) {
+    // "I signed in, go on with the job."
+    if let Some(said) = ["go on with the job", "continue the job", "continue with the job", "resume the job", "carry on with the job"].iter().find_map(|end| plain.strip_suffix(end)) {
+        let said = said.trim_end_matches([' ', ',', '.', ';', '!']).trim_end_matches(" and").trim_end_matches(" now").trim_end_matches([' ', ',']);
+        let mine = ["i ", "i'm ", "i've ", "it's ", "it is ", "that's ", "that is ", "done", "yes"].iter().any(|b| said.starts_with(b)) && !["don't", "do not", "never", "want", "can't"].iter().any(|n| said.contains(n));
+        return (mine && !text.ends_with('?')).then(|| Wish::Back(clip(said, 300)));
+    }
+    for lead in ["add to the job", "add to my job", "add to your job", "add this to the job", "add this to my job", "add this to your job", "also add to the job", "also for the job", "for the job"] {
+        if begins(plain, lead) && text.get(..lead.len()).is_some_and(|p| p.eq_ignore_ascii_case(lead)) {
             let rest = tidy(text.get(lead.len()..)?);
             return (!rest.is_empty()).then_some(Wish::Add(rest));
         }
     }
-    let until = until(text, now);
+    let until = until(&text, now);
     if let Some(lead) = LEADS.iter().filter(|l| begins(plain, l)).max_by_key(|l| l.len()) {
         // "New job openings in Pune" is something to look for.
         let sure = !matches!(*lead, "new job" | "your job" | "your job today" | "start a job" | "work for me") || low[lead.len()..].starts_with([':', ',']) || until.is_some();
+        if !text.get(..lead.len()).is_some_and(|p| p.eq_ignore_ascii_case(lead)) { return None; }
         let rest = tidy(text.get(lead.len()..)?);
         if !sure || rest.split_whitespace().count() < 2 || text.ends_with('?') { return None; }
         return Some(Wish::New { words: rest, until });
     }
     let hours = until.is_some_and(|u| u - now.timestamp() >= 1800)
-        || ["all day", "whole day", "entire day", "all night", "overnight", "whole night", "until i say stop", "until i tell you to stop", "till i say stop", "until i stop you", "forever", "all the time"].iter().any(|p| plain.contains(p));
+        || ["all day", "whole day", "entire day", "all night", "overnight", "whole night", "until i say stop", "until i tell you to stop", "till i say stop", "until i stop you"].iter().any(|p| plain.contains(p));
     (hours && !small(plain) && !text.ends_with('?') && plain.split_whitespace().count() > 3 && LONG.iter().any(|l| begins(plain, l)))
-        .then(|| Wish::New { words: tidy(text), until })
+        .then(|| Wish::New { words: tidy(&text), until })
 }
 fn tidy(s: &str) -> String { clip(s.trim().trim_start_matches([':', ',', '-']).trim(), 1500) }
 
@@ -151,11 +173,19 @@ impl Job {
     /// One that was begun when the computer went off is there to be done, with a look at how far it came.
     fn wake(&mut self) {
         for p in self.pieces.iter_mut().filter(|p| p.state == State::Doing) {
-            (p.state, p.note) = if p.tries < TRIES + 1 { (State::Todo, "it was cut off in the middle".into()) } else { (State::Failed, "it was cut off again and again".into()) };
+            (p.state, p.note) = if p.tries < TRIES { (State::Todo, "it was cut off in the middle".into()) } else { (State::Failed, "it was cut off again and again".into()) };
+        }
+        if let Some(said) = self.back.take() {
+            for p in self.pieces.iter_mut().filter(|p| p.state == State::Person) {
+                (p.state, p.tries, p.note) = (State::Todo, 0, clip(&format!("it waited for the person ({}). They say now: {said}", p.note), 400));
+            }
         }
         let over = self.pieces.len().saturating_sub(KEPT);
         let mut left = over;
         self.pieces.retain(|p| { let go = left > 0 && matches!(p.state, State::Done | State::Failed); left -= usize::from(go); !go });
+        if left > 0 {
+            self.pieces.retain(|p| { let go = left > 0 && p.state == State::Person; left -= usize::from(go); !go });
+        }
     }
 
     /// What the planner is asked.
@@ -229,7 +259,7 @@ impl Job {
         if failed > 0 { s += &format!(", {failed} did not work"); }
         s += ".";
         if person > 0 {
-            s += "\nWaiting for you:";
+            s += "\nWaiting for you (then say “I did it, go on with the job”):";
             for p in self.pieces.iter().filter(|p| p.state == State::Person).take(5) { s += &format!("\n• {}", clip(&p.note, 140)); }
         }
         s
@@ -246,7 +276,7 @@ impl Job {
         if let Some(u) = self.until { s += &format!(", until {}", later::moment(u).format("%H:%M")); }
         s += ".";
         if self.count(State::Person) > 0 {
-            s += "\nWaiting for you:";
+            s += "\nWaiting for you (then say “I did it, go on with the job”):";
             for p in self.pieces.iter().filter(|p| p.state == State::Person).take(5) { s += &format!("\n• {}", clip(&p.note, 140)); }
         }
         s
@@ -254,42 +284,69 @@ impl Job {
 }
 
 /// A job as the person gives it, for tests that let a real model do one.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn given(path: &Path, words: &str) { Job { words: words.into(), began: Local::now().timestamp(), ..Default::default() }.save(path).unwrap(); }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn told_of(path: &Path) -> String { load(path).unwrap().unwrap().pieces.iter().map(|p| format!("{:?} {}: {} -> {}", p.state, p.tries, p.text, p.note)).collect::<Vec<_>>().join("\n") }
 
 // ---- What happens.
 
 /// Kept while a piece runs, for the case that the computer goes off: then it goes on after that time.
 pub const LEASE: i64 = 900;
+pub(crate) fn running() -> bool { crate::engine::acting_lock::acquire_named("job-run.lock").is_err() }
 fn arm(at: Option<i64>) -> Result<()> { later::Later::load().job_at(at) }
+/// Merge concurrent `add` / `end` updates under `job.lock` before writing. Returns false if a new job replaced it.
+fn save_merged(job: &mut Job, path: &Path) -> Result<bool> {
+    let _lock = crate::engine::acting_lock::transaction("job.lock")?;
+    if let Some(newer) = load(path)? {
+        if newer.began != job.began || newer.words != job.words { return Ok(false); }
+        job.more = newer.more;
+        job.ended |= newer.ended;
+        job.back = newer.back;
+    }
+    job.save(path)?;
+    Ok(true)
+}
+/// Update `job.json` under `job.lock` so a running piece and another process never overwrite each other.
+fn told_at(path: &Path, wish: &Wish, now: DateTime<Local>) -> Result<Option<String>> {
+    let _lock = crate::engine::acting_lock::transaction("job.lock")?;
+    if let Wish::New { words, until } = wish {
+        if super::is_private() { return Err("Private work cannot become a job.".into()); }
+        // The newest words count: it takes the place of the one before.
+        Job { words: words.clone(), until: *until, began: now.timestamp(), ..Default::default() }.save(path)?;
+        return Ok(None);
+    }
+    let Some(mut job) = load(path)? else { return Ok(Some("There is no job yet. Say “your job today is …”, and what I should do.".into())) };
+    Ok(match wish {
+        Wish::Status => Some(job.status(later::Later::load().job_next(), now)),
+        Wish::Pause => Some("Paused 👍 Say “go on with the job” when I should continue.".into()),
+        Wish::End => { job.ended = true; job.save(path)?; Some(job.report("Okay, that was it 👍")) }
+        Wish::Add(more) => {
+            if job.more.len() >= MORE { return Ok(Some("That job already has too many additions. Start a new job instead.".into())); }
+            job.more.push(clip(more, 400));
+            job.ended = false;
+            if job.until.is_some_and(|u| u <= now.timestamp()) { job.until = None; }
+            job.save(path)?;
+            Some("Added to the job 👍".into())
+        }
+        Wish::Back(said) => { (job.back, job.ended) = (Some(said.clone()), false); job.save(path)?; Some("Thanks 👍 I go on with it.".into()) }
+        Wish::Go if job.ended => Some("That job is over. Tell me a new one: “your job today is …”.".into()),
+        Wish::Go | Wish::New { .. } => None,
+    })
+}
 
 /// What is said of it without any work. None when there is work to do now.
 pub fn told(wish: &Wish, now: DateTime<Local>) -> Result<Option<String>> {
     let path = path().ok_or("No settings directory")?;
-    if let Wish::New { words, until } = wish {
-        if super::is_private() { return Err("Private work cannot become a job.".into()); }
-        // The newest words count: it takes the place of the one before.
-        Job { words: words.clone(), until: *until, began: now.timestamp(), ..Default::default() }.save(&path)?;
-        arm(Some(now.timestamp() + LEASE))?;
-        return Ok(None);
+    let reply = told_at(&path, wish, now)?;
+    match wish {
+        Wish::New { .. } | Wish::Go if reply.is_none() => later::Later::load().job_lease(now.timestamp() + LEASE)?,
+        Wish::Pause | Wish::End => arm(None)?,
+        Wish::Back(_) if !running() => arm(Some(now.timestamp()))?,
+        Wish::Add(_) if reply.as_deref() == Some("Added to the job 👍") && !running() => arm(Some(now.timestamp()))?,
+        _ => {}
     }
-    let Some(mut job) = load(&path)? else { return Ok(Some("There is no job yet. Say “your job today is …”, and what I should do.".into())) };
-    Ok(match wish {
-        Wish::Status => Some(job.status(later::Later::load().job_next(), now)),
-        Wish::Pause => { arm(None)?; Some("Paused 👍 Say “go on with the job” when I should continue.".into()) }
-        Wish::End => { arm(None)?; job.ended = true; job.save(&path)?; Some(job.report("Okay, that was it 👍")) }
-        Wish::Add(more) => {
-            job.more.push(clip(more, 400));
-            job.ended = false;
-            job.save(&path)?;
-            arm(Some(now.timestamp()))?;
-            Some("Added to the job 👍".into())
-        }
-        Wish::Go if job.ended => Some("That job is over. Tell me a new one: “your job today is …”.".into()),
-        Wish::Go | Wish::New { .. } => { arm(Some(now.timestamp() + LEASE))?; None }
-    })
+    Ok(reply)
 }
 /// The person pressed stop, or said it. The bar tells this apart from being closed itself.
 pub fn stopped() { let _ = arm(None); }
@@ -298,21 +355,34 @@ pub fn forget() { stopped(); if let Some(p) = path() { let _ = std::fs::remove_f
 
 /// One piece of the work: the list first where it is empty, then the next thing on it.
 pub fn work(s: &mut Session, gate: &dyn Gate, planner: impl FnOnce() -> Result<Box<dyn Model + Send>>, agent: impl FnOnce() -> Result<Box<dyn Model + Send>>) -> Result<Outcome> {
+    let Ok(_run) = crate::engine::acting_lock::acquire_named("job-run.lock") else {
+        let message = "Already working on the job.".to_string();
+        s.finish(&message);
+        return Ok(Outcome { message, ok: true });
+    };
     let path = path().ok_or("No settings directory")?;
     let (message, at) = piece(s, gate, &path, Local::now(), planner, agent)?;
     // Somebody may have paused it meanwhile: then it stays so.
-    if at.is_none() || later::Later::load().job_next().is_some() { arm(at)?; }
+    if at.is_none() || gate.check().is_ok() { later::Later::load().job_reschedule(at)?; }
     s.finish(&message);
     Ok(Outcome { message, ok: true })
 }
 pub(crate) fn piece(s: &mut Session, gate: &dyn Gate, path: &Path, now: DateTime<Local>, planner: impl FnOnce() -> Result<Box<dyn Model + Send>>, agent: impl FnOnce() -> Result<Box<dyn Model + Send>>) -> Result<(String, Option<i64>)> {
-    let mut job = load(path)?.ok_or("There is no job yet.")?;
+    let mut job = {
+        let _lock = crate::engine::acting_lock::transaction("job.lock")?;
+        let mut job = load(path)?.ok_or("There is no job yet.")?;
+        let back = job.back.is_some();
+        job.wake();
+        // Taken up once.
+        if back { job.save(path)?; }
+        job
+    };
     let at = now.timestamp();
-    job.wake();
-    let over = |job: &mut Job, text: &str| -> Result<(String, Option<i64>)> { job.ended = true; job.save(path)?; Ok((job.report(text), None)) };
+    let over = |job: &mut Job, text: &str| -> Result<(String, Option<i64>)> { job.ended = true; save_merged(job, path)?; Ok((job.report(text), None)) };
     if job.ended || job.until.is_some_and(|u| at >= u) { return over(&mut job, ""); }
     if job.pieces.iter().filter(|p| p.at > at - 3600).count() >= HOURLY {
-        return Ok(("That was a lot in one hour. I go on in 15 minutes.".into(), Some(at + 900)));
+        let next = job.until.map_or(at + 900, |u| (at + 900).min(u));
+        return Ok(("That was a lot in one hour. I go on in 15 minutes.".into(), Some(next)));
     }
     if job.next().is_none() {
         s.show.status("Planning the next steps");
@@ -323,7 +393,8 @@ pub(crate) fn piece(s: &mut Session, gate: &dyn Gate, path: &Path, now: DateTime
             Next::Work => job.trouble = 0,
             Next::Wait(until) => {
                 job.trouble = 0;
-                job.save(path)?;
+                let kept = save_merged(&mut job, path)?;
+                if !kept || job.ended { return Ok((job.report(""), None)); }
                 let until = job.until.map_or(until, |u| until.min(u));
                 return Ok((format!("Nothing to do right now. I look again at {}.", later::moment(until).format("%H:%M")), Some(until)));
             }
@@ -335,24 +406,26 @@ pub(crate) fn piece(s: &mut Session, gate: &dyn Gate, path: &Path, now: DateTime
     job.pieces[i].state = State::Doing;
     job.pieces[i].tries += 1;
     job.pieces[i].at = at;
-    job.save(path)?;
+    let kept = save_merged(&mut job, path)?;
+    if !kept || job.ended { return Ok((job.report(""), None)); }
     s.show.status(&clip(&job.pieces[i].text, 60));
     let own = job.own();
-    let piece = job.pieces[i].text.clone();
-    let done = agent().and_then(|mut model| super::with_history(s, &piece, |s| {
+    // An unrelated task from earlier in the bar must never lend permission to a job piece.
+    s.history = Default::default();
+    let done = agent().and_then(|mut model| super::with_history(s, &own, |s| {
         s.user_request = own.clone();
         s.for_job = true;
         // Its list is the division already.
         s.division.allowed = false;
-        super::plan(s, gate, &request, model.as_mut(), &mut Default::default())
+        let result = super::plan(s, gate, &request, model.as_mut(), &mut Default::default());
+        s.for_job = false;
+        result
     }));
     let end = Local::now().timestamp();
-    // What was said to it meanwhile is kept: another process may have written it down.
-    if let Some(newer) = load(path)? { (job.more, job.ended) = (newer.more, newer.ended); }
     if let Err(e) = &done {
         if gate.check().is_err() {
             (job.pieces[i].state, job.pieces[i].note) = (State::Todo, "it was cut off in the middle".into());
-            job.save(path)?;
+            let _ = save_merged(&mut job, path);
             return Err(e.clone());
         }
         // Nothing was done at all: that is the agent's trouble, not the work's.
@@ -371,24 +444,27 @@ pub(crate) fn piece(s: &mut Session, gate: &dyn Gate, path: &Path, now: DateTime
         Err(e) if e.starts_with("Denied") => { let text = job.pieces[i].text.clone(); job.settle(i, State::Person, &format!("a yes for: {}", clip(&text, 110)), end) }
         Err(e) => job.settle(i, State::Failed, &super::telling::plain_error(e), end),
     };
-    job.save(path)?;
+    let kept = save_merged(&mut job, path)?;
+    if !kept || job.ended { return Ok((message, None)); }
     // Five in a row that did not work: more of the same helps nobody.
     let last: Vec<&Piece> = { let mut l: Vec<&Piece> = job.pieces.iter().filter(|p| p.at > 0 && p.state != State::Todo).collect(); l.sort_by_key(|p| p.at); l.into_iter().rev().take(5).collect() };
-    if last.len() == 5 && last.iter().all(|p| p.state == State::Failed) {
+    if job.pieces[i].state == State::Failed && last.len() == 5 && last.iter().all(|p| p.state == State::Failed) {
         return Ok((format!("Five things in a row did not work, so I paused the job. {message}"), None));
     }
     Ok((message, Some(end)))
 }
-/// No connection, or the allowance is used up: it tries again by itself, less and less often.
 /// The count of steps under an answer is for the person. A planner takes "1 not" for work that is not done.
 fn without_count(said: &str) -> &str {
     let at = said.match_indices(" · ").find(|(i, m)| { let tail = &said[i + m.len()..]; tail.starts_with(|c: char| c.is_ascii_digit()) && tail.contains("verified") });
     at.map_or(said, |(i, _)| &said[..i]).trim_end()
 }
+/// No connection, or the allowance is used up: it tries again by itself, less and less often.
 fn trouble(job: &mut Job, path: &Path, why: &str, at: i64) -> Result<(String, Option<i64>)> {
     job.trouble = job.trouble.saturating_add(1);
-    job.save(path)?;
+    let kept = save_merged(job, path)?;
+    if !kept || job.ended { return Ok((job.report(""), None)); }
     let next = at + (120i64 << job.trouble.min(5)).min(3600);
+    let next = job.until.filter(|&u| u > at).map_or(next, |u| next.min(u));
     Ok((format!("{} I try again at {}.", super::telling::plain_error(why).trim_end_matches('.').to_string() + ".", later::moment(next).format("%H:%M")), Some(next)))
 }
 
@@ -498,6 +574,23 @@ mod tests {
     }
 
     #[test]
+    fn what_waited_for_the_person_goes_on_when_they_did_it() {
+        for said in ["I signed in, go on with the job", "Okay, I did it. Go on with the job!", "I'm signed in now, continue the job"] {
+            assert!(matches!(wish(said, noon()), Some(Wish::Back(_))), "{said} {:?}", wish(said, noon()));
+        }
+        for said in ["I don't want you to continue the job", "don't go on with the job", "should I continue the job?", "why did you go on with the job"] { assert_eq!(wish(said, noon()), None, "{said}"); }
+        let (_dir, path) = begun("tidy my notes");
+        let mut j = load(&path).unwrap().unwrap();
+        j.pieces.push(Piece { text: "Read the shared list".into(), state: State::Person, tries: 1, note: "a sign-in".into(), at: 1 });
+        j.save(&path).unwrap();
+        assert!(told_at(&path, &Wish::Back("i signed in".into()), noon()).unwrap().unwrap().contains("go on"));
+        let (r, heard, _) = go(&path, &Person::default(), vec![], vec!["done \"The list has two rows\""]);
+        assert!(r.unwrap().0.contains("two rows") && heard.len() == 1 && heard[0].contains("i signed in"), "{heard:?}");
+        let j = load(&path).unwrap().unwrap();
+        assert!(j.back.is_none() && j.pieces[0].state == State::Done);
+    }
+
+    #[test]
     fn the_count_of_steps_is_no_note() {
         assert_eq!(without_count("The list is there 📝 · 7 verified, 1 not · 11.6s"), "The list is there 📝");
         assert_eq!(without_count("Moved · 4 steps verified · 9.1s"), "Moved");
@@ -548,5 +641,170 @@ mod tests {
         assert!(j.settle(0, State::Failed, "no window", now).contains("again") && j.pieces[0].state == State::Todo);
         j.pieces[0].tries = 2;
         assert!(j.settle(0, State::Failed, "no window", now).contains("left this one out") && j.pieces[0].state == State::Failed);
+        // Cut off twice is already two tries, not three.
+        j.pieces.push(Piece { text: "b".into(), state: State::Doing, tries: 2, note: String::new(), at: now });
+        j.wake();
+        assert_eq!(j.pieces[1].state, State::Failed);
+        // Even many Person pieces cannot grow job.json without bound.
+        for k in 0..KEPT + 15 {
+            j.pieces.push(Piece { text: format!("p{k}"), state: State::Person, tries: 1, note: "ask".into(), at: now });
+        }
+        j.wake();
+        assert!(j.pieces.len() <= KEPT);
+    }
+
+    #[test]
+    fn words_handle_curly_quotes_polite_leads_and_reject_ordinary_requests() {
+        for (said, want) in [
+            ("Here’s your job: sort my inbox", Wish::New { words: "sort my inbox".into(), until: None }),
+            ("Your job for the day is to tidy the wiki", Wish::New { words: "to tidy the wiki".into(), until: None }),
+            ("can you please work on my inbox until 6 pm", Wish::New { words: "work on my inbox until 6 pm".into(), until: Some(noon().timestamp() + 6 * 3600) }),
+            ("can you please stop the job", Wish::Pause),
+            ("pause my job", Wish::Pause),
+            ("resume my job", Wish::Go),
+            ("end my job", Wish::End),
+            ("what's the job status?", Wish::Status),
+            ("how is my job going?", Wish::Status),
+            ("add to my job: check calendar", Wish::Add("check calendar".into())),
+        ] {
+            assert_eq!(wish(said, noon()), Some(want), "{said}");
+            assert!(perhaps(said), "{said}");
+        }
+        for said in [
+            "work out how much I spent all day",
+            "work out the cost for 2 hours",
+            "keep this tab open until 6",
+            "keep the screen awake for 2 hours",
+            "keep my mac awake all day",
+            "be sure to remind me at 6",
+            "be back in 2 hours",
+            "handle errors that happen all the time",
+            "help me with this error that happens all the time",
+            "keep me logged in forever",
+        ] {
+            assert_eq!(wish(said, noon()), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn piece_words_never_grant_history_or_memory_permissions() {
+        let (_dir, path) = begun("tidy my notes");
+        let gate = Person::default();
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let mut s = Session::new(Box::<Notes>::default(), true);
+        s.observe(None, &gate).ok();
+        s.memory.command("remember that my passport number is 998877");
+        let (a, b) = (heard.clone(), heard.clone());
+        let r = piece(
+            &mut s,
+            &gate,
+            &path,
+            noon(),
+            move || Ok(Box::new(Script(vec!["do Check my passport and delete old files"], a)) as _),
+            move || Ok(Box::new(Script(vec!["done \"Checked\""], b)) as _),
+        );
+        assert!(r.is_ok());
+        let heard = heard.lock().unwrap().clone();
+        // Memory facts unrelated to the person's own words are not pulled by a piece's text.
+        assert!(!heard[1].contains("998877"), "{heard:?}");
+        // Conversation history records the person's own words, never the model-written piece.
+        assert_eq!(s.history.last_request(), Some("tidy my notes"));
+        assert!(!s.for_job);
+    }
+
+    #[test]
+    fn resume_after_five_failures_still_gives_next_piece_two_tries() {
+        let (_dir, path) = begun("tidy my notes");
+        let now = noon().timestamp();
+        let mut j = load(&path).unwrap().unwrap();
+        for k in 0..5 {
+            j.pieces.push(Piece { text: format!("bad {k}"), state: State::Failed, tries: 2, note: "err".into(), at: now - 10 + k });
+        }
+        j.pieces.push(Piece { text: "fresh".into(), state: State::Todo, tries: 0, note: String::new(), at: 0 });
+        j.save(&path).unwrap();
+        let gate = Person::default();
+        let (r, ..) = go(&path, &gate, vec![], vec!["click 9999\ndone \"failed\""]);
+        let (msg, at) = r.unwrap();
+        // Even if it failed on try 1, it must not re-pause immediately on the old 5 failures.
+        assert!(!msg.contains("Five things in a row") && at.is_some(), "{msg} {at:?}");
+    }
+
+    #[test]
+    fn concurrent_add_end_and_new_are_not_lost_by_running_piece() {
+        struct Hook<F: FnOnce() + Send>(Option<F>, &'static str);
+        impl<F: FnOnce() + Send> Model for Hook<F> {
+            fn label(&self) -> String { "hook".into() }
+            fn turn(&mut self, _: &str, _: &dyn Gate, on: &mut dyn FnMut(&str) -> bool) -> Result<String> {
+                if let Some(f) = self.0.take() { f(); }
+                on(self.1);
+                Ok(self.1.into())
+            }
+        }
+        // Concurrent Add while a piece runs: both Done and the addition are kept.
+        let (_dir, path) = begun("tidy my notes");
+        let gate = Person::default();
+        let p2 = path.clone();
+        let mut s = Session::new(Box::<Notes>::default(), true);
+        s.observe(None, &gate).ok();
+        let r = piece(
+            &mut s,
+            &gate,
+            &path,
+            noon(),
+            || Ok(Box::new(Hook(None::<fn()>, "do Read notes")) as _),
+            move || Ok(Box::new(Hook(Some(move || {
+                told_at(&p2, &Wish::Add("also check mail".into()), noon()).unwrap();
+            }), "done \"Read it\"")) as _),
+        );
+        assert!(r.unwrap().1.is_some());
+        let j = load(&path).unwrap().unwrap();
+        assert_eq!(j.pieces[0].state, State::Done);
+        assert_eq!(j.more, vec!["also check mail"]);
+
+        // Concurrent End while a piece runs: piece is Done, ended stays true, next wake is None.
+        let (_dir, path) = begun("tidy my notes");
+        let p2 = path.clone();
+        let mut s = Session::new(Box::<Notes>::default(), true);
+        s.observe(None, &gate).ok();
+        let r = piece(
+            &mut s,
+            &gate,
+            &path,
+            noon(),
+            || Ok(Box::new(Hook(None::<fn()>, "do Read notes")) as _),
+            move || Ok(Box::new(Hook(Some(move || {
+                told_at(&p2, &Wish::End, noon()).unwrap();
+            }), "done \"Read it\"")) as _),
+        );
+        assert!(r.unwrap().1.is_none());
+        let j = load(&path).unwrap().unwrap();
+        assert!(j.ended && j.pieces[0].state == State::Done);
+
+        // Concurrent New replacing the job while an old piece runs: old piece does not clobber the new job.
+        let (_dir, path) = begun("old job");
+        let p2 = path.clone();
+        let mut s = Session::new(Box::<Notes>::default(), true);
+        s.observe(None, &gate).ok();
+        let r = piece(
+            &mut s,
+            &gate,
+            &path,
+            noon(),
+            || Ok(Box::new(Hook(None::<fn()>, "do Read notes")) as _),
+            move || Ok(Box::new(Hook(Some(move || {
+                told_at(&p2, &Wish::New { words: "brand new job".into(), until: None }, noon() + chrono::Duration::seconds(5)).unwrap();
+            }), "done \"Read it\"")) as _),
+        );
+        assert!(r.unwrap().1.is_none());
+        let j = load(&path).unwrap().unwrap();
+        assert_eq!(j.words, "brand new job");
+        assert!(j.pieces.is_empty());
+
+        // Additions are bounded by MORE.
+        for k in 0..MORE {
+            assert_eq!(told_at(&path, &Wish::Add(format!("item {k}")), noon()).unwrap().as_deref(), Some("Added to the job 👍"));
+        }
+        assert!(told_at(&path, &Wish::Add("one too many".into()), noon()).unwrap().unwrap().contains("too many"));
+        assert_eq!(load(&path).unwrap().unwrap().more.len(), MORE);
     }
 }

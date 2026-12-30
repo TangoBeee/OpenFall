@@ -508,7 +508,12 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
         gate.hear_out()?;
         gate.check()?;
         if direct_request(heard, &gate) {
-            if session.private_place() { return Err("Private work cannot become a job.".into()); }
+            if matches!(wish, agent::job::Wish::New { .. } | agent::job::Wish::Add(_)) && session.private_place() {
+                return Err("Private work cannot become a job.".into());
+            }
+            if matches!(wish, agent::job::Wish::New { .. } | agent::job::Wish::Go) && provider == "local" {
+                return Err("Choose an AI in the menu for a job.".into());
+            }
             session.claim()?;
             if let Some(message) = agent::job::told(wish, chrono::Local::now())? {
                 println!("{message}");
@@ -523,7 +528,6 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
     if goes_on {
         #[cfg(target_os = "android")]
         eprintln!("\u{1}job");
-        if provider == "local" { return Err("Choose an AI in the menu for a job.".into()); }
         if let Some(agent::job::Wish::New { until, .. }) = &job {
             show::say_now(&format!("On it{} 💪 Say “stop the job” any time.", until.map(|u| format!(" until {}", agent::later::moment(u).format("%H:%M"))).unwrap_or_default()));
         }

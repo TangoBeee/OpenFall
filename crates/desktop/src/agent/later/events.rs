@@ -43,8 +43,8 @@ impl Later {
                 *p = signature(p.app.clone(), &p.window, p.url.as_deref());
                 changed = true;
             }
-            // It was cut off: what is left of the job goes on now.
-            if t.job && t.at > now.timestamp() { t.at = now.timestamp(); changed = true; }
+            // It was cut off while running: what is left of the job goes on now.
+            if t.job && t.leased && t.at > now.timestamp() && !super::super::job::running() { t.at = now.timestamp(); t.leased = false; changed = true; }
             if let Some(e) = t.every.filter(|_| t.event.is_none() && t.at <= now.timestamp()) {
                 changed = true;
                 t.at = next(t.at, e, now);
@@ -74,6 +74,7 @@ impl Later {
         if t.job {
             // Should the computer go off meanwhile, it is due again after that.
             t.at = at + super::super::job::LEASE;
+            t.leased = true;
         } else if t.recent.len() >= LIMIT {
             t.paused = true;
             out.remind = true;
@@ -743,5 +744,13 @@ mod tests {
         assert!(l.take(now).is_some());
         l.job_at(None).unwrap();
         assert!(l.job_next().is_none() && l.take(now + Duration::hours(2)).is_none());
+        // A piece finishing after a concurrent stop must not re-arm the job.
+        l.job_reschedule(Some(now.timestamp())).unwrap();
+        assert!(l.job_next().is_none());
+        // A planned wait is kept across restarts instead of firing immediately.
+        l.job_at(Some(now.timestamp() + 3600)).unwrap();
+        l.resume(now).unwrap();
+        assert_eq!(l.job_next(), Some(now.timestamp() + 3600));
+        assert!(l.take(now).is_none());
     }
 }

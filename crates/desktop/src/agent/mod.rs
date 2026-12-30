@@ -288,7 +288,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         Mode::DryRun => "Dry run. Show the plan, never claim execution. Finish after preview.\n",
         Mode::Guide => "Guide the user one control at a time. Only the user acts.\n",
     };
-    prompt = format!("{context}{}{}{}{prompt}", instructions(session), crate::agent::instructions::for_prompt(&session.instructions), format_args!("{}{}", session.memory.context(session.history.last_request().filter(|_| guard::once_more(request)).unwrap_or(request), &|place| session.is_at(place)), session.history.context()));
+    let mem_req = if session.for_job { own.as_str() } else { session.history.last_request().filter(|_| guard::once_more(request)).unwrap_or(request) };
+    prompt = format!("{context}{}{}{}{prompt}", instructions(session), crate::agent::instructions::for_prompt(&session.instructions), format_args!("{}{}", session.memory.context(mem_req, &|place| session.is_at(place)), session.history.context()));
     if session.history.change.is_some() && request.split_whitespace().take(9).count() <= 8 {
         let lower = request.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
         if words::follow(&lower).is_some() || lower.split_whitespace().any(|w| matches!(w, "more" | "again" | "less" | "back" | "same")) {
@@ -324,7 +325,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if cells { prompt.push_str(CELLS); }
     if session.mode == Mode::Run && session.alone() { prompt.push_str(ALONE); }
     if session.mode == Mode::Run && session.wants_program() { prompt.push_str(INSTALLS); }
-    if session.mode == Mode::Run && guard::fills_form(request) && (!session.for_job || guard::fills_form(&own)) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(guard::wants_resume(request), gate)); }
+    if session.mode == Mode::Run && guard::fills_form(request) && (!session.for_job || guard::fills_form(&own)) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(guard::wants_resume(if session.for_job { &own } else { request }), gate)); }
     if session.mode == Mode::Run && session.wants_gone() { prompt.push_str(UNINSTALLS); }
     // Optional external MCP tools: zero cost when off or unrelated; one-line summaries only when fitting.
     if session.mode == Mode::Run && !crate::agent::is_private() && !session.private_task {
@@ -570,7 +571,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             crate::ui::show::note_items(0, 0);
             session.disclosure = crate::engine::disclosure::Disclosure::new(if session.for_job { &session.user_request } else { &whole });
             prompt = format!("The person now says: {more}\n(Heard while you worked. If it is about this task, it changes or adds to the request and the newest words win. If it is clearly talk with someone else, ignore it and go on.){}{}\n\n{prompt}", hearing::note(session.spoken, &others), crafted(session, new));
-            if session.mode == Mode::Run && later::mentions(&whole) { prompt.push_str(later::NOTE); }
+            if session.mode == Mode::Run && !session.for_job && later::mentions(&whole) { prompt.push_str(later::NOTE); }
             if session.mode == Mode::Run {
                 let now = stands::stands(&session.user_request);
                 if stand.is_some() && now.is_some() { prompt.push_str("\n(If they want no more answered here, call done \"Okay, I stopped answering.\" with no steps.)"); }
@@ -713,7 +714,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         let mut off = false;
         let mut handle = |line: &str, session: &mut Session, feedback: &mut Vec<String>, live: Option<&mut dyn Model>| -> Result<()> {
             if session.division.ready.is_some() || session.division.proposed(line) { return Ok(()); }
-            if let Some(plan) = if session.mode == Mode::Run && !session.unconfirmed && !show_only && !session.coaching() { later::written(line, request, chrono::Local::now()) } else { None } {
+            if let Some(plan) = if session.mode == Mode::Run && !session.for_job && !session.unconfirmed && !show_only && !session.coaching() { later::written(line, request, chrono::Local::now()) } else { None } {
                 parsed_any = true;
                 if halted || finish.is_some() { return Ok(()); }
                 gate.settle()?;

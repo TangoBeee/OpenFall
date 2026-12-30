@@ -608,7 +608,7 @@ impl Bar {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 let short: String = text.chars().take(120).collect();
                 if !of_job { self.result = format!("⏰ {short}"); }
-                if !self.start_due(text, place, file_event, of_job) {
+                if !self.start_due_with(text, place, file_event, of_job) {
                     self.result = "Could not start the scheduled task.".into();
                 }
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
@@ -616,7 +616,10 @@ impl Bar {
         }
         self.refresh_waiting();
     }
-    fn start_due(&mut self, text: String, place: Option<String>, file_event: Option<String>, of_job: bool) -> bool {
+    fn start_due(&mut self, text: String, place: Option<String>, file_event: Option<String>) -> bool {
+        self.start_due_with(text, place, file_event, false)
+    }
+    fn start_due_with(&mut self, text: String, place: Option<String>, file_event: Option<String>, of_job: bool) -> bool {
         if !self.inside() || self.live.is_some() || !self.procs.is_empty() { return false; }
         let Some(id) = self.tasks.start_due(&text) else { return false };
         // The next piece of a job is what the person asked for, not something that starts by itself.
@@ -1456,9 +1459,8 @@ impl Drop for Bar {
         self.stop_listening();
         self.drop_warm();
         self.minis.close_all();
-        for proc in self.procs.values() {
-            let _ = proc.tx.send(Tell::Stop);
-        }
+        // Closing the channel ends each runner without sending `\u{1}stop`, so a job goes on after restart.
+        self.procs.clear();
         if let Some(live) = self.live.take() {
             live.stop();
         }

@@ -309,7 +309,8 @@ impl Gate for Yes {
     fn ask(&self, _: &str, _: &str) -> Result<()> { self.0.borrow_mut().asked += 1; Ok(()) }
 }
 
-struct Counted<'a>(&'a mut dyn crate::providers::Model, usize);
+/// Counts the turns, and the seconds that are the model's: what the steps take while it still speaks is ours.
+struct Counted<'a>(&'a mut dyn crate::providers::Model, usize, f64);
 impl crate::providers::Model for Counted<'_> {
     fn label(&self) -> String { self.0.label() }
     fn fresh(&mut self) -> Result<bool> { self.0.fresh() }
@@ -320,11 +321,13 @@ impl crate::providers::Model for Counted<'_> {
     fn sees(&self) -> bool { self.0.sees() }
     fn holds(&self) -> usize { self.0.holds() }
     fn see(&mut self, shot: &crate::capture::shot::Shot) -> bool { self.0.see(shot) }
-    fn turn(&mut self, u: &str, g: &dyn Gate, f: &mut dyn FnMut(&str) -> bool) -> Result<String> { self.1 += 1; self.0.turn(u, g, f) }
+    fn turn(&mut self, u: &str, g: &dyn Gate, f: &mut dyn FnMut(&str) -> bool) -> Result<String> { self.1 += 1; let t = Instant::now(); let r = self.0.turn(u, g, f); self.2 += t.elapsed().as_secs_f64(); r }
     fn turn_steps(&mut self, u: &str, g: &dyn Gate, f: &mut dyn FnMut(&str, Option<&mut dyn crate::providers::Model>) -> bool) -> Result<String> {
         self.1 += 1;
         if std::env::var_os("SHOW").is_some() { println!("--- to model:\n{u}"); }
-        let r = self.0.turn_steps(u, g, f);
+        let (t, mut ours) = (Instant::now(), 0.);
+        let r = self.0.turn_steps(u, g, &mut |text, model| { let t = Instant::now(); let go = f(text, model); ours += t.elapsed().as_secs_f64(); go });
+        self.2 += t.elapsed().as_secs_f64() - ours;
         if std::env::var_os("SHOW").is_some() { println!("--- from model:\n{r:?}"); }
         r
     }
@@ -452,13 +455,13 @@ fn practice_tasks() {
             let mut s = Session::new(Box::new(Practice(world.clone())), false);
             s.user_request = request.into();
             let mut model = crate::providers::connect(&which, &model_name, &rules, &Allow).unwrap();
-            let mut counted = Counted(model.as_mut(), 0);
+            let mut counted = Counted(model.as_mut(), 0, 0.);
             let begun = Instant::now();
             let out = crate::agent::run(&mut s, &Yes::new(world.clone()), request, &mut counted);
             let (secs, said) = (begun.elapsed().as_secs_f64(), out.map(|o| o.message).unwrap_or_else(|e| format!("ERR {e}")));
             let w = world.borrow();
             let ok = !said.starts_with("ERR ") && check(&w, &said);
-            println!("BENCH {which} {} {secs:.1} s, {} turns, {} actions, {} approvals | {request} | {said} | {}", if ok { "RIGHT" } else { "WRONG" }, counted.1, w.log.len(), w.asked, w.log.join(" > "));
+            println!("BENCH {which} {} {secs:.1} s ({:.1} s of it the model), {} turns, {} actions, {} approvals | {request} | {said} | {}", if ok { "RIGHT" } else { "WRONG" }, counted.2, counted.1, w.log.len(), w.asked, w.log.join(" > "));
             done.lock().unwrap().push((i, ok, secs, counted.1));
         });
     });

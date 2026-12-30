@@ -1006,8 +1006,8 @@ final class Session {
     }
 
     void stop() {
-        // A job waits then for "go on".
-        if (job != null && job.ofJob) new Thread(() -> { try { setting("later","rest"); } catch (Exception unavailable) {} }).start();
+        // A job waits then for "go on", including when stopped between pieces.
+        if (job == null || job.ofJob) new Thread(() -> { try { setting("later","rest"); } catch (Exception unavailable) {} }).start();
         waiting = null;
         finish("Stopped.");
     }

@@ -412,7 +412,7 @@ impl eframe::App for Bar {
                                 self.late_question = None;
                             }
                             let idle = self.automatic && self.inside() && self.procs.is_empty() && self.live.is_none();
-                            if ui.add_enabled(idle, egui::Button::new("Run now")).clicked() && self.start_due(text, None, None, false) {
+                            if ui.add_enabled(idle, egui::Button::new("Run now")).clicked() && self.start_due(text, None, None) {
                                 self.late_question = None;
                             }
                         });

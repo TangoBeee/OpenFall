@@ -122,6 +122,9 @@ jobs:
             $kind = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 92)
             if ($file -eq 'openfall-start.exe' -and $kind -ne 2) { throw 'The Start menu would open a console window' }
           }
+          foreach ($file in 'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','vcomp140.dll') {
+            if (!(Test-Path "$install/speech/$file")) { throw "Failed to install speech/$file" }
+          }
           $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Openfall.lnk'
           if (!(Test-Path $shortcut)) { throw 'Missing Start menu shortcut' }
           if ((New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath -notlike '*openfall-start.exe') { throw 'Wrong Start menu shortcut' }

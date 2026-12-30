@@ -172,7 +172,7 @@ fn confirm(s: &mut Session, gate: &dyn Gate, ask: &mut impl FnMut(&str, Option<&
     let prompt = format!("Request: {}{}\nOnly classify it. Write just the think line.", s.user_request, hearing::doubt(s.since_last));
     let said = ask(&prompt, None)?;
     if said.lines().find_map(hearing::said_to) != Some(true) { return end(s, hearing::NOTHING, true).map(Some); }
-    hearing::taken(s)?.map(|message| end(s, &message, true)).transpose()
+    hearing::taken(s, gate)?.map(|message| end(s, &message, true)).transpose()
 }
 
 type Rect = [f64; 4];

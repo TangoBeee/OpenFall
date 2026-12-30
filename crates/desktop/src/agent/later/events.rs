@@ -1,17 +1,44 @@
 use super::*;
-use crate::engine::session::Session;
+use crate::engine::session::{Gate, Session};
 
 pub const OFF: &str = "Turn on Automatic tasks in the Openfall menu first.";
+pub const ASK_AUTOMATIC: &str = "This needs automatic tasks. Shall I turn them on?";
+pub const LEFT_OFF: &str = "Okay, I left automatic tasks off.";
 const LIMIT: usize = 12;
 
 #[derive(Default, PartialEq, Debug, Clone, Copy)]
 pub enum Starts { #[default] Off, On, Fired }
 impl Starts {
-    pub fn allows(self, spoken: bool, plan: &Plan) -> bool {
-        self.on() || (!self.fired() && spoken && plan.when.every.is_none())
+    pub fn allows(self, direct_bar: bool, plan: &Plan) -> bool {
+        self.on() || (!self.fired() && direct_bar && plan.when.every.is_none())
     }
     pub fn on(self) -> bool { self == Self::On }
     pub fn fired(self) -> bool { self == Self::Fired }
+}
+
+/// Ask once to turn on Automatic tasks when the person asks for a repeating or event task from
+/// their own bar. Returns Ok(None) once on, or Ok(Some(message)) when refused or declined.
+pub fn ensure_automatic(s: &mut Session, gate: &dyn Gate) -> Result<Option<String>, String> {
+    if s.starts.on() { return Ok(None); }
+    if !s.can_enable_automatic() { return Ok(Some(OFF.into())); }
+    let detail = "Saved tasks and triggers can start while Openfall is open. Risky steps still ask, even in auto mode.";
+    match gate.confirm(ASK_AUTOMATIC, detail, detail) {
+        Ok(_) => {
+            s.later.resume(Local::now())?;
+            s.starts = Starts::On;
+            crate::ui::show::automatic_on(s.show.mirror);
+            Ok(None)
+        }
+        Err(e) if e == crate::mcp::NO
+            || e == crate::mcp::SILENT
+            || e.starts_with("Denied")
+            || e.starts_with("Expired")
+            || e.starts_with("Approval window unavailable") =>
+        {
+            Ok(Some(LEFT_OFF.into()))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -185,7 +212,7 @@ fn condition(words: &str) -> Option<Event> {
         e.name = pct.to_string();
         return Some(e);
     }
-    for prep in [" comes into ", " arrives in ", " is added to "] {
+    for prep in [" comes into ", " arrives in ", " lands in ", " is added to "] {
         if let Some((file, folder)) = low.split_once(prep) {
             let ext = file.strip_prefix("a new ").or_else(|| file.strip_prefix("a ")).or_else(|| file.strip_prefix("new "))?;
             let ext = ext.trim_end_matches(" file").trim_start_matches('.');
@@ -373,7 +400,7 @@ fn classified(text: &str, ask: impl FnOnce(&str) -> Option<String>) -> Option<(E
     Some((e, action.into(), notice(action)))
 }
 
-pub fn control(s: &mut Session, text: &str, classify: impl FnOnce(&str) -> Option<String>) -> Result<Option<String>, String> {
+pub fn control(s: &mut Session, gate: &dyn Gate, text: &str, classify: impl FnOnce(&str) -> Option<String>) -> Result<Option<String>, String> {
     if !event_words(text) { return Ok(None); }
     let text = trim_fillers(text).trim_end_matches(['.', '?', '!']);
     let low = text.to_ascii_lowercase();
@@ -382,19 +409,22 @@ pub fn control(s: &mut Session, text: &str, classify: impl FnOnce(&str) -> Optio
     let stop_bare = low == "stop watching";
     let stop = low.strip_prefix("stop watching ").map(|v| v.strip_prefix("my ").unwrap_or(v));
     let parsed = parse(text);
-    let spoken_window = !s.starts.fired() && s.spoken
-        && parsed.as_ref().is_some_and(|(e, _, _)| e.allows_without_switch(true));
-    let spoken_manage = !s.starts.fired() && s.spoken
-        && (list || all || stop_bare || stop.is_some())
-        && s.later.has_window_watch();
-    if s.starts == Starts::Off && !spoken_window && !spoken_manage {
-        return Ok(disabled_watch_for(text, s.spoken).then(|| OFF.into()));
+    let bar = s.direct_bar();
+    let bar_window = bar && parsed.as_ref().is_some_and(|(e, _, _)| e.allows_without_switch(true));
+    let bar_manage = bar && (list || all || stop_bare || stop.is_some()) && s.later.has_window_watch();
+    let private_or_bad = s.private_task || s.private_place() || text.chars().count() > LONG || text.contains(char::is_control);
+    if !list && !all && !stop_bare && stop.is_none() && private_or_bad {
+        return if parsed.is_some() { Err("I can’t keep that watch.".into()) } else { Ok(None) };
     }
-    if !s.starts.on() && !spoken_window && !spoken_manage { return Ok(Some(OFF.into())); }
+    if s.starts == Starts::Off && !bar_window && !bar_manage {
+        if !disabled_watch_for(text, bar) { return Ok(None); }
+        if let Some(msg) = ensure_automatic(s, gate)? { return Ok(Some(msg)); }
+    }
+    if !s.starts.on() && !bar_window && !bar_manage { return Ok(Some(OFF.into())); }
     if list { s.later.read(); return Ok(Some(s.later.show(Local::now()))); }
     if stop_bare { s.claim()?; return s.later.stop_window_watches().map(Some); }
     if all || stop.is_some() { s.claim()?; return s.later.stop(if all { None } else { stop }).map(Some); }
-    if s.private_task || s.private_place() || text.chars().count() > LONG || text.contains(char::is_control) {
+    if private_or_bad {
         return if parsed.is_some() { Err("I can’t keep that watch.".into()) } else { Ok(None) };
     }
     let Some((mut e, action, remind)) = parsed.or_else(|| if s.starts.on() { classified(text, classify) } else { None }) else { return Ok(None); };
@@ -437,9 +467,9 @@ pub fn control(s: &mut Session, text: &str, classify: impl FnOnce(&str) -> Optio
     let place = e.is_window().then(|| super::window_place(s));
     let told = format!("When {}, I’ll {}.{}", e.words, if remind { "tell you" } else { &action }, if cfg!(target_os = "android") && e.is_window() { " Keep that app on the screen." } else { "" });
     s.claim()?;
-    let spoken_one = e.allows_without_switch(s.spoken);
-    s.later.insert(Plan { when: When { at: now, every: None }, text: if remind { e.words.clone() } else { action }, remind }, place, now, Some(e), spoken_one)?;
-    if spoken_one && std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}timer"); }
+    let bar_one = e.allows_without_switch(bar);
+    s.later.insert(Plan { when: When { at: now, every: None }, text: if remind { e.words.clone() } else { action }, remind }, place, now, Some(e), bar_one)?;
+    if bar_one && std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}timer"); }
     Ok(Some(told))
 }
 

@@ -2,18 +2,34 @@ use super::*;
 use crate::agent::{self, later, Outcome};
 
 fn live_request(s: &mut Session, gate: &dyn Gate, request: &str, model: &mut dyn Model) -> Result<Outcome> {
-    if s.spoken && !s.demo && !s.unconfirmed && s.mode == crate::engine::session::Mode::Run && !s.show_only() && !s.coaching() {
+    if s.direct_bar() && !s.demo && !s.unconfirmed && s.mode == crate::engine::session::Mode::Run && !s.show_only() && !s.coaching() {
         let now = chrono::Local::now();
         if let Some(plan) = later::plan(request, now) {
             return agent::with_history(s, request, |s| {
                 gate.settle()?;
-                if !s.starts.allows(true, &plan) { return Ok(Outcome { message: later::OFF.into(), ok: true }); }
+                if s.private_task || s.private_place() { return Err("Private work cannot be scheduled.".into()); }
+                let bar = s.direct_bar();
+                if !s.starts.allows(bar, &plan) {
+                    if let Some(msg) = later::ensure_automatic(s, gate)? {
+                        s.finish(&msg);
+                        return Ok(Outcome { message: msg, ok: true });
+                    }
+                }
                 s.claim()?;
                 let place = later::here(s);
-                let message = s.later.requested(plan, Some(place), now, true)?;
+                let message = s.later.requested(plan, Some(place), now, bar)?;
                 s.finish(&message);
                 Ok(Outcome { message, ok: true })
             });
+        }
+        if later::event_words(request) {
+            gate.settle()?;
+            if let Some(message) = later::control(s, gate, request, |_| None)? {
+                return agent::with_history(s, request, |s| {
+                    s.finish(&message);
+                    Ok(Outcome { message, ok: true })
+                });
+            }
         }
     }
     agent::run(s, gate, request, model)
@@ -313,6 +329,57 @@ fn live_timer_reminds_once_without_a_model() {
     let task = s.later.take_timer(now).unwrap();
     assert!(fire(&mut s, &Fake, task, &mut Fake).unwrap().message.contains("stretch"));
     assert!(s.later.take_timer(now).is_none());
+}
+
+#[test]
+fn live_voice_typed_timer_and_automatic_prompt() {
+    struct Answer(Result<bool>, Mutex<Vec<String>>);
+    impl Gate for Answer {
+        fn check(&self) -> Result<()> { Ok(()) }
+        fn ask(&self, q: &str, _: &str) -> Result<()> { self.1.lock().unwrap().push(q.into()); self.0.clone().map(|_| ()) }
+        fn confirm(&self, q: &str, _: &str, _: &str) -> Result<bool> { self.1.lock().unwrap().push(q.into()); self.0.clone() }
+    }
+    struct NoModel;
+    impl Model for NoModel {
+        fn label(&self) -> String { "none".into() }
+        fn turn(&mut self, _: &str, _: &dyn Gate, _: &mut dyn FnMut(&str) -> bool) -> Result<String> { panic!() }
+    }
+    // Typed one-time reminder in live voice works without switch or question.
+    let mut s = Session::new(Box::<crate::platform::Notes>::default(), false);
+    s.from_bar = true;
+    let gate = Answer(Err("should not ask".into()), Default::default());
+    let out = live_request(&mut s, &gate, "remind me in 5 hours to call the bank", &mut NoModel).unwrap();
+    assert!(out.ok && out.message.contains("Got it") && gate.1.lock().unwrap().is_empty() && s.later.all().len() == 1);
+
+    // Repeating task in live voice asks once and saves on yes.
+    let mut s = Session::new(Box::<crate::platform::Notes>::default(), false);
+    s.from_bar = true;
+    s.can_enable_starts = true;
+    let gate = Answer(Ok(false), Default::default());
+    let out = live_request(&mut s, &gate, "every morning at 9 open the news", &mut NoModel).unwrap();
+    assert_eq!(*gate.1.lock().unwrap(), vec![later::ASK_AUTOMATIC]);
+    assert_eq!(s.starts, later::Starts::On);
+    assert!(out.message.contains("Got it") && s.later.all().len() == 1);
+
+    // Repeating task in live voice leaves switch off on no.
+    let mut s = Session::new(Box::<crate::platform::Notes>::default(), false);
+    s.from_bar = true;
+    s.can_enable_starts = true;
+    let gate = Answer(Err(crate::mcp::NO.into()), Default::default());
+    let out = live_request(&mut s, &gate, "every morning at 9 open the news", &mut NoModel).unwrap();
+    assert_eq!(out.message, later::LEFT_OFF);
+    assert_eq!(s.starts, later::Starts::Off);
+    assert!(s.later.all().is_empty());
+
+    // Event in live voice asks once and saves on yes.
+    let mut s = Session::new(Box::<crate::platform::Notes>::default(), false);
+    s.from_bar = true;
+    s.can_enable_starts = true;
+    let gate = Answer(Ok(false), Default::default());
+    let out = live_request(&mut s, &gate, "when a PDF lands in Downloads, tell me", &mut NoModel).unwrap();
+    assert_eq!(*gate.1.lock().unwrap(), vec![later::ASK_AUTOMATIC]);
+    assert_eq!(s.starts, later::Starts::On);
+    assert!(out.message.contains("tell you") && s.later.all().len() == 1);
 }
 
 #[test]

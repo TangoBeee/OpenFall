@@ -70,7 +70,7 @@ final class LiveVoice implements Runnable {
     }
 
     private void told(String line) {
-        if (line.startsWith("\001later-changed")) s.laterChanged();
+        if (line.startsWith("\001later-changed") || line.equals("\001automatic on")) s.laterChanged();
         else if (busy == null && line.startsWith("\001problem ")) why = line.substring(line.indexOf(' ',9)+1).trim();
         else if (line.startsWith("\001")) { if (busy != null) s.event(busy,line,false); }
         else if (!line.trim().isEmpty()) why = line.trim();

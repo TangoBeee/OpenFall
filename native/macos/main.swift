@@ -556,6 +556,12 @@ final class Composer: NSObject, NSTextFieldDelegate {
           if status == "\u{1}keep-out" || status == "\u{1}undo" { self.log("request: local " + String(status.dropFirst())); return }
           if status == "\u{1}linked-devices" { self.linkedDevices(); return }
           if status == "\u{1}timer" { self.timers = true; return }
+          if status == "\u{1}automatic on" {
+            if self.work.phoneID == nil && !self.work.automatic && self.warmable.contains(self.agent) {
+              self.enableAutomaticFromTask()
+            }
+            return
+          }
           if status == "\u{1}asks" { self.asks = true; return }
           if status == "\u{1}tick" { self.plain = true; return }
           if status == "\u{1}nothing" { self.overheard = true; return }
@@ -817,6 +823,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     env["PATH"] = commandPath
     env.removeValue(forKey: "OPENFALL_BROWSER_PID")
     env["OPENFALL_BAR_OVERLAY"] = CursorOverlay.shared.alive ? "1" : nil
+    env["OPENFALL_AUTOMATIC"] = automatic ? "on" : (warmable.contains(agent) ? "ask" : nil)
     p.environment = env
     _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
     p.standardInput = input
@@ -897,6 +904,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     let text = v["text"] as? String ?? ""
     switch ev {
     case "timer": timers = true; planLater()
+    case "automatic": enableAutomaticFromTask()
     case "ready", "listening":
       CursorOverlay.shared.state("listening")
       spokenRun = true
@@ -907,7 +915,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
       lastText = text
       placeholder("Thinking…")
     case "done", "stopped", "error":
-      if ev == "done" && v["ok"] as? Bool == true {
+      if ev == "done" && v["ok"] as? Bool == true && automatic {
+        planLater()
       }
       placeholder(Self.hearing)
       reply(text.isEmpty ? "No response from agent." : Bubble.words(text))
@@ -1091,6 +1100,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
     }
     do {
       if warmable.contains(agent), work.phoneID == nil, snapshot == nil, !laterStarts, recovering == nil, !unsure {
+        if !automatic {
+          try input.fileHandleForWriting.write(contentsOf: Data("\u{1}starts-ask\n".utf8))
+        }
         try input.fileHandleForWriting.write(contentsOf: work.divisionWire())
       }
       if let edit = work.edit, !laterStarts, snapshot == nil, warmable.contains(agent), !sentEarly {

@@ -895,6 +895,10 @@ final class Session {
                 }
                 return;
             }
+            else if (line.equals("\001automatic on")) {
+                if (!from.remote) laterChanged();
+                return;
+            }
             else if (line.startsWith("\001later-changed")) {
                 String tail = line.length() > 14 ? line.substring(14).trim() : "";
                 if (!tail.isEmpty()) {

@@ -206,7 +206,7 @@ pub(crate) fn run(session: &mut Session, gate: &dyn Gate, text: &str, heard: boo
         trace(started, "question answered");
         let meaning = understood(&said);
         if session.doubted && (said.iter().any(|l| hearing::said_to(l) == Some(true)) || matches!(&meaning, Said::Answer(t) if !hearing::not_meant(t))) {
-            if let Some(told) = hearing::taken(session)? { session.finish(&told); return Ok(Some(Outcome { message: told, ok: true })); }
+            if let Some(told) = hearing::taken(session, gate)? { session.finish(&told); return Ok(Some(Outcome { message: told, ok: true })); }
         }
         let mut wanted = match meaning {
             Said::Computer | Said::Nothing => break,

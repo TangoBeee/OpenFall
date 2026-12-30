@@ -65,12 +65,20 @@ impl eframe::App for Bar {
             } else {
                 if let Some(live) = &self.live {
                     let mut ended = false;
-                    while let Ok(text) = live.events.try_recv() {
-                        if text == "\u{0}" {
-                            ended = true;
-                        } else {
-                            self.result = text;
+                    let mut enable_auto = false;
+                    let mut refresh = false;
+                    while let Ok(ev) = live.events.try_recv() {
+                        match ev {
+                            LiveEvent::Ended => ended = true,
+                            LiveEvent::Automatic => enable_auto = true,
+                            LiveEvent::Timer | LiveEvent::Done => refresh = true,
+                            LiveEvent::Text(text) => self.result = text,
                         }
+                    }
+                    if enable_auto { self.enable_automatic_from_task(); }
+                    if refresh {
+                        self.last_later_poll = Instant::now() - Duration::from_secs(2);
+                        self.refresh_waiting();
                     }
                     if ended {
                         if let Some(live) = self.live.take() {
@@ -178,14 +186,16 @@ impl eframe::App for Bar {
                                         self.result.clear();
                                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., if self.expanded { 260. } else { 46. })));
                                     }
-                                    None => match Live::start(&self.provider, &self.model) {
+                                    None => {
+                                        let can_offer = !self.automatic && self.inside();
+                                        match Live::start(&self.provider, &self.model, self.automatic, can_offer) {
                                         Ok(live) => {
                                             self.live = Some(live);
                                             self.result = "Starting…".into();
                                             ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
                                         }
                                         Err(e) => self.result = format!("Could not start voice: {e}"),
-                                    },
+                                    }},
                                 }
                             }
                         } else {

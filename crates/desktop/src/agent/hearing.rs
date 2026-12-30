@@ -79,14 +79,14 @@ pub fn said_to(line: &str) -> Option<bool> {
 
 /// The agent says that they were for it: from here on this is a request like any other. What code does by itself
 /// with such words, and had left alone until now, is done: the answer to it, if that is all of it.
-pub(super) fn taken(session: &mut crate::engine::session::Session) -> Result<Option<String>, String> {
+pub(super) fn taken(session: &mut crate::engine::session::Session, gate: &dyn crate::engine::session::Gate) -> Result<Option<String>, String> {
     session.doubted = false;
     super::diary::meant();
     crate::ui::show::meant();
     if session.show_only() || session.coaching() { return Ok(None); }
     let said = session.user_request.clone();
     if session.mode == crate::engine::session::Mode::Run && !session.demo {
-        if let Some(told) = super::later::control(session, &said, |_| None)? { return Ok(Some(told)); }
+        if let Some(told) = super::later::control(session, gate, &said, |_| None)? { return Ok(Some(told)); }
         if session.starts.on() {
             if let Some(told) = session.later.command_with_ticket(&said, chrono::Local::now(), &mut session.ticket)? { return Ok(Some(told)); }
         }
@@ -287,7 +287,7 @@ mod tests {
         let mut s = crate::engine::session::Session::new(Box::<crate::platform::Notes>::default(), false);
         s.private_task = true;
         s.user_request = "remember that I like cedar".into();
-        assert_eq!(taken(&mut s).unwrap(), None);
+        assert_eq!(taken(&mut s, &crate::mcp::Control::default()).unwrap(), None);
         assert!(s.memory.facts().is_empty());
     }
 }

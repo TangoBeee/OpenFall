@@ -45,6 +45,12 @@ pub(crate) fn from_the_bar() -> bool {
     android::from_app()
 }
 
+/// Was this started directly by the bar of this very copy of the program (live voice)?
+#[cfg(target_os = "android")]
+pub(crate) fn from_the_bar_direct() -> bool {
+    android::from_app()
+}
+
 /// Was this started by the bar of this very copy of the program, by way of its runner?
 #[cfg(not(target_os = "android"))]
 pub(crate) fn from_the_bar() -> bool {
@@ -60,12 +66,26 @@ pub(crate) fn from_the_bar() -> bool {
         up.is_some()
     })
 }
+
+/// Was this started directly by the bar of this very copy of the program (live voice)?
+#[cfg(not(target_os = "android"))]
+#[cfg_attr(not(feature = "live"), allow(dead_code))]
+pub(crate) fn from_the_bar_direct() -> bool {
+    let Ok(own) = std::env::current_exe().and_then(|p| p.canonicalize()) else { return false };
+    let bar = if cfg!(target_os = "macos") {
+        own.with_file_name(format!("OpenfallUI{}", std::env::consts::EXE_SUFFIX))
+    } else {
+        own
+    };
+    let Some((parent, born, _)) = running(std::process::id()) else { return false };
+    running(parent).is_some_and(|(_, since, path)| since <= born && path.canonicalize().is_ok_and(|p| p == bar))
+}
 #[test]
 fn a_test_was_not_started_by_the_bar() {
     let (parent, born, path) = running(std::process::id()).unwrap();
     assert_eq!(path.canonicalize().unwrap(), std::env::current_exe().unwrap().canonicalize().unwrap());
     let (_, since, _) = running(parent).unwrap();
-    assert!(parent > 1 && since <= born && !from_the_bar());
+    assert!(parent > 1 && since <= born && !from_the_bar() && !from_the_bar_direct());
 }
 
 /// What a box, a switch, a choice or a tab holds, in a word: a small model reads "on" right, and a

@@ -118,6 +118,22 @@ final class Composer: NSObject {
     events.send("open", "Quill")
     off()
     precondition(c.launches.count == 1)
+    // Enabling from a running task works without killing it, runs resume, and refuses non-warmable agents.
+    let task = Work()
+    c.running = [task]
+    c.run = 1
+    c.toggleAutomatic()
+    precondition(!c.automatic && c.signals == nil)
+    c.agent = "mcp"
+    c.enableAutomaticFromTask()
+    precondition(!c.automatic && c.signals == nil)
+    c.agent = "test"
+    c.enableAutomaticFromTask()
+    precondition(c.automatic && c.signals != nil && c.running.count == 1 && c.run == 1)
+    c.running = []
+    c.run = nil
+    c.toggleAutomatic()
+    off()
     print("Automatic tasks passed")
   }
 }

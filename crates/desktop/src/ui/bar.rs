@@ -90,6 +90,7 @@ enum TaskEvent {
     Watch(bool),
     LearnWatch(bool),
     Timer,
+    Automatic,
     Bg(crate::ui::cards::CardEvent),
     Mini(String),
     Done(End, bool, Option<String>),
@@ -187,14 +188,21 @@ struct Bar {
     voice_download: Option<mpsc::Receiver<Result<(), String>>>,
     place_bar: bool,
 }
+enum LiveEvent {
+    Text(String),
+    Timer,
+    Automatic,
+    Done,
+    Ended,
+}
 /// A live voice session: `openfall live --mic --events` with its events read here.
 struct Live {
     child: Child,
     input: Option<ChildStdin>,
-    events: mpsc::Receiver<String>,
+    events: mpsc::Receiver<LiveEvent>,
 }
 impl Live {
-    fn start(provider: &str, model: &str) -> io::Result<Live> {
+    fn start(provider: &str, model: &str, automatic: bool, can_offer: bool) -> io::Result<Live> {
         let mut cmd = Command::new(std::env::current_exe()?);
         #[cfg(windows)]
         {
@@ -208,6 +216,11 @@ impl Live {
         if !model.is_empty() {
             cmd.args(["--model", model]);
         }
+        if automatic {
+            cmd.env("OPENFALL_AUTOMATIC", "on");
+        } else if can_offer {
+            cmd.env("OPENFALL_AUTOMATIC", "ask");
+        }
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let input = child.stdin.take();
         let (tx, events) = mpsc::channel();
@@ -217,24 +230,38 @@ impl Live {
             let Some(out) = out else { return };
             for line in io::BufReader::new(out).lines().map_while(|l| l.ok()) {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                let ev = v["ev"].as_str().unwrap_or_default();
+                if ev == "timer" {
+                    if tx.send(LiveEvent::Timer).is_err() { return; }
+                    continue;
+                }
+                if ev == "automatic" {
+                    if can_offer && tx.send(LiveEvent::Automatic).is_err() { return; }
+                    continue;
+                }
                 let text = v["text"].as_str().unwrap_or_default();
-                let shown = match v["ev"].as_str().unwrap_or_default() {
+                let shown = match ev {
                     "ready" | "listening" => "Listening…".to_owned(),
                     "heard" => "Thinking…".to_owned(),
                     "status" | "step" => if text.is_empty() { "Thinking…".to_owned() } else { text.to_owned() },
                     "done" | "stopped" | "error" => text.to_owned(),
                     _ => continue,
                 };
-                if !shown.is_empty() && tx.send(shown).is_err() {
+                if !shown.is_empty() && tx.send(LiveEvent::Text(shown)).is_err() {
+                    return;
+                }
+                if ev == "done" && tx.send(LiveEvent::Done).is_err() {
                     return;
                 }
             }
-            let _ = tx.send("\u{0}".into());
+            let _ = tx.send(LiveEvent::Ended);
         });
         std::thread::spawn(move || {
             if let Some(err) = err {
                 for line in io::BufReader::new(err).lines().map_while(|l| l.ok()).filter(|l| !l.trim().is_empty()) {
-                    let _ = errors.send(line);
+                    if !line.starts_with('\u{1}') {
+                        let _ = errors.send(LiveEvent::Text(line));
+                    }
                 }
             }
         });
@@ -485,6 +512,26 @@ impl Bar {
         self.signals = crate::ui::later::Signals::default();
         self.drop_warm();
         self.refresh_waiting();
+    }
+    /// Turn on Automatic tasks after the person answered yes inside a running task or live session.
+    /// Must only be called for our own engine process on a request this bar sent itself.
+    fn enable_automatic_from_task(&mut self) {
+        if self.automatic || !self.inside() { return; }
+        self.offers_automatic = false;
+        if preference("automatic-tasks", true).is_err() {
+            self.setup = "Could not save automatic tasks setting.".into();
+            return;
+        }
+        let mut l = crate::agent::later::Later::load();
+        if let Err(e) = l.resume(chrono::Local::now()) {
+            self.setup = format!("Could not resume automatic tasks: {e}");
+            return;
+        }
+        self.automatic = true;
+        self.signals = crate::ui::later::Signals::default();
+        self.drop_warm();
+        self.refresh_waiting();
+        self.last_later_poll = Instant::now() - Duration::from_secs(2);
     }
     fn automatic_mode(&mut self, ui: &mut egui::Ui) {
         if self.offers_automatic {
@@ -1166,10 +1213,12 @@ impl Bar {
         let edit = (!shared && !fired).then(|| self.edit.take().filter(|_| inside)).flatten();
         let auto = self.auto && inside && !fired;
         let starts = self.automatic && inside && !fired;
+        let linked_req = self.linked.name(&id).is_some();
+        let can_offer_starts = !self.automatic && inside && !fired && !shared && !linked_req;
         let learn_watch = self.watch.enabled && !shared && !fired;
         self.procs.insert(id.clone(), TaskProc { tx: cancel, rx, dir: dir.clone() });
         let wire = self.tasks.running.iter().find(|w| w.id==id).and_then(|w| w.part_wire())
-            .or_else(|| (inside && !fired && doubtful.is_none() && self.linked.name(&id).is_none()).then(|| "\u{1}divide".into()));
+            .or_else(|| (inside && !fired && doubtful.is_none() && !linked_req).then(|| "\u{1}divide".into()));
         let run_id = id.clone();
         std::thread::spawn(move || {
             let exec = || -> io::Result<Option<(End, Option<String>)>> {
@@ -1177,6 +1226,7 @@ impl Bar {
                     Some(pair) => pair,
                     None => spawn(&key.0, &key.1, auto, checks, starts, &run_id, &dir)?,
                 };
+                if can_offer_starts { writeln!(input, "\u{1}starts-ask")?; }
                 if let Some(wire) = wire { writeln!(input,"{wire}")?; }
                 if fired {
                     if let Some(ev) = file_event {
@@ -1237,6 +1287,10 @@ impl Bar {
                                 let _ = updates.send(TaskEvent::LearnWatch(false));
                             } else if line == "\u{1}timer" {
                                 let _ = updates.send(TaskEvent::Timer);
+                            } else if line == "\u{1}automatic on" {
+                                if can_offer_starts {
+                                    let _ = updates.send(TaskEvent::Automatic);
+                                }
                             } else if let Some(json) = line.strip_prefix("\u{1}confirm ") {
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
                                     if let (Some(n), Some(q)) = (v["n"].as_u64(), v["question"].as_str()) {
@@ -1337,6 +1391,9 @@ impl Bar {
                     TaskEvent::Settled(n) => self.tasks.on_settled(&id, n),
                     TaskEvent::Timer => {
                         self.last_later_poll = Instant::now() - Duration::from_secs(2);
+                    }
+                    TaskEvent::Automatic => {
+                        self.enable_automatic_from_task();
                     }
                     TaskEvent::Bg(ev) => {
                         let now_ms = self.started.elapsed().as_millis() as u64;
@@ -1442,7 +1499,8 @@ impl Bar {
             super::shortcut::SummonMode::Listen => {
                 if use_live {
                     if self.live.is_none() {
-                        match Live::start(&self.provider, &self.model) {
+                        let can_offer = !self.automatic && self.inside();
+                        match Live::start(&self.provider, &self.model, self.automatic, can_offer) {
                             Ok(live) => {
                                 self.live = Some(live);
                                 self.result = "Listening…".into();

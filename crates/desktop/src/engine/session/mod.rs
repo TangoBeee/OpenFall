@@ -732,6 +732,10 @@ pub struct Session {
     /// What waits for its time. In no file unless the bar loads it.
     pub starts: crate::agent::later::Starts,
     pub later: crate::agent::later::Later,
+    /// The request came directly from the person's own bar (typed or spoken).
+    pub from_bar: bool,
+    /// The bar that started this task can turn on Automatic tasks if the person says yes.
+    pub can_enable_starts: bool,
     /// Learning by watching: off by default; enabled only when the menu switch is on.
     pub watch_enabled: bool,
     /// Optional external MCP tool clients: off by default, lazy, cleaned up on Drop.
@@ -1098,6 +1102,8 @@ impl Session {
             instructions: String::new(),
             starts: Default::default(),
             later: Default::default(),
+            from_bar: false,
+            can_enable_starts: false,
             watch_enabled: false,
             mcp_clients: Default::default(),
             asked_in: None,
@@ -1198,6 +1204,22 @@ impl Session {
             last_preview_hash: 0,
             last_preview_at: None,
         }
+    }
+
+    /// The request came directly from the person in Openfall's own bar (spoken or typed).
+    pub fn direct_bar(&self) -> bool {
+        !self.demo && !self.starts.fired() && !self.for_job && !self.division.worker && (self.spoken || self.from_bar)
+    }
+
+    /// Whether this session may ask the person to turn on Automatic tasks and apply their yes.
+    pub fn can_enable_automatic(&self) -> bool {
+        self.starts == crate::agent::later::Starts::Off
+            && self.can_enable_starts
+            && self.direct_bar()
+            && !self.unconfirmed
+            && self.mode == Mode::Run
+            && !self.private_task
+            && !self.private_place()
     }
 
     /// Enable background web mode on this session and its desktop lane.

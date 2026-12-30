@@ -15,8 +15,18 @@ pub(crate) fn live(provider: String, model: String, demo: bool, events: bool, mi
     gate.in_words.store(cfg!(target_os = "android") && std::env::var("OPENFALL_ASKS").is_ok_and(|v| v == "voice"), SeqCst);
     let mut session = Session::new(desktop(demo), demo);
     session.yield_to_user = false; // the person is talking to it; speech interrupts instead
+    let bar = crate::platform::from_the_bar_direct();
+    session.from_bar = !demo && bar;
     #[cfg(target_os = "android")]
-    { session.starts = crate::agent::later::Starts::On; session.watch_enabled = true; }
+    if !demo && bar { session.starts = crate::agent::later::Starts::On; session.watch_enabled = true; }
+    #[cfg(not(target_os = "android"))]
+    if !demo && bar {
+        match std::env::var("OPENFALL_AUTOMATIC").as_deref() {
+            Ok("on") => session.starts = crate::agent::later::Starts::On,
+            Ok("ask") => session.can_enable_starts = true,
+            _ => {}
+        }
+    }
     if !demo { session.instructions = crate::agent::instructions::load(); }
     let _ = session.attach(None, gate.as_ref());
     let mut rt = realtime::Realtime::start_voice_provider(&provider, &model, &session.instructions, gate.as_ref())?;

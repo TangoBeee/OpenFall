@@ -24,6 +24,17 @@ extension Composer {
     resetAutomatic()
   }
 
+  /// Enable automatic tasks after the person answered yes inside a running task or live session.
+  /// Must only be called for our own running engine process on a request the bar sent itself.
+  func enableAutomaticFromTask() {
+    guard !automatic, warmable.contains(agent) else { return }
+    dropWarm()
+    setupDefaults.set(true, forKey: "openfall.automatic")
+    onAuto()
+    resetAutomatic()
+    refreshMenuState()
+  }
+
   func resetAutomatic() {
     laterTimer?.invalidate()
     laterTimer = nil

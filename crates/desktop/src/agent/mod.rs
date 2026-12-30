@@ -725,11 +725,20 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 parsed_any = true;
                 if halted || finish.is_some() { return Ok(()); }
                 gate.settle()?;
-                session.claim()?;
-                if !session.starts.on() && (session.demo || !plan.as_ref().is_ok_and(|p| session.starts.allows(session.spoken, p))) { kept = Some(later::OFF.into()); halted = true; return Ok(()); }
+                let mut plan = match plan {
+                    Ok(plan) => plan,
+                    Err(e) => { feedback.push(format!("✗ later: {e}")); halted = true; return Ok(()); }
+                };
                 if session.private_task || session.private_place() { return Err("Private work cannot be scheduled.".into()); }
-                match plan.and_then(|mut plan| { let (more, place) = (later::more_than(&plan, request), later::here(session)); if let Some(own) = if more { None } else { later::without_time(request, &plan.when) } { plan.text = own; } session.later.requested(plan, Some(place), chrono::Local::now(), session.spoken).map(|told| (told, more)) }) {
-                    Ok((told, more)) => {
+                let bar = session.direct_bar();
+                if !session.starts.on() && (session.demo || !session.starts.allows(bar, &plan)) {
+                    if let Some(msg) = later::ensure_automatic(session, gate)? { kept = Some(msg); halted = true; return Ok(()); }
+                }
+                session.claim()?;
+                let (more, place) = (later::more_than(&plan, request), later::here(session));
+                if let Some(own) = if more { None } else { later::without_time(request, &plan.when) } { plan.text = own; }
+                match session.later.requested(plan, Some(place), chrono::Local::now(), bar) {
+                    Ok(told) => {
                         (useful, did) = (useful + 1, true);
                         feedback.push(format!("✓ kept for later: {told}\n(That part is settled. Do what is left of the request now, if anything, and say in done what was kept and for when.)"));
                         if !more { kept = Some(told); }
@@ -756,7 +765,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             if let Some(to_me) = if session.doubted && !tried && finish.is_none() { hearing::said_to(line) } else { None } {
                 if to_me {
                     mine += 1;
-                    if let Some(told) = hearing::taken(session)? { (parsed_any, finish) = (true, Some((true, told))); return Ok(()); }
+                    if let Some(told) = hearing::taken(session, gate)? { (parsed_any, finish) = (true, Some((true, told))); return Ok(()); }
                     if session.mode == Mode::Run { each.begins(&own(session, &whole), session); }
                 } else { (parsed_any, finish) = (true, Some((true, hearing::NOTHING.into()))); }
                 return Ok(());

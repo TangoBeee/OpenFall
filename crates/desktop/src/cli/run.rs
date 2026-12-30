@@ -92,6 +92,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
             if !platform::from_the_bar() { return Err("Invalid task.".into()); }
             (pool, session.division.data, session.division.scope) = serde_json::from_str(data).map_err(|_| "Invalid part")?;
             session.division.worker = true;
+            session.can_enable_starts = false;
             early_live = false;
             early_hear.stop();
             continue;
@@ -101,6 +102,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
             if !platform::from_the_bar() || demo || mode != session::Mode::Run { return Err("Only the bar can deliver a file event.".into()); }
             arrival = Some(serde_json::from_str::<[String; 3]>(data).map_err(|_| "Invalid file event")?);
             session.starts = agent::later::Starts::Fired;
+            session.can_enable_starts = false;
             early_live = false;
             early_hear.stop();
             continue;
@@ -111,8 +113,9 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
         }
         match line.trim_end() {
             "\u{1}starts" if !demo && !session.starts.fired() && platform::from_the_bar() => { session.starts = agent::later::Starts::On; continue; }
+            "\u{1}starts-ask" if !demo && !session.starts.fired() && platform::from_the_bar() => { session.can_enable_starts = true; continue; }
             "\u{1}watch" if !demo && platform::from_the_bar() => { session.watch_enabled = true; continue; }
-            "\u{1}fired" => { session.starts = agent::later::Starts::Fired; early_live = false; early_hear.stop(); continue; }
+            "\u{1}fired" => { session.starts = agent::later::Starts::Fired; session.can_enable_starts = false; early_live = false; early_hear.stop(); continue; }
             "\u{1}background" => { bg_requested = true; early_live = false; early_hear.stop(); continue; }
             _ => {}
         }
@@ -566,7 +569,8 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
     }
     if !loaded && !session.starts.fired() && !session.background { session.history = agent::Conversation::load(demo); }
     session.spoken = also.is_some();
-    if !demo && !session.starts.fired() && (session.starts.on() || session.spoken) { session.later = agent::later::Later::unopened(); }
+    session.from_bar = !demo && !session.starts.fired() && !session.division.worker && platform::from_the_bar();
+    if !demo && !session.starts.fired() && (session.starts.on() || session.direct_bar()) { session.later = agent::later::Later::unopened(); }
     session.hearings = also.unwrap_or_default();
     // A question about something else is no answer to it.
     if agent::guard::asks(&text) && agent::guard::of_the_world(&text) { open_question = None; }
@@ -688,7 +692,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
         session.ahead = None;
         warm = connect();
     };
-    let disabled = outcome.as_ref().is_ok_and(|o| o.message == agent::later::OFF);
+    let disabled = outcome.as_ref().is_ok_and(|o| o.message == agent::later::OFF || o.message == agent::later::LEFT_OFF);
     agent::diary::end(&outcome, disabled || session.overheard || session.private_answer);
     if !disabled && !session.overheard && !session.starts.fired() && !session.background && session.history.save(demo).is_err() { eprintln!("Could not update conversation history."); }
     match outcome {
@@ -854,14 +858,15 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     let plainly = !session.unconfirmed && !showing && !conflict;
     let localized = plainly.then(|| agent::words::normalize(text)).flatten();
     let watch = plain && !conflict && !session.demo && early.is_empty();
-    if watch && !session.starts.on() && agent::later::disabled_watch_for(text, session.spoken) {
+    let bar = session.direct_bar();
+    if watch && !session.starts.on() && !session.can_enable_automatic() && agent::later::disabled_watch_for(text, bar) {
         session.finish(agent::later::OFF);
         return Ok(agent::Outcome { message: agent::later::OFF.into(), ok: true });
     }
-    if watch && (session.starts.on() || session.spoken && !session.starts.fired()) && text.trim().trim_end_matches(['.', '?', '!']).eq_ignore_ascii_case("stop watching") && session.later.has_window_watch() {
+    if watch && (session.starts.on() || bar) && text.trim().trim_end_matches(['.', '?', '!']).eq_ignore_ascii_case("stop watching") && session.later.has_window_watch() {
         gate.settle()?;
         if gate.waiting() { return Err("The request changed.".into()); }
-        if let Some(message) = agent::later::control(session, text, |_| None)? {
+        if let Some(message) = agent::later::control(session, gate, text, |_| None)? {
             session.finish(&message);
             return Ok(agent::Outcome { message, ok: true });
         }
@@ -915,10 +920,10 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             }
         }
     }
-    if watch && (session.starts.on() || session.spoken && !session.starts.fired()) && agent::later::event_words(text) {
+    if watch && (session.starts.on() || bar) && agent::later::event_words(text) {
         gate.settle()?;
         if gate.waiting() { return Err("The request changed.".into()); }
-        if let Some(message) = agent::later::control(session, text, |prompt| {
+        if let Some(message) = agent::later::control(session, gate, text, |prompt| {
             if ready.is_none() { ready = joined(warm.take()).ok(); }
             ready.as_mut()?.turn(prompt, gate, &mut |_| true).ok().filter(|_| !gate.waiting() && gate.check().is_ok())
         })? {
@@ -967,7 +972,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             }
         }
         use chrono::Local;
-        if let Some(said) = if session.starts.on() { session.later.command_with_ticket(text, Local::now(), &mut session.ticket)? } else { None } {
+        if let Some(said) = if session.starts.on() || bar { session.later.command_with_ticket(text, Local::now(), &mut session.ticket)? } else { None } {
             while gate.talking() && !gate.waiting() { gate.sleep(std::time::Duration::from_millis(15))?; }
             session.finish(&said);
             return Ok(agent::Outcome { message: said, ok: true });
@@ -977,11 +982,16 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             while gate.talking() && !gate.waiting() { gate.sleep(std::time::Duration::from_millis(15))?; }
             gate.settle()?;
             if !gate.waiting() {
-                if !session.starts.allows(session.spoken, &plan) { session.finish(agent::later::OFF); return Ok(agent::Outcome { message: agent::later::OFF.into(), ok: true }); }
                 if session.private_task || session.private_place() { return Err("Private work cannot be scheduled.".into()); }
+                if !session.starts.allows(bar, &plan) {
+                    if let Some(msg) = agent::later::ensure_automatic(session, gate)? {
+                        session.finish(&msg);
+                        return Ok(agent::Outcome { message: msg, ok: true });
+                    }
+                }
                 let place = agent::later::here(session);
                 session.claim()?;
-                let said = session.later.requested(plan, Some(place), Local::now(), session.spoken)?;
+                let said = session.later.requested(plan, Some(place), Local::now(), bar)?;
                 session.finish(&said);
                 return Ok(agent::Outcome { message: said, ok: true });
             }

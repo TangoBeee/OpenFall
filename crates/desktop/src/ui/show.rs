@@ -476,6 +476,18 @@ pub fn confirm(n: usize, question: &str, about: &str) {
 /// That question is over, answered or not.
 pub fn settled(n: usize) { eprintln!("\u{1}settled {n}"); }
 
+/// Tell the bar that the person said yes to turning on Automatic tasks.
+pub fn automatic_on(mirror: bool) {
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+        eprintln!("\u{1}automatic on");
+    }
+    if mirror {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{}", json!({"ev": "automatic"}));
+        let _ = out.flush();
+    }
+}
+
 /// Tell the bar which site the answer is from.
 pub fn source(site: &str) {
     if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}from {}", site.chars().filter(|c| !c.is_control()).take(60).collect::<String>()); }

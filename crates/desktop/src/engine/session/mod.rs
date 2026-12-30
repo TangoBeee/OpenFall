@@ -1551,6 +1551,7 @@ impl Session {
             message
         }))
     }
+    pub(crate) fn gecko(&self) -> bool { self.desk.gecko() }
     pub fn open_apps(&self) -> Vec<String> { self.desk.open_apps() }
     pub fn open_windows(&self) -> Vec<(String, String)> { self.desk.open_windows() }
     pub fn person_busy(&self) -> bool { self.desk.person_busy() }

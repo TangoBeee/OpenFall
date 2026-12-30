@@ -706,7 +706,7 @@ fn shortcut(text: &str) -> Option<Value> {
     let low = draft.trim_end_matches(['.','!']);
     match low {
         "go home" => return Some(json!({"op":"home"})),
-        "go back" => return Some(json!({"op":"back"})),
+        "back" | "go back" => return Some(json!({"op":"back"})),
         "show recent apps" => return Some(json!({"op":"recents"})),
         "show notifications" => return Some(json!({"op":"notifications"})),
         "show quick settings" | "open quick settings" => return Some(json!({"op":"quicksettings"})),
@@ -757,6 +757,8 @@ fn exact_intents_only() {
         assert_eq!((alarm["hour"].clone(),alarm["minute"].clone()),(json!(hour),json!(minute)),"{words}");
     }
     assert_eq!(shortcut("Open Settings.").unwrap()["op"],"settings");
+    assert_eq!(shortcut("back").unwrap()["op"],"back");
+    assert_eq!(shortcut("go back").unwrap()["op"],"back");
     assert_eq!(shortcut("Open Bluetooth settings").unwrap()["op"],"bluetooth");
     assert_eq!(shortcut("Open Wi-Fi settings").unwrap()["op"],"wifi");
     assert_eq!(shortcut("Open display settings").unwrap()["op"],"display");

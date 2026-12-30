@@ -13,16 +13,21 @@ fn light(said: &str) -> String {
     said.split_whitespace().filter(|w| !matches!(*w, "the" | "this" | "that" | "my" | "current" | "it" | "here" | "just" | "a" | "an")).collect::<Vec<_>>().join(" ")
 }
 
-fn way_cmd(way: Way) -> String {
-    let mac = cfg!(target_os = "macos");
-    let key = |on_mac: &str, elsewhere: &str| if mac { format!("key cmd+{on_mac}") } else { format!("key {elsewhere}") };
+fn way_cmd_for(way: Way, os: &str) -> Option<String> {
+    let key = |on_mac: &str, elsewhere: &str| match os {
+        "macos" => Some(format!("key cmd+{on_mac}")),
+        "android" => None,
+        _ => Some(format!("key {elsewhere}")),
+    };
     match way {
         Way::Top => key("up", "ctrl+home"),
         Way::Bottom => key("down", "ctrl+end"),
-        Way::Down(n) => format!("scroll down {n}"),
-        Way::Up(n) => format!("scroll up {n}"),
+        Way::Down(n) => Some(format!("scroll down {n}")),
+        Way::Up(n) => Some(format!("scroll up {n}")),
     }
 }
+
+fn way_cmd(way: Way) -> Option<String> { way_cmd_for(way, std::env::consts::OS) }
 
 use super::words::{follow, Follow};
 use crate::engine::session::repeat::{Change, Kind};
@@ -101,15 +106,24 @@ fn is_media_toggle(light: &str) -> bool {
 
 /// Phrases that stand for keys. True: meant that way only in a browser (the keys for "reload"
 /// write a reply in some mail apps). False: only outside one, where a page has its own button.
-fn fixed(said: &str) -> Option<(String, Option<bool>)> {
-    let mac = cfg!(target_os = "macos");
+fn fixed_for(said: &str, os: &str) -> Option<(String, Option<bool>)> {
+    if let Some(way) = scrolled(said) {
+        return way_cmd_for(way, os).map(|c| (c, None));
+    }
+    let light = light(said);
+    if os == "android" {
+        return Some(match light.as_str() {
+            "back" | "go back" | "take me back" => ("key back".into(), None),
+            "select all" | "select everything" | "select all of" | "select all text" | "select whole text" => ("key ctrl+a".into(), None),
+            "copy" | "copy selection" | "copy selected text" | "copy to clipboard" => ("key ctrl+c".into(), None),
+            "paste" | "paste from clipboard" | "paste clipboard" => ("key ctrl+v".into(), None),
+            _ => return None,
+        });
+    }
+    let mac = os == "macos";
     let key = |on_mac: &str, elsewhere: &str| if mac { format!("key cmd+{on_mac}") } else { format!("key {elsewhere}") };
     let same = |k: &str| key(k, &format!("ctrl+{k}"));
-    if let Some(way) = scrolled(said) {
-        return Some((way_cmd(way), None));
-    }
     // "Go to the next tab", "switch back to the previous tab".
-    let light = light(said);
     let to = ["go back to ", "go to ", "switch back to ", "switch to ", "move to ", "jump to "].iter().find_map(|w| light.strip_prefix(w)).filter(|r| matches!(*r, "next tab" | "previous tab"));
     Some(match to.unwrap_or(&light) {
         "new tab" | "open new tab" | "open another tab" | "another tab" => (same("t"), Some(true)),
@@ -130,10 +144,12 @@ fn fixed(said: &str) -> Option<(String, Option<bool>)> {
         "paste" | "paste from clipboard" | "paste clipboard" => (same("v"), None),
         "undo" | "undo last change" | "undo last step" | "undo last edit" | "undo last action" | "undo last thing" => (same("z"), None),
         // "Redo it" may ask for the whole task once more.
-        "redo" if said.trim() == "redo" => (same("shift+z"), None),
+        "redo" if said.trim() == "redo" => (if os == "windows" { "key ctrl+y".into() } else { same("shift+z") }, None),
         _ => return None,
     })
 }
+
+fn fixed(said: &str) -> Option<(String, Option<bool>)> { fixed_for(said, std::env::consts::OS) }
 
 /// Which way, and how many pages. 0 is half a one.
 #[derive(Debug, PartialEq)]
@@ -185,18 +201,48 @@ fn goes_by(light: &str) -> &'static [&'static str] {
     const BY: &[(&[&str], &[&str])] = &[
         (&["minimize", "minimise", "minimize window", "minimise window", "minimize app", "minimise app", "hide window"], &["Minimize", "Minimise"]),
         (&["hide app"], &["Hide {app}"]),
-        (&["full screen", "fullscreen", "go full screen", "go fullscreen", "enter full screen", "enter fullscreen", "make full screen", "make fullscreen", "make window full screen", "make window fullscreen", "full screen mode", "switch to full screen"], &["Enter Full Screen", "Full Screen"]),
+        (&["full screen", "fullscreen", "go full screen", "go fullscreen", "enter full screen", "enter fullscreen", "make full screen", "make fullscreen", "make window full screen", "make window fullscreen", "full screen mode", "switch to full screen"], &["Enter Full Screen", "Full Screen", "Full Screen Mode", "Toggle Full Screen"]),
         (&["exit full screen", "exit fullscreen", "leave full screen", "leave fullscreen", "end full screen", "get out of full screen", "close full screen"], &["Exit Full Screen", "Leave Full Screen"]),
         (&["maximize", "maximise", "maximize window", "maximise window", "make window as big as possible"], &["Fill", "Zoom"]),
         (&["close window"], &["Close Window", "Close"]),
-        (&["zoom in", "zoom in bit", "zoom in little", "zoom in little bit", "zoom in more", "zoom in page", "zoom in on page"], &["Zoom In", "Make Text Bigger", "Bigger"]),
-        (&["zoom out", "zoom out bit", "zoom out little", "zoom out little bit", "zoom out more", "zoom out page"], &["Zoom Out", "Make Text Smaller", "Smaller"]),
-        (&["reset zoom", "zoom back to normal", "actual size", "normal size", "normal zoom", "zoom to 100", "zoom to 100%", "zoom to 100 percent"], &["Actual Size", "Reset Zoom", "Default Font Size"]),
+        (&["zoom in", "zoom in bit", "zoom in little", "zoom in little bit", "zoom in more", "zoom in page", "zoom in on page"], &["Zoom In", "Make Text Bigger", "Bigger", "Increase Font Size"]),
+        (&["zoom out", "zoom out bit", "zoom out little", "zoom out little bit", "zoom out more", "zoom out page"], &["Zoom Out", "Make Text Smaller", "Smaller", "Decrease Font Size"]),
+        (&["reset zoom", "zoom back to normal", "actual size", "normal size", "normal zoom", "zoom to 100", "zoom to 100%", "zoom to 100 percent"], &["Actual Size", "Reset Zoom", "Default Font Size", "Normal Size"]),
         (&["private window", "new private window", "open private window", "open new private window", "incognito window", "new incognito window", "open incognito window", "open new incognito window", "private tab", "open private tab", "incognito tab", "open incognito tab", "new incognito tab"], &["New Private Window", "New Incognito Window", "New InPrivate Window"]),
         (&["print", "print page", "print document", "print file"], &["Print"]),
         (&["new window", "open new window"], &["New Window"]),
     ];
     BY.iter().find(|(said, _)| said.contains(&light)).map_or(&[], |(_, names)| names)
+}
+
+/// Private-window shortcut on Windows and Linux, only when the browser in front is known.
+fn private_window_key(app: &str, gecko: bool, os: &str) -> Option<&'static str> {
+    if !matches!(os, "windows" | "linux") || !is_browser(app) { return None; }
+    let low = app.to_lowercase();
+    let has = |names: &[&str]| low.split(|c: char| !c.is_alphanumeric()).any(|w| names.contains(&w));
+    if gecko || has(&["firefox", "waterfox", "librewolf", "zen"]) { return Some("key ctrl+shift+p"); }
+    if has(&["chrome", "chromium", "edge", "brave", "opera", "vivaldi", "arc"]) { return Some("key ctrl+shift+n"); }
+    None
+}
+
+/// Standard Windows and Linux key fallbacks when the app has no matching menu command.
+/// Never sends keys that conflict with a terminal or act without the app's own prompt.
+fn fallback_key_for(light: &str, app: &str, gecko: bool, os: &str) -> Option<&'static str> {
+    if !matches!(os, "windows" | "linux") { return None; }
+    let terminal = crate::engine::risk::is_terminal(&app.to_lowercase());
+    match light {
+        "zoom in" | "zoom in bit" | "zoom in little" | "zoom in little bit" | "zoom in more" | "zoom in page" | "zoom in on page" => Some("key ctrl+="),
+        "zoom out" | "zoom out bit" | "zoom out little" | "zoom out little bit" | "zoom out more" | "zoom out page" => Some("key ctrl+-"),
+        "reset zoom" | "zoom back to normal" | "actual size" | "normal size" | "normal zoom" | "zoom to 100" | "zoom to 100%" | "zoom to 100 percent" => Some("key ctrl+0"),
+        "full screen" | "fullscreen" | "go full screen" | "go fullscreen" | "enter full screen" | "enter fullscreen" | "make full screen" | "make fullscreen" | "make window full screen" | "make window fullscreen" | "full screen mode" | "switch to full screen" => Some("key f11"),
+        // F11 goes both ways: said where nothing is full, it would do the opposite of leaving.
+        "private window" | "new private window" | "open private window" | "open new private window" | "incognito window" | "new incognito window" | "open incognito window" | "open new incognito window" | "private tab" | "open private tab" | "incognito tab" | "open incognito tab" | "new incognito tab" => private_window_key(app, gecko, os),
+        "print" | "print page" | "print document" | "print file" if !terminal => Some("key ctrl+p"),
+        "find" | "find in page" | "find on page" | "find in document" | "find in file" | "open find" if !terminal => Some("key ctrl+f"),
+        "new window" | "open new window" | "open another window" if !terminal => Some("key ctrl+n"),
+        "close window" => Some("key alt+f4"),
+        _ => None,
+    }
 }
 
 /// The buttons of a player that people ask for in words of their own, with what those are called.
@@ -710,7 +756,9 @@ fn literal(s: &str) -> Option<&str> {
 
 /// The lines for a request that needs no model, as far as its words tell; see `sure`. Opening
 /// apps and websites is in `early`.
-pub fn local(request: &str) -> Option<Vec<String>> {
+pub fn local(request: &str) -> Option<Vec<String>> { local_for(request, std::env::consts::OS) }
+
+fn local_for(request: &str, os: &str) -> Option<Vec<String>> {
     if super::guard::show_only(request) || super::guard::wants_preview(request) { return None; }
     let r = plain(request);
     let l = r.to_lowercase();
@@ -733,7 +781,7 @@ pub fn local(request: &str) -> Option<Vec<String>> {
     if let Ok(n) = l.strip_prefix("click ").unwrap_or(&l).parse::<usize>() {
         return Some(vec![format!("select_number {n}")]);
     }
-    if let Some((line, _)) = fixed(&l) { return Some(vec![line]); }
+    if let Some((line, _)) = fixed_for(&l, os) { return Some(vec![line]); }
     // More than one thing to do goes to the model. Text in quotes may say anything.
     let more = [" and ", " then ", ", ", "; ", " after ", " before ", " if "];
     let one = l.replace(" and expect ", " expect ");
@@ -764,7 +812,8 @@ pub fn local(request: &str) -> Option<Vec<String>> {
     let page = after(&["find in page ", "find in this page ", "find in the page ", "find on this page ", "find on the page ", "search this page for ", "search the page for ", "search on this page for ", "search in this page for "])
         .or_else(|| { let rest = after(&["find "])?; [" on this page", " in this page", " on the page", " in the page"].iter().find(|w| l.ends_with(*w)).and_then(|w| rest.get(..rest.len().checked_sub(w.len())?)).map(|r| r.strip_prefix("the word ").unwrap_or(r)) });
     if let Some(rest) = page {
-        return Some(vec![if cfg!(target_os = "macos") { "key cmd+f" } else { "key ctrl+f" }.into(), format!("type {}", json(literal(rest)?))]);
+        let find = match os { "macos" => "key cmd+f", "windows" | "linux" => "key ctrl+f", _ => return None };
+        return Some(vec![find.into(), format!("type {}", json(literal(rest)?))]);
     }
     for (verb, starts) in [
         ("right_click", ["right click ", "right-click "]),
@@ -917,8 +966,12 @@ fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut boo
     }
     let mut look = |s: &mut Session| if std::mem::replace(read, true) { Ok(()) } else { s.look_first(gate) };
     let press = |id: usize| vec![Line::Act { verb: "click".into(), target: Some(Target::Id(id)), text: None, expect: None, extra: vec![] }];
-    // The same keys do something else in a browser than in other apps.
-    let elsewhere = fixed(&said).and_then(|(_, only)| only).is_some_and(|browser| browser != is_browser(&session.app_name()));
+    // The same keys do something else in a browser or terminal than in other apps.
+    let app = session.app_name();
+    let elsewhere = fixed(&said).is_some_and(|(line, only)| {
+        only.is_some_and(|browser| browser != is_browser(&app))
+            || !cfg!(target_os = "macos") && line == "key ctrl+s" && crate::engine::risk::is_terminal(&app.to_lowercase())
+    });
     let Some(lines) = local(request).filter(|_| !elsewhere) else {
         let edge = match said.as_str() {
             "to the end" | "all the way to the end" => Some(Some(true)),
@@ -928,7 +981,9 @@ fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut boo
         };
         if let Some(edge) = edge {
             if let Some(c) = session.last_change().filter(|c| c.kind == Kind::Scroll) {
-                return commands(&[way_cmd(if edge.unwrap_or(c.delta > 0.) { Way::Bottom } else { Way::Top })]);
+                if let Some(cmd) = way_cmd(if edge.unwrap_or(c.delta > 0.) { Way::Bottom } else { Way::Top }) {
+                    return commands(&[cmd]);
+                }
             }
         }
         if let Some(line) = text_range_line(session, request, &mut look)? { return Ok(vec![line]); }
@@ -972,10 +1027,13 @@ fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut boo
         }
         // A command that has another name in the menus.
         for name in goes_by(&light) {
-            let name = name.replace("{app}", &session.app_name());
+            let name = name.replace("{app}", &app);
             if let Some(name) = session.command_called(&name, gate) { return menu(name); }
         }
-        return Err(if elsewhere { format!("“{said}” can mean something else in {}.", session.app_name()) } else { String::new() });
+        if let Some(key) = fallback_key_for(&light, &app, session.gecko(), std::env::consts::OS) {
+            return commands(&[key.into()]);
+        }
+        return Err(if elsewhere { format!("“{said}” can mean something else in {app}.") } else { String::new() });
     };
     let mut lines = commands(&lines)?;
     if fixed(&said).is_some() { return Ok(lines); }
@@ -1005,6 +1063,20 @@ fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut boo
         _ => {}
     }
     Ok(lines)
+}
+
+#[cfg(test)]
+fn shortcut_for(request: &str, app: &str, gecko: bool, os: &str) -> Option<Vec<String>> {
+    let said = plain(request).to_lowercase();
+    let elsewhere = fixed_for(&said, os).is_some_and(|(line, only)| {
+        only.is_some_and(|browser| browser != is_browser(app))
+            || os != "macos" && line == "key ctrl+s" && crate::engine::risk::is_terminal(&app.to_lowercase())
+    });
+    if let Some(lines) = local_for(request, os).filter(|_| !elsewhere) {
+        return Some(lines);
+    }
+    let light = light(&said);
+    fallback_key_for(&light, app, gecko, os).map(|k| vec![k.into()])
 }
 
 #[cfg(test)]
@@ -1054,6 +1126,106 @@ mod tests {
     fn text_is_typed_only_when_it_was_given() {
         for text in ["hello", "Good morning", "\"my name\"", "“it’s 5, ok?”"] { assert!(literal(text).is_some(), "{text}"); }
         for described in ["my name", "a reply saying thanks", "today's date", "one two three four", "\"hello\" and press enter", ""] { assert!(literal(described).is_none(), "{described}"); }
+    }
+
+    #[test]
+    fn everyday_shortcuts_across_systems() {
+        // (sentence, front app, gecko, macos, windows, linux, android)
+        let cases: &[(&str, &str, bool, Option<&[&str]>, Option<&[&str]>, Option<&[&str]>, Option<&[&str]>)] = &[
+            ("zoom in", "Google Chrome", false, None, Some(&["key ctrl+="]), Some(&["key ctrl+="]), None),
+            ("zoom in a bit", "Google Chrome", false, None, Some(&["key ctrl+="]), Some(&["key ctrl+="]), None),
+            ("zoom out", "Google Chrome", false, None, Some(&["key ctrl+-"]), Some(&["key ctrl+-"]), None),
+            ("zoom out a little", "Firefox", true, None, Some(&["key ctrl+-"]), Some(&["key ctrl+-"]), None),
+            ("actual size", "Google Chrome", false, None, Some(&["key ctrl+0"]), Some(&["key ctrl+0"]), None),
+            ("reset zoom", "Firefox", true, None, Some(&["key ctrl+0"]), Some(&["key ctrl+0"]), None),
+            ("zoom to 100%", "Notepad", false, None, Some(&["key ctrl+0"]), Some(&["key ctrl+0"]), None),
+            ("full screen", "Google Chrome", false, None, Some(&["key f11"]), Some(&["key f11"]), None),
+            ("make it full screen", "Firefox", true, None, Some(&["key f11"]), Some(&["key f11"]), None),
+            ("exit full screen", "Google Chrome", false, None, None, None, None),
+            ("leave full screen", "Notepad", false, None, None, None, None),
+            ("new window", "Google Chrome", false, Some(&["key cmd+n"]), Some(&["key ctrl+n"]), Some(&["key ctrl+n"]), None),
+            ("new window", "Notepad", false, None, Some(&["key ctrl+n"]), Some(&["key ctrl+n"]), None),
+            ("new window", "Terminal", false, None, None, None, None),
+            ("new private window", "Google Chrome", false, None, Some(&["key ctrl+shift+n"]), Some(&["key ctrl+shift+n"]), None),
+            ("new incognito window", "Microsoft Edge", false, None, Some(&["key ctrl+shift+n"]), Some(&["key ctrl+shift+n"]), None),
+            ("new private window", "Firefox", true, None, Some(&["key ctrl+shift+p"]), Some(&["key ctrl+shift+p"]), None),
+            ("new incognito window", "LibreWolf", false, None, Some(&["key ctrl+shift+p"]), Some(&["key ctrl+shift+p"]), None),
+            ("new private window", "Notepad", false, None, None, None, None),
+            ("print", "Google Chrome", false, None, Some(&["key ctrl+p"]), Some(&["key ctrl+p"]), None),
+            ("print this document", "Notepad", false, None, Some(&["key ctrl+p"]), Some(&["key ctrl+p"]), None),
+            ("print", "PowerShell", false, None, None, None, None),
+            ("find", "Google Chrome", false, None, Some(&["key ctrl+f"]), Some(&["key ctrl+f"]), None),
+            ("find in page", "Notepad", false, None, Some(&["key ctrl+f"]), Some(&["key ctrl+f"]), None),
+            ("find", "Terminal", false, None, None, None, None),
+            ("find ana in this page", "Google Chrome", false, Some(&["key cmd+f", "type \"ana\""]), Some(&["key ctrl+f", "type \"ana\""]), Some(&["key ctrl+f", "type \"ana\""]), None),
+            ("save", "Notepad", false, Some(&["key cmd+s"]), Some(&["key ctrl+s"]), Some(&["key ctrl+s"]), None),
+            ("save", "Google Chrome", false, None, None, None, None),
+            ("save", "Terminal", false, Some(&["key cmd+s"]), None, None, None),
+            ("undo", "Notepad", false, Some(&["key cmd+z"]), Some(&["key ctrl+z"]), Some(&["key ctrl+z"]), None),
+            ("undo the last change", "Google Chrome", false, Some(&["key cmd+z"]), Some(&["key ctrl+z"]), Some(&["key ctrl+z"]), None),
+            ("redo", "Notepad", false, Some(&["key cmd+shift+z"]), Some(&["key ctrl+y"]), Some(&["key ctrl+shift+z"]), None),
+            ("redo it", "Notepad", false, None, None, None, None),
+            ("copy", "Notepad", false, Some(&["key cmd+c"]), Some(&["key ctrl+c"]), Some(&["key ctrl+c"]), Some(&["key ctrl+c"])),
+            ("cut", "Notepad", false, Some(&["key cmd+x"]), Some(&["key ctrl+x"]), Some(&["key ctrl+x"]), None),
+            ("paste", "Notepad", false, Some(&["key cmd+v"]), Some(&["key ctrl+v"]), Some(&["key ctrl+v"]), Some(&["key ctrl+v"])),
+            ("select all", "Notepad", false, Some(&["key cmd+a"]), Some(&["key ctrl+a"]), Some(&["key ctrl+a"]), Some(&["key ctrl+a"])),
+            ("close the window", "Google Chrome", false, None, Some(&["key alt+f4"]), Some(&["key alt+f4"]), None),
+            ("new tab", "Google Chrome", false, Some(&["key cmd+t"]), Some(&["key ctrl+t"]), Some(&["key ctrl+t"]), None),
+            ("close this tab", "Google Chrome", false, Some(&["key cmd+w"]), Some(&["key ctrl+w"]), Some(&["key ctrl+w"]), None),
+            ("next tab", "Google Chrome", false, Some(&["key cmd+alt+right"]), Some(&["key ctrl+pagedown"]), Some(&["key ctrl+pagedown"]), None),
+            ("previous tab", "Google Chrome", false, Some(&["key cmd+alt+left"]), Some(&["key ctrl+pageup"]), Some(&["key ctrl+pageup"]), None),
+            ("open the last closed tab", "Google Chrome", false, Some(&["key cmd+shift+t"]), Some(&["key ctrl+shift+t"]), Some(&["key ctrl+shift+t"]), None),
+            ("reload", "Google Chrome", false, Some(&["key cmd+r"]), Some(&["key ctrl+r"]), Some(&["key ctrl+r"]), None),
+            ("refresh the page", "Firefox", true, Some(&["key cmd+r"]), Some(&["key ctrl+r"]), Some(&["key ctrl+r"]), None),
+            ("back", "Google Chrome", false, Some(&["key cmd+["]), Some(&["key alt+left"]), Some(&["key alt+left"]), Some(&["key back"])),
+            ("go back", "Notepad", false, None, None, None, Some(&["key back"])),
+            ("go forward", "Google Chrome", false, Some(&["key \"cmd+]\""]), Some(&["key alt+right"]), Some(&["key alt+right"]), None),
+            ("forward this", "Google Chrome", false, None, None, None, None),
+            ("scroll down", "Google Chrome", false, Some(&["scroll down 1"]), Some(&["scroll down 1"]), Some(&["scroll down 1"]), Some(&["scroll down 1"])),
+            ("scroll up a bit", "Notepad", false, Some(&["scroll up 0"]), Some(&["scroll up 0"]), Some(&["scroll up 0"]), Some(&["scroll up 0"])),
+            ("scroll to the top", "Google Chrome", false, Some(&["key cmd+up"]), Some(&["key ctrl+home"]), Some(&["key ctrl+home"]), None),
+            ("scroll to the bottom", "Google Chrome", false, Some(&["key cmd+down"]), Some(&["key ctrl+end"]), Some(&["key ctrl+end"]), None),
+            ("lock the screen", "Notepad", false, None, None, None, None),
+            ("show desktop", "Notepad", false, None, None, None, None),
+            ("delete", "Notepad", false, None, None, None, None),
+            ("zoom", "Google Chrome", false, None, None, None, None),
+        ];
+        assert!(cases.len() >= 40);
+        for k in ["ctrl+=", "ctrl+-", "ctrl+0", "f11", "ctrl+shift+p", "alt+f4", "ctrl+y"] { assert!(crate::platform::keys::parse(k).is_ok(), "{k}"); }
+        for &(said, app, gecko, mac, win, lin, and) in cases {
+            for (os, want) in [("macos", mac), ("windows", win), ("linux", lin), ("android", and)] {
+                let want = want.map(|w| w.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+                assert_eq!(shortcut_for(said, app, gecko, os), want, "{said:?} in {app} on {os}");
+            }
+        }
+    }
+
+    #[test]
+    fn menu_stays_first_before_fallback_keys() {
+        struct MenuDesk;
+        impl crate::engine::session::Desktop for MenuDesk {
+            fn app(&self) -> String { "Viewer".into() }
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+            fn read(&mut self) -> Result<Vec<crate::engine::session::Node>> { Ok(vec![]) }
+            fn perform(&mut self, _: Option<usize>, _: &crate::engine::session::Op) -> Result<()> { Ok(()) }
+            fn commands(&mut self, _: bool) -> Option<Vec<crate::engine::session::Command>> {
+                Some(vec![crate::engine::session::Command {
+                    path: vec!["View".into(), "Zoom In".into()],
+                    keys: "ctrl+=".into(),
+                    enabled: true,
+                    ..Default::default()
+                }])
+            }
+        }
+        struct Ready;
+        impl Gate for Ready {
+            fn check(&self) -> Result<()> { Ok(()) }
+            fn ask(&self, _: &str, _: &str) -> Result<()> { Ok(()) }
+        }
+        let mut s = Session::new(Box::new(MenuDesk), false);
+        let lines = sure(&mut s, &Ready, "zoom in").unwrap();
+        assert_eq!(lines[0].verb(), "menu");
     }
 }
 

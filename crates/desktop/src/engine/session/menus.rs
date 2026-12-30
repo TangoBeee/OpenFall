@@ -56,8 +56,29 @@ pub(super) fn words(title: &str) -> Vec<String> {
 }
 
 /// What everyone knows by its shortcut, whatever an app or a language calls it.
-const KNOWN: &[(&str, &str)] = &[("save", "cmd+s"), ("save as", "cmd+shift+s"), ("open", "cmd+o"), ("new", "cmd+n"), ("print", "cmd+p"), ("undo", "cmd+z"), ("redo", "cmd+shift+z"), ("cut", "cmd+x"), ("copy", "cmd+c"),
-    ("paste", "cmd+v"), ("select all", "cmd+a"), ("find", "cmd+f"), ("close", "cmd+w"), ("quit", "cmd+q"), ("settings", "cmd+,"), ("hide", "cmd+h"), ("minimize", "cmd+m")];
+const KNOWN: &[(&str, &[&str])] = &[
+    ("save", &["cmd+s", "ctrl+s"]),
+    ("save as", &["cmd+shift+s", "ctrl+shift+s"]),
+    ("open", &["cmd+o", "ctrl+o"]),
+    ("new", &["cmd+n", "ctrl+n"]),
+    ("print", &["cmd+p", "ctrl+p"]),
+    ("undo", &["cmd+z", "ctrl+z"]),
+    ("redo", &["cmd+shift+z", "ctrl+shift+z", "ctrl+y"]),
+    ("cut", &["cmd+x", "ctrl+x"]),
+    ("copy", &["cmd+c", "ctrl+c"]),
+    ("paste", &["cmd+v", "ctrl+v"]),
+    ("select all", &["cmd+a", "ctrl+a"]),
+    ("find", &["cmd+f", "ctrl+f"]),
+    ("close", &["cmd+w", "ctrl+w"]),
+    ("quit", &["cmd+q", "ctrl+q", "alt+f4"]),
+    ("settings", &["cmd+,", "ctrl+,"]),
+    ("hide", &["cmd+h"]),
+    ("minimize", &["cmd+m"]),
+    ("zoom in", &["cmd++", "cmd+=", "ctrl++", "ctrl+="]),
+    ("zoom out", &["cmd+-", "ctrl+-"]),
+    ("actual size", &["cmd+0", "ctrl+0"]),
+    ("full screen", &["cmd+ctrl+f", "f11"]),
+];
 /// Words that make another command of one: "Close All" is not what "Close" means.
 const MORE: &[&str] = &["all", "delete", "remove", "quit", "close", "discard", "empty", "erase", "reset", "clear", "without", "no", "not", "dont", "stop", "send", "revert", "others", "log", "sign", "undo", "redo"];
 /// Does this title say one of those, and `said` not?
@@ -92,7 +113,7 @@ fn pick(all: &[Command], said: &str) -> std::result::Result<usize, String> {
         &|| some(&|c| !above.is_empty() && c.says() == *last),
         // "Make Upper Case" is "Make Uppercase".
         &|| some(&|c| c.says().concat() == last.concat() && within(c)),
-        &|| some(&|c| known.is_some_and(|k| c.keys == k)),
+        &|| some(&|c| known.is_some_and(|ks| ks.contains(&c.keys.as_str()))),
         &|| least(&within),
         &|| if above.is_empty() { vec![] } else { least(&|_| true) },
     ];
@@ -353,6 +374,24 @@ pub(super) mod tests {
         assert_eq!(fit("empty the trash"), ["Empty Bin…"]);
         for other in ["what is the weather in Goa", "open youtube and play a song", "add a pen to my cart", "write a mail to the team", "find the cheapest phone", "show me the holiday plan"] {
             assert!(fit(other).is_empty(), "{other}: {:?}", fit(other));
+        }
+    }
+
+    #[test]
+    fn windows_and_linux_menu_shortcuts_match_known_commands() {
+        let all = menus("Datei > Speichern | ctrl+s\nDatei > Drucken… | ctrl+p\nDatei > Beenden | alt+f4\nBearbeiten > Wiederholen | ctrl+y\nBearbeiten > Suchen… | ctrl+f\nAnsicht > Vergrößern | ctrl+=\nAnsicht > Verkleinern | ctrl+-\nAnsicht > Originalgröße | ctrl+0\nAnsicht > Vollbild | f11");
+        for (said, want) in [
+            ("save", "Datei > Speichern"),
+            ("print", "Datei > Drucken…"),
+            ("quit", "Datei > Beenden"),
+            ("redo", "Bearbeiten > Wiederholen"),
+            ("find", "Bearbeiten > Suchen…"),
+            ("zoom in", "Ansicht > Vergrößern"),
+            ("zoom out", "Ansicht > Verkleinern"),
+            ("actual size", "Ansicht > Originalgröße"),
+            ("full screen", "Ansicht > Vollbild"),
+        ] {
+            assert_eq!(pick(&all, said).map(|i| all[i].place()).as_deref(), Ok(want), "{said}");
         }
     }
 }

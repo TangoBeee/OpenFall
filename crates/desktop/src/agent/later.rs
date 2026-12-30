@@ -9,7 +9,7 @@ pub use window_watch::*;
 use super::early::{trim_fillers, LOOK};
 use super::guard::DO;
 use crate::net::live::Here;
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Weekday};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Timelike, Weekday};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -115,7 +115,7 @@ fn span(w: &[Word], i: usize) -> Option<(i64, usize)> {
     (secs >= 1.).then_some((secs as i64, used))
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Day { In(i64), On(Weekday) }
+enum Day { In(i64), On(Weekday), /** A day of a month, that of the next time it comes. */ Date(Option<u32>, u32), NextWeek }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Half { Am, Pm, Late }
 #[derive(Default, Clone, Copy, Debug)]
@@ -123,9 +123,43 @@ struct Clock { day: Option<Day>, time: Option<(u32, u32, bool)>, half: Option<Ha
 fn weekday(w: &str) -> Option<Weekday> {
     Some(match w.trim_end_matches("day").trim_end_matches("days") { "mon" => Weekday::Mon, "tues" | "tue" => Weekday::Tue, "wednes" | "wed" => Weekday::Wed, "thurs" | "thu" => Weekday::Thu, "fri" => Weekday::Fri, "satur" => Weekday::Sat, "sun" if w != "sun" => Weekday::Sun, _ => return None })
 }
-/// "6 pm", "18:30", "9:15", "6pm": hour, minute, whether that is one moment of the day; and words used.
+/// "31st": 31.
+fn ordinal(w: &str) -> Option<u32> {
+    ["st", "nd", "rd", "th"].iter().find_map(|e| w.strip_suffix(e)).and_then(|n| n.parse().ok()).filter(|n| (1..=31).contains(n))
+}
+fn month(w: &str) -> Option<u32> {
+    Some(match w { "january" | "jan" => 1, "february" | "feb" => 2, "march" => 3, "april" | "apr" => 4, "may" => 5, "june" | "jun" => 6, "july" | "jul" => 7, "august" | "aug" => 8, "september" | "sept" | "sep" => 9, "october" | "oct" => 10, "november" | "nov" => 11, "december" | "dec" => 12, _ => return None })
+}
+/// "January 2nd", "the 2nd of January", "2 January", "on the 31st"; and words used, from `k`.
+fn date(w: &[Word], k: usize) -> Option<(Day, usize)> {
+    let at = |k: usize| w.get(k).map_or("", |w| w.low.as_str());
+    let on = usize::from(at(k) == "on");
+    let the = usize::from(at(k + on) == "the");
+    let j = k + on + the;
+    let number = |w: &str| ordinal(w).or_else(|| w.parse().ok().filter(|n| (1..=31).contains(n)));
+    // With a year it may be one long ago.
+    let year = |k: usize| at(k).len() == 4 && at(k).parse::<u32>().is_ok();
+    if let (Some(m), Some(d)) = (month(at(j)), number(at(j + 1))) { return (!year(j + 2)).then_some((Day::Date(Some(m), d), j + 2 - k)); }
+    let d = number(at(j))?;
+    let of = usize::from(at(j + 1) == "of");
+    if let Some(m) = month(at(j + 1 + of)) { return (!year(j + 2 + of)).then_some((Day::Date(Some(m), d), j + 2 + of - k)); }
+    // "Click on the 2nd" and "on the 2nd page" are no days.
+    (on + the == 2 && ordinal(at(j)).is_some() && matches!(at(j + 1), "" | "at" | "to" | "that") && !(k > 0 && matches!(at(k - 1), "click" | "tap" | "press" | "turn" | "switch" | "put" | "it" | "focus")))
+        .then_some((Day::Date(None, d), 3))
+}
+/// "6 pm", "18:30", "9:15", "6pm", "half past six": hour, minute, whether that is one moment of the day; and words used.
 fn hour(w: &[Word], i: usize) -> Option<(u32, u32, bool, usize)> {
     let at = |k: usize| w.get(k).map_or("", |w| w.low.as_str());
+    let past = at(i + 1) == "past";
+    if let Some(m) = match at(i) { "half" if past => Some(30), "quarter" if past || at(i + 1) == "to" => Some(15), w if past => amount(w).filter(|m| (1. ..=29.).contains(m)).map(|m| m as i32), _ => None } {
+        let digits = at(i + 2).trim_end_matches(char::is_alphabetic);
+        let h = if digits.is_empty() { amount(at(i + 2)) } else { digits.parse().ok() }.filter(|h| (1.0..=12.0).contains(h))? as u32;
+        let glued = if digits.is_empty() { "" } else { &at(i + 2)[digits.len()..] };
+        let half = if glued.is_empty() { at(i + 3) } else { glued };
+        let (h, m) = if past { (h, m as u32) } else { ((h + 10) % 12 + 1, 60 - m as u32) };
+        let used = 3 + usize::from(glued.is_empty() && matches!(half, "am" | "pm"));
+        return match half { "am" => Some((h % 12, m, true, used)), "pm" => Some((h % 12 + 12, m, true, used)), _ => Some((h, m, false, used)) };
+    }
     if i > 0 && at(i - 1) == "at" && at(i).starts_with(char::is_alphabetic) {
         if let Some(h) = amount(at(i)).filter(|h| (1.0..=12.0).contains(h)) {
             return match at(i + 1) {
@@ -155,6 +189,11 @@ fn clock(w: &[Word], i: usize) -> Option<(Clock, usize)> {
         // "In the evening".
         let j = k + usize::from(prep) + usize::from(at(k) == "in" && at(k + 1) == "the");
         let word = at(j);
+        if c.day.is_none() {
+            if let Some((d, used)) = date(w, k) { c.day = Some(d); k += used; continue; }
+            if word == "day" && at(j + 1) == "after" && matches!(at(j + 2), "tomorrow" | "tmrw" | "tomorow") { c.day = Some(Day::In(2)); k = j + 3; continue; }
+            if at(k) == "next" && word == "week" { c.day = Some(Day::NextWeek); k = j + 1; continue; }
+        }
         if let (None, Some(d)) = (c.day, match word { "today" | "aaj" => Some(Day::In(0)), "tomorrow" | "tmrw" | "tomorow" | "kal" => Some(Day::In(1)), "parso" => Some(Day::In(2)), _ => weekday(word).map(Day::On) }) { c.day = Some(d); k = j + 1; continue; }
         if word == "tonight" && c.day.is_none() { (c.day, c.half, c.plain) = (Some(Day::In(0)), Some(Half::Late), Some((21, 0))); k = j + 1; continue; }
         if let (None, Some((half, plain))) = (c.half, match word { "morning" | "subah" => Some((Half::Am, (9, 0))), "afternoon" | "dopahar" => Some((Half::Pm, (14, 0))), "evening" | "shaam" | "sham" => Some((Half::Pm, (18, 0))), "night" | "raat" => Some((Half::Late, (21, 0))), _ => None }) { (c.half, c.plain) = (Some(half), Some(plain)); k = j + 1; continue; }
@@ -193,9 +232,14 @@ fn resolve(c: Clock, now: DateTime<Local>) -> Option<DateTime<Local>> {
     let days: Vec<i64> = match c.day {
         Some(Day::In(n)) => vec![n + i64::from(late)],
         Some(Day::On(d)) => { let n = (d.num_days_from_monday() as i64 - today.weekday().num_days_from_monday() as i64).rem_euclid(7); vec![n, n + 7] }
+        Some(Day::NextWeek) => vec![7 - today.weekday().num_days_from_monday() as i64],
+        Some(Day::Date(m, d)) => (0..400).filter(|n| { let day = today + Duration::days(*n); day.day() == d && m.is_none_or(|m| day.month() == m) }).take(2).collect(),
         None => vec![0, 1],
     };
-    days.iter().flat_map(|d| times.iter().map(move |t| (*d, *t))).filter_map(|(d, (h, m))| local(today + Duration::days(d), NaiveTime::from_hms_opt(h, m, 0)?)).filter(|t| *t > now).min()
+    // "At 3", said in the afternoon, is no time of the coming night. Late in the evening it can be.
+    let sleeps = |t: &DateTime<Local>| t.hour() < 6 && matches!(c.time, Some((_, _, false))) && c.half.is_none()
+        && !((now.hour() >= 20 || now.hour() < 6) && *t - now <= Duration::hours(6));
+    days.iter().flat_map(|d| times.iter().map(move |t| (*d, *t))).filter_map(|(d, (h, m))| local(today + Duration::days(d), NaiveTime::from_hms_opt(h, m, 0)?)).filter(|t| *t > now && !sleeps(t)).min()
 }
 /// The time that begins with this word, how many words it takes, and whether it is so many hours from now.
 fn phrase(w: &[Word], i: usize, now: DateTime<Local>) -> Option<(When, usize, bool)> {
@@ -208,12 +252,18 @@ fn phrase(w: &[Word], i: usize, now: DateTime<Local>) -> Option<(When, usize, bo
         let (mut k, mut c, every);
         c = Clock::default();
         if daily || matches!(at(i + 1), "day" | "din" | "roz") { every = Every::Day; k = i + if daily { 1 } else { 2 }; }
+        else if matches!(at(i + 1), "other" | "second") && at(i + 2) == "day" { every = Every::Secs(2 * 86400); k = i + 3; }
         else if matches!(at(i + 1), "weekday" | "workday") { every = Every::Weekdays; k = i + 2; }
         else if let Some(d) = weekday(at(i + 1)) { every = Every::Week; c.day = Some(Day::On(d)); k = i + 2; }
         else if matches!(at(i + 1), "morning" | "evening" | "night" | "afternoon" | "subah" | "shaam" | "raat") { every = Every::Day; k = i + 1; }
         else {
             let (secs, used) = span(w, i + 1).or_else(|| unit(at(i + 1)).map(|u| (u, 1)))?;
             if secs < SOONEST { return None; }
+            // "Every 2 days at 9".
+            if secs % 86400 == 0 { if let Some((mut c, more)) = clock(w, i + 1 + used).filter(|(c, _)| c.day.is_none()) {
+                if let (Some((h, m, false)), None) = (c.time, c.half) { c.time = Some((awake(h), m, true)); }
+                return Some((When { at: resolve(c, now)?, every: Some(Every::Secs(secs)) }, 1 + used + more, false));
+            } }
             return Some((When { at: now + Duration::seconds(secs), every: Some(Every::Secs(secs)) }, 1 + used, true));
         }
         if let Some((more, used)) = clock(w, k) { let day = c.day; c = more; c.day = day.or(more.day.filter(|d| *d != Day::In(0))); k += used; }
@@ -345,16 +395,26 @@ pub fn plan(request: &str, now: DateTime<Local>) -> Option<Plan> {
     if w.len() < 2 || low.ends_with('?') { return None; }
     // An app that keeps such things is named: then it goes there.
     let kept = w.iter().any(|w| matches!(w.low.as_str(), "calendar" | "alarm" | "alarms" | "clock" | "reminders" | "notion" | "todoist"));
-    let timer = w.iter().any(|w| w.low == "timer") && w.len() < 10 && ["set ", "start ", "timer ", "a timer ", "put ", "create "].iter().any(|b| low.starts_with(b));
+    let short = w.len() < 6 && w.last().is_some_and(|w| w.low == "timer") && span(&w, 0).is_some();
+    let timer = short || w.iter().any(|w| w.low == "timer") && w.len() < 10 && ["set ", "start ", "timer ", "a timer ", "put ", "create "].iter().any(|b| low.starts_with(b));
     if timer && !kept {
         let (i, (secs, used)) = (0..w.len()).find_map(|i| span(&w, i).map(|s| (i, s)))?;
         let what = w[i + used..].iter().map(|w| w.low.as_str()).skip_while(|w| matches!(*w, "timer" | "for" | "to")).collect::<Vec<_>>().join(" ");
         return Some(Plan { when: When { at: now + Duration::seconds(secs), every: None }, text: if what.is_empty() { "Time’s up!".into() } else { what }, remind: true });
     }
-    for start in ["remind me", "set a reminder", "set reminder", "reminder", "wake me up", "yaad dilana", "yaad dila dena"] {
+    for start in ["remind me", "set a reminder", "set reminder", "reminder", "wake me up", "wake me", "yaad dilana", "yaad dila dena"] {
         if !low.starts_with(start) { continue; }
         if kept { return None; }
-        return reminder(&text[start.len()..], now);
+        let rest = &text[start.len()..];
+        if !start.starts_with("wake") { return reminder(rest, now); }
+        let mut p = reminder(rest, now)?;
+        // People get up in the morning. A nap in the daytime is a short one.
+        let told = words(rest).iter().any(|w| w.low.ends_with("am") || w.low.ends_with("pm") || matches!(w.low.as_str(), "noon" | "afternoon" | "evening" | "night" | "tonight" | "in" | "after") || w.low.split([':', '.']).next().and_then(|h| h.parse::<u32>().ok()).is_some_and(|h| h > 12));
+        if !told && (16..24).contains(&p.when.at.hour()) && p.when.at - now > Duration::hours(3) {
+            if let Some(early) = reminder(&format!("{} in the morning", rest.trim_end_matches(['.', '!'])), now) { p.when = early.when; }
+        }
+        if p.text == "Time’s up!" || matches!(p.text.as_str(), "in the morning" | "up") { p.text = "Wake up!".into(); }
+        return Some(p);
     }
     if let Some((when, n, _)) = phrase(&w, 0, now) {
         let from = w.get(n)?.from;
@@ -367,6 +427,10 @@ pub fn plan(request: &str, now: DateTime<Local>) -> Option<Plan> {
     }
     let (i, (when, ..)) = (1..w.len()).find_map(|i| phrase(&w, i, now).filter(|p| i + p.1 == w.len()).map(|p| (i, p)))?;
     let task = neat(&text[..w[i - 1].to]);
+    // "Open the report from January 2nd" says which one.
+    if matches!(w[i - 1].low.as_str(), "from" | "of" | "for" | "since" | "until" | "till" | "by" | "before" | "after" | "about" | "between" | "to" | "dated") { return None; }
+    // "Open the calendar on Friday" may be the page of that day.
+    if matches!(w[0].low.as_str(), "open" | "show") && w[i..].iter().all(|w| w.low == "on" || weekday(&w.low).is_some()) { return None; }
     // "Play the match at 6" is one that begins then; so is anything with more than an order in it.
     let alone = AT_ONCE.contains(&w[0].low.as_str()) && !w[..i].iter().any(|w| ["tell", "say", "saying", "says", "that", "message", "event", "meeting", "invite", "table", "reservation", "ticket", "tickets", "flight", "show", "match", "write", "type", "starts", "starting", "begins", "is", "was", "are", "due", "and"].contains(&w.low.as_str()));
     (alone && orders(&task)).then_some(Plan { when, text: task, remind: false })
@@ -669,7 +733,7 @@ mod tests {
             ("remember that after 5 hours send this message to Ana: hi", "24 18:42", "send this message to Ana: hi", false),
             ("After 5 hours, send hi to Ana", "24 18:42", "send hi to Ana", false), ("in 20 minutes open youtube", "24 14:02", "open youtube", false), ("in an hour and a half play some jazz", "24 15:12", "play some jazz", false),
             ("half an hour from now turn on dark mode", "24 14:12", "turn on dark mode", false), ("2 hours later approve PR 14", "24 15:42", "approve PR 14", false), ("in 1 hour 30 minutes check my mail", "24 15:12", "check my mail", false),
-            ("tomorrow at 9 open the news", "25 09:00", "open the news", false), ("at 6 pm send Ben the report", "24 18:00", "send Ben the report", false), ("at 6:30 play music", "24 18:30", "play music", false), ("at 1 open slack", "25 01:00", "open slack", false),
+            ("tomorrow at 9 open the news", "25 09:00", "open the news", false), ("at 6 pm send Ben the report", "24 18:00", "send Ben the report", false), ("at 6:30 play music", "24 18:30", "play music", false), ("at 1 open slack", "25 13:00", "open slack", false),
             ("tomorrow morning open gmail", "25 09:00", "open gmail", false), ("on monday at 10 am message Ana that I am back", "28 10:00", "message Ana that I am back", false), ("tonight at 11 lock the screen", "24 23:00", "lock the screen", false),
             ("open youtube at 9 pm", "24 21:00", "open youtube", false), ("pause the music in 10 minutes", "24 13:52", "pause the music", false), ("5 ghante baad Ana ko hi bhej dena", "24 18:42", "Ana ko hi bhej dena", false),
             ("remind me in 20 minutes to call mum", "24 14:02", "call mum", true), ("remind me to call mum at 6 pm", "24 18:00", "call mum", true), ("remind me tomorrow to pay the bill", "25 09:00", "pay the bill", true), ("in 10 min remind me to drink water", "24 13:52", "drink water", true),

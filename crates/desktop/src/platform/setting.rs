@@ -22,8 +22,12 @@ fn requested_for(words: &str, os: &str) -> Option<String> {
             _ => {}
         }
     }
-    let (name,on) = if let Some(s) = s.strip_prefix("turn on ") { (s,true) }
-        else if let Some(s) = s.strip_prefix("turn off ") { (s,false) }
+    // "Turn wi fi on", "dark mode off", "switch on the wifi".
+    let bare = s.strip_prefix("turn ").or_else(|| s.strip_prefix("switch ")).unwrap_or(s);
+    let (name,on) = if let Some(s) = bare.strip_prefix("on ").filter(|_| bare != s).or_else(|| s.strip_prefix("enable ")) { (s,true) }
+        else if let Some(s) = bare.strip_prefix("off ").filter(|_| bare != s).or_else(|| s.strip_prefix("disable ")) { (s,false) }
+        else if let Some(s) = bare.strip_suffix(" on") { (s,true) }
+        else if let Some(s) = bare.strip_suffix(" off") { (s,false) }
         else {
             let s = s.strip_prefix("set ")?;
             let (what,n) = s.strip_prefix("the ").unwrap_or(s).split_once(" to ")?;
@@ -41,7 +45,7 @@ fn requested_for(words: &str, os: &str) -> Option<String> {
         "do not disturb" if matches!(os,"linux"|"android") => Some(format!("quiet {state}")),
         "dnd" if os == "android" => Some(format!("quiet {state}")),
         "flashlight" | "torch" if os == "android" => Some(format!("torch {state}")),
-        "wi-fi" | "wifi" if os == "android" || on && matches!(os,"macos"|"linux"|"windows") => Some(format!("wifi {state}")),
+        "wi-fi" | "wifi" | "wi fi" if os == "android" || on && matches!(os,"macos"|"linux"|"windows") => Some(format!("wifi {state}")),
         "bluetooth" if os == "android" || on && matches!(os,"linux"|"windows") => Some(format!("bluetooth {state}")),
         _ => None,
     }

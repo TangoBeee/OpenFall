@@ -6,12 +6,12 @@ use Fact::*;
 
 pub(crate) fn asked(text: &str) -> Option<Fact> {
     let lower = text.to_lowercase();
-    if !["clipboard", "copy", "battery", "memory", "ram", "storage", "disk", "heaviest"].iter().any(|w| lower.contains(w)) { return None; }
+    if !["clipboard", "copy", "battery", "memory", "ram", "storage", "disk", "space", "heaviest"].iter().any(|w| lower.contains(w)) { return None; }
     let words = crate::agent::early::trim_fillers(&lower).replace(['’', '\''], "");
     Some(match words.as_str() {
         "what is in the clipboard" | "whats in the clipboard" | "what is on the clipboard" | "whats on the clipboard" | "what is in my clipboard" | "whats in my clipboard" | "what is on my clipboard" | "whats on my clipboard" | "show my clipboard" | "show me my clipboard" | "what did i copy" => Clipboard,
-        "how much disk space is left" | "free disk space" | "how much disk space is free" | "how much free disk space do i have" | "how much disk space do i have left" | "how much storage is left" => Disk,
-        "how much battery do i have left" | "battery" | "battery level" | "battery percentage" | "whats my battery level" | "what is my battery level" | "how much battery is left" => Battery,
+        "how much disk space is left" | "free disk space" | "how much disk space is free" | "how much free disk space do i have" | "how much disk space do i have left" | "how much storage is left" | "how much storage do i have" | "how much storage do i have left" | "how much space is left" | "how much space do i have left" | "how much free space do i have" => Disk,
+        "how much battery do i have left" | "battery" | "battery level" | "battery percentage" | "whats my battery level" | "what is my battery level" | "how much battery is left" | "how much battery do i have" | "how much battery" | "battery status" | "whats the battery" | "what is the battery level" | "whats the battery level" => Battery,
         "which app uses the most memory" | "which app is using the most memory" | "what is using the most ram" | "heaviest app" => Memory,
         _ => return None,
     })

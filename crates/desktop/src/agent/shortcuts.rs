@@ -1008,6 +1008,9 @@ fn exactly(session: &mut Session, gate: &dyn Gate, request: &str, read: &mut boo
 }
 
 #[cfg(test)]
+#[path = "everyday.rs"]
+mod everyday;
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

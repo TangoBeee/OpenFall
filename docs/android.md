@@ -79,7 +79,24 @@ and paste a key of your own. It is tried once, and a pasted key also tells which
 — only when controls are insufficient on Android 14+ and never for a secure or
 blocked window — a separate window image can then go to that provider and incur
 charges. Android Keystore protects the saved key, which stays out of backups.
-Choose offline in Setup to remove it. Computer pairing is unavailable.
+Choose offline in Setup to remove it. The phone can be linked with your computers:
+they share what Openfall remembers, and the phone can send a task to a computer.
+
+## What it does on the phone
+
+- Reads a whole web page or list, also what is out of view, so “the cheapest” is chosen
+  from all of it. A page of 400 offers took 79 ms on the emulator.
+- Types what you say into the field you are in, and changes text that you selected.
+- Changes settings. Where Android keeps a switch for you, it opens the right page.
+- Records the screen by voice; Android asks for your leave each time.
+- Reminders, timed tasks, mini apps and research in the background.
+- Starts a task when you open or leave an app, plug in the charger, run low on battery
+  or lose the network, and tells you when the window you are in shows what you wait for.
+- Learns a task by watching you do it once: say “watch me”, then “done”, then a name.
+- Attaches your resume to a form, after you chose the file once.
+
+It cannot close other apps, install apps without your tap, or enter passwords and card codes.
+A live voice session and live games are not there yet. [All functions by system](features.md#on-which-system).
 
 ## Emulator check
 

@@ -28,8 +28,9 @@
 | Seeing | Close-ups (`zoom`), local OCR labels (macOS Vision, Windows OCR, Linux tesseract), numbered badges, data-minimized rows, "show what the agent sees" | OCR accuracy on real apps |
 | Browser | Separate profile through CDP, form fields as rows, readback, secret fields refused, element screenshots in approvals, MCP `browser_observe` / `browser_act` | Real runs across sites |
 | Models and cost | Any OpenAI-compatible server with validation, per-day token and cost totals with the higher price of very long requests, one-click local vision model through Ollama, limits per minute waited for and told apart from used-up credit | Prices for every model; runs against a real Ollama, LM Studio and Antigravity after the 0.3 changes |
-| Updates | Daily release check with opt-out (off until a release source is set) | Signed in-place updates |
-| Mobile | — | Android (AccessibilityService) and iOS (no system-wide control; Shortcuts and app intents) companions using the same line protocol |
+| Updates | Daily release check with opt-out, a signed list of files, and one click to install on Mac, Windows and Linux (AppImage) | One real update from release to release on each system; an update button on Android |
+| Mobile | An Android app with the same engine and its own hands (accessibility): tasks across apps, whole web pages, voice typing, screen recording, reminders, shared memory. Its test set passes on an Android 15 emulator | A real phone; live voice session, live games, updates from within the app. iPhone: apps may not control other apps there |
+| Several agents | One request is split only when you say so or the parts clearly stand alone; each part has its own process, window and cursor, a question names its part, and a yes counts for that part only | A real run with a model on a real screen |
 
 ## Checks that run today
 

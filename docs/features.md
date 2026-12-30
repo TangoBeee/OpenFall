@@ -53,3 +53,39 @@ The long version, with how each part works. The short one is in the [README](../
 - **Fills in forms to the end.** On the Mac it finds your resume by itself, by its name or by what stands in it, takes what the form asks for from there and from your profile, chooses from the lists and attaches the file. What only you can say, such as salary or a right to work, is left open and named.
 - **Shares the desktop.** Tasks can ask models concurrently. When several tasks are active, Openfall coordinates access to the keyboard and pointer. A background web task uses a separate browser tab.
 - **Works from any MCP agent.** `openfall mcp` gives Claude Code, Codex, Cursor and others three tools: `observe`, `act` (a batch of up to 8 verified steps) and `status`.
+
+## On which system
+
+The same words work everywhere. Where a system cannot do something, it says so.
+
+| | Mac | Windows | Linux | Android |
+|---|---|---|---|---|
+| Ask by voice or typing, follow up, correct while it works | yes | yes | yes | yes |
+| Answers to sums, dates, weather, rates and facts without a browser | yes | yes | yes | yes |
+| Open apps and websites, click, type, scroll | yes | yes | yes | yes |
+| Several requests side by side | yes | yes | yes | yes |
+| One request split between several agents, each with its own cursor | yes | yes | yes | in turns; one app is on show at a time |
+| Compare all prices of a page, also what is out of view | yes | yes | yes | yes |
+| Change selected text in place | yes | yes | yes | yes |
+| Typing by voice into any app | yes | yes | yes | yes |
+| Find your resume and attach it to a form | yes | yes | yes | you choose the file once |
+| Record the screen by voice | yes | main screen or one window | needs GStreamer | whole screen; Android asks each time |
+| Learn by watching you, then repeat it | yes | yes | typing only on Wayland | yes |
+| Tasks and reminders for a time | yes | yes | yes | yes |
+| Tasks that start when something happens | yes | yes | yes | apps, charger, battery and network; Android hides new files |
+| Watch a window and tell you when it changes | yes | yes | yes | while its app is on the screen |
+| Research in the background, mini apps | yes | yes | yes | yes |
+| System settings by voice | yes | no Wi-Fi switch | yes | some open the settings page, the last tap is yours |
+| Menu commands by name | yes | yes | yes | phone apps have no menu bar |
+| Files and shell lines, with undo | yes | yes | sandbox needs bubblewrap | Android does not allow it |
+| Quit other apps | yes | yes | yes | Android does not allow it |
+| Work without your mouse pointer | yes | yes | X11 only | no pointer there |
+| Draw, and play live games | yes | yes | X11 only | turn-based games only |
+| Read buttons that are only drawn | yes | yes | needs tesseract | by the AI, from the picture |
+| Listening on the device, room talk left out, only my voice | yes | yes | yes | only my voice: Android 13 or later |
+| Live voice session (OpenAI Realtime, Gemini Live) | yes | yes | yes | not yet |
+| Shared memory between your devices, tasks sent to your computer | yes | yes | yes | yes |
+| Asks before paying, sending and deleting; auto mode; keep-out list | yes | yes | yes | yes |
+| Update from within the app | yes | yes | AppImage only | not yet |
+
+How far this is proven: version 0.3.1 has been used on a real Mac; what came after it has passed the automatic checks there, not yet daily use. The Android version passes its test set on an emulator and has not been through a real phone in full. For Windows and Linux the code compiles without warnings, but the newer parts (voice typing, recording, learning by watching, menus) have not run on a real desktop yet.

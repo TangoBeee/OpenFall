@@ -128,6 +128,16 @@ public class Page extends Activity {
             Button ready = button("Ready");
             ready.setOnClickListener(v -> ready.setText("Toast ok"));
             Toast.makeText(this, "Hello toast", Toast.LENGTH_LONG).show();
+        } else if ("web".equals(screen)) {
+            StringBuilder hats = new StringBuilder("<meta name=viewport content='width=device-width'><h1>Hats</h1>");
+            for (int i = 1; i <= 400; i++) hats.append("<p><a href='#' onclick=\"document.title=this.textContent;")
+                .append("this.textContent='Chosen '+this.textContent;return false\">Straw hat ").append(i).append("</a><br><b>$")
+                .append(i == 333 ? 5 : 20 + i).append("</b><br><button>Add to cart</button></p>");
+            android.webkit.WebView web = new android.webkit.WebView(this);
+            web.getSettings().setJavaScriptEnabled(true);
+            web.loadDataWithBaseURL(null, hats.toString(), "text/html", "utf-8", null);
+            setContentView(web);
+            return;
         } else if ("clock".equals(screen)) {
             TextView clock = label("Tick 0");
             Button ping = button("Ping");

@@ -154,6 +154,19 @@ impl Desktop for Native {
         self.screen = Some(screen);
         Ok(nodes)
     }
+    fn truncation(&self) -> crate::engine::session::Truncation { self.screen.as_ref().map(|s| s.left_out).unwrap_or_default() }
+    fn every(&mut self, want:&dyn Fn(&Node)->bool, most:usize) -> Result<(Vec<Node>,bool)> {
+        let (mut hits, all) = self.screen.as_ref().ok_or(BLOCK)?.whole(call)?;
+        hits.retain(|n| want(n));
+        let all = all && hits.len() <= most;
+        hits.truncate(most);
+        Ok((hits, all))
+    }
+    fn bring(&mut self, want:&dyn Fn(&Node)->bool, nth:usize) -> Result<Option<bool>> {
+        let screen = self.screen.as_ref().ok_or(BLOCK)?;
+        let Some(n) = screen.whole(call)?.0.into_iter().filter(|n| want(n)).nth(nth) else { return Ok(None) };
+        screen.bring(&n,call).map(Some)
+    }
     fn instance(&self) -> Result<Option<Identity>> { self.identity().map(Some) }
     fn in_front(&self) -> bool { self.bound.is_some() && self.identity().ok() == self.bound }
     fn rebind(&mut self) -> Result<()> {

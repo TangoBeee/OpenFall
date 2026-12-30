@@ -36,7 +36,8 @@ fn exchange(io: &mut std::io::BufReader<impl std::io::Read + Write>, request: Va
 fn yes() -> bool { true }
 
 #[derive(Deserialize)]
-struct Tree { window: i32, package: String, public: bool, #[serde(default = "yes")] clean: bool, nodes: Vec<Element> }
+struct Tree { window: i32, package: String, public: bool, #[serde(default = "yes")] clean: bool, nodes: Vec<Element>,
+    #[serde(default)] above: usize, #[serde(default)] below: usize, #[serde(default = "yes")] complete: bool }
 
 #[derive(Deserialize)]
 struct Element {
@@ -47,7 +48,7 @@ struct Element {
 }
 
 fn convert(tree: Tree, package: &str, window: i32) -> Result<(Vec<Node>, Vec<bool>, bool)> {
-    if !tree.public || tree.package != package || tree.window != window || tree.nodes.len() > 2048 {
+    if !tree.public || tree.package != package || tree.window != window || tree.nodes.len() > 9000 {
         return Err(BLOCK.into());
     }
     let mut keys = std::collections::HashSet::new();

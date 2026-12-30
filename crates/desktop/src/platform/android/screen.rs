@@ -6,6 +6,7 @@ pub(super) struct Screen {
     nodes: Vec<Node>,
     scroll: Vec<bool>,
     clean: bool,
+    pub left_out: crate::engine::session::Truncation,
 }
 
 impl Screen {
@@ -14,6 +15,7 @@ impl Screen {
         let data = call(request.clone())?;
         request["ticket"] = json!(data["ticket"].as_u64().ok_or(BLOCK)?);
         let tree:Tree = serde_json::from_value(data).map_err(|_| BLOCK)?;
+        let left_out = crate::engine::session::Truncation { truncated:!tree.complete, above:tree.above, below:tree.below, ..Default::default() };
         let (mut nodes, scroll, clean) = convert(tree, package, window)?;
         if nodes.iter().any(|n| n.edit) {
             request["op"] = json!("values");
@@ -22,7 +24,26 @@ impl Screen {
                 n.value = values[id(n)?].as_str().ok_or(BLOCK)?.into();
             }
         }
-        Ok(Self { request, nodes, scroll, clean })
+        Ok(Self { request, nodes, scroll, clean, left_out })
+    }
+
+    /// All of the page, what is out of view included, and whether that is surely all of it. What fields
+    /// hold is known only of those in view.
+    pub fn whole(&self, call:impl FnOnce(Value)->Result<Value>) -> Result<(Vec<Node>,bool)> {
+        let (package, window) = (self.request["package"].as_str().ok_or(BLOCK)?, self.request["window"].as_i64().ok_or(BLOCK)? as i32);
+        let tree:Tree = serde_json::from_value(call(json!({"op":"every","package":package,"window":window}))?).map_err(|_| BLOCK)?;
+        let complete = tree.complete;
+        let mut nodes = convert(tree, package, window)?.0;
+        for n in nodes.iter_mut().filter(|n| n.edit) {
+            if let Some(seen) = self.nodes.iter().find(|s| s.key == n.key) { n.value.clone_from(&seen.value); }
+        }
+        Ok((nodes, complete))
+    }
+
+    /// Scroll that thing into view: it is still there, under the same name.
+    pub fn bring(&self, n:&Node, call:impl FnOnce(Value)->Result<Value>) -> Result<bool> {
+        let q = json!({"op":"bring","package":self.request["package"],"window":self.request["window"],"id":id(n)?,"name":n.name});
+        Ok(call(q)?.as_bool() == Some(true))
     }
 
     pub fn nodes(&self) -> Vec<Node> { self.nodes.clone() }
@@ -167,6 +188,24 @@ mod tests {
             });
             assert_eq!(calls,count);
             assert_eq!(result.is_ok(),recover);
+        }
+    }
+
+    #[test]
+    fn whole_page_is_told_apart_from_what_is_in_view() {
+        let mut v = tree("Topic",true);
+        (v["above"],v["below"]) = (json!(2),json!(30));
+        let s = Screen::read("ink",7,|q| Ok(if q["op"]=="tree" { v.clone() } else { json!({"0.0":"hats"}) })).unwrap();
+        assert_eq!((s.left_out.above,s.left_out.below,s.left_out.truncated),(2,30,false));
+        let mut all = tree("Topic",true);
+        let mut far = tree("Straw hat",false)["nodes"][0].clone();
+        (far["id"],far["bounds"]) = (json!("0.9"),json!([0,4000,100,4050]));
+        all["nodes"].as_array_mut().unwrap().push(far);
+        for complete in [true,false] {
+            all["complete"] = json!(complete);
+            let (nodes,surely) = s.whole(|q| { assert_eq!((&q["op"],&q["window"]),(&json!("every"),&json!(7))); Ok(all.clone()) }).unwrap();
+            assert_eq!((nodes[0].value.as_str(),nodes[1].name.as_str(),surely),("hats","Straw hat",complete));
+            assert!(s.bring(&nodes[1],|q| { assert_eq!((&q["id"],&q["name"]),(&json!("0.9"),&json!("Straw hat"))); Ok(json!(true)) }).unwrap());
         }
     }
 

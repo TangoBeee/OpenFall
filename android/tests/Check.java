@@ -521,6 +521,39 @@ public final class Check extends BroadcastReceiver {
                     }
                 }
                 need(reached, "did not reach End after scrolling long list");
+                need(tree.getInt("above") > 0, "the end of a list has something above it");
+                break;
+            }
+            case "web": {
+                // The browser builds its tree after the page is drawn.
+                for (int i = 0; i < 30 && findOrNull("Straw hat 1") == null; i++) { SystemClock.sleep(200); read(); }
+                need("link".equals(find("Straw hat 1").getString("role")), "a link is not called one: " + find("Straw hat 1"));
+                need(findOrNull("Straw hat 333") == null && tree.getInt("below") > 100 && tree.getInt("above") == 0
+                    && tree.getBoolean("complete"), "out of view: " + tree.getInt("above") + "/" + tree.getInt("below") + " complete " + tree.getBoolean("complete"));
+                JSONObject reply = call(request("every"));
+                need(reply.optBoolean("ok") && reply.getJSONObject("data").getBoolean("complete"), "whole page not read");
+                JSONArray all = reply.getJSONObject("data").getJSONArray("nodes");
+                JSONObject best = null;
+                int hats = 0, last = Integer.MIN_VALUE;
+                for (int i = 0; i < all.length(); i++) {
+                    JSONObject n = all.getJSONObject(i);
+                    if (!n.getString("name").startsWith("Straw hat ")) continue;
+                    int top = n.getJSONArray("bounds").getInt(1);
+                    if ("link".equals(n.getString("role"))) {
+                        need(top > last, "places out of order at " + n);
+                        last = top;
+                        hats++;
+                    }
+                    if (n.getString("name").equals("Straw hat 333") && best == null) best = n;
+                }
+                need(hats == 400 && best != null, "hats on the page: " + hats);
+                need(call(request("bring").put("id", best.getString("id")).put("name", "Straw hat 332")).optBoolean("data") == false, "brought something else");
+                need(call(request("bring").put("id", best.getString("id")).put("name", "Straw hat 333")).optBoolean("data"), "not brought into view");
+                read();
+                need(tree.getInt("above") > 100 && tree.getInt("below") > 10, "still at the top");
+                need(call(action("click", "Straw hat 333")).optBoolean("ok"), "click failed");
+                for (int i = 0; i < 15 && findOrNull("Chosen Straw hat 333") == null; i++) { SystemClock.sleep(100); read(); }
+                find("Chosen Straw hat 333");
                 break;
             }
             case "dialog": {

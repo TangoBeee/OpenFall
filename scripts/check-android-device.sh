@@ -173,7 +173,7 @@ failures=
 if ! record; then failed=1; failures="$failures record"; fi
 if ! record_saved list; then failed=1; failures="$failures record-saved"; fi
 if ! record_saved long; then failed=1; failures="$failures record-long"; fi
-for page in list form touch password secure dialog toast clock number doubletap emoji typing select_edit back settings phone_settings facts fetch mini engine; do
+for page in list web form touch password secure dialog toast clock number doubletap emoji typing select_edit back settings phone_settings facts fetch mini engine; do
     p0=$(date +%s)
     case $page in settings|phone_settings|facts|fetch|mini) ;; *)
         activity=org.openfall.fixture/.Page

@@ -38,6 +38,8 @@ final class Screen {
     private long deadline;
     private int count;
     private int size;
+    private int above, below;
+    private boolean whole;
 
     private static final String[] SECRET_WORDS = {
         "pin", "otp", "2fa", "cvv", "cvc", "ssn", "mfa", "tan", "bic"
@@ -246,16 +248,43 @@ final class Screen {
         }
     }
 
-    private void visit(AccessibilityNodeInfo n, String id, int depth, Rect bounds, String position, List<Item> items) throws Exception {
-        if (++count > 1024 || depth > 40 || SystemClock.uptimeMillis() > deadline) { complete = clean = false; return; }
-        require(n.getWindowId() == window && owner.contentEquals(text(n.getPackageName())));
-        if (hidden(n)) { clean = false; return; }
+    // A browser cuts what is out of view to the edge of the page and tells its true place beside it.
+    private static Rect placed(AccessibilityNodeInfo n) {
         Rect r = new Rect();
         n.getBoundsInScreen(r);
+        Bundle more = n.getExtras();
+        r.top = more.getInt("AccessibilityNodeInfo.unclippedTop", r.top);
+        r.bottom = more.getInt("AccessibilityNodeInfo.unclippedBottom", r.bottom);
+        return r;
+    }
+
+    // A native list only holds the rows in view and says that it goes on. A page holds everything.
+    private void further(AccessibilityNodeInfo n, Rect r) {
+        if (!n.isScrollable() || r.height() * 2 < area.height() || !web(n).isEmpty()) return;
+        List<AccessibilityAction> can = n.getActionList();
+        if (can.contains(AccessibilityAction.ACTION_SCROLL_BACKWARD) || can.contains(AccessibilityAction.ACTION_SCROLL_UP)) above++;
+        if (can.contains(AccessibilityAction.ACTION_SCROLL_FORWARD) || can.contains(AccessibilityAction.ACTION_SCROLL_DOWN)) below++;
+        if (whole && above + below > 0) complete = false;
+    }
+
+    private static String web(AccessibilityNodeInfo n) { return text(n.getExtras().getCharSequence("AccessibilityNodeInfo.chromeRole")); }
+
+    private void visit(AccessibilityNodeInfo n, String id, int depth, Rect bounds, String position, List<Item> items) throws Exception {
+        if (++count > (whole ? 9000 : 1024) || depth > (whole ? 80 : 40) || SystemClock.uptimeMillis() > deadline) { complete = clean = false; return; }
+        require(n.getWindowId() == window && owner.contentEquals(text(n.getPackageName())));
+        if (hidden(n)) { clean = false; return; }
+        Rect r = placed(n);
+        boolean visible = n.isVisibleToUser();
+        // What is out of view is counted, not read: a long page would use up the time.
+        if (!whole && !visible && !r.isEmpty() && (r.bottom <= bounds.top || r.top >= bounds.bottom)) {
+            if (n.isClickable() || n.getChildCount() > 0) { if (r.bottom <= bounds.top) above++; else below++; }
+            return;
+        }
         // A recycled list cell can keep both its path and its label.
         AccessibilityNodeInfo.CollectionItemInfo cell = n.getCollectionItemInfo();
         if (cell != null) position += "/" + cell.getRowIndex() + "," + cell.getColumnIndex();
-        if (n.isVisibleToUser() && r.intersect(bounds)) {
+        if (whole ? !r.isEmpty() : visible && r.intersect(bounds)) {
+            further(n, r);
             boolean edit = n.isEditable() || n.getActionList().contains(AccessibilityAction.ACTION_SET_TEXT);
             String hint = text(n.getHintText());
             String name = text(n.getContentDescription());
@@ -278,14 +307,14 @@ final class Screen {
             String value = n.isCheckable() ? (n.isChecked() ? "on" : "off") : text(n.getStateDescription());
             String cls = text(n.getClassName());
             String role = edit ? "textfield" : n.isCheckable() ? (cls.endsWith("Switch") ? "switch" : "checkbox")
-                : n.isClickable() ? "button" : n.isScrollable() ? "scroll" : n.isHeading() ? "heading" : "text";
+                : "link".equals(web(n)) ? "link" : n.isClickable() ? "button" : n.isScrollable() ? "scroll" : n.isHeading() ? "heading" : "text";
             if (edit || !name.isEmpty() || n.isClickable() || n.isLongClickable() || n.isScrollable() || n.isCheckable()) {
                 JSONObject d = new JSONObject().put("id", id).put("role", role).put("name", name).put("value", value)
                     .put("label", label).put("bounds", new JSONArray(new int[]{r.left, r.top, r.right, r.bottom}))
                     .put("enabled", n.isEnabled()).put("focused", n.isFocused()).put("selected", n.isSelected())
                     .put("click", n.isClickable()).put("long", n.isLongClickable()).put("edit", edit)
                     .put("scroll", n.isScrollable()).put("sensitive", false);
-                require((size += d.toString().length()) < 250000);
+                require((size += d.toString().length()) < (whole ? 900000 : 250000));
                 items.add(new Item(n, r, d, position));
             }
         }
@@ -297,21 +326,52 @@ final class Screen {
         }
     }
 
-    private List<Item> scan(Rect bounds) throws Exception {
+    private List<Item> scan(Rect bounds) throws Exception { return scan(bounds, false); }
+
+    private List<Item> scan(Rect bounds, boolean all) throws Exception {
         AccessibilityWindowInfo w = activeWindow();
         boolean fixed = bounds == null;
         if (fixed) bounds = new Rect();
         w.getBoundsInScreen(bounds);
         if (fixed) require(bounds.equals(area));
         complete = true;
-        count = size = 0;
-        deadline = SystemClock.uptimeMillis() + 450;
+        count = size = above = below = 0;
+        whole = all;
+        deadline = SystemClock.uptimeMillis() + (all ? 2500 : 450);
         List<Item> items = new ArrayList<>();
         AccessibilityNodeInfo root = w.getRoot();
         require(root != null && root.refresh());
         visit(root, "0", 0, bounds, "", items);
         if (fixed) check();
         return items;
+    }
+
+    /** The thing with this path, scrolled into view by its own app. */
+    private boolean bring(JSONObject q, BooleanSupplier stopped) throws Exception {
+        AccessibilityNodeInfo n = activeWindow().getRoot();
+        String[] way = q.getString("id").split("\\.");
+        for (int i = 1; n != null && i < way.length; i++) {
+            require(n.getWindowId() == window && owner.contentEquals(text(n.getPackageName())) && !hidden(n));
+            int at = Integer.parseInt(way[i]);
+            n = at < n.getChildCount() ? n.getChild(at) : null;
+        }
+        if (n == null || hidden(n)) return false;
+        String name = text(n.getContentDescription());
+        if (name.isEmpty()) name = text(n.getText());
+        if (!n.isEditable() && !name.equals(q.getString("name"))) return false;
+        require(!stopped.getAsBoolean());
+        if (!n.performAction(AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId())) return false;
+        seen = null;
+        afterScroll = true;
+        Rect last = null;
+        for (int i = 0; i < 12 && !stopped.getAsBoolean(); i++) {
+            service.settle(40, 80, stopped);
+            if (!n.refresh()) return false;
+            Rect r = placed(n);
+            if (n.isVisibleToUser() && r.equals(last)) return true;
+            last = r;
+        }
+        return false;
     }
 
     private JSONObject error(String reason) throws Exception { return new JSONObject().put("error", reason); }
@@ -449,8 +509,20 @@ final class Screen {
             seen = items;
             seenComplete = complete;
             afterScroll = false;
+            int over = above, under = below;
             return ok(new JSONObject().put("public", true).put("clean", clean).put("package", owner).put("window", window)
-                .put("ticket", ticket).put("nodes", nodes));
+                .put("ticket", ticket).put("nodes", nodes).put("above", over).put("below", under).put("complete", seenComplete));
+        }
+        if (op.equals("every")) {
+            require("public".equals(verdict) && area != null);
+            JSONArray nodes = new JSONArray();
+            for (Item item : scan(null, true)) nodes.put(item.data);
+            return ok(new JSONObject().put("public", true).put("clean", clean).put("package", owner).put("window", window)
+                .put("nodes", nodes).put("complete", complete));
+        }
+        if (op.equals("bring")) {
+            require("public".equals(verdict));
+            return ok(bring(q, stopped));
         }
         require(seen != null && ticket == q.getLong("ticket"));
         if (op.equals("click")) return click(q.getString("id"), stopped);

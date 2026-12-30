@@ -524,7 +524,7 @@ impl Memory {
                 return Ok(Some("I can save that after the other tasks finish.".into()));
             }
             if self.off {
-                return Ok(Some("Memory is off. Turn it on in the menu.".into()));
+                return Ok(Some("Memory is off. Turn it on in the settings.".into()));
             }
             let pkey = shortcut_key(&phrase);
             if pkey.is_empty()
@@ -694,7 +694,7 @@ impl Memory {
         }
         if l.starts_with("remember ") && lasting(text).is_some() {
             if crate::engine::acting_lock::shared() { return Ok(Some("I can save that after the other tasks finish.".into())); }
-            if self.off { return Ok(Some("Memory is off. Turn it on in the menu.".into())); }
+            if self.off { return Ok(Some("Memory is off. Turn it on in the settings.".into())); }
             let kept = self.notice_with_ticket(text, ticket)?;
             return Ok(Some(if kept && self.devices > 1 { "I'll remember that here. Say “on all my devices” to share it." } else if kept { "I'll remember that." } else { "That looks private or too long, so I did not keep it." }.into()));
         }

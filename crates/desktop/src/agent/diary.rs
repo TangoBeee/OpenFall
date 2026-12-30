@@ -266,6 +266,21 @@ fn tail(path: &Path) -> std::io::Result<String> {
     if start > 0 { lines.next(); }
     Ok(lines.filter(|line| line.ends_with(b"\n")).filter_map(|line| std::str::from_utf8(line).ok()).collect())
 }
+/// The last tasks for the window, newest first: when, how, what was asked, how it ended and after how long.
+pub(crate) fn overview() -> Vec<Value> { dir().map(|d| files(&d).iter().rev().filter_map(|f| summary(f)).collect()).unwrap_or_default() }
+fn summary(path: &Path) -> Option<Value> {
+    let name = path.file_stem()?.to_str()?;
+    let text = tail(path).ok()?;
+    let head = text.lines().next()?.split_once(" · ")?.1.to_string();
+    let (how, agent) = head.split_once(" · ").unwrap_or((&head, ""));
+    let asked = text.lines().find_map(|l| l.strip_prefix("  asked   ")).unwrap_or_default();
+    // "  10.0 s  END   Done": the last such line, as a task may speak of an end itself.
+    let (seconds, end) = text.lines().rev().find_map(|l| { let (t, what) = l.trim_start().split_once(" s  ")?; what.starts_with("END").then(|| (t.parse::<f64>().ok(), what)) }).unwrap_or((None, ""));
+    let (end, said) = [("END, not done:", "not done"), ("END, stopped:", "stopped"), ("END, left out", "left out"), ("END", "done")].iter().find_map(|(k, v)| end.strip_prefix(k).map(|s| (*v, s.trim()))).unwrap_or(("open", ""));
+    Some(serde_json::json!({ "id": name, "day": format!("{}-{}-{}", name.get(..4)?, name.get(4..6)?, name.get(6..8)?), "time": format!("{}:{}", name.get(9..11)?, name.get(11..13)?), "how": how, "agent": agent, "asked": asked, "seconds": seconds, "end": end, "said": said }))
+}
+/// All that was written down of one of them.
+pub(crate) fn one(name: &str) -> String { dir().and_then(|d| files(&d).into_iter().find(|f| f.file_stem().is_some_and(|n| n == name))).and_then(|f| tail(&f).ok()).unwrap_or_default() }
 pub(crate) fn clear() { if let Some(dir) = dir() { clear_in(&dir); } }
 fn clear_in(dir: &Path) { for f in files(dir) { let _ = fs::remove_file(f); } }
 
@@ -278,6 +293,19 @@ mod tests {
     use serde_json::json;
     fn place(name: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("openfall-diary-{name}-{}", std::process::id())); let _ = fs::remove_dir_all(&d); d }
     fn fine(t: &str) -> Result<Outcome> { Ok(Outcome { message: t.into(), ok: true }) }
+
+    #[test]
+    fn the_window_is_told_how_each_task_ended() {
+        let dir = place("overview");
+        fs::create_dir_all(&dir).unwrap();
+        for (n, end) in [(1, "   3.5 s  END   Opened Notes"), (2, "  12.0 s  END, not done:  No such page"), (3, "   0.4 s  END, stopped: Stopped"), (4, "   0.4 s  click 1 The END")] {
+            fs::write(dir.join(format!("20261231-10300{n}-7.txt")), format!("31 Dec 2026, 10:30:0{n} · spoken · codex\n  asked   open notes\n{end}\n")).unwrap();
+        }
+        let all: Vec<Value> = files(&dir).iter().filter_map(|f| summary(f)).collect();
+        assert_eq!(all.iter().map(|t| t["end"].as_str().unwrap()).collect::<Vec<_>>(), ["done", "not done", "stopped", "open"]);
+        assert_eq!((all[0]["day"].as_str(), all[0]["time"].as_str(), all[0]["seconds"].as_f64(), all[0]["asked"].as_str(), all[1]["said"].as_str()), (Some("2026-12-31"), Some("10:30"), Some(3.5), Some("open notes"), Some("No such page")));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn diary_reads_complete_lines_from_the_end() {

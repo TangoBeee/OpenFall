@@ -172,6 +172,8 @@ fn a_long_history_is_read_from_its_end() {
     append(&dir, 3, &Request { usd: Some(2.), ..Default::default() }).unwrap();
     append(&dir, 3, &Request { usd: Some(0.5), api: true, ..Default::default() }).unwrap();
     assert_eq!(spent_on(&dir, 3), (0.5, false));
+    let days = by_day_in(&dir, 14, 4);
+    assert_eq!((days.len(), days[2]["requests"].as_u64(), days[3]["usd"].as_f64(), days[4]["requests"].as_u64()), (5, Some(3000), Some(0.5), Some(0)));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -240,6 +242,21 @@ fn date(mut day: u64) -> String {
         }
         year += 1;
     }
+}
+
+/// What the last days cost, the oldest first, with a day of nothing too: for the window.
+pub(crate) fn by_day(days: u64) -> Vec<Value> { crate::providers::config_dir().map(|d| by_day_in(&d, days, day())).unwrap_or_default() }
+fn by_day_in(dir: &Path, days: u64, today: u64) -> Vec<Value> {
+    let from = (today + 1).saturating_sub(days);
+    let mut all = vec![(0u64, 0f64, 0u64, false); (today + 1 - from) as usize];
+    for line in fs::read_to_string(dir.join("usage.jsonl")).unwrap_or_default().lines() {
+        let Ok((d, r)) = serde_json::from_str::<(u64, Request)>(line) else { continue };
+        let Some(t) = d.checked_sub(from).and_then(|i| all.get_mut(i as usize)) else { continue };
+        t.0 += 1;
+        t.2 += r.input + r.output;
+        match if r.api { r.usd } else { r.reported } { Some(cost) => t.1 += cost, None => t.3 |= r.api }
+    }
+    all.iter().enumerate().map(|(i, t)| serde_json::json!({ "day": date(from + i as u64), "requests": t.0, "usd": t.1, "tokens": t.2, "unknown": t.3 })).collect()
 }
 
 pub fn print() -> Result<()> {

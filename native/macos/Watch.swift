@@ -399,7 +399,7 @@ extension Composer {
   }
 
   @objc func startWatching() {
-    guard learnByWatching else { show("Turn on Learn by watching in the menu first."); return }
+    guard learnByWatching else { show("Turn on Learn by watching in Settings first."); return }
     guard watchRecorder == nil else { show("Already watching."); return }
     island.watching = true
     watchRecorder = WatchRecorder { [weak self] in
@@ -451,32 +451,6 @@ extension Composer {
           let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
     else { return [] }
     return list
-  }
-
-  func routinesMenu(_ cached: [[String: Any]]? = nil) -> NSMenu {
-    let m = NSMenu()
-    m.autoenablesItems = false
-    if watchRecorder != nil {
-      add(m, "● Stop watching", #selector(stopWatching))
-    } else {
-      add(m, "Start watching", #selector(startWatching))
-    }
-    let list = cached ?? routinesList()
-    if !list.isEmpty {
-      m.addItem(.separator())
-      for item in list {
-        guard let name = item["name"] as? String else { continue }
-        let sub = NSMenu()
-        sub.autoenablesItems = false
-        add(sub, "Run", #selector(runRoutineFromMenu(_:)), name)
-        add(sub, "Rename…", #selector(renameRoutineFromMenu(_:)), name)
-        add(sub, "Delete", #selector(deleteRoutineFromMenu(_:)), name)
-        let row = NSMenuItem(title: name, action: nil, keyEquivalent: "")
-        row.submenu = sub
-        m.addItem(row)
-      }
-    }
-    return m
   }
 
   @objc func runRoutineFromMenu(_ item: NSMenuItem) {

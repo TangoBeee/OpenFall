@@ -87,7 +87,7 @@ import Carbon
       watching?.cancel()
       watching = nil
       pid = nil
-      keys.name = defaults.string(forKey: "openfall.shortcut") ?? "Option-Space"
+      keys.name = SummonShortcut.saved(defaults.string(forKey: "openfall.shortcut"))
       keys.dictation = !defaults.bool(forKey: ShortcutAgent.dictationOff)
       keys.register()
     }

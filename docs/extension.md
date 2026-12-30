@@ -30,7 +30,7 @@ The extension is not published in any browser store. Load the `extension/` folde
 
 The native messaging host manifest is written **only** when you switch the extension on, and removed when you switch it off.
 
-- **From the Openfall menu:** open **Browser extension → Enable browser extension**.
+- **From Openfall's settings:** open **Connections** and switch on **Use the extension**.
 - **From the command line:**
   - Firefox only: `openfall extension on`
   - Chromium (pass the 32-letter ID from `chrome://extensions`): `openfall extension on --id <extension-id>`
@@ -41,11 +41,11 @@ Openfall prints or shows a **one-time pairing code**:
 2. Paste the one-time pairing code and click **Pair**.
 3. On each site you want Openfall to use, open the popup and click **Grant access to this site** (per-site access, never all sites at once).
 
-The pairing code is deleted immediately after pairing. To pair again later, run `openfall extension pair` (or **Browser extension → New pairing code…** in the menu).
+The pairing code is deleted immediately after pairing. To pair again later, run `openfall extension pair` (or **New code…** under **Connections** in the settings).
 
 ## Turn it off
 
-Choose **Browser extension → Enable browser extension** (uncheck) in the menu, or run:
+Switch off **Use the extension** under **Connections** in the settings, or run:
 
 ```sh
 openfall extension off

@@ -136,7 +136,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var currentAgent: AgentChoice? {agents.first(where:{$0.id == agent})}
   var model = ""
   var runMode = ""
-  var menuState: [String: Any]?
+  var menuState: [String: Any]? { didSet { board?.changed() } }
+  /// The window with the activity and the settings, once it was opened.
+  var board: Board?, boardWindow: NSWindow?
   var menuRefreshing = false
   var menuAgain = false
   var laterRows: [Due]?
@@ -1201,6 +1203,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     CursorOverlay.shared.shutdown(into: home.map(global))
     away = true
     tend()
+    boardWindow?.close()
     NSApp.setActivationPolicy(.accessory)
   }
   func comeBack(summoned: Bool = false) {
@@ -1532,13 +1535,6 @@ composer.installMenu()
   precondition(composer.agents.contains { $0.id == "local" && $0.available })
   print(menu.items.map { $0.title })
   print(composer.agents.filter { $0.available }.map { $0.name })
-  if let browser = composer.defaultBrowser(), composer.agent != "agy" {
-    precondition(menu.items.compactMap { $0.submenu }.flatMap { $0.items }.contains { $0.title.hasPrefix("Current") })
-    print("Available browser target",browser.localizedName ?? "unknown")
-  } else {print("No single running default browser")}
-
-  precondition(menu.items.contains { $0.title == "Permissions" && $0.submenu?.items.count == 6 })
-  precondition(menu.items.contains { $0.title.hasPrefix("Target") })
   precondition(["Show Openfall", "Close Openfall", "Quit Openfall"].allSatisfy { title in menu.items.contains { $0.title == title } })
   precondition(NSApp.activationPolicy() == .regular)
   composer.finishAccess()

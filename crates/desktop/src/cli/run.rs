@@ -515,7 +515,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
                 return Err("Private work cannot become a job.".into());
             }
             if matches!(wish, agent::job::Wish::New { .. } | agent::job::Wish::Go) && provider == "local" {
-                return Err("Choose an AI in the menu for a job.".into());
+                return Err("Choose an AI in the settings for a job.".into());
             }
             session.claim()?;
             if let Some(message) = agent::job::told(wish, chrono::Local::now())? {

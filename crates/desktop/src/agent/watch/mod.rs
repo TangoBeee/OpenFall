@@ -18,7 +18,7 @@ pub const MAX_RECORD_SECS: u64 = 15 * 60;
 pub const MAX_RECORD_DURATION: Duration = Duration::from_secs(MAX_RECORD_SECS);
 
 /// Message returned when the feature is switched off.
-pub const OFF: &str = "Learn by watching is off. Turn it on in the menu first.";
+pub const OFF: &str = "Learn by watching is off. Turn it on in the settings first.";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

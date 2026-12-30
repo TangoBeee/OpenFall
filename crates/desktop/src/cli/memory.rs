@@ -311,6 +311,15 @@ pub fn menu_state() -> Result<()> {
     Ok(())
 }
 
+/// Hidden `openfall --overview [task]`: what the window shows of the last tasks and of what they cost, or all of one task.
+pub fn overview(task: Option<&str>) {
+    use crate::agent::diary;
+    match task {
+        Some(name) => println!("{}", diary::one(name)),
+        None => println!("{}", serde_json::json!({ "tasks": diary::overview(), "days": crate::providers::usage::by_day(14) })),
+    }
+}
+
 fn menu_state_in(dir: Option<&std::path::Path>) -> serde_json::Value {
     use crate::engine::session::Mode;
     let mode_str = match dir.map(load_mode_in).unwrap_or(Mode::Run) {

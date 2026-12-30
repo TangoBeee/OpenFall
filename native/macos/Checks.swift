@@ -1,4 +1,5 @@
 #if CHECK_UI
+import SwiftUI
 import AVFoundation
 import AppKit
 import Metal
@@ -2460,17 +2461,7 @@ extension Composer {
       }
     }
 
-    // The log of the last tasks, as the menu shows it.
-    let tasks = (1...12).map { "24 Dec 2026, 23:\($0 + 10):52 · spoken · openai gpt-6-luna\n  asked   open the calendar and tell me what is on Friday\n   0.4 s  in front: Firefox, example.org\n   0.4 s  turn 1 sent (8512 chars)\n   1.3 s  > open \"Calendar\"\n   2.1 s  ✓ Open Calendar  (0.7 s)\n   3.0 s  END   Lunch with the team at one 🍜 · 1 step verified · 3.0s\n" }
-    let page = Self.page(tasks.joined(separator: "\n")), log = page.documentView as! NSTextView
-    precondition(log.frame.height > page.contentSize.height && page.documentVisibleRect.maxY >= log.frame.maxY - 1 && !log.isEditable && log.isSelectable, "it opens at its end: \(log.frame) \(page.documentVisibleRect)")
-    let paper = NSWindow(contentRect: page.frame, styleMask: .borderless, backing: .buffered, defer: false)
-    paper.contentView = page
-    paper.orderFrontRegardless()
-    let seen = page.bitmapImageRepForCachingDisplay(in: page.bounds)!
-    page.cacheDisplay(in: page.bounds, to: seen)
-    try seen.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "build/look/log.png"))
-    paper.orderOut(nil)
+    try lookBoard()
 
     // The bubbles by themselves.
     let long = "I went through the first page of results and compared the prices, the ratings and the delivery dates. The cheapest one that arrives "
@@ -2697,8 +2688,8 @@ extension Composer {
     precondition(laterTimer!.fireDate.timeIntervalSinceNow < 301, "the clock may be set meanwhile")
     startLater()
     precondition(testVoiceSubmissions.isEmpty && list.count == 1, "not before its time")
-    precondition(laterMenu(waiting()).items.map(\.title) == ["6:42 PM · send hi to Ana"])
-    cancelLater(laterMenu(waiting()).items[0])
+    precondition(waiting().map { $0.when + " · " + $0.text } == ["6:42 PM · send hi to Ana"])
+    Board(self).press(#selector(cancelLater(_:)), String(waiting()[0].id))
     precondition(cancelled == ["1"] && list.isEmpty && laterTimer == nil)
 
     add(2, "send this to Ana", ago: 2, place: ["app": "Slack", "window": "general"])
@@ -3109,8 +3100,69 @@ extension Composer {
     onAuto = {}
     escape()
     checkBackgroundCards()
+    checkBoard()
     checkLookSettings()
     func escape() { _ = control(field, textView: NSTextView(), doCommandBy: #selector(NSResponder.cancelOperation(_:))) }
+  }
+
+  /// The window: its numbers, the words that open it, and that the menu stayed short.
+  func checkBoard() {
+    func task(_ day: String, _ end: String, _ seconds: Double?) -> Board.Done { .init(id: UUID().uuidString, day: day, time: "10:30", how: "spoken", agent: "codex", asked: "open notes", end: end, said: "", seconds: seconds) }
+    let tasks = [task("2026-12-31", "done", 4), task("2026-12-31", "stopped", 90), task("2026-12-31", "done", 8), task("2026-12-30", "done", 30)]
+    precondition(Board.usual(tasks) == 8 && Board.usual([tasks[1]]) == nil && Board.usual(Array(tasks.prefix(3))) == 6)
+    precondition([0.44, 9.97, 59.6, 225.4, 7260].map(Board.span) == ["0.4 s", "10 s", "1 min 0 s", "3 min 45 s", "2 h 1 min"], "\([0.44, 9.97, 59.6, 225.4, 7260].map(Board.span))")
+    precondition(Board.money(0, unknown: false) == "$0.00" && Board.money(0.004, unknown: false) == "under $0.01" && Board.money(1.5, unknown: true) == "at least $1.50")
+    let board = Board(self), day = { Board.Cost(day: $0, requests: 1, usd: 0, tokens: 1, unknown: false) }
+    board.take(tasks, ["2026-12-29", "2026-12-30", "2026-12-31"].map(day), [], [], "Be short.")
+    precondition(board.columns.map { [$0.done, $0.rest] } == [[0, 0], [1, 0], [2, 1]])
+    // What is being written stays when the window looks again.
+    board.wishes = "Be short. Be kind."
+    board.take(tasks, [], [], [], "Be short.")
+    precondition(board.wishes == "Be short. Be kind.")
+    for said in ["Open Openfall settings", "show me the Openfall settings please", "open your settings in Openfall"] { precondition(Self.boardWish(said) == .agent, said) }
+    for said in ["show my Openfall activity", "open the Openfall window", "Openfall, show your history"] { precondition(Self.boardWish(said) == .activity, said) }
+    for said in ["open settings", "open the display settings", "open Openfall", "show my history", "open Openfall settings and turn on auto mode", "Openfall, open the settings of Firefox", ""] { precondition(Self.boardWish(said) == nil, said) }
+    menuNeedsUpdate(checkMenu)
+    precondition(checkMenu.items.filter { !$0.isSeparatorItem }.count <= 10 && checkMenu.items.allSatisfy { $0.submenu == nil }, "\(checkMenu.items.map(\.title))")
+    precondition(checkMenu.items.contains { $0.title == "Settings and activity…" && $0.action == #selector(openWindow(_:)) })
+  }
+  /// Every page of the window, light and dark, into build/look.
+  func lookBoard() throws {
+    let board = Board(self), today = Calendar.current.startOfDay(for: Date())
+    let day = { (back: Int) in Board.dayFormat.string(from: Calendar.current.date(byAdding: .day, value: -back, to: today)!) }
+    let asked = ["Open my calendar and tell me what is on Friday", "What is the weather in Pune tomorrow", "Find a used bicycle under 8000 rupees and compare the first five", "Play chess against the computer until you win", "Rename the photos from Goa by date", "Turn on dark mode"]
+    var tasks: [Board.Done] = []
+    for (back, count) in [5, 3, 0, 7, 9, 4, 6, 2, 0, 0, 8, 5, 3, 4].enumerated() {
+      for i in 0..<count {
+        let end = (back + i) % 5 == 3 ? "not done" : (back + i * 3) % 7 == 5 ? "stopped" : "done"
+        tasks.append(.init(id: "\(back)-\(i)", day: day(back), time: String(format: "%02d:%02d", 21 - i, (i * 17 + back * 7) % 60), how: "spoken", agent: "codex", asked: asked[(back + i) % asked.count], end: end, said: end == "done" ? "All set" : end == "stopped" ? "You stopped it" : "The page wanted a sign-in", seconds: [2.4, 11, 48, 225.4, 6.1, 0.8][(back + i) % 6]))
+      }
+    }
+    let days = (0..<14).reversed().map { Board.Cost(day: day($0), requests: 3, usd: $0 % 3 == 0 ? 0.013 : 0.004, tokens: 900, unknown: false) }
+    (agents, menuState) = ([AgentChoice(id: "codex", name: "Codex", route: "builtin", available: true, models: ["gpt-6-luna"], hint: nil, usual: "gpt-6-luna"), AgentChoice(id: "chatgpt", name: "ChatGPT", route: "builtin", available: false, models: [], hint: nil, usual: nil)],
+      ["mode": "run", "memory": true, "spending": "$0.03 of $5.00", "extension": "on (connected)", "notes": ["Notes": "Write in short lines"], "tools": ["enabled": true, "servers": [["name": "calendar", "enabled": true, "read_only": true, "kind": "https"]]], "workflows": [["name": "weekly report", "params": ["week"]]], "routines": []])
+    agent = "codex"
+    // Without the list on the left: its glass is drawn by the system and not in a picture.
+    let size = NSSize(width: 606, height: 760), window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = NSHostingView(rootView: BoardDetail(board: board).frame(width: size.width, height: size.height).background(Color(nsColor: .windowBackgroundColor)))
+    window.orderFrontRegardless()
+    func shoot(_ name: String, _ dark: Bool) throws {
+      window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+      settle(0.5)
+      let all = window.contentView!, seen = all.bitmapImageRepForCachingDisplay(in: all.bounds)!
+      all.cacheDisplay(in: all.bounds, to: seen)
+      try seen.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "build/look/window-\(name).png"))
+    }
+    board.loaded = true
+    try shoot("empty", false)
+    board.take(tasks, days, ["You are vegetarian", "Your shop is Amazon.in"], ["good morning"], "Answer in short sentences.")
+    for page in Board.Page.allCases { board.page = page; try shoot("\(page)", false) }
+    board.page = .activity
+    try shoot("activity-dark", true)
+    board.page = .look
+    try shoot("look-dark", true)
+    window.orderOut(nil)
   }
 
   /// Look settings (colour, word size, cursor speed), voice commands, contrast, and My instructions.
@@ -3120,18 +3172,12 @@ extension Composer {
     let prevSpeed = setupDefaults.object(forKey: "openfall.look.speed")
     let prevOverlay = Self.sendLookOverlay
     let prevWrite = Self.writeLookFile
-    let prevModal = Self.editInstructionsModal
-    let prevLoad = Self.loadInstructions
-    let prevSave = Self.saveInstructions
     defer {
       if let prevColor { setupDefaults.set(prevColor, forKey: "openfall.look.color") } else { setupDefaults.removeObject(forKey: "openfall.look.color") }
       if let prevSize { setupDefaults.set(prevSize, forKey: "openfall.look.size") } else { setupDefaults.removeObject(forKey: "openfall.look.size") }
       if let prevSpeed { setupDefaults.set(prevSpeed, forKey: "openfall.look.speed") } else { setupDefaults.removeObject(forKey: "openfall.look.speed") }
       Self.sendLookOverlay = prevOverlay
       Self.writeLookFile = prevWrite
-      Self.editInstructionsModal = prevModal
-      Self.loadInstructions = prevLoad
-      Self.saveInstructions = prevSave
     }
 
     // 1. Damaged or unknown stored values fall back to usual (usual, usual, usual).
@@ -3213,16 +3259,8 @@ extension Composer {
     precondition(switches("calm cursor"))
     precondition(lookSpeed == "calm" && sent.last?.2 == "calm" && sent.last?.3 == true)
 
-    // 5. My instructions clips to 1,500 chars and saves via made-up closure (no real process).
-    var savedText = ""
-    Self.loadInstructions = { "Answer in German." }
-    Self.saveInstructions = { savedText = $0 }
-    Self.editInstructionsModal = { current in
-      precondition(current == "Answer in German.")
-      return String(repeating: "a", count: 1600)
-    }
-    editInstructions()
-    precondition(savedText.count == 1500 && notice.text == "Instructions saved.")
+    // 5. My instructions are cut at 1,500 characters.
+    precondition(Board.clipped("  " + String(repeating: "a", count: 1600)).count == 1500 && Board.clipped(" \n") == "")
   }
 
   func checkBackgroundCards() {

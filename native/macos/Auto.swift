@@ -26,6 +26,11 @@ extension Composer {
       applyLookWish(change)
       return true
     }
+    if let page = Self.boardWish(said) {
+      if fed, run == nil { dropWarm() }
+      openBoard(page)
+      return true
+    }
     guard let on = Self.autoWish(said) else { return false }
     // What was begun on the first of them was no request.
     if fed, run == nil { dropWarm() }
@@ -204,7 +209,7 @@ extension Composer {
 
         It still does only what you asked for. It never types passwords, card numbers or codes, and never pays twice for one request.
 
-        “Auto mode off” ends it, or this menu.
+        “Auto mode off” ends it, or the switch in the menu.
         """
       alert.icon = NSImage(systemSymbolName: "bolt.circle.fill", accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(pointSize: 48, weight: .regular).applying(.init(paletteColors: [.night, .amber])))

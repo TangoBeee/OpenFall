@@ -288,14 +288,4 @@ extension Composer {
     planLater()
     show(reply.hasPrefix("Nothing") ? reply : "Cancelled 👍")
   }
-  /// The rows of the menu: one for each that waits, and a click cancels it.
-  func laterMenu(_ all: [Due]) -> NSMenu {
-    let menu = NSMenu()
-    menu.autoenablesItems = false
-    for due in all {
-      let item = add(menu, "\(due.when) · \(String(due.text.prefix(50)))", #selector(cancelLater(_:)), String(due.id))
-      item.toolTip = "Cancel this reminder or task"
-    }
-    return menu
-  }
 }

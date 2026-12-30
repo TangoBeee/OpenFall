@@ -120,7 +120,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     let menu = NSMenu()
     menu.delegate = self
     item.menu = menu
-    shortcut.name = setupDefaults.string(forKey: "openfall.shortcut") ?? "Option-Space"
+    shortcut.name = SummonShortcut.saved(setupDefaults.string(forKey: "openfall.shortcut"))
     shortcut.dictation = !setupDefaults.bool(forKey: ShortcutAgent.dictationOff)
     shortcut.dictate = { [weak self] in self?.typingKey($0, at: $1) }
     shortcut.action = { [weak self] in
@@ -484,18 +484,6 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
       }
     }
   }
-  private func loadMenuStateSync() -> [String: Any] {
-    let raw = engine(["--menu-state"])
-    let parsed = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] ?? [:]
-    menuState = parsed
-    let m = parsed["mode"] as? String ?? "run"
-    let next = (m == "preview" || m == "guide") ? m : ""
-    if next != runMode {
-      runMode = next
-      layout()
-    }
-    return parsed
-  }
   func menuDidClose(_ menu: NSMenu) {
     refreshMenuState()
   }
@@ -733,118 +721,6 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     setLook(speed: id, sample: true)
     show("Cursor speed is \(id) now.")
   }
-  static var editInstructionsModal: (String) -> String? = { current in
-    let alert = NSAlert()
-    alert.messageText = "My instructions"
-    alert.informativeText = "Sent with every task as your own wishes (at most 1,500 characters). They never approve risky steps or turn off questions."
-    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 480, height: 180))
-    scroll.hasVerticalScroller = true
-    scroll.borderType = .bezelBorder
-    let view = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
-    view.isEditable = true
-    view.isRichText = false
-    view.font = .systemFont(ofSize: 13)
-    view.string = current
-    view.autoresizingMask = [.width]
-    scroll.documentView = view
-    alert.accessoryView = scroll
-    alert.addButton(withTitle: "Save")
-    alert.addButton(withTitle: "Cancel")
-    alert.window.initialFirstResponder = view
-    return alert.runModal() == .alertFirstButtonReturn ? String(view.string.prefix(1500)) : nil
-  }
-  static var loadInstructions: (() -> String)?
-  static var saveInstructions: ((String) -> Void)?
-  @objc func editInstructions() {
-    let current = Self.loadInstructions?() ?? engine(["instructions", "show"])
-    guard let updated = Self.editInstructionsModal(current) else { return }
-    let clipped = String(updated.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1500))
-    if let save = Self.saveInstructions { save(clipped) } else { _ = engine(["instructions", "set"], input: clipped) }
-    show(clipped.isEmpty ? "Instructions cleared." : "Instructions saved.")
-  }
-  @objc func showMemory() {
-    while true {
-      let alert = NSAlert()
-      alert.messageText = "What Openfall remembers"
-      alert.accessoryView = Self.page(engine(["memory", "show"]))
-      alert.addButton(withTitle: "Close")
-      alert.addButton(withTitle: "Forget Everything")
-      let factData = Data(engine(["memory", "facts"]).utf8)
-      let facts = (try? JSONSerialization.jsonObject(with: factData)) as? [String] ?? []
-      let data = Data(engine(["memory", "shortcuts"]).utf8)
-      let entries = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
-      let phrases = entries.compactMap { $0["phrase"] as? String }
-      var items: [(title: String, isShortcut: Bool, value: String)] = []
-      for f in facts { items.append((f, false, f)) }
-      for p in phrases { items.append(("Shortcut: \(p)", true, p)) }
-      if !items.isEmpty { alert.addButton(withTitle: "Forget an Item…") }
-      switch alert.runModal() {
-      case .alertSecondButtonReturn:
-        engine(["memory", "forget"])
-        if listening { refreshVoiceShortcuts() }
-        show("Forgotten.")
-        return
-      case .alertThirdButtonReturn:
-        let pick = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 420, height: 26))
-        for entry in items {
-          pick.menu?.addItem(NSMenuItem(title: entry.title, action: nil, keyEquivalent: ""))
-        }
-        let remove = NSAlert()
-        remove.messageText = "Forget an item"
-        remove.accessoryView = pick
-        remove.addButton(withTitle: "Forget")
-        remove.addButton(withTitle: "Cancel")
-        if remove.runModal() == .alertFirstButtonReturn {
-          let idx = pick.indexOfSelectedItem
-          if idx >= 0, idx < items.count {
-            let chosen = items[idx]
-            if chosen.isShortcut {
-              let out = engine(["memory", "forget-shortcut"], input: chosen.value + "\n")
-              if out.isEmpty { show("Could not forget that shortcut.") }
-              if listening { refreshVoiceShortcuts() }
-            } else {
-              let out = engine(["memory", "forget-fact"], input: chosen.value)
-              if out.isEmpty { show("Could not forget that item.") }
-            }
-          }
-        }
-      default: return
-      }
-    }
-  }
-  /// What it did for the last tasks, the newest at the end: to read, to copy, or to throw away.
-  @objc func showLog() {
-    let text = engine(["log","30"]), alert = NSAlert()
-    alert.messageText = "What Openfall did lately"
-    alert.informativeText = "Your last tasks: what you asked, each step, and why something went wrong. It stays on this Mac. What was typed into fields is left out."
-    let page = Self.page(text)
-    alert.accessoryView = page
-    for title in ["Close", "Copy", "Clear"] { alert.addButton(withTitle: title) }
-    switch alert.runModal() {
-    case .alertSecondButtonReturn:
-      NSPasteboard.general.clearContents()
-      NSPasteboard.general.setString(text, forType: .string)
-      show("Copied.")
-    case .alertThirdButtonReturn: engine(["log","clear"]); show("Cleared.")
-    default: break
-    }
-  }
-  /// Text to scroll in, which opens at its end.
-  static func page(_ text: String) -> NSScrollView {
-    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 640, height: 380)), view = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
-    scroll.hasVerticalScroller = true
-    scroll.borderType = .bezelBorder
-    view.autoresizingMask = .width
-    view.isVerticallyResizable = true
-    view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
-    view.isEditable = false
-    view.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-    view.textContainerInset = NSSize(width: 6, height: 8)
-    view.string = text
-    scroll.documentView = view
-    view.scrollToEndOfDocument(nil)
-    return scroll
-  }
   func loadAgents() { if let found = Self.catalog(commandPath) { know(found) } }
   func know(_ found: [AgentChoice]) {
     agents = found
@@ -977,20 +853,14 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     menu.removeAllItems()
     menu.autoenablesItems = false
     let busy = run != nil || captureID != nil
-    let locked = busy || recording || dragHelp != nil
     @discardableResult func row(_ name:String,_ symbol:String,_ action:Selector? = nil)->NSMenuItem{
       let item = add(menu,name,action)
       item.image = NSImage(systemSymbolName:symbol,accessibilityDescription:nil)
       return item
     }
-    func setting(_ label:String, _ value:String, _ symbol:String) -> NSMenuItem {
-      let item = row(label + "    " + value,symbol)
-      let style = NSMutableParagraphStyle()
-      style.tabStops = [NSTextTab(textAlignment:.left,location:78)]
-      let title = NSMutableAttributedString(string:label + "\t",attributes:[.font:NSFont.menuFont(ofSize:0),.paragraphStyle:style])
-      title.append(NSAttributedString(string:value,attributes:[.font:NSFont.menuFont(ofSize:12),.foregroundColor:NSColor.secondaryLabelColor,.paragraphStyle:style]))
-      item.attributedTitle = title
-      item.setAccessibilityLabel(label + ", " + value)
+    @discardableResult func page(_ name:String,_ symbol:String,_ page:Board.Page?)->NSMenuItem{
+      let item = row(name,symbol,#selector(openWindow(_:)))
+      item.representedObject = page?.rawValue
       return item
     }
     if settingUp || dragHelp != nil {
@@ -1012,256 +882,18 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
         .toolTip = "Only out of sight: a running task and listening go on"
     }
     menu.addItem(.separator())
-    row("Show what the agent sees","eye",#selector(preview)).isEnabled = !locked && !settingUp
-    row(setupProgress ?? "Set up a local model","arrow.down.circle",#selector(localSetup)).isEnabled = !locked && selection == nil && setupProgress == nil
-    let providers = NSMenu()
-    providers.autoenablesItems = false
-    let auto = add(providers,"Auto  ·  " + (currentAgent?.name ?? "best available"),#selector(chooseAuto))
-    auto.state = autoAgent ? .on : .off
-    providers.addItem(.separator())
-    for choice in agents {
-      let hint = choice.id == "agy" ? "requires agy" : choice.id == "openfall" ? "needs your licence" : choice.id == "chatgpt" ? "sign in below" : (choice.isLive || ["anthropic","openai","gemini","openrouter"].contains(choice.id)) ? "needs an API key" : ["ollama","lmstudio"].contains(choice.id) ? "start it, then refresh" : "unavailable"
-      let option = add(providers,choice.name + (choice.available ? "" : "  ·  " + hint),#selector(chooseAgent(_:)),choice.id)
-      option.isEnabled = choice.available
-      option.state = !autoAgent && choice.id == agent ? .on : .off
-      if choice.available, let why = choice.hint { option.toolTip = why }
-    }
-    providers.addItem(.separator())
-    if agents.contains(where: { $0.id == "openfall" && $0.available }) { add(providers,"Your plan…",#selector(openPlan)) }
-    add(providers,agents.contains { $0.id == "openfall" } ? "Add a licence or API key…" : "Add an API key…",#selector(addKey))
-    if agents.contains(where: { $0.id == "chatgpt" && $0.available }) {
-      add(providers,"ChatGPT: Manage usage…",#selector(openUsage))
-      add(providers,"Sign out of ChatGPT",#selector(signOutOfChatGPT))
-    } else if agents.contains(where: { $0.id == "chatgpt" }) { add(providers,"Continue with ChatGPT…",#selector(signInFrom(_:)),"chatgpt") }
-    let others = NSMenu()
-    others.autoenablesItems = false
-    for (id, title) in [("openrouter", "OpenRouter…"), ("claude", "Claude Code…"), ("codex", "Codex…")] { add(others,title,#selector(signInFrom(_:)),id) }
-    let signIns = NSMenuItem(title: "Sign in to", action: nil, keyEquivalent: "")
-    signIns.submenu = others
-    providers.addItem(signIns)
-    add(providers,"Refresh agents",#selector(refreshAgents))
-    let agentRow = setting("Agent",(autoAgent ? "Auto · " : "") + (currentAgent?.name ?? agent),"person.crop.circle")
-    agentRow.submenu = providers
-    agentRow.isEnabled = !locked && selection == nil
-    let choices = currentAgent?.models ?? []
-    if !choices.isEmpty {
-      let models = NSMenu()
-      for id in (agent == "ollama" ? [] : [""]) + choices {
-        let option = add(models,modelName(id),#selector(chooseModel(_:)),id)
-        option.state = id == model ? .on : .off
-      }
-      let modelRow = setting("Model",modelName(model),"cpu")
-      modelRow.submenu = models
-      modelRow.isEnabled = !locked
-    }
-    menu.addItem(.separator())
-    let displays = NSMenu()
-    for (i, screen) in NSScreen.screens.enumerated() {
-      guard let id = displayID(screen) else { continue }
-      let item = add(displays, "\(i + 1) · \(screen.localizedName)", #selector(chooseMonitor), id)
-      item.state = screen == barScreen ? .on : .off
-    }
-    row("Bar monitor", "display").submenu = displays
-    let targets = NSMenu()
-    targets.autoenablesItems = false
-    let normal = add(targets,"App you're using",#selector(resetTarget))
-    normal.state = browserTarget == nil && selection == nil ? .on : .off
-    if let browser = defaultBrowser(),agent != "agy" {
-      let option = add(targets,"Current " + (browser.localizedName ?? "browser") + " page · once",#selector(toggleBrowser))
-      option.state = browserTarget != nil ? .on : .off
-      option.isEnabled = selection == nil
-    }
-    if agent == "codex" {
-      targets.addItem(.separator())
-      add(targets,"Choose window or display…",#selector(chooseShare)).isEnabled = browserTarget == nil
-      if selection != nil {add(targets,"Cancel image sharing",#selector(clearShare))}
-    }
-    let source = selection.map { $0.style == .display ? "Display snapshot" : "Window snapshot" } ?? browserTarget?.localizedName ?? "App you're using"
-    let targetRow = setting("Target",source,"macwindow")
-    targetRow.submenu = targets
-    targetRow.isEnabled = !locked && !settingUp
-    let voice = row("Keep listening","waveform",#selector(toggleVoiceMode))
-    voice.isEnabled = !locked && selection == nil
-    voice.state = voiceMode ? .on : .off
-    voice.toolTip = "With the microphone on, keep talking. Say “stop listening” to end. Speech becomes text on this Mac, and only requests go to the selected agent."
-    let dictate = row(shortcut.name == "Control-Option-Space" ? "Type by voice" : "Type by voice · Control-Option-Space","mic",#selector(toggleTypingKey))
-    dictate.state = shortcut.dictation ? .on : .off
-    let tidy = row("Tidy up long dictation","text.alignleft",#selector(toggleTidy))
-    tidy.state = setupDefaults.bool(forKey: "openfall.typing.tidy") ? .on : .off
-    tidy.toolTip = "Send pieces over 40 words to the selected model for punctuation."
-    if shortcut.dictation && !shortcut.dictationBound {
-      row(shortcut.name == "Control-Option-Space" ? "Control-Option-Space opens the bar" : "Control-Option-Space unavailable or in use","exclamationmark.triangle").isEnabled = false
-    }
-    let printMenu = NSMenu()
-    let printing = setting("Only my voice", voiceEnrollment != nil ? "Setting up" : voicePrint == nil ? "Off" : "On", "waveform")
-    printing.submenu = printMenu
-    printing.isEnabled = !locked && !settingUp
-    if voiceEnrollment != nil { add(printMenu,"Cancel",#selector(cancelVoicePrint)) }
-    else if voicePrint != nil { add(printMenu,"Remove voice print",#selector(removeVoicePrint)) }
-    else { add(printMenu,"Set up",#selector(setupVoicePrint)) }
-    printing.toolTip = "Your voice print stays on this device."
-    let automaticRow = row("Automatic tasks", "clock.arrow.circlepath", #selector(toggleAutomatic))
-    automaticRow.state = automatic ? .on : .off
-    automaticRow.isEnabled = automatic || warmable.contains(agent)
-    let state = menuState ?? loadMenuStateSync()
-    let watchRow = row("Learn by watching", "eye", #selector(toggleLearnByWatching))
-    watchRow.state = learnByWatching ? .on : .off
-    watchRow.toolTip = "Off by default. When on, say “watch me” to teach Openfall a routine on this Mac."
-    if learnByWatching {
-      let cachedRoutines = (state["routines"] as? [[String: Any]]) ?? []
-      row(watchRecorder != nil ? "● Watching…" : "Routines", "list.bullet.rectangle").submenu = routinesMenu(cachedRoutines)
-    }
     let mode = row("Auto mode","bolt",#selector(toggleAuto))
     (mode.state, mode.isEnabled) = (self.auto ? .on : .off, warmable.contains(agent))
     mode.toolTip = mode.isEnabled ? "Skips questions for direct requests. Automatic tasks still ask before risky steps." : "Not with this agent: it asks as ever"
-    let curMode = (state["mode"] as? String) ?? "run"
-    let modeLabel = curMode == "preview" ? "Dry run" : curMode == "guide" ? "Guide" : "Off"
-    let previewMenu = NSMenu()
-    previewMenu.autoenablesItems = false
-    add(previewMenu, "Off", #selector(setRunMode(_:)), "run").state = (curMode != "preview" && curMode != "guide") ? .on : .off
-    add(previewMenu, "Preview (dry run)", #selector(setRunMode(_:)), "preview").state = curMode == "preview" ? .on : .off
-    add(previewMenu, "Guide me", #selector(setRunMode(_:)), "guide").state = curMode == "guide" ? .on : .off
-    setting("Preview", modeLabel, "eye.circle").submenu = previewMenu
-    let shortcuts = NSMenu()
-    for (name, _) in SummonShortcut.choices {
-      add(shortcuts,name,#selector(setShortcut(_:)),name).state = shortcut.name == name ? .on : .off
-    }
-    setting("Summon",shortcut.name,"keyboard").submenu = shortcuts
-    if shortcut.failed {
-      row(shortcut.warning,"exclamationmark.triangle").isEnabled = false
-    }
-    row("Shortcut opens the microphone","mic",#selector(toggleShortcutMic)).state = shortcutMic ? .on : .off
-    row("Shortcut works after quitting","keyboard",#selector(toggleAfterQuit)).state = afterQuit ? .on : .off
-    if afterQuit && shortcutService.status == .requiresApproval {
-      row("Shortcut paused in Login Items","exclamationmark.triangle").isEnabled = false
-    } else if let agentProblem {
-      row(agentProblem,"exclamationmark.triangle").isEnabled = false
-    }
-    let look = NSMenu()
-    look.autoenablesItems = false
-    let curColor = lookColor, curSize = lookSize, curSpeed = lookSpeed
-    let colorHead = NSMenuItem(title: "Colour", action: nil, keyEquivalent: "")
-    colorHead.isEnabled = false
-    look.addItem(colorHead)
-    for c in Self.lookColors {
-      add(look, c.title, #selector(pickLookColor(_:)), c.id).state = curColor == c.id ? .on : .off
-    }
-    look.addItem(.separator())
-    let sizeHead = NSMenuItem(title: "Words on screen", action: nil, keyEquivalent: "")
-    sizeHead.isEnabled = false
-    look.addItem(sizeHead)
-    for s in Self.lookSizes {
-      add(look, s.title, #selector(pickLookSize(_:)), s.id).state = curSize == s.id ? .on : .off
-    }
-    look.addItem(.separator())
-    let speedHead = NSMenuItem(title: "Cursor speed", action: nil, keyEquivalent: "")
-    speedHead.isEnabled = false
-    look.addItem(speedHead)
-    for sp in Self.lookSpeeds {
-      add(look, sp.title, #selector(pickLookSpeed(_:)), sp.id).state = curSpeed == sp.id ? .on : .off
-    }
-    row("Look", "paintbrush").submenu = look
-    row("My instructions…", "text.quote", #selector(editInstructions))
-    let notesMenu = NSMenu()
-    notesMenu.autoenablesItems = false
-    let notesMap = (state["notes"] as? [String: String]) ?? [:]
-    for app in notesMap.keys.sorted() {
-      let note = notesMap[app] ?? ""
-      let short = note.count > 48 ? String(note.prefix(48)) + "…" : note
-      let sub = NSMenu()
-      sub.autoenablesItems = false
-      add(sub, "Edit…", #selector(editAppNote(_:)), app)
-      add(sub, "Remove", #selector(removeAppNote(_:)), app)
-      let item = NSMenuItem(title: "\(app): \(short)", action: nil, keyEquivalent: "")
-      item.submenu = sub
-      notesMenu.addItem(item)
-    }
-    if !notesMap.isEmpty { notesMenu.addItem(.separator()) }
-    add(notesMenu, "Add app note…", #selector(addAppNote))
-    row("App notes", "note.text").submenu = notesMenu
-    let wfMenu = NSMenu()
-    wfMenu.autoenablesItems = false
-    let wfRows = (state["workflows"] as? [[String: Any]]) ?? []
-    for wf in wfRows {
-      guard let name = wf["name"] as? String else { continue }
-      let params = (wf["params"] as? [String]) ?? []
-      let sub = NSMenu()
-      sub.autoenablesItems = false
-      add(sub, params.isEmpty ? "Run" : "Run…", #selector(runWorkflowFromMenu(_:)), ([name] + params).joined(separator: "\n"))
-      add(sub, "Forget", #selector(forgetWorkflowFromMenu(_:)), name)
-      let item = NSMenuItem(title: name, action: nil, keyEquivalent: "")
-      item.submenu = sub
-      wfMenu.addItem(item)
-    }
-    if !wfRows.isEmpty { wfMenu.addItem(.separator()) }
-    add(wfMenu, "Save workflow…", #selector(saveWorkflowFromMenu))
-    row("Workflows", "arrow.triangle.2.circlepath").submenu = wfMenu
-    let memory = NSMenu()
-    memory.autoenablesItems = false
-    let remembers = (state["memory"] as? Bool) ?? true
-    add(memory,"Remember between tasks",#selector(toggleMemory)).state = remembers ? .on : .off
-    add(memory,"What Openfall remembers…",#selector(showMemory))
-    add(memory,"What Openfall did lately…",#selector(showLog)).isEnabled = remembers
-    add(memory,"Linked devices…",#selector(linkedDevices))
-    row("Memory","brain").submenu = memory
-    setting("API spending today", (state["spending"] as? String) ?? "", "dollarsign.circle").submenu = {
-      let menu = NSMenu()
-      add(menu, "Change daily limit…", #selector(setSpendingLimit))
-      return menu
-    }()
-    let ext = NSMenu()
-    ext.autoenablesItems = false
-    let extStatus = (state["extension"] as? String) ?? "off"
-    let extOn = extStatus.hasPrefix("on")
-    add(ext,"Enable browser extension",#selector(toggleExtension)).state = extOn ? .on : .off
-    add(ext,"New pairing code…",#selector(pairExtension)).isEnabled = extOn
-    row("Browser extension","puzzlepiece.extension").submenu = ext
-    let tools = NSMenu()
-    tools.autoenablesItems = false
-    let toolsObj = state["tools"] as? [String: Any]
-    let toolsOn = (toolsObj?["enabled"] as? Bool) ?? false
-    add(tools,"Enable external tools",#selector(toggleExternalTools)).state = toolsOn ? .on : .off
-    let serverRows = (toolsObj?["servers"] as? [[String: Any]]) ?? []
-    if !serverRows.isEmpty {
-      tools.addItem(.separator())
-      for s in serverRows {
-        guard let name = s["name"] as? String else { continue }
-        let kind = (s["kind"] as? String) ?? "stdio"
-        let ro = (s["read_only"] as? Bool) == true ? " · read-only" : ""
-        let item = add(tools,"\(name) (\(kind)\(ro))",#selector(toggleOneTool(_:)),name)
-        item.state = ((s["enabled"] as? Bool) ?? false) ? .on : .off
-        item.isEnabled = toolsOn
-      }
-    }
-    tools.addItem(.separator())
-    add(tools,"Add external tool…",#selector(addExternalTool))
-    add(tools,"Show tools.json in Finder…",#selector(openToolsSettings))
-    row("External tools","wrench.and.screwdriver").submenu = tools
-    let later: [Due] = clockEnabled
-      ? (laterRows ?? ((state[automatic ? "later_all" : "later_timers"] as? [[String: Any]]) ?? []).compactMap(Due.init))
-      : []
-    if !later.isEmpty { row("Later (\(later.count))","alarm").submenu = laterMenu(later) }
-    let permissions = NSMenu()
-    permissions.autoenablesItems = false
-    add(permissions,"Review permissions…",#selector(setupAccess)).isEnabled = !locked && selection == nil
-    permissions.addItem(.separator())
-    for (name, key, allowed) in accessRows {
-      let option = add(permissions,name + "…",#selector(settings(_:)),key)
-      option.state = allowed ? .on : .off
-    }
-    row("Permissions","lock.shield").submenu = permissions
-    row("Quick tour","book",#selector(welcome)).isEnabled = !locked && selection == nil && dragHelp == nil
-    if !receipts.isEmpty {
-      let history = NSMenu()
-      for result in receipts {add(history,result).isEnabled = false}
-      row("Recent requests","clock").submenu = history
+    if !settingUp && dragHelp == nil {
+      // What keeps it from working stands here; everything else has its page in the window.
+      let missing = accessRows.filter { !$0.2 }.map(\.0)
+      if !missing.isEmpty { page(missing.count == 1 ? "\(missing[0]) is off…" : "\(missing.count) permissions are off…","exclamationmark.triangle",.system) }
+      if shortcut.failed { page("Shortcut does not work…","exclamationmark.triangle",.look) }
+      let window = page("Settings and activity…","gearshape",nil)
+      window.keyEquivalent = ","
     }
     menu.addItem(.separator())
-    let login = row("Open at login","power.circle",#selector(toggleLogin))
-    login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-    login.toolTip = "Starts out of sight, so the shortcut works right after you log in"
-    row("Check uncertain actions with AI","checkmark.circle",#selector(toggleChecks)).state = checksEnabled ? .on : .off
-    row("Check for updates daily","arrow.clockwise",#selector(toggleUpdates)).state = updatesEnabled ? .on : .off
     if let tag = releaseURL?.lastPathComponent {
       row(updating ? "Updating… Openfall opens again by itself" : "Update to \(tag.hasPrefix("v") ? String(tag.dropFirst()) : tag)…","arrow.up.circle",#selector(openRelease)).isEnabled = !updating && run == nil
     }

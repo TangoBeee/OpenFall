@@ -126,6 +126,7 @@ fn run() -> Result<(), String> {
         Some("look") => cli::memory::look(&args[1..])?,
         Some("mode") => cli::memory::mode(&args[1..])?,
         Some("--menu-state") => cli::memory::menu_state()?,
+        Some("--overview") => cli::memory::overview(args.get(1).map(String::as_str)),
         Some("checkpoint") => agent::checkpoint::command(&args[1..]),
         Some("later") => cli::memory::later(&args[1..])?,
         Some("log") => cli::memory::log(&args[1..])?,

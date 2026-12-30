@@ -50,7 +50,9 @@ final class SummonShortcut {
   static let choices: [(String, [Int])] = [
     ("Option-Space", [optionKey]), ("Control-Space", [controlKey]),
     ("Option-Space or Control-Space", [optionKey, controlKey]),
-    ("Control-Option-Space", [controlKey | optionKey]), ("Shift-Option-Space", [shiftKey | optionKey]), ("Off", [])]
+    ("Off", [])]
+  /// What was chosen before, as long as it can still be chosen: macOS keeps Control-Option-Space for keyboard languages.
+  static func saved(_ name: String?) -> String { choices.first { $0.0 == name }?.0 ?? "Option-Space" }
   var name = "Option-Space"
   var action: () -> Void = {}
   var dictation = false, dictationBound = false
@@ -66,9 +68,10 @@ final class SummonShortcut {
     }
   }
   var warning: String {
-    let other = name == "Control-Option-Space" ? "Shift-Option-Space" : "Control-Option-Space"
-    return "Shortcut in use. Check Input Sources or try " + other
+    let other = name.hasPrefix("Option-Space") ? "Control-Space" : "Option-Space"
+    return "\(name) is taken by macOS or another app. Try \(other)."
   }
+  static let typing = "Shift-Option-Space", typingFlags = shiftKey | optionKey
   var failed: Bool { keys.count < wanted.count + (dictationBound ? 1 : 0) }
 
   func remove() {
@@ -107,7 +110,7 @@ final class SummonShortcut {
       let id = EventHotKeyID(signature:0x4F46414C,id:UInt32(i + 1))
       if RegisterEventHotKey(UInt32(kVK_Space),UInt32(flags),id,target,0,&key) == noErr, let key { keys.append(key) }
     }
-    let flags = controlKey | optionKey
+    let flags = Self.typingFlags
     if dictation, !wanted.contains(flags), !Self.reserved(flags, in: reserved) {
       var key: EventHotKeyRef?
       let id = EventHotKeyID(signature:0x4F46414C,id:100)

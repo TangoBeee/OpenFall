@@ -847,7 +847,7 @@ extension Composer: NSWindowDelegate {
   private var brains: [AgentChoice] { agents.filter { $0.available && $0.id != "local" && !$0.isLive } }
   private func brain(_ page: Page) {
     if let brainTrouble { page.head(brains.isEmpty ? "I need an AI" : "My AI can’t go on", brainTrouble) }
-    else { page.head("Pick my brain", "Which AI should think for me?\nYou can change it any time in the menu bar.") }
+    else { page.head("Pick my brain", "Which AI should think for me?\nYou can change it any time in Settings.") }
     let icons = ["chatgpt": "bubble.left.and.bubble.right", "codex": "terminal", "claude": "terminal", "ollama": "desktopcomputer", "lmstudio": "desktopcomputer", "local": "command"]
     let why = ["openfall": "The AI is included in your plan", "openai": "Your API key", "anthropic": "Your API key", "gemini": "Your API key", "gemini-live": "Your Gemini key, live voice", "openrouter": "Your API key, with many models", "realtime": "Your OpenAI key, live voice", "chatgpt": "Your ChatGPT plan", "codex": "On this Mac, with your ChatGPT plan",
                "claude": "On this Mac, with your own sign-in", "ollama": "On this Mac: nothing leaves it", "lmstudio": "On this Mac: nothing leaves it", "agy": "Your Antigravity", "local": "No AI, only simple commands"]
@@ -876,7 +876,7 @@ extension Composer: NSWindowDelegate {
     showBrain(on: page)
   }
   private func trial(_ page: Page) {
-    let keys = ["Option-Space": "⌥ Space", "Control-Space": "⌃ Space", "Option-Space or Control-Space": "⌥ Space", "Control-Option-Space": "⌃⌥ Space", "Shift-Option-Space": "⇧⌥ Space"][shortcut.name]
+    let keys = ["Option-Space": "⌥ Space", "Control-Space": "⌃ Space", "Option-Space or Control-Space": "⌥ Space"][shortcut.name]
     page.head("I’m up there now", (keys.map { "Press \($0) and type" } ?? "Type in the bar") + ", or talk with the microphone on.\nTry one of these:")
     for (i, (icon, request)) in [("percent", "What is 18% of 2450?"), ("plus.forwardslash.minus", "Open Calculator"), ("alarm", "Remind me in 2 minutes to drink water")].enumerated() {
       page.trials.append(Trial(icon, request, page.wide, self, #selector(tryOut(_:))))

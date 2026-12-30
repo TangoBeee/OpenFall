@@ -44,9 +44,10 @@ import Carbon
     check(SummonShortcut.reserved(controlKey, in: input))
     check(!SummonShortcut.reserved(optionKey, in: input))
     let shortcut = SummonShortcut()
-    check(shortcut.failed && shortcut.warning.contains("Control-Option-Space"))
-    shortcut.name = "Control-Option-Space"
-    check(shortcut.warning.contains("Shift-Option-Space"))
+    check(shortcut.failed && shortcut.warning.contains("Control-Space"))
+    shortcut.name = "Control-Space"
+    check(shortcut.warning.contains("Option-Space"))
+    check(SummonShortcut.saved("Control-Option-Space") == "Option-Space" && SummonShortcut.saved("Off") == "Off" && SummonShortcut.saved(nil) == "Option-Space")
     for (name, flags) in SummonShortcut.choices {
       shortcut.name = name
       check(shortcut.wanted == flags)

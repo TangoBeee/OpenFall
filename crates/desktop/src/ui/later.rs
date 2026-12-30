@@ -732,3 +732,16 @@ mod tests {
         assert_eq!(next_poll_wait(true, &[], false, true, now), Some(std::time::Duration::from_millis(200)));
     }
 }
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_linux_locked(info: &str) -> bool {
+    info.lines().any(|l| l == "LockedHint=yes" || l == "Active=no")
+}
+
+#[test]
+fn linux_lock_state_is_parsed() {
+    assert!(parse_linux_locked("Active=yes\nLockedHint=yes\n"));
+    assert!(parse_linux_locked("Active=no\nLockedHint=no\n"));
+    assert!(!parse_linux_locked("Active=yes\nLockedHint=no\n"));
+    assert!(!parse_linux_locked(""));
+}

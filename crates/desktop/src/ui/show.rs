@@ -115,6 +115,7 @@ impl Pointer {
     pub fn logged(log: Arc<Mutex<Vec<(Instant, Value)>>>) -> Self { Self { line: Some(Line { log: Some(log), ..Default::default() }), ..Default::default() } }
     /// Off to where something will be pressed. How long until it is about there.
     pub fn fly(&mut self, to: (f64, f64)) -> Duration {
+        warn_bar(to);
         let Some(line) = &self.line else { return Duration::ZERO };
         let takes = flight(self.at.map_or(400., |(x, y)| (to.0 - x).hypot(to.1 - y)));
         (self.at, self.down, self.flown) = (Some(to), false, true);
@@ -229,6 +230,7 @@ impl Show {
         self.send(badge_event(rects));
     }
     pub fn aim(&mut self, rect: [f64; 4], text: &str) {
+        warn_bar((rect[0] + rect[2] / 2., rect[1] + rect[3] / 2.));
         let rect = spot(rect, std::process::id());
         let to = (rect[0] + rect[2] / 2., rect[1] + rect[3] / 2.);
         // On its way there already.
@@ -251,6 +253,7 @@ impl Show {
     /// Press here. Returns when the pointer is seen to be down, so a real button press
     /// belongs right after; something that acts on release also waits for `release`.
     pub fn press(&mut self, rect: [f64; 4]) {
+        warn_bar((rect[0] + rect[2] / 2., rect[1] + rect[3] / 2.));
         let rect = spot(rect, std::process::id());
         let lead = if self.shown() { LEAD } else { Duration::ZERO };
         self.send(json!({"ev":"click","rect":rect,"down":moment(lead),"up":moment(lead + hold())}));
@@ -304,6 +307,36 @@ impl Show {
         let Some(lands) = self.lands.filter(|_| self.line.watched()) else { return Duration::ZERO };
         let left = lands.saturating_duration_since(Instant::now());
         match self.pace { Some(extra) => left + extra, None => left.saturating_sub(GLIMPSE) }
+    }
+}
+
+fn warn_bar(point: (f64, f64)) {
+    if cfg!(any(windows, target_os = "linux")) && std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+        eprintln!("\u{1}aim {}", json!(point));
+    }
+}
+
+#[cfg(any(test, windows, target_os = "linux"))]
+pub(crate) fn clear_point([x,y,w,h]: [f64;4], [px,py]: [f64;2], scale: f64, screens: impl FnOnce() -> Vec<(String,[f64;4])>) -> Option<[f64;2]> {
+    let (px,py) = (px / scale, py / scale);
+    if !(x..=x+w).contains(&px) || !(y..=y+h).contains(&py) { return None; }
+    let [left,top,width,height] = choose(&screens(), Some([x*scale,y*scale,w*scale,h*scale]))?;
+    let (left,top,right,bottom) = (left/scale,top/scale,(left+width)/scale,(top+height)/scale);
+    if y+h+16. <= bottom-h { Some([x,bottom-h-12.]) }
+    else if y >= top+h+16. { Some([x,top+12.]) }
+    else if x+w+16. <= right-w { Some([right-w-12.,y]) }
+    else if x >= left+w+16. { Some([left+12.,y]) }
+    else { None }
+}
+
+#[test]
+fn bar_only_moves_for_a_covered_point_on_its_display() {
+    for scale in [1.,1.25,1.5,2.] {
+        let bar = [-600.,30.,350.,46.];
+        let screens = || vec![("left".into(),[-1600.,0.,1600.,1200.])];
+        assert_eq!(clear_point(bar,[-500.*scale,40.*scale],scale,screens), Some([-600.,1200./scale-58.]));
+        assert_eq!(clear_point(bar,[500.,40.],scale,|| panic!()),None);
+        assert_eq!(clear_point(bar,[-500.*scale,40.*scale],scale,Vec::new),None);
     }
 }
 

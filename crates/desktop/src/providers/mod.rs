@@ -266,6 +266,7 @@ pub fn config_dir() -> Option<PathBuf> {
     return env::var_os("APPDATA").map(|h| PathBuf::from(h).join("Openfall"));
     #[cfg(all(unix, not(target_os = "macos")))]
     return env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| std::path::Path::new(v).is_absolute())
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .map(|p| p.join("openfall"));

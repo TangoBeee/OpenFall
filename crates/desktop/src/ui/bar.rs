@@ -79,6 +79,7 @@ fn preference(name: &str, set: bool) -> io::Result<()> {
 enum Tell { Stop, Auto(bool), More(String), Perhaps(String), Hold, Go, Wire(String), Takeover(String), Giveback }
 
 enum TaskEvent {
+    Aim([f64; 2]),
     Plan(crate::agent::parts::Plan),
     Continuing(crate::agent::parts::Plan),
     Success,
@@ -146,6 +147,8 @@ struct Bar {
     show_seen: String,
     conflict_shown: bool,
     screen_locked: bool,
+    repaint: egui::Context,
+    last_frame: std::time::SystemTime,
     last_lock_poll: Instant,
     /// Asked beside the bar, for the answer may take its time.
     lock_seen: Option<mpsc::Receiver<bool>>,
@@ -470,6 +473,8 @@ impl Bar {
             self.setup = "Cannot save monitor choice".into();
             return;
         }
+        #[cfg(target_os = "linux")]
+        if crate::platform::wayland() { return; }
         match crate::ui::overlay::bar_monitor(&dir.join("bar-monitor"), selection) {
             Ok([x,y,_,_]) => {
                 let scale = ctx.pixels_per_point();
@@ -721,6 +726,11 @@ impl Bar {
     fn tools(&mut self, ui: &mut egui::Ui) {
         if ui.button("Linked devices…").clicked() { self.linked.open = true; }
         ui.menu_button("Bar monitor", |ui| {
+            #[cfg(target_os = "linux")]
+            if crate::platform::wayland() {
+                ui.small("Move the bar with your desktop’s window controls on Wayland.");
+                return;
+            }
             for (id, [_,_,w,h]) in crate::platform::displays() {
                 if ui.button(format!("{id} · {w} × {h}")).clicked() {
                     self.monitor(ui.ctx(), Some(&id));
@@ -845,7 +855,7 @@ impl Bar {
             let tag = url.rsplit('/').next().unwrap_or_default().to_owned();
             if !crate::net::upgrade::able() { ui.hyperlink_to("Update available", url); }
             // A running task is never cut off by it.
-            else if ui.add_enabled(self.procs.is_empty(), egui::Button::new(format!("Update to {}", tag.trim_start_matches('v')))).clicked() {
+            else if ui.add_enabled(self.procs.is_empty() && self.live.is_none() && !self.movie.running() && !self.watch.is_recording() && !self.is_listening() && self.voice_download.is_none(), egui::Button::new(format!("Update to {}", tag.trim_start_matches('v')))).clicked() {
                 self.updating = true;
                 let (tx, ctx) = (self.send.clone(), ui.ctx().clone());
                 std::thread::spawn(move || { let _ = tx.send(Event::Updated(crate::net::upgrade::install(&tag, std::process::id()))); ctx.request_repaint(); });
@@ -915,7 +925,7 @@ impl Bar {
         }
     }
     fn start_listening(&mut self, ctx: &egui::Context) {
-        if self.ear.active {
+        if self.screen_locked || self.ear.active {
             return;
         }
         #[cfg(not(feature = "mic"))]
@@ -1211,6 +1221,7 @@ impl Bar {
     ) {
         let (tx, rx) = mpsc::channel();
         let (cancel, stop) = mpsc::channel();
+        let repaint = self.repaint.clone();
         let key = self.key();
         let warm = (!shared && !fired && self.procs.is_empty())
             .then(|| self.warm.take().filter(|w| w.key == key && w.born.elapsed() < Duration::from_secs(110)))
@@ -1291,6 +1302,9 @@ impl Bar {
                                 let _ = updates.send(TaskEvent::Bg(ev));
                             } else if line.starts_with("\u{1}mini ") {
                                 let _ = updates.send(TaskEvent::Mini(line));
+                            } else if let Some(point) = line.strip_prefix("\u{1}aim ").and_then(|p| serde_json::from_str(p).ok()) {
+                                let _ = updates.send(TaskEvent::Aim(point));
+                                repaint.request_repaint();
                             } else if let Some(msg) = line.strip_prefix("\u{1}status ") {
                                 let _ = updates.send(TaskEvent::Status(msg.to_owned()));
                             } else if line == "\u{1}asks" {
@@ -1397,6 +1411,14 @@ impl Bar {
                     TaskEvent::Asks => if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id==id) { w.asks = true; },
                     TaskEvent::NeedsAi(again) => if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id==id) { w.needs_ai = Some(again); },
                     TaskEvent::Success => if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id==id) { w.success = true; },
+                    TaskEvent::Aim(point) => {
+                        if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+                            let bar = [r.left(),r.top(),r.width(),r.height()].map(f64::from);
+                            if let Some([x,y]) = super::show::clear_point(bar,point,ctx.pixels_per_point().into(),crate::platform::displays) {
+                                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x as f32,y as f32)));
+                            }
+                        }
+                    }
                     TaskEvent::Status(s) => {
                         if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id == id) {
                             w.progress = s;
@@ -1408,7 +1430,7 @@ impl Bar {
                             w.watches = on;
                         }
                     }
-                    TaskEvent::LearnWatch(true) => self.watch.start(&mut self.result, self.send.clone(), ctx.clone()),
+                    TaskEvent::LearnWatch(true) => if !self.screen_locked { self.watch.start(&mut self.result, self.send.clone(), ctx.clone()); },
                     TaskEvent::LearnWatch(false) => self.watch.stop(false, &mut self.result, self.send.clone(), ctx.clone()),
                     TaskEvent::Confirm(c) => self.tasks.on_confirm(&id, c),
                     TaskEvent::Settled(n) => self.tasks.on_settled(&id, n),
@@ -1506,9 +1528,18 @@ impl Bar {
     }
 
     fn poll_lock(&mut self, ctx: &egui::Context) {
-        let care = self.screen_locked || !self.procs.is_empty() || self.is_listening()
+        let gap = self.last_frame.elapsed().unwrap_or_default();
+        self.last_frame = std::time::SystemTime::now();
+        let care = self.screen_locked || self.watch.is_recording() || self.voice_download.is_some() || self.dictation.is_some() || !self.procs.is_empty() || self.is_listening()
             || self.live.is_some() || self.movie.running() || self.automatic || !self.waiting_tasks.is_empty();
-        if care { ctx.request_repaint_after(Duration::from_secs(1)); }
+        if care {
+            ctx.request_repaint_after(Duration::from_secs(1));
+            if gap > Duration::from_secs(8) {
+                self.lock_seen = None;
+                self.locked(true, ctx);
+                self.last_lock_poll = Instant::now() - Duration::from_secs(2);
+            }
+        }
         if let Some(answer) = &self.lock_seen {
             let locked = match answer.try_recv() {
                 Ok(locked) => locked,
@@ -1523,7 +1554,10 @@ impl Bar {
         self.last_lock_poll = Instant::now();
         let (tell, answer) = mpsc::channel();
         self.lock_seen = Some(answer);
-        std::thread::spawn(move || { let _ = tell.send(screen_locked()); });
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            if tell.send(screen_locked()).is_ok() { wake.request_repaint(); }
+        });
     }
 
     fn locked(&mut self, locked: bool, ctx: &egui::Context) {
@@ -1531,9 +1565,11 @@ impl Bar {
         self.screen_locked = locked;
         if locked {
             self.drop_warm();
+            if let Some(live) = self.live.take() { live.stop(); }
+            if self.watch.is_recording() { self.watch.stop(true, &mut self.result, self.send.clone(), ctx.clone()); }
             if self.movie.running() { self.movie.stop(); }
-            if self.is_listening() {
-                self.resume_after_lock = true;
+            if self.is_listening() || self.dictation.is_some() {
+                self.resume_after_lock = self.is_listening() && self.dictation.is_none();
                 self.stop_listening();
             }
             for proc in self.procs.values() {
@@ -1609,11 +1645,12 @@ impl Drop for Bar {
         self.minis.close_all();
         // Closing the channel ends each runner without sending `\u{1}stop`, so a job goes on after restart.
         self.procs.clear();
-        if let Some(live) = self.live.take() {
-            live.stop();
+        if let Some(mut live) = self.live.take() {
+            live.input.take();
+            if live.child.kill().is_ok() { let _ = live.child.wait(); }
         }
         drop(self._bar_lock.take());
-        if self.resident && (self.shortcut != "Off" || self.dictate) {
+        if self.resident && !self.updating && (self.shortcut != "Off" || self.dictate) {
             super::shortcut::spawn_agent();
         }
     }
@@ -1725,7 +1762,9 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 show_seen: String::new(),
                 conflict_shown: false,
                 screen_locked: false,
-                last_lock_poll: Instant::now(),
+                repaint: cc.egui_ctx.clone(),
+                last_frame: std::time::SystemTime::now(),
+                last_lock_poll: Instant::now() - Duration::from_secs(2),
                 lock_seen: None,
                 resume_after_lock: false,
                 focus_input: false,
@@ -1811,23 +1850,10 @@ fn screen_locked() -> bool {
     { !crate::link::awake() }
     #[cfg(target_os = "linux")]
     {
-        crate::link::login_state().is_some_and(|info| parse_linux_locked(&info))
+        crate::link::login_state().is_some_and(|info| super::later::parse_linux_locked(&info))
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     { false }
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_linux_locked(info: &str) -> bool {
-    info.lines().any(|l| l == "LockedHint=yes" || l == "Active=no")
-}
-
-#[test]
-fn linux_lock_state_is_parsed() {
-    assert!(parse_linux_locked("Active=yes\nLockedHint=yes\n"));
-    assert!(parse_linux_locked("Active=no\nLockedHint=no\n"));
-    assert!(!parse_linux_locked("Active=yes\nLockedHint=no\n"));
-    assert!(!parse_linux_locked(""));
 }
 
 #[test]

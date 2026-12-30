@@ -41,10 +41,18 @@ pub fn portal_trigger(name: &str) -> Option<&'static str> {
 /// Fallback guidance when a Wayland compositor does not provide the GlobalShortcuts portal.
 #[allow(dead_code)]
 pub fn wayland_hint(exe: &Path) -> String {
-    format!(
-        "Your desktop does not let Openfall set a shortcut. Bind `{} --summoned` in your desktop’s keyboard shortcuts.",
-        exe.display()
-    )
+    let path = exe.to_string_lossy();
+    let command = if path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)) {
+        path.into_owned()
+    } else { format!("'{}'", path.replace('\'', "'\\''")) };
+    format!("Your desktop does not let Openfall set a shortcut. Bind `{command} --summoned` in your desktop’s keyboard shortcuts.")
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn launcher() -> io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(image) = crate::net::upgrade::running_image() { return Ok(image); }
+    std::env::current_exe()
 }
 
 /// XDG autostart `.desktop` file contents for Linux.
@@ -52,7 +60,8 @@ pub fn wayland_hint(exe: &Path) -> String {
 pub fn linux_desktop_entry(exe: &Path) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=Openfall Shortcut\nExec=\"{}\" --shortcut-agent\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
-        exe.display()
+        exe.to_string_lossy().replace('\\', r"\\\\").replace('"', r#"\\""#)
+            .replace('$', r"\\$").replace('`', r"\\`").replace('%', "%%")
     )
 }
 
@@ -74,6 +83,9 @@ pub fn set_linux_autostart_in(config_home: &Path, exe: &Path, enabled: bool) -> 
     if enabled {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+        }
+        if exe.to_str().is_none_or(|s| s.contains(['\n','\r'])) {
+            return Err(io::Error::other("Cannot save this startup path."));
         }
         std::fs::write(path, linux_desktop_entry(exe))
     } else {
@@ -158,6 +170,11 @@ fn take_signal(dir: &Path, file: &str, last_seen: &mut String) -> bool {
     if trimmed.is_empty() || trimmed == last_seen {
         return false;
     }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    if !trimmed.parse::<u128>().is_ok_and(|at| at <= now && now - at <= 10_000_000_000) {
+        let _ = std::fs::remove_file(path);
+        return false;
+    }
     *last_seen = trimmed.to_owned();
     let _ = std::fs::remove_file(path);
     true
@@ -171,11 +188,11 @@ pub fn alsa_capture_running(status: &str) -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = launcher().map_err(|e| e.to_string())?;
     #[cfg(target_os = "linux")]
     {
         let config_home = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
+            .filter(|v| Path::new(v).is_absolute())
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .ok_or("No config directory for autostart")?;
@@ -300,7 +317,7 @@ pub fn bar_running() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub fn spawn_agent() {
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = launcher() else { return };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--shortcut-agent")
         .stdin(std::process::Stdio::null())
@@ -326,6 +343,7 @@ pub fn run_agent() -> Result<(), String> {
     loop {
         if !dir.join("shortcut-after-quit").exists() { return Ok(()); }
         let running = bar_running();
+        if running && held.is_none() { return Ok(()); }
         let wanted = if running { "Off" } else {
             super::bar::shortcut(std::fs::read_to_string(dir.join("summon-shortcut")).unwrap_or_default().trim())
         };
@@ -355,10 +373,13 @@ pub fn run_agent() -> Result<(), String> {
             if bar_running() { let _ = signal_summon(&dir); }
             else { launch = Some(vec!["--summoned".into()]); }
         }
+        if let Some((_,when)) = held {
+            if when.elapsed() > Duration::from_secs(120) { held = None; }
+        }
         if let Some(args) = launch {
             bar.set("Off");
             if held.is_none() { typing.set("Off"); }
-            let mut cmd = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+            let mut cmd = std::process::Command::new(launcher().map_err(|e| e.to_string())?);
             cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
             #[cfg(windows)]
             {
@@ -399,7 +420,9 @@ mod tests {
     #[test]
     fn autostart_entry_created_and_removed_cleanly() {
         let tmp = std::env::temp_dir().join(format!("openfall-autostart-test-{}", std::process::id()));
-        let exe = PathBuf::from("/usr/local/bin/openfall");
+        let exe = PathBuf::from("/home/über files/100% $test/openfall");
+        assert!(wayland_hint(&exe).contains("'/home/über files/100% $test/openfall' --summoned"));
+        assert!(linux_desktop_entry(&exe).contains(r#"Exec="/home/über files/100%% \\$test/openfall" --shortcut-agent"#));
         set_linux_autostart_in(&tmp, &exe, true).unwrap();
         let entry = std::fs::read_to_string(linux_autostart_path(&tmp)).unwrap();
         assert!(entry.contains("--shortcut-agent"));
@@ -425,6 +448,8 @@ mod tests {
         assert!(!take_summon_signal(&tmp, &mut seen));
         signal_summon(&tmp).unwrap();
         assert!(take_summon_signal(&tmp, &mut seen));
+        assert!(!take_summon_signal(&tmp, &mut seen));
+        std::fs::write(tmp.join("summon.signal"), "1").unwrap();
         assert!(!take_summon_signal(&tmp, &mut seen));
         let mut show_seen = String::new();
         assert!(!take_show_signal(&tmp, &mut show_seen));

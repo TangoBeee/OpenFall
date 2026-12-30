@@ -36,6 +36,9 @@ fn sum(file: &Path) -> std::io::Result<Vec<u8>> {
 #[cfg(not(target_os = "android"))]
 fn fetch(tag: &str, name: &str, to: &Path) -> Result<()> {
     let url = format!("https://github.com/{}/releases/download/{tag}/{name}", super::update::REPOSITORY);
+    #[cfg(windows)]
+    let mut c = Command::new(PathBuf::from(std::env::var_os("SystemRoot").ok_or(BY_HAND)?).join("System32/curl.exe"));
+    #[cfg(not(windows))]
     let mut c = Command::new("curl");
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x08000000);
@@ -44,15 +47,15 @@ fn fetch(tag: &str, name: &str, to: &Path) -> Result<()> {
     if ok { Ok(()) } else { Err("The update could not be downloaded. Check the internet and try again.".into()) }
 }
 /// The checked file in this folder.
-fn get(dir: &Path, tag: &str, key: &str, fetch: &dyn Fn(&str, &str, &Path) -> Result<()>) -> Result<PathBuf> {
-    let (list, seal, file) = (dir.join(LIST), dir.join("Openfall-update.sig"), dir.join(FILE));
+fn get(name: &str, dir: &Path, tag: &str, key: &str, fetch: &dyn Fn(&str, &str, &Path) -> Result<()>) -> Result<PathBuf> {
+    let (list, seal, file) = (dir.join(LIST), dir.join("Openfall-update.sig"), dir.join(name));
     fetch(tag, LIST, &list)?;
     fetch(tag, "Openfall-update.sig", &seal)?;
     if fs::metadata(&list).map_or(true, |m| m.len() > 65536) || fs::metadata(&seal).map_or(true, |m| m.len() > 1024) {
         return Err(DAMAGED.into());
     }
-    let want = fs::read(&list).ok().zip(fs::read_to_string(&seal).ok()).and_then(|(l, s)| promised(&l, &s, key, tag, FILE)).ok_or(DAMAGED)?;
-    fetch(tag, FILE, &file)?;
+    let want = fs::read(&list).ok().zip(fs::read_to_string(&seal).ok()).and_then(|(l, s)| promised(&l, &s, key, tag, name)).ok_or(DAMAGED)?;
+    fetch(tag, name, &file)?;
     if sum(&file).map_err(|_| DAMAGED)? != want { let _ = fs::remove_file(file); return Err(DAMAGED.into()); }
     Ok(file)
 }
@@ -86,20 +89,87 @@ fn put(file: &Path, dir: &Path, bar: u32) -> Result<()> {
     done?;
     later(&app.join("Contents/MacOS/openfall"), bar, &old)
 }
+#[cfg(any(windows, test))]
+fn setup_folder(exe: &Path) -> Option<std::ffi::OsString> {
+    let parent = exe.parent()?;
+    if !parent.join("unins000.dat").is_file() { return None; }
+    let mut folder = std::ffi::OsString::from("/DIR=");
+    folder.push(parent);
+    Some(folder)
+}
+
+#[test]
+fn setup_keeps_the_installed_folder_but_does_not_install_into_a_zip_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("test ü");
+    fs::create_dir(&folder).unwrap();
+    let exe = folder.join("openfall.exe");
+    assert!(setup_folder(&exe).is_none());
+    fs::write(folder.join("unins000.dat"), b"").unwrap();
+    assert_eq!(setup_folder(&exe).unwrap(), std::ffi::OsString::from(format!("/DIR={}", folder.display())));
+}
+
 #[cfg(windows)]
 fn put(file: &Path, _: &Path, _: u32) -> Result<()> {
-    // The installer waits a moment, closes what is still open, and starts the new one.
-    Command::new(file).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/FORCECLOSEAPPLICATIONS", "/relaunch=1"]).spawn().map(|_| ()).map_err(|_| BY_HAND.into())
+    let exe = std::env::current_exe().map_err(|_| BY_HAND)?;
+    let mut setup = Command::new(file);
+    if let Some(folder) = setup_folder(&exe) { setup.arg(folder); }
+    setup.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/FORCECLOSEAPPLICATIONS", "/relaunch=1"]).spawn().map(|_| ()).map_err(|_| BY_HAND.into())
 }
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
-fn put(file: &Path, _: &Path, bar: u32) -> Result<()> {
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn replace_linux(dir: &Path, stage: &Path, names: &[&std::ffi::OsStr], launch: impl FnOnce() -> Result<()>) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let place = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()).ok_or(BY_HAND)?;
-    let new = place.with_file_name(format!(".Openfall-new-{}", std::process::id()));
-    let done = fs::copy(file, &new).and_then(|_| fs::set_permissions(&new, fs::Permissions::from_mode(0o755))).and_then(|_| fs::rename(&new, &place));
-    if done.is_err() { let _ = fs::remove_file(&new); return Err(BY_HAND.into()); }
-    later(&place, bar, Path::new(""))
+    for (i, name) in names.iter().enumerate() {
+        fs::set_permissions(stage.join(name), fs::Permissions::from_mode(0o755)).map_err(|_| BY_HAND)?;
+        fs::hard_link(dir.join(name), stage.join(format!("old{i}"))).map_err(|_| BY_HAND)?;
+    }
+    let mut changed = 0;
+    let result = names.iter().try_for_each(|name| {
+        fs::rename(stage.join(name), dir.join(name)).map_err(|_| BY_HAND)?;
+        changed += 1;
+        Ok(())
+    }).and_then(|()| launch());
+    if result.is_err() {
+        for (i, name) in names[..changed].iter().enumerate().rev() {
+            fs::rename(stage.join(format!("old{i}")), dir.join(name)).map_err(|_| "Update failed. Please reinstall Openfall.")?;
+        }
+    }
+    result
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) fn running_image() -> Option<PathBuf> {
+    let image = PathBuf::from(std::env::var_os("APPIMAGE")?);
+    let root = PathBuf::from(std::env::var_os("APPDIR")?);
+    let exe = std::env::current_exe().ok()?;
+    (image.is_absolute() && image.is_file() && exe == root.join("usr/bin/openfall")).then_some(image)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_place() -> Option<PathBuf> {
+    if !cfg!(target_arch = "x86_64") { return None; }
+    if std::env::var_os("APPIMAGE").is_some() { return running_image(); }
+    let exe = std::env::current_exe().ok()?;
+    (exe.ends_with("openfall") && exe.with_file_name("openfall-runner").is_file()).then_some(exe)
+}
+
+#[cfg(target_os = "linux")]
+fn put(file: &Path, _: &Path, bar: u32) -> Result<()> {
+    let place = linux_place().ok_or(BY_HAND)?;
+    let dir = place.parent().ok_or(BY_HAND)?;
+    let stage = tempfile::tempdir_in(dir).map_err(|_| BY_HAND)?;
+    let mut names = vec![place.file_name().ok_or(BY_HAND)?];
+    if std::env::var_os("APPIMAGE").is_some() {
+        fs::copy(file, stage.path().join(names[0])).map_err(|_| BY_HAND)?;
+    } else {
+        names.push("openfall-runner".as_ref());
+        let ok = Command::new("tar").arg("-xzf").arg(file).arg("-C").arg(stage.path()).args(&names)
+            .env_remove("TAR_OPTIONS").status().is_ok_and(|s| s.success());
+        if !ok { return Err(BY_HAND.into()); }
+    }
+    replace_linux(dir, stage.path(), &names, || later(&place, bar, Path::new("")))
+}
+
 /// The new version waits until the old bar is gone, and then opens itself.
 #[cfg(all(unix, not(target_os = "android")))]
 fn later(program: &Path, bar: u32, old: &Path) -> Result<()> {
@@ -131,7 +201,10 @@ fn able_with(key: &str, repo: &str, needs_appimage: bool, appimage: Option<&Path
 
 /// Can this build update itself? If not, the page of the new version is opened, as before.
 pub fn able() -> bool {
-    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    #[cfg(target_os = "linux")]
+    let appimage = linux_place();
+    #[cfg(not(target_os = "linux"))]
+    let appimage: Option<PathBuf> = None;
     able_with(KEY, super::update::REPOSITORY, cfg!(all(unix, not(any(target_os = "macos", target_os = "android")))), appimage.as_deref())
 }
 
@@ -141,7 +214,7 @@ pub fn command(args: &[String]) -> Result<()> {
     match args {
         [a] if a == "where" => println!("{}", if able() { super::update::REPOSITORY } else { "" }),
         [a, tag] if a == "newer" => println!("{}", super::update::newer(tag)),
-        [a, tag, dir] if a == "check" && able() && super::update::newer(tag) => { get(Path::new(dir), tag, KEY, &|_, _, _| Ok(()))?; println!("good"); }
+        [a, tag, dir] if a == "check" && able() && super::update::newer(tag) => { get(FILE, Path::new(dir), tag, KEY, &|_, _, _| Ok(()))?; println!("good"); }
         _ => return Err(DAMAGED.into()),
     }
     Ok(())
@@ -155,7 +228,10 @@ pub fn install(tag: &str, bar: u32) -> Result<()> {
     let dir = crate::providers::config_dir().ok_or(BY_HAND)?.join("update");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|_| "There is no room for the update.")?;
-    let file = get(&dir, tag, KEY, &fetch)?;
+    let name = FILE;
+    #[cfg(target_os = "linux")]
+    let name = if std::env::var_os("APPIMAGE").is_none() { "Openfall-Linux-x86_64.tar.gz" } else { name };
+    let file = get(name, &dir, tag, KEY, &fetch)?;
     let done = put(&file, &dir, bar);
     // On Windows the installer still runs from there.
     if !cfg!(windows) { let _ = fs::remove_dir_all(&dir); }
@@ -189,7 +265,7 @@ mod tests {
         let run = |tag: &str, key: &str, list: &str, file: &[u8]| {
             let dir = tempfile::tempdir().unwrap();
             let asked = std::cell::RefCell::new(vec![]);
-            let got = get(dir.path(), tag, key, &|_, name, to| {
+            let got = get(FILE, dir.path(), tag, key, &|_, name, to| {
                 asked.borrow_mut().push(name.to_string());
                 fs::write(to, match name { LIST => list.as_bytes(), "Openfall-update.sig" => seal.as_bytes(), _ => file }).map_err(|e| e.to_string())
             });
@@ -205,7 +281,7 @@ mod tests {
         // An oversized signature file is also refused before downloading the app.
         let dir = tempfile::tempdir().unwrap();
         let big = "0".repeat(1025);
-        let got = get(dir.path(), "v0.4.0", &key, &|_, name, to| {
+        let got = get(FILE, dir.path(), "v0.4.0", &key, &|_, name, to| {
             fs::write(to, if name == LIST { list.as_bytes() } else { big.as_bytes() }).map_err(|e| e.to_string())
         });
         assert_eq!(got, Err(DAMAGED.into()));
@@ -226,8 +302,25 @@ mod tests {
         assert!(ours(&at(".Openfall-old-12.app")) && !ours(&at("Openfall.app")) && !ours(&at(".Openfall-old-.app")) && !ours(Path::new("")));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn linux_requires_appimage_file_for_self_update() {
+    fn linux_restores_both_programs_if_launch_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir_in(dir.path()).unwrap();
+        let names: &[&std::ffi::OsStr] = &["bar ü".as_ref(), "runner".as_ref()];
+        for name in names {
+            fs::write(dir.path().join(name), "old").unwrap();
+            fs::write(stage.path().join(name), "new").unwrap();
+        }
+        assert!(replace_linux(dir.path(), stage.path(), names, || {
+            for name in names { assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"new"); }
+            Err("launch".into())
+        }).is_err());
+        for name in names { assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"old"); }
+    }
+
+    #[test]
+    fn linux_requires_an_installed_file_for_self_update() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("Openfall.AppImage");
         fs::write(&file, b"appimage").unwrap();

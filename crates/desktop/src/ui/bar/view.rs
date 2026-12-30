@@ -2,12 +2,25 @@ use super::*;
 
 impl eframe::App for Bar {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if self.request.is_none() { ctx.request_repaint_after(Duration::from_millis(500)); }
+        #[cfg(windows)]
+        if self.place_bar { crate::ui::overlay::exclude_window("Openfall"); }
+        self.poll_lock(ctx);
         self.poll(ctx);
+        if self.screen_locked {
+            self.summon.changes();
+            self.typing_key.changes();
+            self.poll_tasks(ctx);
+            return;
+        }
+        if self.updating {
+            egui::CentralPanel::default().show(ctx, |ui| { ui.label("Updating… Openfall opens again by itself."); });
+            return;
+        }
         self.poll_phone(ctx);
         self.poll_typing(ctx);
         self.poll_ear(ctx);
         self.poll_movie(ctx);
-        self.poll_lock(ctx);
         if self.edit.as_ref().is_some_and(|(until,_)| *until <= Instant::now()) { self.edit = None; }
         let show_signal = crate::providers::config_dir()
             .is_some_and(|d| crate::ui::shortcut::take_show_signal(&d, &mut self.show_seen));
@@ -17,7 +30,8 @@ impl eframe::App for Bar {
         }
         let signal = crate::providers::config_dir()
             .is_some_and(|d| crate::ui::shortcut::take_summon_signal(&d, &mut self.summon_seen));
-        let summoned = self.summon.pressed() || signal || std::mem::take(&mut self.pending_summon);
+        let pending = std::mem::take(&mut self.pending_summon);
+        let summoned = self.summon.pressed() || signal || pending;
         if self.summon.busy() && !self.conflict_shown && self.procs.is_empty() && self.result.is_empty() {
             self.conflict_shown = true;
             self.result = self.summon.status.clone();
@@ -354,6 +368,7 @@ impl eframe::App for Bar {
                                     && crate::ui::shortcut::set_autostart(self.resident).is_ok();
                                 if !saved {
                                     self.resident = !self.resident;
+                                    let _ = preference("shortcut-after-quit", self.resident);
                                     self.setup = "Could not update login shortcut setting.".into();
                                 }
                             }

@@ -10,12 +10,16 @@ UninstallDisplayIcon={app}\openfall.exe
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion
 
 [Run]
-Filename: "{app}\openfall.exe"; WorkingDir: "{app}"; Flags: nowait; Check: Relaunch
+Filename: "{app}\openfall.exe"; WorkingDir: "{app}"; Flags: nowait; Check: StartBar
 
 [Code]
 function Relaunch: Boolean;
 begin
   Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;
+function StartBar: Boolean;
+begin
+  Result := Relaunch or not WizardSilent;
 end;
 function InitializeSetup: Boolean;
 begin

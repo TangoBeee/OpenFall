@@ -105,9 +105,15 @@ pub fn install_verified(
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Cannot create model folder: {e}"))?;
     }
-    let part = dest.with_extension(format!("{}.part", getrandom::u64().map_err(|_| "Cannot choose download path")?));
-    let res = fetch(&part).and_then(|()| verify_sha256(&part, expected_sha256));
-    if let Err(e) = res {
+    let part = dest.with_extension("bin.part");
+    let lock = File::options().write(true).create(true).truncate(false).open(dest.with_extension("download.lock"))
+        .map_err(|_| "Cannot save local speech.")?;
+    lock.try_lock().map_err(|_| "Local speech is already downloading.")?;
+    if part.is_symlink() { return Err("Cannot save local speech.".into()); }
+    if !part.is_file() || verify_sha256(&part, expected_sha256).is_err() {
+        fetch(&part)?;
+    }
+    if let Err(e) = verify_sha256(&part, expected_sha256) {
         let _ = fs::remove_file(&part);
         return Err(e);
     }
@@ -144,6 +150,8 @@ fn fetch(part: &Path, url: &str) -> Result<()> {
     let status = cmd
         .args([
             "-q",
+            "--connect-timeout", "15", "--speed-limit", "1000", "--speed-time", "60",
+            "--continue-at", "-",
             "--fail",
             "--location",
             "--silent",
@@ -158,6 +166,10 @@ fn fetch(part: &Path, url: &str) -> Result<()> {
         .arg(url)
         .status()
         .map_err(|_| "Could not download local speech. Check your internet connection and try again.")?;
+    if status.code() == Some(33) {
+        let _ = fs::remove_file(part);
+        return Err("The download could not resume. Try again to start over.".into());
+    }
     if !status.success() {
         return Err("Could not download local speech. Check your internet connection and try again.".into());
     }
@@ -355,6 +367,19 @@ mod tests {
         assert!(err.contains("agreement"), "{err}");
         assert!(!called);
         assert!(!dest.exists());
+
+        assert!(install_verified(&dest, &hex, true, |part| {
+            fs::write(part, &payload[..4]).unwrap();
+            Err("offline".into())
+        }).is_err());
+        assert!(!dest.exists());
+        install_verified(&dest, &hex, true, |part| {
+            assert_eq!(fs::read(part).unwrap(), &payload[..4]);
+            File::options().append(true).open(part).unwrap().write_all(&payload[4..]).unwrap();
+            Ok(())
+        }).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        fs::remove_file(&dest).unwrap();
 
         // Hash mismatch rejects and removes the .part file.
         let bad = install_verified(&dest, &"0".repeat(64), true, |part| {

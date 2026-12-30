@@ -100,7 +100,7 @@ impl Watchdog {
 
         let trouble = if !self.has_stream && self.denied {
             Some(if cfg!(windows) {
-                "Microphone access is off. Allow Openfall in Settings → Privacy & security → Microphone."
+                "Microphone access is off. Allow desktop apps in Settings → Privacy & security → Microphone."
             } else {
                 "Microphone access is off. Allow Openfall in your system settings."
             })

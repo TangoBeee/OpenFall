@@ -1,7 +1,7 @@
 #!/bin/sh
 # Exercise packaging with stand-ins for the compiler and AppImage builder.
 set -eu
-tmp=$(mktemp -d)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/bar ü.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/scripts" "$tmp/packaging" "$tmp/target/release"
 cp scripts/package-linux.sh "$tmp/scripts/"
@@ -25,6 +25,6 @@ chmod +x cargo appimagetool target/release/*
 PATH="$PWD:$PATH" sh scripts/package-linux.sh
 test "$(cat dist/*.AppImage)" = 'two words'
 tar -xOzf dist/*.tar.gz THIRD-PARTY.md | cmp THIRD-PARTY.md -
-tar -xzf dist/*.tar.gz
+tar -xzf dist/*.tar.gz openfall openfall-runner
 test -x openfall
 test -x openfall-runner

@@ -28,6 +28,7 @@ mod worker {
             std::thread::spawn(move || {
                 let mut poll: Option<Poll> = None;
                 let mut retry = None;
+                let mut current = "Off";
                 loop {
                     let incoming = rx.recv_timeout(Duration::from_millis(25));
                     let event = match incoming {
@@ -35,10 +36,14 @@ mod worker {
                             let (name,_) = retry.take().unwrap();
                             match bind_global(name) {
                                 Ok((read,note)) => { poll = Some(read); Err(note) }
-                                Err(reason) => Err(reason),
+                                Err(reason) => {
+                                    if reason == BUSY { retry = Some((name,std::time::Instant::now()+Duration::from_secs(5))); }
+                                    Err(reason)
+                                }
                             }
                         }
                         Ok(name) => {
+                            current = name;
                             retry = None;
                             drop(poll.take());
                             if name == "Off" {
@@ -59,7 +64,11 @@ mod worker {
                             match read() {
                                 Ok(None) => continue,
                                 Ok(Some(down)) => Ok((down,std::time::Instant::now())),
-                                Err(_) => { drop(poll.take()); Err("Shortcut connection lost.".into()) }
+                                Err(_) => {
+                                    drop(poll.take());
+                                    retry = Some((current,std::time::Instant::now()+Duration::from_secs(1)));
+                                    Err("Shortcut connection lost. Reconnecting…".into())
+                                }
                             }
                         }
                     };
@@ -131,7 +140,7 @@ mod worker {
     fn bind(name: &str, (_, mods): (u32, u16)) -> Result<(Poll, String), String> {
         if crate::platform::wayland() {
             return bind_wayland_portal(name).map(|p| (p, "Global shortcut active (Wayland portal).".into())).map_err(|_| {
-                let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("openfall"));
+                let exe = super::super::shortcut::launcher().unwrap_or_else(|_| std::path::PathBuf::from("openfall"));
                 super::super::shortcut::wayland_hint(&exe)
             });
         }
@@ -204,7 +213,7 @@ mod worker {
                     Err(())
                 },
                 async {
-                    async_io::Timer::after(Duration::from_secs(5)).await;
+                    async_io::Timer::after(Duration::from_secs(if method == "BindShortcuts" { 120 } else { 5 })).await;
                     Err(())
                 },
             ))
@@ -216,7 +225,9 @@ mod worker {
             ("description", Value::from("Summon Openfall")),
             ("preferred_trigger", Value::from(trigger)),
         ]);
-        call_req(&bus, &p, "BindShortcuts", &(&session, vec![("summon", opts)], "", HashMap::<&str, Value>::new()))?;
+        let mut bound = call_req(&bus, &p, "BindShortcuts", &(&session, vec![("summon", opts)], "", HashMap::<&str, Value>::new()))?;
+        let shortcuts = Vec::<(String, HashMap<String, OwnedValue>)>::try_from(bound.remove("shortcuts").ok_or(())?).map_err(|_| ())?;
+        if !shortcuts.iter().any(|(id,_)| id == "summon") { return Err(()); }
         let (tx, rx) = mpsc::channel::<bool>();
         let bus_bg = bus.clone();
         let session_bg = session.clone();

@@ -102,10 +102,27 @@ fn open_16k_stream() -> Result<(cpal::Stream, mpsc::Receiver<Vec<f32>>, To24k, u
     let fail = move |_e: cpal::StreamError| {
         fail_flag.store(true, Ordering::Relaxed);
     };
-    let stream = match config.sample_format() {
+    let stream = input(&device, config, tx, fail)?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok((stream, rx, To24k::with_rate(rate, 16_000), channels, name, err_flag))
+}
+
+fn input(device: &cpal::Device, config: cpal::SupportedStreamConfig, tx: mpsc::Sender<Vec<f32>>,
+         fail: impl FnMut(cpal::StreamError) + Send + 'static) -> Result<cpal::Stream> {
+    match config.sample_format() {
         cpal::SampleFormat::F32 => {
             device.build_input_stream(&config.into(), move |d: &[f32], _: &_| drop(tx.send(d.to_vec())), fail, None)
         }
+        cpal::SampleFormat::I24 => device.build_input_stream(
+            &config.into(),
+            move |d: &[cpal::I24], _: &_| drop(tx.send(d.iter().map(|s| cpal::Sample::to_sample::<f32>(*s)).collect())),
+            fail, None,
+        ),
+        cpal::SampleFormat::I32 => device.build_input_stream(
+            &config.into(),
+            move |d: &[i32], _: &_| drop(tx.send(d.iter().map(|s| cpal::Sample::to_sample::<f32>(*s)).collect())),
+            fail, None,
+        ),
         cpal::SampleFormat::I16 => device.build_input_stream(
             &config.into(),
             move |d: &[i16], _: &_| drop(tx.send(d.iter().map(|s| *s as f32 / 32768.).collect())),
@@ -120,9 +137,7 @@ fn open_16k_stream() -> Result<(cpal::Stream, mpsc::Receiver<Vec<f32>>, To24k, u
         ),
         other => return Err(format!("Unsupported sample format ({other:?}).")),
     }
-    .map_err(|e| e.to_string())?;
-    stream.play().map_err(|e| e.to_string())?;
-    Ok((stream, rx, To24k::with_rate(rate, 16_000), channels, name, err_flag))
+    .map_err(|e| e.to_string())
 }
 
 /// Start capturing. Audio flows until the returned stream is dropped.
@@ -143,13 +158,13 @@ pub fn start(sink: AudioSink) -> Result<cpal::Stream> {
 /// Whether an audio backend error indicates OS microphone permission denial.
 fn is_denied(err: &str) -> bool {
     let low = err.to_ascii_lowercase();
-    low.contains("access is denied") || low.contains("e_accessdenied") || low.contains("0x80070005") || low.contains("permission denied")
+    low.contains("access denied") || low.contains("-2147024891") || low.contains("access is denied") || low.contains("e_accessdenied") || low.contains("0x80070005") || low.contains("permission denied")
 }
 
 fn plain_mic_error(err: &str) -> String {
     if is_denied(err) {
         if cfg!(windows) {
-            "Microphone access is off. Allow Openfall in Settings → Privacy & security → Microphone, then try again.".into()
+            "Microphone access is off. Allow desktop apps in Settings → Privacy & security → Microphone, then try again.".into()
         } else {
             "Microphone access is off. Allow Openfall in your system settings, then try again.".into()
         }
@@ -175,25 +190,7 @@ pub fn capture(output: u32, mut send: impl FnMut(Vec<i16>) -> bool + Send + 'sta
         }
     });
     let fail = |e: cpal::StreamError| eprintln!("Microphone: {e}");
-    let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => {
-            device.build_input_stream(&config.into(), move |d: &[f32], _: &_| drop(tx.send(d.to_vec())), fail, None)
-        }
-        cpal::SampleFormat::I16 => device.build_input_stream(
-            &config.into(),
-            move |d: &[i16], _: &_| drop(tx.send(d.iter().map(|s| *s as f32 / 32768.).collect())),
-            fail,
-            None,
-        ),
-        cpal::SampleFormat::U16 => device.build_input_stream(
-            &config.into(),
-            move |d: &[u16], _: &_| drop(tx.send(d.iter().map(|s| (*s as f32 - 32768.) / 32768.).collect())),
-            fail,
-            None,
-        ),
-        other => return Err(format!("The microphone uses an unsupported sample format ({other:?}).")),
-    }
-    .map_err(|e| plain_mic_error(&e.to_string()))?;
+    let stream = input(&device, config, tx, fail).map_err(|e| plain_mic_error(&e))?;
     stream.play().map_err(|e| plain_mic_error(&e.to_string()))?;
     Ok(stream)
 }

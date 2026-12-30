@@ -19,6 +19,18 @@ const TITLE: &str = "Openfall overlay";
 const ACCENT: Color32 = Color32::from_rgb(255, 122, 69);
 const INK: Color32 = Color32::from_rgb(250, 248, 242);
 
+#[cfg(windows)]
+pub(super) fn exclude_window(title: &str) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+        fn SetWindowDisplayAffinity(hwnd: isize, affinity: u32) -> i32;
+    }
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    hwnd != 0 && unsafe { SetWindowDisplayAffinity(hwnd, 0x11) != 0 }
+}
+
 struct Step {
     id: u64,
     text: String,
@@ -46,6 +58,7 @@ struct Overlay {
     display: Option<Rect>,
     window: Option<[f64; 4]>,
     scale: f32,
+    placed: Instant,
     badges: Vec<[f64; 4]>,
     numbered: Instant,
     reduce_motion: bool,
@@ -136,6 +149,7 @@ impl Overlay {
             display: None,
             window: None,
             scale: 0.,
+            placed: Instant::now(),
             badges: vec![],
             numbered: Instant::now(),
             reduce_motion: system_reduce_motion(),
@@ -284,6 +298,7 @@ impl Overlay {
     }
     fn place(&mut self, ctx: &egui::Context) {
         let scale = ctx.pixels_per_point();
+        self.placed = Instant::now();
         let screens = crate::platform::displays();
         let display = crate::ui::show::choose(&screens, self.window).and_then(|r| local(r, None, 1.))
             .or_else(|| ctx.input(|i| i.viewport().monitor_size).map(|size| Rect::from_min_size(Pos2::ZERO, size * scale)));
@@ -364,28 +379,6 @@ impl Overlay {
             self.status = "Stopping…".into();
         }
     }
-    #[cfg(windows)]
-    fn hide_from_capture(&mut self) {
-        if self.hidden {
-            return;
-        }
-        #[link(name = "user32")]
-        extern "system" {
-            fn FindWindowW(class: *const u16, title: *const u16) -> isize;
-            fn SetWindowDisplayAffinity(hwnd: isize, affinity: u32) -> i32;
-        }
-        if std::env::var("OPENFALL_OVERLAY_IN_CAPTURES").as_deref() == Ok("1") {
-            self.hidden = true;
-            return;
-        }
-        let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
-        let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-        if hwnd != 0 {
-            // WDA_EXCLUDEFROMCAPTURE: visible to the person, absent from screenshots.
-            unsafe { SetWindowDisplayAffinity(hwnd, 0x11) };
-            self.hidden = true;
-        }
-    }
     /// Next wake needed for animation or expiry; None when completely still (stdin wakes us).
     fn next_repaint(&self, now: Instant) -> Option<Duration> {
         let mut wake: Option<Duration> = None;
@@ -438,9 +431,11 @@ impl eframe::App for Overlay {
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         #[cfg(windows)]
-        self.hide_from_capture();
+        if !self.hidden {
+            self.hidden = std::env::var("OPENFALL_OVERLAY_IN_CAPTURES").as_deref() == Ok("1") || exclude_window(TITLE);
+        }
         self.watch_escape();
-        if self.scale != ctx.pixels_per_point() {
+        if self.scale != ctx.pixels_per_point() || self.placed.elapsed() >= Duration::from_secs(3) {
             self.place(ctx);
         }
         while let Ok(msg) = self.rx.try_recv() {

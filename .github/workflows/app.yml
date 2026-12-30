@@ -1,7 +1,7 @@
 name: App
 
-# A change to the program: test it on all three systems, build the installers there, and, on main,
-# publish them as the next version. Changes to the website or to texts do not start this.
+# A pull request to main: test it on all three systems and build the installers there. A change on main: the same,
+# and publish them as the next version. Other branches, the website and texts do not start this.
 on:
   push:
     branches: [main]
@@ -17,6 +17,7 @@ on:
       - 'site/brand/openfall.svg' # the app's icon is made from it
       - '.github/workflows/app.yml'
   pull_request:
+    branches: [main]
     paths: *app
   workflow_dispatch:
 
@@ -34,6 +35,8 @@ env:
 jobs:
   version:
     name: Next version
+    # Nothing runs for another branch, also when somebody starts it by hand.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.next.outputs.version }}
@@ -170,6 +173,7 @@ jobs:
 
   desktop:
     name: Drive a real app (${{ matrix.name }})
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:

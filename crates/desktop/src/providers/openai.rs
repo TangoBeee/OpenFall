@@ -223,6 +223,17 @@ impl OpenAi {
         }
     }
 }
+/// So many seconds it may think before it is asked to answer without.
+const THOUGHT: u64 = 20;
+const ENOUGH: &str = "\u{0}enough";
+fn only_thinks(delta: &Value) -> bool {
+    delta["content"].as_str().unwrap_or_default().is_empty() && ["reasoning", "reasoning_content"].iter().any(|k| delta[*k].as_str().is_some_and(|t| !t.is_empty()))
+}
+#[test]
+fn thoughts_are_told_from_an_answer() {
+    assert!(only_thinks(&json!({"content":"","reasoning":"Hmm"})) && only_thinks(&json!({"content":null,"reasoning_content":"Hmm"})));
+    assert!(!only_thinks(&json!({"content":"done","reasoning":"Hmm"})) && !only_thinks(&json!({"role":"assistant","content":""})));
+}
 impl Model for OpenAi {
     fn label(&self) -> String {
         self.label.clone()
@@ -275,8 +286,13 @@ impl Model for OpenAi {
         let mut unnamed = false;
         let mut calls = Calls::default();
         let mut complete = false;
+        // Thoughts without an end help nobody: after a while it is asked to answer right away.
+        let mut enough = !self.router() || super::requested_effort().is_some();
         let result = loop {
-            let body = self.body(self.effort());
+            let effort = self.effort();
+            let hurried = enough && self.router() && super::requested_effort().is_none();
+            let body = self.body(if hurried { Some(if self.must_think { "low" } else { "none" }.into()) } else { effort });
+            let asked = std::time::Instant::now();
             let result = post_stream(&self.url, &self.headers, &body, gate, &mut |line| {
                 let Some(data) = line.strip_prefix("data:") else { return Ok(()) };
                 let data = data.trim();
@@ -304,6 +320,7 @@ impl Model for OpenAi {
                         complete = false;
                     }
                     calls.push(delta);
+                    if !enough && deltas.text.is_empty() && calls.parts.is_empty() && only_thinks(delta) && asked.elapsed().as_secs() >= THOUGHT { return Err(ENOUGH.into()); }
                     if let Some(reason) = ev["choices"][0]["finish_reason"].as_str() { complete = matches!(reason, "tool_calls" | "stop"); }
                     if let Some(t) = delta["content"].as_str() {
                         let t = deltas.append(delta["offset"].as_u64().or_else(|| ev["offset"].as_u64()), t)?;
@@ -315,6 +332,7 @@ impl Model for OpenAi {
                 Ok(())
             });
             match &result {
+                Err(e) if e == ENOUGH => { enough = true; cut = false; super::extra(); }
                 Err(e) if !BRIEF.get() && deltas.text.is_empty() && self.adapt(&body, e) => {}
                 _ => break result,
             }

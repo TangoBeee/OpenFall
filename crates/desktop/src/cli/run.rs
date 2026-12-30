@@ -563,7 +563,12 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
         session.enable_background(&text);
         if std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
             let id = if session.card_id.is_empty() { "bg" } else { session.card_id.as_str() };
-            let title = crate::ui::tasks::label(id, &text);
+            let mut title = crate::ui::tasks::label(id, &text);
+            // "Open" alone says little: the place belongs to it.
+            if !title.contains(' ') && title != "Private task" {
+                let place = text.split_whitespace().nth(1).map(|w| w.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www."));
+                if let Some(site) = place.and_then(|w| w.split('/').next()).filter(|s| s.contains('.')) { title = format!("{title} {}", site.trim_end_matches(['.', ','])).chars().take(32).collect(); }
+            }
             eprintln!("\u{1}bg start {}", serde_json::json!({"id": id, "title": title, "step": "Starting…"}));
         }
     }

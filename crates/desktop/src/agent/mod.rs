@@ -701,6 +701,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // So does a press whose effect the list does not tell.
         let (mut aimed, mut untold_press) = (false, false);
         let mut did = false;
+        // It has asked for a picture itself.
+        let mut looked_now = false;
         // What stood there, and what had gone out, before the steps of this turn.
         let (rows_then, sent_then) = (session.rows(), session.deeds);
         // A step aimed at something that is no longer there.
@@ -1314,6 +1316,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                 if matches!(step, Step::Point { .. }) || matches!(&step, Step::Draw { shape, .. } if shape != "clear") {
                                     marked = true;
                                 } else if matches!(&step, Step::Draw { shape, .. } if shape == "clear") { marked = false; }
+                                looked_now |= matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_));
                                 did |= !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_) | Step::Wait { .. } | Step::Pause { .. } | Step::Scroll { .. })
                                     && (!mark_step || show_only || guard::wants_draw(request) || guard::wants_preview(request));
                                 waited_for |= matches!(step, Step::Wait { .. } | Step::Pause { .. });
@@ -2280,6 +2283,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // Working by position means looking after every step. Doing it here saves asking for it.
         by_place = if aimed { by_place + 1 } else if did { 0 } else { by_place };
         aimed |= session.editor.is_some() && ran > 0;
+        // What it aimed at did not work, or no step came: it would only ask for a picture now.
+        aimed |= by_place > 0 && !did && !looked_now && !halted && !ends && next.is_none();
         aimed |= sketched || untold_press || crafts.0 && opened;
         // An end that does not count: the same words again would bring the same answer. It gets a fresh look.
         let again = ends && argued > 0 && next.is_none() && certain.is_none();

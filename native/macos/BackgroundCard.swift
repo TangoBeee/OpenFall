@@ -19,6 +19,8 @@ struct BgCard: Equatable {
   var state: BgCardState
   var answer: String? = nil
   var sources: [String] = []
+  /// No bigger than what there is to see: without a page there is no empty box for one.
+  var height: CGFloat { answer != nil ? 176 : frameJPEG != nil ? 240 : 86 }
 }
 
 enum BgCardEvent: Equatable {
@@ -176,14 +178,15 @@ struct BgCardDeck {
   }
 
   /// Stacked lower-right rectangles in Cocoa coordinates (origin at bottom-left of `visible`).
-  func layoutRects(in visible: NSRect, cardSize: NSSize = NSSize(width: 280, height: 176), margin: CGFloat = 16, gap: CGFloat = 10) -> [(String, NSRect)] {
-    let x = max(visible.minX + margin, visible.maxX - cardSize.width - margin)
+  func layoutRects(in visible: NSRect, width: CGFloat = 280, margin: CGFloat = 16, gap: CGFloat = 10) -> [(String, NSRect)] {
+    let x = max(visible.minX + margin, visible.maxX - width - margin)
     var y = visible.minY + margin
     var out: [(String, NSRect)] = []
     for card in cards {
-      if y + cardSize.height > visible.maxY - margin { break }
-      out.append((card.id, NSRect(x: x, y: y, width: cardSize.width, height: cardSize.height)))
-      y += cardSize.height + gap
+      let height = card.height
+      if y + height > visible.maxY - margin { break }
+      out.append((card.id, NSRect(x: x, y: y, width: width, height: height)))
+      y += height + gap
     }
     return out
   }
@@ -252,7 +255,7 @@ final class BgCardPanel: NSPanel {
     previewImage.wantsLayer = true
     previewImage.layer?.cornerRadius = 6
     previewImage.layer?.masksToBounds = true
-    previewImage.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.15).cgColor
+    previewImage.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.06).cgColor
     previewImage.addSubview(cursor)
     cursor.wantsLayer = true
     cursor.layer?.cornerRadius = 5
@@ -272,6 +275,9 @@ final class BgCardPanel: NSPanel {
     actionButton.target = self
     actionButton.action = #selector(actionClicked)
 
+    // The head stays at the top, and what is between it and the button takes the rest.
+    for v in [titleLabel, stopButton, stepLabel] { v.autoresizingMask = .minYMargin }
+    for v in [previewImage, answerLabel] { v.autoresizingMask = .height }
     for v in [titleLabel, stopButton, stepLabel, previewImage, answerLabel, actionButton] {
       root.addSubview(v)
     }
@@ -305,7 +311,7 @@ final class BgCardPanel: NSPanel {
       previewImage.isHidden = true
     } else {
       answerLabel.isHidden = true
-      previewImage.isHidden = false
+      previewImage.isHidden = card.frameJPEG == nil
     }
     switch card.state {
     case .running, .waiting:
@@ -433,10 +439,11 @@ final class BgCardController {
         panels[id] = p
         return p
       }()
+      panel.setFrame(rect, display: false)
       panel.update(card)
       panel.level = Self.level(card.state, aside: aside)
       panel.ignoresMouseEvents = aside
-      panel.setFrame(rect, display: true)
+      panel.display()
       if !panel.isVisible { panel.orderFrontRegardless() }
     }
     #endif

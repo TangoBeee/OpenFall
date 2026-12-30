@@ -313,12 +313,13 @@ impl CardDeck {
 
     /// Compute stacked card rectangles in the lower-right corner of `screen = [x, y, w, h]`.
     /// Coordinates use top-left origin (`y` increases downward, matching egui / Windows / Linux).
-    pub fn layout_rects(&self, screen: [f32; 4], card_w: f32, card_h: f32, margin: f32, gap: f32) -> Vec<(String, [f32; 4])> {
+    pub fn layout_rects(&self, screen: [f32; 4], card_w: f32, card_h: impl Fn(&LiveCard) -> f32, margin: f32, gap: f32) -> Vec<(String, [f32; 4])> {
         let [sx, sy, sw, sh] = screen;
         let x = (sx + sw - card_w - margin).max(sx + margin);
         let mut bottom = sy + sh - margin;
         let mut out = Vec::with_capacity(self.cards.len());
         for c in &self.cards {
+            let card_h = card_h(c);
             let y = bottom - card_h;
             if y < sy + margin {
                 break;
@@ -398,7 +399,7 @@ mod tests {
         for i in 1..=3 {
             deck.apply(CardEvent::Start { id: format!("t00{i}"), title: format!("Task {i}"), step: "Working".into() }, 1000);
         }
-        let rects = deck.layout_rects([0.0, 0.0, 1440.0, 900.0], 260.0, 150.0, 16.0, 10.0);
+        let rects = deck.layout_rects([0.0, 0.0, 1440.0, 900.0], 260.0, |_| 150.0, 16.0, 10.0);
         assert_eq!(rects.len(), 3);
         // Bottom card at lower-right corner.
         assert_eq!(rects[0].1, [1440.0 - 260.0 - 16.0, 900.0 - 16.0 - 150.0, 260.0, 150.0]);

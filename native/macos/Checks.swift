@@ -3331,6 +3331,9 @@ extension Composer {
     precondition(rects[0].1.maxX == 1440 - 16 && rects[0].1.minY == 16)
     precondition(rects[1].1.minY == rects[0].1.maxY + 10)
     precondition(rects[2].1.minY == rects[1].1.maxY + 10)
+    // A card without a page has no empty box in it, and one with a page shows it large.
+    precondition(BgCard(id: "a", title: "", step: "", state: .running).height < 100)
+    precondition(BgCard(id: "a", title: "", step: "", frameJPEG: Data([1]), state: .running).height > 200)
     _ = (stopped, taken, givenBack)
   }
 }

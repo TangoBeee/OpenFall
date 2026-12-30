@@ -180,6 +180,8 @@ pub struct Web {
     unseen: bool,
     /// The part of the page that the preview shows, or none when it cannot be drawn.
     frame_clip: Option<Value>,
+    /// When a preview did not come.
+    blind: Option<Instant>,
     /// Current top-frame URL as last navigated or reported by DevTools.
     url: String,
     /// Original user request (used to enforce no hidden Google requests).
@@ -306,7 +308,7 @@ impl Web {
             ws, seq: 0, session: String::new(), target: String::new(), frame: String::new(), world: None,
             loading: false, navigated: false, new_tab: None, owned_tabs: vec![], closed: false, dialog: None, ids: vec![],
             title: String::new(), name: name.to_string(), pid: None, soft: false,
-            background: true, unseen: false, frame_clip: None, url: String::new(), request: request.to_string(),
+            background: true, unseen: false, frame_clip: None, blind: None, url: String::new(), request: request.to_string(),
         };
         w.call_browser("Target.setDiscoverTargets", json!({"discover":true}))?;
         let info = w.call_browser("SystemInfo.getProcessInfo", json!({})).ok();
@@ -320,11 +322,11 @@ impl Web {
         w.attach(&target)?;
         // A tab behind others is otherwise slowed down and never drawn.
         let _ = w.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
-        w.wait_load(Duration::from_secs(10));
         let v = w.call("Page.getLayoutMetrics", json!({})).unwrap_or_default()["cssVisualViewport"].clone();
         if let (Some(width), Some(height)) = (v["clientWidth"].as_f64().filter(|w| *w > 0.), v["clientHeight"].as_f64().filter(|h| *h > 0.)) {
             w.frame_clip = Some(json!({"width": width, "height": height, "scale": (520. / width).min(1.)}));
         }
+        w.wait_load(Duration::from_secs(10));
         Ok(w)
     }
 
@@ -333,7 +335,7 @@ impl Web {
             ws: Wire::Tcp(ws), seq: 0, session: String::new(), target: String::new(), frame: String::new(), world: None,
             loading: false, navigated: false, new_tab: None, owned_tabs: vec![], closed: false, dialog: None, ids: vec![],
             title: String::new(), name: name.to_string(), pid: None, soft: false,
-            background: false, unseen: false, frame_clip: None, url: String::new(), request: String::new(),
+            background: false, unseen: false, frame_clip: None, blind: None, url: String::new(), request: String::new(),
         };
         w.call_browser("Target.setDiscoverTargets", json!({"discover":true}))?;
         let info = w.call_browser("SystemInfo.getProcessInfo", json!({})).ok();
@@ -382,13 +384,16 @@ impl Web {
     }
 
     pub fn capture_preview(&mut self) -> Result<Vec<u8>> {
+        if self.blind.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) { return Err("No preview".into()); }
         let mut clip = self.frame_clip.clone().ok_or("No preview")?;
         let at = self.call("Page.getLayoutMetrics", json!({}))?["cssVisualViewport"].clone();
         clip["x"] = json!(at["pageX"].as_f64().unwrap_or(0.));
         clip["y"] = json!(at["pageY"].as_f64().unwrap_or(0.));
-        let shot = self.call("Page.captureScreenshot", json!({"format":"jpeg","quality":60,"clip":clip,"optimizeForSpeed":true}));
-        // Never wait for a picture twice: the work matters, not the preview.
-        let r = shot.inspect_err(|_| self.frame_clip = None)?;
+        if crate::keep_out::rules().sites() { self.allowed(&self.target.clone())?; }
+        let id = self.send("Page.captureScreenshot", json!({"format":"jpeg","quality":60,"clip":clip,"optimizeForSpeed":true}), true)?;
+        // The work matters, not the preview: one that does not come soon is left out, and tried again later.
+        let shot = self.wait_reply_for(id, Duration::from_millis(1200));
+        let r = shot.inspect_err(|_| self.blind = Some(Instant::now()))?;
         let data = r["data"].as_str().ok_or("No screenshot data")?;
         super::decode(data)
     }
@@ -432,8 +437,11 @@ impl Web {
         let start = Instant::now();
         // The first paint of a page is enough: the snapshot reads what is there, and the
         // settle loop waits for the rest.
+        let mut shown = Instant::now();
         while start.elapsed() < cap {
             let _ = self.pump();
+            // A page that takes long is seen while it comes.
+            if self.background && shown.elapsed() > Duration::from_millis(600) { self.card_frame(); shown = Instant::now(); }
             if !self.loading && start.elapsed() > Duration::from_millis(100) {
                 break;
             }
@@ -561,9 +569,10 @@ impl Web {
         Ok(())
     }
 
-    fn wait_reply(&mut self, id: u64) -> Result<Value> {
+    fn wait_reply(&mut self, id: u64) -> Result<Value> { self.wait_reply_for(id, Duration::from_secs(12)) }
+    fn wait_reply_for(&mut self, id: u64, most: Duration) -> Result<Value> {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(12) {
+        while start.elapsed() < most {
             if let Some(m) = self.read_one()? {
                 if m["id"] == id {
                     return m.get("result").cloned().ok_or_else(|| {
@@ -615,6 +624,12 @@ impl Web {
 
     // ---- input ----
 
+    fn card_frame(&mut self) {
+        let Some(id) = std::env::var("OPENFALL_TASK").ok().filter(|_| std::env::var_os("OPENFALL_BAR_STATUS").is_some()) else { return };
+        // So little is a page with nothing on it yet.
+        let Some(jpeg) = self.capture_preview().ok().filter(|j| j.len() > 4000) else { return };
+        eprintln!("\u{1}bg update {}", json!({"id":id,"step":"","url":"","frame":crate::capture::shot::base64(&jpeg)}));
+    }
     fn card_cursor(&self, x:f64, y:f64) {
         let Some(clip) = &self.frame_clip else { return };
         let (Some(w),Some(h)) = (clip["width"].as_f64(),clip["height"].as_f64()) else { return };

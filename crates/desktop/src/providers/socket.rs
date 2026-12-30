@@ -314,7 +314,7 @@ mod tests {
         let (mut s, begun, mut text) = (Socket::new(&base, "k"), Instant::now(), String::new());
         let got = s.ask(&json!({"model":"m","reasoning":{"effort":"none"}}), &[said("user", "one")], &Go, &mut |ev| { text.push_str(ev["delta"].as_str().unwrap_or_default()); Ok(()) });
         assert!(got.unwrap() && text == "click 1" && seen.lock().unwrap().len() == 2);
-        assert!((7..14).contains(&begun.elapsed().as_secs()), "{:?}", begun.elapsed());
+        assert!((3..14).contains(&begun.elapsed().as_secs()), "{:?}", begun.elapsed());
     }
     #[test]
     fn a_reply_left_early_is_built_on() {

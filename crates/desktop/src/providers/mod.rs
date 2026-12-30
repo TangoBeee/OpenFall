@@ -176,23 +176,29 @@ pub(super) fn shorten_old_pages(history: &mut [Value]) {
 /// think may take its time. One that was not begins at once: of 785 real turns none took longer than
 /// 6.2 s. When that was too short the next try gets more, so a slow model is heard as well.
 #[derive(Default)]
-pub(crate) struct Patience { lost: usize, slowest: Duration }
-pub(crate) static PATIENCE: std::sync::Mutex<Patience> = std::sync::Mutex::new(Patience { lost: 0, slowest: Duration::ZERO });
+pub(crate) struct Patience { lost: usize, slowest: Duration, replies: usize }
+pub(crate) static PATIENCE: std::sync::Mutex<Patience> = std::sync::Mutex::new(Patience { lost: 0, slowest: Duration::ZERO, replies: 0 });
 impl Patience {
     pub(crate) fn with(&self, body: &Value) -> Duration {
         let long = Duration::from_secs(20);
-        if body["reasoning_effort"] != "none" && body["reasoning"]["effort"] != "none" { return long; }
-        Duration::from_secs([8, 12, 20][self.lost.min(2)]).max(self.slowest * 3 / 2).min(long)
+        if thinks(body) { return long; }
+        // One that has always been quick has lost it sooner.
+        let first = if self.replies >= 6 && self.slowest < Duration::from_millis(2600) { 4 } else { 8 };
+        Duration::from_secs([first, 12, 20][self.lost.min(2)]).max(self.slowest * 3 / 2).min(long)
     }
     /// Something came after this much silence.
-    pub(crate) fn heard(&mut self, after: Duration) { self.lost = 0; self.slowest = self.slowest.max(after); }
+    pub(crate) fn heard(&mut self, after: Duration) { (self.lost, self.replies) = (0, self.replies + 1); self.slowest = self.slowest.max(after); }
     pub(crate) fn lost(&mut self) { self.lost += 1; }
 }
+fn thinks(body: &Value) -> bool { body["reasoning_effort"] != "none" && body["reasoning"]["effort"] != "none" }
 #[test]
 fn silence_is_given_up_early_only_where_it_means_something() {
     let (plain, open, thinks) = (json!({"reasoning_effort":"none"}), json!({"reasoning":{"effort":"none"}}), json!({"reasoning_effort":"low"}));
     let (mut p, s) = (Patience::default(), Duration::from_secs);
     assert_eq!((p.with(&plain), p.with(&open), p.with(&thinks), p.with(&json!({}))), (s(8), s(8), s(20), s(20)));
+    let mut quick = Patience::default();
+    for _ in 0..6 { quick.heard(Duration::from_millis(900)); }
+    assert_eq!((quick.with(&plain), quick.with(&thinks)), (s(4), s(20)));
     p.lost();
     assert_eq!(p.with(&plain), s(12));
     p.lost();
@@ -515,7 +521,7 @@ pub(crate) fn post_stream(url: &str, headers: &[String], body: &Value, gate: &dy
         }
         match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(line) => {
-                if url.starts_with("https://") && line.starts_with("data:") { PATIENCE.lock().unwrap_or_else(|e| e.into_inner()).heard(heard.elapsed()); }
+                if url.starts_with("https://") && line.starts_with("data:") && !thinks(body) { PATIENCE.lock().unwrap_or_else(|e| e.into_inner()).heard(heard.elapsed()); }
                 heard = Instant::now();
                 if let Some(secs) = line.strip_prefix("__OPENFALL_RETRY__") {
                     retry_after = secs.trim().parse::<u64>().ok();

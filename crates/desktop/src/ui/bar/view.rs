@@ -675,7 +675,10 @@ impl Bar {
         let screen = ctx.input(|i| i.viewport().monitor_size)
             .map(|s| [0.0_f32, 0.0, s.x, s.y])
             .unwrap_or([0.0, 0.0, 1280.0, 800.0]);
-        let rects = self.cards.layout_rects(screen, 280.0, 168.0, 16.0, 10.0);
+        let rects = self.cards.layout_rects(screen, 280.0, |c| {
+            // No bigger than what there is to see.
+            if c.answer.is_some() { 168.0 } else if c.frame_jpeg.is_some() && c.state != crate::ui::cards::CardState::PausedForUser { 240.0 } else { 112.0 }
+        }, 16.0, 10.0);
         let mut stop_ids = Vec::new();
         let mut dismiss_ids = Vec::new();
         let mut take_over: Vec<(String, String)> = Vec::new();
@@ -744,7 +747,7 @@ impl Bar {
                         }
                     } else {
                         if let Some(t) = &picture {
-                            let rect = ui.add(egui::Image::new(t).max_size(egui::vec2(ui.available_width(), 74.0))).rect;
+                            let rect = ui.add(egui::Image::new(t).max_size(egui::vec2(ui.available_width(), 142.0))).rect;
                             if let (Some((_,tint)),Some([x,y])) = (&worker,card.cursor) {
                                 let pos = rect.min + rect.size()*egui::vec2(x as f32/1000.,y as f32/1000.);
                                 ui.painter().circle(pos,4.,*tint,egui::Stroke::new(1.5,egui::Color32::BLACK));

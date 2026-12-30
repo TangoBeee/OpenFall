@@ -329,11 +329,17 @@ fn words_in(img: &Rgb) -> String {
     img.clone().shot([0., 0., img.w as f64, img.h as f64], true).map(|s| crate::capture::ocr::read_text(&s).into_iter().map(|t| t.0).collect::<Vec<_>>().join(" ")).unwrap_or_default()
 }
 
+impl Other {
+    /// It has moved, `rest` seconds ago.
+    fn came(&self, rest: f64) -> f64 { self.slowest.max(self.moved.map_or(0., |m| (m.elapsed().as_secs_f64() - rest).clamp(0., 12.))) }
+}
 /// What is known of the other side of a game by turns.
 #[derive(Default)]
 struct Other {
     /// The longest it has taken to move, in seconds.
     slowest: f64,
+    /// When the last own move was done: how long the other side takes counts from there, also when it was not waited for.
+    moved: Option<Instant>,
     /// How often in a row it was waited for and nothing came.
     vain: usize,
     /// The last thing that happened was its move.
@@ -788,7 +794,9 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
         }
         stale = if late_for_it { stale + 1 } else { 0 };
         if late_for_it {
-            other.slowest = other.slowest.max(1.);
+            let now = live.report();
+            other.slowest = other.came(now.table.map_or(now.rest, |t| t.1)).max(1.);
+            other.moved = None;
             prompt.push_str("(The picture changed while you were thinking: the other side moved, or something opened. So your last reply was left out. Go by this new picture.)\n");
         }
         why = Some(if still && now.is_none() && (acted || turns || late_for_it) {
@@ -952,7 +960,7 @@ fn answered(session: &mut Session, live: &Live, gate: &dyn Gate, mut after: Afte
         if let Some((at, _)) = r.pointer { session.show.left(at); }
         if let Some(g) = r.gone { return Ok((Why::Gone(g), String::new())); }
         if gate.waiting() { return Ok((Why::Spoke, String::new())); }
-        if done.is_none() && r.left <= 0.02 && !r.busy { done = Some(Instant::now()); }
+        if done.is_none() && r.left <= 0.02 && !r.busy { done = Some(Instant::now()); if after.acted { other.moved = done; super::trace(Instant::now(), "own move done"); } }
         let (news, rest, stir) = r.table.filter(|_| table.is_some()).unwrap_or((r.news, r.rest, r.stir));
         let came = news > after.news;
         if let Some(since) = done.map(|d| d.elapsed().as_secs_f64()) {
@@ -980,7 +988,7 @@ fn answered(session: &mut Session, live: &Live, gate: &dyn Gate, mut after: Afte
                     let settled = news > *then && rest >= 0.25;
                     // The game took it back.
                     if settled && after.acted && own.len() > 1 && differs(&after.before).is_some_and(|all| all.is_empty()) { other.due = false; return Ok((Why::Acted, vain(other, undone))); }
-                    if settled && differs(seen).is_none_or(|all| all.iter().any(|c| !own.contains(c))) { *other = Other { slowest: other.slowest.max(since), ours: true, person: other.person, ..Default::default() }; return Ok((Why::Acted, "(The other side has moved: it is your turn.)\n".into())); }
+                    if settled && differs(seen).is_none_or(|all| all.iter().any(|c| !own.contains(c))) { super::trace(Instant::now(), "the other side moved"); *other = Other { slowest: other.came(rest).max(since), ours: true, person: other.person, ..Default::default() }; return Ok((Why::Acted, "(The other side has moved: it is your turn.)\n".into())); }
                     // Some answer in the same moment, together with the own move: that is learnt soon.
                     // Asked to wait again without a move, it takes longer.
                     // A person takes the time they need once the own move is made; before that it may be ours after all.
@@ -999,6 +1007,9 @@ fn answered(session: &mut Session, live: &Live, gate: &dyn Gate, mut after: Afte
                     if since > most + if restless { 2.5 } else { 0. } {
                         if restless { other.vain += 1; return Ok((Why::Acted, "(Something moves here all the time, so it cannot be told whether the other side has moved. The picture shows it.)\n".into())); }
                         other.vain += 1;
+                        // It is quicker now, or there is none.
+                        other.slowest *= 0.7;
+                        super::trace(Instant::now(), "waited in vain");
                         let ours = match (after.acted || other.due, std::mem::take(&mut other.ours)) {
                             (true, _) => "",
                             (_, true) => " The other side had moved before that, so it is your turn: write your move.",

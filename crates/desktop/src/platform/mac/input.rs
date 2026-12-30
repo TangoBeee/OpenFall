@@ -10,6 +10,27 @@ const BEHIND: [u64; 2] = [30, 10];
 /// Between two keys of a text that goes to a browser in the background, in microseconds. It takes them that fast.
 const UNIT: u64 = 500;
 
+fn wait_for_focus(began: Instant, mut focused: impl FnMut() -> Option<CFType>, sleep: impl Fn(Duration)) {
+    loop {
+        let there = focused();
+        // One that does not say gets a short moment, as does one that hands it to a part of it.
+        let most = if there.is_some() { 500 } else { 30 };
+        if truth(&there) || began.elapsed() >= Duration::from_millis(most) { return; }
+        sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn focus_can_already_be_there() {
+    let waits = std::cell::Cell::new(0);
+    for delayed in [false, true] {
+        wait_for_focus(Instant::now(), || Some(if delayed && waits.get() == 0 {
+            CFBoolean::false_value().as_CFType()
+        } else { CFBoolean::true_value().as_CFType() }), |_| waits.set(waits.get() + 1));
+        assert_eq!(waits.get(), i32::from(delayed));
+    }
+}
+
 /// Name the window in the event, and the spot inside it, and give it to that app alone.
 pub(super) unsafe fn post_to_window(pid: i32, number: u32, rect: [f64; 4], ev: *mut c_void, at: CGPoint) -> Result<()> {
     type SetSpot = unsafe extern "C" fn(*mut c_void, CGPoint);
@@ -211,13 +232,7 @@ impl Native {
             while began.elapsed() < Duration::from_millis(BEHIND[usize::from(self.gecko)]) && !truth(&el.get("AXFocused")) { thread::sleep(Duration::from_millis(5)); }
             return;
         }
-        loop {
-            thread::sleep(Duration::from_millis(10));
-            let there = el.get("AXFocused");
-            // One that does not say gets a short moment, as does one that hands it to a part of it.
-            let most = if there.is_some() { 500 } else { 30 };
-            if truth(&there) || began.elapsed() >= Duration::from_millis(most) { return; }
-        }
+        wait_for_focus(began, || el.get("AXFocused"), thread::sleep);
     }
     /// The text field that has the cursor now.
     pub(super) fn cursor_in(&self) -> Option<Element> {

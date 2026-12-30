@@ -829,14 +829,15 @@ impl Web {
             self.ids = vec![0];
             return Ok(vec![Node::new("wrule", "text", &format!("This page is not shown: {why} Go to another address."), "")]);
         }
-        let snap = self.eval(json!({"op":"snap","limit":150}))?;
+        let mut args = json!({"op":"snap","limit":150});
+        if self.background { args["prose"] = json!(crate::engine::session::PAGE_TEXT); }
+        let snap = self.eval(args)?;
         self.title = snap["title"].as_str().unwrap_or_default().to_string();
         let mut nodes = vec![];
         self.ids.clear();
         if self.background {
             // Nothing else reads the words of a page that is out of sight.
-            let said = self.eval(json!({"op":"prose","max":crate::engine::session::PAGE_TEXT}))?;
-            if let Some(text) = said["text"].as_str().filter(|t| !t.is_empty()) {
+            if let Some(text) = snap["text"].as_str().filter(|t| !t.is_empty()) {
                 nodes.push(Node::new("wprose", "page text", text, ""));
                 self.ids.push(0);
             }

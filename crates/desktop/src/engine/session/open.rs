@@ -273,7 +273,8 @@ impl Session {
             } else {
                 watch = None;
             }
-            gate.sleep(rest)?;
+            // A notification can bring the first page sooner. Keep the two checks of a complete page apart.
+            if watch.is_none() { self.wait_change(rest, gate)?; } else { gate.sleep(rest)?; }
             nodes = self.arrive(gate)?;
         }
         self.adopt(nodes);
@@ -695,6 +696,30 @@ mod tests {
         fn check(&self) -> Result<()> { Ok(()) }
         fn ask(&self, _: &str, _: &str) -> Result<()> { Ok(()) }
     }
+    #[test]
+    fn the_first_page_can_wake_a_read() {
+        struct Page(usize);
+        impl Desktop for Page {
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn app(&self) -> String { "Arc — Board".into() }
+            fn read(&mut self) -> Result<Vec<Node>> {
+                Ok((0..self.0 * 2).map(|i| Node::new(&i.to_string(), "text", "Row", "")).collect())
+            }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { unreachable!() }
+            fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+            fn until_change(&mut self, _: Duration, gate: &dyn Gate) -> Result<()> { self.0 += 1; gate.check() }
+        }
+        struct Awake;
+        impl Gate for Awake {
+            fn check(&self) -> Result<()> { Ok(()) }
+            fn ask(&self, _: &str, _: &str) -> Result<()> { unreachable!() }
+            fn sleep(&self, _: Duration) -> Result<()> { panic!("missed the page") }
+        }
+        let mut s = Session::new(Box::new(Page(0)), true);
+        s.first_look(None, &Awake).unwrap();
+        assert_eq!(s.nodes.len(), 4);
+    }
+
     /// A browser that has only its bar at first, then one word of the page, then all of it.
     struct Slow { begun: Instant, tells: bool, short: bool }
     impl Desktop for Slow {

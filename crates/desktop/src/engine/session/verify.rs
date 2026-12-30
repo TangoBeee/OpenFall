@@ -106,7 +106,9 @@ impl Session {
         let toggle = target.filter(|n| !nav && expect.is_none() && matches!(op, Op::Click)
             && matches!(n.role.as_str(), "switch" | "checkbox" | "radio" | "button")
             && matches!(n.value.as_str(), "on" | "off" | "true" | "false" | "1" | "0"));
-        let mut immediate = toggle.is_some() || typing.is_some() || matches!(op, Op::Fill(_)) && target.is_some();
+        let focus = target.is_some_and(|n| !n.focused && n.edit && !n.key.is_empty()
+            && (matches!(op, Op::Focus) || matches!(op, Op::Click) && expect.is_none()));
+        let mut immediate = focus || toggle.is_some() || typing.is_some() || matches!(op, Op::Fill(_)) && target.is_some();
         let mut round = 0;
         while round == 0 || elapsed() < cap {
             // Once something has changed, only one more look is needed.
@@ -319,7 +321,7 @@ impl Session {
     pub fn comes(&mut self, within: Duration, gate: &dyn Gate, proof: impl Fn(&Value) -> bool) -> Result<bool> {
         let (begun, before) = (Instant::now(), self.nodes.clone());
         while begun.elapsed() < within && !gate.waiting() {
-            gate.sleep(Duration::from_millis(60))?;
+            self.wait_change(Duration::from_millis(60), gate)?;
             let Ok(now) = self.sync_instance().and_then(|_| self.read(gate)) else { gate.check()?; break };
             let changes = self.changes(&before, &now);
             if proof(&json!({"changes": changes})) {
@@ -386,7 +388,7 @@ impl Session {
     pub fn until_moved(&mut self, most: Duration, gate: &dyn Gate) -> Result<()> {
         let (begun, before) = (Instant::now(), self.nodes.clone());
         while begun.elapsed() < most && !gate.waiting() {
-            gate.sleep(Duration::from_millis(120))?;
+            self.wait_change(Duration::from_millis(120), gate)?;
             if self.sync_instance().and_then(|_| self.read(gate)).is_ok_and(|now| !calm(&before, &now)) { break; }
             gate.check()?;
         }
@@ -601,6 +603,65 @@ mod tests {
     use super::*;
     fn n(key: &str, role: &str, name: &str) -> Node { Node::new(key, role, name, "") }
 
+    struct Awake;
+    impl Gate for Awake {
+        fn check(&self) -> Result<()> { Ok(()) }
+        fn ask(&self, _: &str, _: &str) -> Result<()> { unreachable!() }
+        fn sleep(&self, _: Duration) -> Result<()> { panic!("missed the notification") }
+    }
+
+    #[test]
+    fn wake_and_check_the_window() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}};
+        struct Window(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        impl Desktop for Window {
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn app(&self) -> String { "Board".into() }
+            fn read(&mut self) -> Result<Vec<Node>> {
+                let ready = self.0.fetch_add(1, Relaxed) >= 1;
+                Ok(vec![Node { edit: true, focused: ready, ..n("a", "textfield", if ready { "Ready for writing" } else { "Busy" }) }])
+            }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { unreachable!() }
+            fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+            fn until_change(&mut self, _: Duration, gate: &dyn Gate) -> Result<()> { self.1.fetch_add(1, Relaxed); gate.check() }
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let mut s = Session::new(Box::new(Window(reads.clone(), wakes.clone())), true);
+        let before = vec![Node { edit: true, ..n("a", "textfield", "Busy") }];
+        s.adopt(before.clone());
+        s.until_typable(None, &Awake).unwrap();
+        assert_eq!((reads.swap(0, Relaxed), wakes.swap(0, Relaxed)), (2, 1));
+        s.until_moved(Duration::from_secs(1), &Awake).unwrap();
+        assert_eq!((reads.swap(0, Relaxed), wakes.swap(0, Relaxed)), (2, 2));
+        assert!(s.comes(Duration::from_secs(1), &Awake, |v| v.to_string().contains("Ready for writing")).unwrap());
+        assert_eq!((reads.swap(0, Relaxed), wakes.swap(0, Relaxed)), (2, 2));
+    }
+
+    #[test]
+    fn syncing_checks_identity_once_and_read_checks_again() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}};
+        struct Window(Arc<AtomicUsize>);
+        impl Desktop for Window {
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn app(&self) -> String { "Board".into() }
+            fn read(&mut self) -> Result<Vec<Node>> { panic!("changed process") }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { unreachable!() }
+            fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+            fn instance(&self) -> Result<Option<crate::platform::Identity>> {
+                Ok(Some(crate::platform::Identity::new(1, self.0.fetch_add(1, Relaxed) as u64, "Board".into(), "1".into())))
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut s = Session::new(Box::new(Window(calls.clone())), true);
+        s.attached = true;
+        s.instance = Some(crate::platform::Identity::new(1, 0, "Board".into(), "1".into()));
+        s.sync_instance().unwrap();
+        assert_eq!(calls.load(Relaxed), 1);
+        assert!(s.read(&Awake).is_err());
+        assert!(s.sync_instance().is_err());
+    }
+
     #[test]
     fn focus_is_separate_from_content() {
         let a = n("a", "button", "Sort");
@@ -685,16 +746,65 @@ mod tests {
             fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
             fn until_change(&mut self, _: Duration, gate: &dyn Gate) -> Result<()> { self.0 += 1; gate.check() }
         }
-        struct Awake;
-        impl Gate for Awake {
-            fn check(&self) -> Result<()> { Ok(()) }
-            fn ask(&self, _: &str, _: &str) -> Result<()> { unreachable!() }
-            fn sleep(&self, _: Duration) -> Result<()> { panic!("missed the notification") }
-        }
         let mut s = Session::new(Box::new(Window(0)), true);
         let before = s.desk.read().unwrap();
         let (after, verified, _) = s.settle(&before, &Op::Click, None, Some("Ready"), false, &Awake).unwrap();
         assert!(verified && after[0].name == "Ready");
+    }
+
+    #[test]
+    fn escape_waits_for_the_menu_to_leave() {
+        struct Menu(usize);
+        impl Desktop for Menu {
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn app(&self) -> String { "Board".into() }
+            fn read(&mut self) -> Result<Vec<Node>> {
+                Ok(match self.0 {
+                    0 | 1 => vec![Node { layer: Some("menu"), ..n("a", "menuitem", "Sort") }],
+                    2 => vec![],
+                    _ => vec![n("b", "button", "List")],
+                })
+            }
+            fn perform(&mut self, _: Option<usize>, op: &Op) -> Result<()> {
+                assert!(matches!(op, Op::Key(k) if k == "escape"));
+                Ok(())
+            }
+            fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+            fn until_change(&mut self, _: Duration, gate: &dyn Gate) -> Result<()> {
+                self.0 += 1;
+                assert!(self.0 <= 3);
+                gate.check()
+            }
+        }
+        let mut s = Session::new(Box::new(Menu(0)), true);
+        s.menu_open = true;
+        s.close_menu(&Awake).unwrap();
+        assert_eq!(s.desk.read().unwrap()[0].name, "List");
+    }
+
+    #[test]
+    fn a_field_that_just_got_focus_needs_no_timer() {
+        struct Field(bool);
+        impl Desktop for Field {
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn app(&self) -> String { "Board".into() }
+            fn read(&mut self) -> Result<Vec<Node>> {
+                Ok(vec![Node { focused: self.0, edit: true, ..n("a", "textfield", "Title") }])
+            }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { unreachable!() }
+            fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+            fn until_change(&mut self, _: Duration, gate: &dyn Gate) -> Result<()> {
+                assert!(!self.0, "already focused");
+                self.0 = true;
+                gate.check()
+            }
+        }
+        for focused in [true, false] {
+            let mut s = Session::new(Box::new(Field(focused)), true);
+            let before = Field(false).read().unwrap();
+            let (now, met, _) = s.settle(&before, &Op::Click, before.first(), None, false, &Awake).unwrap();
+            assert!(met && now[0].focused);
+        }
     }
 
     #[test]

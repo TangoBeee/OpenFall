@@ -312,7 +312,11 @@ globalThis.__openfall = (function () {
 
   return function (a) {
     switch (a.op) {
-      case 'snap': return snap(a.limit || 150);
+      case 'snap': {
+        const page = snap(a.limit || 150);
+        if (a.prose) page.text = prose(a.prose);
+        return page;
+      }
       case 'prose': return { text: prose(a.max || 6000) };
       case 'quiet': return { idle: performance.now() - S.mut, ready: document.readyState };
       case 'title': return { title: document.title, url: location.href };

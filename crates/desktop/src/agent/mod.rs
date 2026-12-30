@@ -305,9 +305,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     let shown = game && session.in_browser() && !guard::opens_first(request);
     session.start_editor(request);
     if (session.thin() || crafts.0 || shown || session.editor.is_some()) && !placeless && model.sees() && !at_once {
-        if let Ok(view) = session.run(&crate::engine::session::Step::Look, gate) {
-            if view["untrusted_elements"].is_array() {
-                prompt.push_str(&format!("\nUpdated rows with untrusted OCR labels:\n{}", rows(&view)));
+        if let Ok(look) = session.run(&crate::engine::session::Step::Look, gate) {
+            if let Some(update) = ocr_update(&view, &look) {
+                prompt.push_str(&format!("\nUpdated rows with untrusted OCR labels:\n{update}"));
             }
             prompt.push_str(if crafts.0 { "\n\nA screenshot of its window is attached." } else if shown && !session.thin() { "\n\nA screenshot of the page is attached: what is to be pressed may show only there. click_at presses it." } else { "\n\nThis app shows few readable controls, so a screenshot of its window is attached." });
         }
@@ -2313,6 +2313,30 @@ pub fn no_window(e: &str) -> bool {
 fn rows(v: &Value) -> String {
     v["untrusted_elements"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default()
 }
+// Keep the original order. If any id came or went, give the whole new list.
+fn ocr_update(before: &Value, after: &Value) -> Option<String> {
+    let now = after["untrusted_elements"].as_array()?;
+    let old = before["untrusted_elements"].as_array().map_or(&[][..], Vec::as_slice);
+    let id = |row: &Value| row.as_str()?.strip_prefix('#')?.split_once(' ')?.0.parse::<usize>().ok();
+    if old.len() != now.len() || old.iter().zip(now).any(|(a, b)| id(a).is_none() || id(a) != id(b)) {
+        return Some(rows(after));
+    }
+    let changed: Vec<_> = old.iter().zip(now).filter(|(a, b)| a != b).filter_map(|(_, b)| b.as_str()).collect();
+    (!changed.is_empty()).then(|| changed.join("\n"))
+}
+
+#[test]
+fn only_new_labels_repeat_unless_the_list_changed() {
+    let view = |rows: &[&str]| serde_json::json!({"untrusted_elements":rows});
+    let before = view(&["#1 text Title", "#2 button"]);
+    assert!(ocr_update(&before, &before).is_none());
+    let after = view(&["#1 text Title", "#2 button Next"]);
+    assert_eq!(ocr_update(&before, &after).as_deref(), Some("#2 button Next"));
+    for other in [view(&["#1 text Title"]), view(&["#1 text Title", "#3 button Next"])] {
+        assert_eq!(ocr_update(&before, &other), Some(rows(&other)));
+    }
+}
+
 fn warning(v: &Value) -> String {
     v["warning"].as_str().map(|w| format!("\nWARNING: {w}")).unwrap_or_default()
 }

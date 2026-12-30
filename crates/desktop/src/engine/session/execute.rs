@@ -914,7 +914,7 @@ impl Session {
             gate.check()?;
             let left = limit.saturating_sub(begun.elapsed());
             if left.is_zero() { break; }
-            gate.sleep(left.min(Duration::from_millis(40)))?;
+            self.wait_change(left.min(Duration::from_millis(40)), gate)?;
         }
         gate.check()?;
         self.check_instance()?;
@@ -993,7 +993,13 @@ impl Session {
         if self.read(gate)?.iter().any(|n| n.layer == Some("menu")) {
             self.deliver(None, &Op::Key("escape".into()))?;
             self.last_act = Some(Instant::now());
-            gate.sleep(Duration::from_millis(150))?;
+            let end = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < end {
+                self.wait_change(end.saturating_duration_since(Instant::now()), gate)?;
+                if Instant::now() >= end { break; }
+                if self.read(gate).is_ok_and(|now| !now.is_empty() && !now.iter().any(|n| n.layer == Some("menu"))) { break; }
+                gate.check()?;
+            }
         }
         Ok(())
     }

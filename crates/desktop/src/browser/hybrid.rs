@@ -646,7 +646,8 @@ mod tests {
                         if expr.contains("\"op\":\"quiet\"") {
                             serde_json::json!({"result": {"value": {"ready": "complete", "idle": 500}}})
                         } else if expr.contains("\"op\":\"snap\"") {
-                            serde_json::json!({"result": {"value": {"title": "Laptop Specs", "rows": [{"id": 1, "role": "text", "name": "Model A: 16GB"}]}}})
+                            assert!(expr.contains(&format!("\"prose\":{}", crate::engine::session::PAGE_TEXT)));
+                            serde_json::json!({"result": {"value": {"title": "Laptop Specs", "text": "Details", "rows": [{"id": 1, "role": "text", "name": "Model A: 16GB"}]}}})
                         } else if expr.contains("\"op\":\"edit\"") {
                             edits += 1;
                             match edits {
@@ -680,8 +681,10 @@ mod tests {
         assert_eq!(desk.document_url().as_deref(), Some("https://reviews.example.org/laptops"));
         assert!(desk.in_front() && !desk.moved_on() && !desk.elsewhere());
         let nodes = desk.read().unwrap();
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(nodes[0].name, "Model A: 16GB");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name, "Details");
+        assert_eq!(nodes[1].name, "Model A: 16GB");
+        assert!(!methods.lock().unwrap().iter().any(|(_, p)| p["expression"].as_str().is_some_and(|e| e.contains("\"op\":\"prose\""))));
         // Preview frame comes straight from CDP Page.captureScreenshot.
         let frame = desk.preview_frame().unwrap().unwrap();
         assert_eq!(frame, vec![0xFF, 0xD8, 0xFF, 0xD9]);

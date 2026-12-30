@@ -1443,6 +1443,7 @@ impl Session {
         if self.attached {
             let live = self.desk.instance()?;
             self.check_place(live.as_ref())?;
+            if live == self.instance { return Ok(()); }
             if self.instance.as_ref().zip(live.as_ref()).is_some_and(|(a, b)| a.window_moved(b)) {
                 if crate::engine::acting_lock::shared() { return Err("The task window changed.".into()); }
                 self.desk.rebind()?;

@@ -35,6 +35,8 @@ const COMPONENT: &str = "org.a11y.atspi.Component";
 const DOCUMENT: &str = "org.a11y.atspi.Document";
 
 pub(crate) use input::WatchProbe;
+pub(crate) fn whole_screen() -> Option<Rgb> { x11::whole_screen() }
+pub(crate) fn screenshot_by_the_desktop(stop: &dyn Fn() -> bool) -> Result<std::path::PathBuf> { portal::screenshot(stop) }
 pub(crate) fn wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
         || std::env::var_os("WAYLAND_SOCKET").is_some()

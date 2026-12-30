@@ -326,6 +326,7 @@ mod layout;
 use layout::*;
 
 mod capture;
+pub(crate) use capture::whole_screen;
 
 mod apps;
 pub use apps::*;

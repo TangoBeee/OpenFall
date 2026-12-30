@@ -1064,4 +1064,14 @@ fn ambiguous_local_commands() {
     assert!(parse_text_cmd("replace draft with final unless locked").is_none());
     assert!(text_matches("e\u{301}", "e", true).next().is_none());
 }
+/// The same words as an instruction for Windows and Linux, where no script reads the volume first.
+pub(crate) fn volume_setting(said: &str) -> Option<String> {
+    Some(match sound(&light(said))? {
+        Sound::To(n) => format!("volume {n}"),
+        Sound::By(n) if n < 0 => format!("volume down {}", -n),
+        Sound::By(n) => format!("volume up {n}"),
+        Sound::Off => "volume mute".into(),
+        Sound::On => "volume unmute".into(),
+    })
+}
 pub(crate) fn volume_request(said: &str) -> bool { cfg!(target_os = "macos") && sound(&light(said)).is_some() }

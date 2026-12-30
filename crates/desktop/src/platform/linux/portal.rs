@@ -33,6 +33,25 @@ fn request(p: &Proxy, method: &str, args: &(impl serde::Serialize + DynamicType)
     request_until(p,method,args,&||crate::ui::show::stopped())
 }
 
+/// What the person was asked for, in their words.
+fn what(interface: &str) -> &'static str {
+    match interface.rsplit('.').next() {
+        Some("GlobalShortcuts") => "The shortcut",
+        Some("Screenshot") => "The screenshot",
+        Some("RemoteDesktop") => "Using this computer",
+        _ => "Screen sharing",
+    }
+}
+
+/// The desktop takes the picture and says where it put it.
+pub(super) fn screenshot(stop: &dyn Fn() -> bool) -> Result<std::path::PathBuf> {
+    let bus = Connection::session().map_err(error)?;
+    let p = proxy(&bus, "org.freedesktop.portal.Screenshot")?;
+    let props = request_until(&p, "Screenshot", &("", Options::from([("interactive", Value::from(false))])), stop)?;
+    let uri = props.get("uri").and_then(|v| String::try_from(v.try_clone().ok()?).ok()).ok_or(ERROR)?;
+    url::Url::parse(&uri).ok().and_then(|u| u.to_file_path().ok()).filter(|f| f.is_file()).ok_or_else(|| ERROR.into())
+}
+
 fn request_until(p: &Proxy, method: &str, args: &(impl serde::Serialize + DynamicType), stopped:&dyn Fn()->bool) -> Result<Props> {
     let rule = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
@@ -53,7 +72,7 @@ fn request_until(p: &Proxy, method: &str, args: &(impl serde::Serialize + Dynami
                     continue;
                 }
                 let (code, props): (u32, Props) = msg.body().deserialize().map_err(error)?;
-                return if code == 0 { Ok(props) } else { Err("Screen sharing was declined. Allow it when Wayland asks, then try again.".into()) };
+                return if code == 0 { Ok(props) } else { Err(format!("{} was declined. Allow it when your desktop asks, then try again.", what(p.interface().as_str()))) };
             }
             Err(ERROR.into())
         },
@@ -65,7 +84,7 @@ fn request_until(p: &Proxy, method: &str, args: &(impl serde::Serialize + Dynami
                 }
                 async_io::Timer::after(Duration::from_millis(100)).await;
             }
-            Err("Screen sharing timed out. Try again and allow it when Wayland asks.".into())
+            Err(format!("{} was not allowed in time. Try again and allow it when your desktop asks.", what(p.interface().as_str())))
         },
     ))
 }

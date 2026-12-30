@@ -3,6 +3,8 @@ pub(crate) mod arrange;
 pub(crate) mod portable;
 use crate::engine::session::{Desktop, Node, Op, Result};
 mod appmatch;
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+mod screenshot;
 pub(crate) mod setting;
 pub(crate) mod install;
 pub(crate) mod file_step;

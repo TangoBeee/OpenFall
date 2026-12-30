@@ -24,6 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// May this program see the screen? Asking this shows nothing.
+pub(crate) fn screen_allowed() -> bool { unsafe { CGPreflightScreenCaptureAccess() } }
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;

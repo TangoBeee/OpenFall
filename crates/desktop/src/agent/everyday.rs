@@ -44,6 +44,7 @@ fn taken(said: &str) -> String {
             if let Some(n) = ends(&low) { return format!("quit {n:?}"); }
         }
     }
+    if crate::platform::layout_requested(&plain(said).to_lowercase()) { return "window".into(); }
     "model".into()
 }
 

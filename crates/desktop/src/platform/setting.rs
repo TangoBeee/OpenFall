@@ -22,6 +22,13 @@ fn requested_for(words: &str, os: &str) -> Option<String> {
             _ => {}
         }
     }
+    if matches!(os,"windows"|"linux") {
+        if let Some(volume) = crate::agent::shortcuts::volume_setting(s) { return Some(volume); }
+    }
+    if matches!(os,"macos"|"windows"|"linux") && matches!(s, "screenshot" | "take a screenshot" | "take screenshot" | "take a screenshot of the screen" | "take a screenshot of my screen"
+        | "take a screenshot of this" | "screenshot this" | "screenshot the screen" | "capture the screen" | "capture my screen" | "take a picture of the screen" | "take a picture of my screen") {
+        return Some("screenshot screen".into());
+    }
     // "Turn wi fi on", "dark mode off", "switch on the wifi".
     let bare = s.strip_prefix("turn ").or_else(|| s.strip_prefix("switch ")).unwrap_or(s);
     let (name,on) = if let Some(s) = bare.strip_prefix("on ").filter(|_| bare != s).or_else(|| s.strip_prefix("enable ")) { (s,true) }
@@ -51,7 +58,45 @@ fn requested_for(words: &str, os: &str) -> Option<String> {
     }
 }
 
-#[cfg(any(test, windows))]
+/// How loud it is and whether it is muted, after setting what is given.
+type Volume<'a> = dyn FnMut(Option<u8>, Option<bool>) -> Result<(u8, bool)> + 'a;
+
+/// "30", "up 12", "down 12", "mute", "unmute": done and read again.
+#[cfg(any(test, windows, not(target_os = "macos")))]
+fn loudness(what: &str, volume: &mut Volume) -> Result<()> {
+    let (to, muted) = match what.split_once(' ') {
+        None if what == "mute" => (None, Some(true)),
+        None if what == "unmute" => (None, Some(false)),
+        None => { let n = parse_percent("volume", what)?; (Some(n), (n > 0).then_some(false)) }
+        Some((way, by)) => {
+            let by = parse_percent("volume", by)?;
+            let (now, _) = volume(None, None)?;
+            // What was muted stays so when it is turned down.
+            match way {
+                "up" => (Some(now.saturating_add(by).min(100)), Some(false)),
+                "down" => (Some(now.saturating_sub(by)), None),
+                _ => return Err(FAILED.into()),
+            }
+        }
+    };
+    let (n, off) = volume(to, muted)?;
+    if to.is_none_or(|t| t == n) && muted.is_none_or(|m| m == off) { Ok(()) } else { Err(FAILED.into()) }
+}
+
+/// Newer systems have the first tool, older ones the second.
+fn linux_volume(new: bool, to: Option<u8>, muted: Option<bool>, call: &mut Call) -> Result<(u8, bool)> {
+    let tool = if new { "/usr/bin/wpctl" } else { "/usr/bin/pactl" };
+    let at = if new { "@DEFAULT_AUDIO_SINK@" } else { "@DEFAULT_SINK@" };
+    if let Some(n) = to { call(tool, &[if new { "set-volume" } else { "set-sink-volume" }, at, &format!("{n}%")])?; }
+    if let Some(m) = muted { call(tool, &[if new { "set-mute" } else { "set-sink-mute" }, at, if m { "1" } else { "0" }])?; }
+    let read = call(tool, &[if new { "get-volume" } else { "get-sink-volume" }, at])?;
+    let n = if new { read.split_whitespace().nth(1).and_then(|s| s.parse::<f64>().ok()).map(|v| v * 100.) }
+        else { read.split_whitespace().find_map(|w| w.strip_suffix('%')?.parse::<f64>().ok()) }.filter(|n| (0. ..=250.).contains(n)).ok_or(FAILED)?;
+    let off = if new { read.contains("[MUTED]") } else { call(tool, &["get-sink-mute", at])?.ends_with("yes") };
+    Ok((n.round() as u8, off))
+}
+
+#[cfg(test)]
 fn volume_matches(got: f32, want: u8) -> bool {
     got.is_finite() && (got * 100.).round() == f32::from(want)
 }
@@ -202,7 +247,7 @@ fn set_windows_radio(target: RadioTarget, on: bool, stop: &dyn Fn() -> bool) -> 
 }
 
 #[cfg(windows)]
-fn set_windows_volume(n: u8) -> Result<()> {
+fn set_windows_volume(what: &str) -> Result<()> {
     use windows::Win32::{
         Media::Audio::{eConsole, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator},
         System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED},
@@ -213,11 +258,14 @@ fn set_windows_volume(n: u8) -> Result<()> {
         let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(|_| FAILED)?;
         let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.map_err(|_| FAILED)?;
         let vol: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|_| FAILED)?;
-        let target = f32::from(n) / 100.0;
-        unsafe { vol.SetMasterVolumeLevelScalar(target, std::ptr::null()) }.map_err(|_| FAILED)?;
-        if n > 0 { let _ = unsafe { vol.SetMute(false, std::ptr::null()) }; }
-        let got = unsafe { vol.GetMasterVolumeLevelScalar() }.map_err(|_| FAILED)?;
-        if volume_matches(got, n) { Ok(()) } else { Err(FAILED.into()) }
+        loudness(what, &mut |to, muted| {
+            // SetMute says "nothing to do" where it is so already.
+            if let Some(n) = to { unsafe { vol.SetMasterVolumeLevelScalar(f32::from(n) / 100.0, std::ptr::null()) }.map_err(|_| FAILED)?; }
+            if let Some(m) = muted { let _ = unsafe { vol.SetMute(m, std::ptr::null()) }; }
+            let got = unsafe { vol.GetMasterVolumeLevelScalar() }.map_err(|_| FAILED)?;
+            if !got.is_finite() { return Err(FAILED.into()); }
+            Ok(((got * 100.).round() as u8, unsafe { vol.GetMute() }.map_err(|_| FAILED)?.as_bool()))
+        })
     })();
     if uninit { unsafe { CoUninitialize() }; }
     res
@@ -282,10 +330,9 @@ fn change(what: &str, os: &str, call: &mut Call) -> Result<()> {
             call("/usr/bin/bluetoothctl",&["show"])?.lines().any(|l| l.trim() == "Powered: yes")
         }
         ("linux","volume") => {
-            let n = percent()?;
-            call("/usr/bin/wpctl",&["set-volume","@DEFAULT_AUDIO_SINK@",&format!("{n}%")])?;
-            call("/usr/bin/wpctl",&["get-volume","@DEFAULT_AUDIO_SINK@"])?.split_whitespace().nth(1)
-                .and_then(|s| s.parse::<f64>().ok()).is_some_and(|v| (v*100.).round() == f64::from(n))
+            if !matches!(value, "mute" | "unmute") { parse_percent(key, value.split(' ').next_back().unwrap_or_default())?; }
+            let new = linux_volume(true, None, None, call).is_ok();
+            loudness(value, &mut |to, muted| linux_volume(new, to, muted, call)).is_ok()
         }
         ("linux","brightness") => {
             let n = percent()?;
@@ -323,10 +370,14 @@ pub fn run(what: &str,stop: &dyn Fn() -> bool) -> Result<Ran> {
         !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|s| s.split(':').any(|d| d.eq_ignore_ascii_case("gnome"))) {
         return Err(FAILED.into());
     }
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    if what == "screenshot screen" {
+        return super::screenshot::take(stop).map(|said| Ran { out: said.into_bytes(), code: Some(0), ..Default::default() });
+    }
     let done = Ran { out:format!("Confirmed {what}").into_bytes(),code:Some(0),..Default::default() };
     #[cfg(windows)]
     if let Some(v) = what.strip_prefix("volume ") {
-        set_windows_volume(parse_percent("volume", v)?)?;
+        set_windows_volume(v)?;
         return Ok(done);
     }
     #[cfg(windows)]
@@ -383,7 +434,7 @@ fn only_named_settings_and_verified_changes() {
     assert_eq!(requested_for("turn on wifi and send", "android"), None);
     for (os,what,answer,expected_calls) in [
         ("linux","dark on","'prefer-dark'",2),("linux","wifi on","enabled",2),("linux","quiet on","false",2),
-        ("linux","bluetooth on","Powered: yes",2),("linux","volume 40","Volume: 0.40",2),("linux","brightness 40","panel,backlight,4,40%,10",2),
+        ("linux","bluetooth on","Powered: yes",2),("linux","volume 40","Volume: 0.40",4),("linux","brightness 40","panel,backlight,4,40%,10",2),
         ("macos","dark on","true",2),("windows","brightness 40","40",2),
         ("windows","dark on","    AppsUseLightTheme    REG_DWORD    0x0",4),
         ("windows","dark off","    AppsUseLightTheme    REG_DWORD    0x1",4),
@@ -393,6 +444,28 @@ fn only_named_settings_and_verified_changes() {
         assert_eq!(count,expected_calls,"{os} {what}");
         assert!(change(what,os,&mut |_,_| Ok("wrong".into())).is_err());
     }
+    for (said, want) in [("volume up", "volume up 12"), ("louder", "volume up 12"), ("turn the volume down a bit", "volume down 6"), ("mute the sound", "volume mute"),
+        ("unmute the computer", "volume unmute"), ("volume 30%", "volume 30"), ("turn the volume all the way up", "volume 100"), ("take a screenshot", "screenshot screen")] {
+        for os in ["windows", "linux"] { assert_eq!(requested_for(said, os).as_deref(), Some(want), "{said} {os}"); }
+    }
+    assert_eq!(requested_for("Take a screenshot.", "macos").as_deref(), Some("screenshot screen"));
+    for said in ["take a screenshot and send it to ana", "take a screenshot of the first chart", "turn up the heat", "mute this chat", "unmute"] {
+        for os in ["macos", "windows", "linux"] { assert_eq!(requested_for(said, os), None, "{said} {os}"); }
+    }
+    let mut now = (40u8, true);
+    let mut set = |what: &str| { let r = loudness(what, &mut |n, m| { now = (n.unwrap_or(now.0), m.unwrap_or(now.1)); Ok(now) }); (r.is_ok(), now) };
+    assert_eq!(set("down 12"), (true, (28, true)));
+    assert_eq!(set("up 12"), (true, (40, false)));
+    assert_eq!(set("mute"), (true, (40, true)));
+    assert_eq!(set("up 90"), (true, (100, false)));
+    assert_eq!(set("down 100"), (true, (0, false)));
+    assert!(!set("sideways 3").0 && !set("300").0);
+    assert!(loudness("30", &mut |_, _| Ok((55, false))).is_err() && loudness("mute", &mut |_, _| Ok((55, false))).is_err());
+    let mut seen = vec![];
+    let old = linux_volume(false, Some(30), None, &mut |tool, args| { seen.push(format!("{tool} {}", args.join(" "))); Ok(if args[0] == "get-sink-mute" { "Mute: yes" } else { "Volume: front-left: 19661 /  30% / -31.37 dB" }.into()) });
+    assert_eq!(old, Ok((30, true)));
+    assert_eq!(seen[0], "/usr/bin/pactl set-sink-volume @DEFAULT_SINK@ 30%");
+    assert_eq!(linux_volume(true, None, None, &mut |_, _| Ok("Volume: 0.55 [MUTED]".into())), Ok((55, true)));
     assert!(volume_matches(0.4, 40) && !volume_matches(0.5, 40) && !volume_matches(f32::NAN, 40));
     assert!(brightness_matches(0.61, 60) && !brightness_matches(0.5, 60));
     for key in ["wifi off","bluetooth off","volume 201","brightness 0"] {

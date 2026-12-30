@@ -2516,7 +2516,7 @@ fn act_inner(session: &mut Session, gate: &dyn Gate, lines: &[Line], recording: 
         let v = session.run(&step, gate)?;
         last = did_it(&step);
         if let crate::engine::session::Step::Run { line } = &step {
-            if lines.len() == 1 && session.simple_read(line) {
+            if lines.len() == 1 && (session.simple_read(line) || line == "setting screenshot screen") {
                 if let Some(output) = v["output"].as_str().filter(|s| !s.is_empty()) { last = output.into(); }
             }
         }

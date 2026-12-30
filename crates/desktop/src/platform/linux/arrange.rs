@@ -8,12 +8,13 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
     let layout = if adjust.is_some() { Layout::Full } else { request(&words)? };
     let (active, wins) = x11::arrange_windows()?;
     if wins.is_empty() { return None; }
-    if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. }) && adjust.is_none() {
+    if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. } | Layout::Away(None)) && adjust.is_none() {
         if active != Some(wins[0].0) { return None; }
         if desk.win.is_some() {
             desk.confirm_identity().ok()?;
         }
     }
+    let away = matches!(layout, Layout::Away(_));
     let entries: Vec<Entry> = wins.iter().map(|(id, _, name, title, rect)| Entry {
         name: name.clone(),
         title: title.clone(),
@@ -38,6 +39,13 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
     }
     Some((|| {
         gate.settle()?;
+        if away {
+            for &(id, ..) in &jobs {
+                gate.check()?;
+                if !x11::minimize(id) { return Err("The window did not go away.".into()); }
+            }
+            return Ok(("Minimized it 👍".into(), None));
+        }
         let mover = x11::Mover::new().ok_or("A window refused the new layout.")?;
         for &(id, old, target) in &jobs {
             gate.check()?;

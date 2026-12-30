@@ -29,9 +29,11 @@ fn screens() -> Option<Vec<Rect>> {
 pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(Placement, f64)>) -> Option<Result<(String, Option<Placement>)>> {
     let words = words.trim().trim_end_matches('.').to_lowercase();
     let layout = if adjust.is_some() { Layout::Full } else { request(&words)? };
+    // The app's own menu does it.
+    if matches!(layout, Layout::Away(_)) { return None; }
     let wins: Vec<_> = window_list().into_iter().filter(|w| w.layer == 0 && w.pid != std::process::id() as i32 && w.rect[2] > 0. && w.rect[3] > 0.).collect();
-    if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. }) && adjust.is_none() && frontmost()? != wins.first()?.pid { return None; }
-    if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. }) && adjust.is_none() && desk.app.is_some() {
+    if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. } | Layout::Away(None)) && adjust.is_none() && frontmost()? != wins.first()?.pid { return None; }
+    if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. } | Layout::Away(None)) && adjust.is_none() && desk.app.is_some() {
         desk.confirm_identity().ok()?;
         if desk.front_window()?.number != wins.first()?.number || !near(desk.window()?.rect()?, wins[0].rect) { return None; }
     }

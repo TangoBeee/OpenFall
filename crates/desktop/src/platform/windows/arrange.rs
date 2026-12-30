@@ -70,7 +70,7 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
         (rect[2] > 0. && rect[3] > 0.).then_some((w, rect))
     }).collect();
     if wins.is_empty() { return None; }
-    if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. }) && adjust.is_none() {
+    if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. } | Layout::Away(None)) && adjust.is_none() {
         let fg = unsafe { GetForegroundWindow() };
         if fg != wins[0].0.hwnd && !is_openfall_hwnd(fg) { return None; }
         if desk.hwnd != 0 {
@@ -78,6 +78,7 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
             if desk.hwnd != wins[0].0.hwnd { return None; }
         }
     }
+    let away = matches!(layout, Layout::Away(_));
     let entries: Vec<Entry> = wins.iter().map(|(w, rect)| Entry {
         name: w.name.clone(),
         title: w.title.clone(),
@@ -102,6 +103,18 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
     }
     Some((|| {
         gate.settle()?;
+        if away {
+            for &(hwnd, ..) in &jobs {
+                gate.check()?;
+                unsafe { ShowWindowAsync(hwnd, 6); } // SW_MINIMIZE
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(800);
+                while unsafe { IsIconic(hwnd) } == 0 {
+                    if std::time::Instant::now() >= end { return Err("The window did not go away.".into()); }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+            return Ok(("Minimized it 👍".into(), None));
+        }
         let _px = PhysicalPixels::new();
         for &(hwnd, old, target) in &jobs {
             gate.check()?;

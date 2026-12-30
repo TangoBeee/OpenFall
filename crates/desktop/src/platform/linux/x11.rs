@@ -673,6 +673,36 @@ pub(super) fn visible_windows(recording: bool) -> Option<(Option<u32>, Vec<(u32,
     Some((active, out))
 }
 
+/// Asks the desktop to put a window out of sight, and looks whether it did.
+pub fn minimize(id: u32) -> bool {
+    (|| {
+        let (c, screen) = x11rb::connect(None).ok()?;
+        let root = c.setup().roots[screen].root;
+        let change = c.intern_atom(false, b"WM_CHANGE_STATE").ok()?.reply().ok()?.atom;
+        let state = c.intern_atom(false, b"WM_STATE").ok()?.reply().ok()?.atom;
+        // IconicState
+        let ask = ClientMessageEvent::new(32, id, change, [3u32, 0, 0, 0, 0]);
+        c.send_event(false, root, Mask::SUBSTRUCTURE_REDIRECT | Mask::SUBSTRUCTURE_NOTIFY, ask).ok()?.check().ok()?;
+        let end = Instant::now() + Duration::from_millis(800);
+        loop {
+            let now = c.get_property(false, id, state, AtomEnum::ANY, 0, 1).ok()?.reply().ok()?.value32().and_then(|mut v| v.next());
+            if now == Some(3) { return Some(()); }
+            if Instant::now() >= end { return None; }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    })().is_some()
+}
+
+/// All that the screens show, side by side as they stand.
+pub fn whole_screen() -> Option<Rgb> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let s = &c.setup().roots[screen];
+    let (w, h) = (s.width_in_pixels, s.height_in_pixels);
+    let image = c.get_image(ImageFormat::Z_PIXMAP, s.root, 0, 0, w, h, u32::MAX).ok()?.reply().ok()?;
+    let plain = matches!(image.depth, 24 | 32) && c.setup().image_byte_order == ImageOrder::LSB_FIRST && image.data.len() == w as usize * h as usize * 4;
+    if plain { Rgb::from_bgra(w as usize, h as usize, &image.data) } else { None }
+}
+
 /// One X11 connection with its atoms interned once for placing a batch of windows.
 pub struct Mover {
     c: RustConnection,

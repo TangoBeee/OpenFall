@@ -17,6 +17,8 @@ pub(super) struct Win {
     pub(super) name: String,
 }
 
+pub(super) fn ordinary(w: &Win) -> bool { belongs_to(w.hwnd) == 0 && class(w.hwnd) != "#32770" }
+
 /// Top-level windows in z-order, front first. Minimized ones only when they are asked for: there is
 /// nothing to read in them.
 pub(super) fn windows(ui: &UIAutomation, minimized: bool) -> Vec<Win> {

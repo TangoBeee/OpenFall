@@ -3,10 +3,13 @@ use crate::platform::arrange::{adjusted, near, plan, request, Entry, Layout};
 pub(super) use crate::platform::arrange::Placement;
 
 pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(Placement, f64)>) -> Option<Result<(String, Option<Placement>)>> {
-    if wayland() { return None; }
     let words = words.trim().trim_end_matches('.').to_lowercase();
     let layout = if adjust.is_some() { Layout::Full } else { request(&words)? };
+    if wayland() {
+        return matches!(layout, Layout::Pair(..)).then(|| Err("This Wayland desktop cannot place two windows by code.".into()));
+    }
     let (active, wins) = x11::arrange_windows()?;
+    let aliases = if let Layout::Pair(a, b) = layout { vec![(a, also_called(a)), (b, also_called(b))] } else { vec![] };
     if wins.is_empty() { return None; }
     if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. } | Layout::Away(None)) && adjust.is_none() {
         if active != Some(wins[0].0) { return None; }
@@ -16,7 +19,7 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
     }
     let away = matches!(layout, Layout::Away(_));
     let entries: Vec<Entry> = wins.iter().map(|(id, _, name, title, rect)| Entry {
-        name: name.clone(),
+        name: aliases.iter().find(|(_, names)| names.iter().any(|n| name.eq_ignore_ascii_case(n))).map_or_else(|| name.clone(), |(app, _)| (*app).into()),
         title: title.clone(),
         number: *id,
         rect: *rect,

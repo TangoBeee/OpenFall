@@ -25,14 +25,19 @@ pub fn bare(text: &str) -> &str {
 
 /// "Open an article on tides in the background": that page is wanted afterwards, only not in front now.
 /// It belongs in the person's own browser, not in a hidden one that closes with the task.
-pub fn opens_behind(text: &str) -> bool {
-    let low = text.trim().to_lowercase();
-    let mut low = low.trim_end_matches(['.', '!']);
+pub fn opens_behind(text: &str) -> bool { behind_target(text).is_some() }
+
+pub(crate) fn behind_target(text: &str) -> Option<&str> {
+    let text = text.trim().trim_end_matches(['.', '!']);
+    let lower = text.to_ascii_lowercase();
+    let mut low = lower.as_str();
     for p in ["please ", "can you ", "could you ", "also "] { low = low.strip_prefix(p).unwrap_or(low); }
     let low = low.strip_suffix(" please").unwrap_or(low);
-    let rest = ["open up ", "open ", "load ", "pull up ", "bring up "].iter().find_map(|v| low.strip_prefix(v));
-    rest.and_then(|r| [" in the background", " in background", " in a background tab", " in the bg"].iter().find_map(|e| r.strip_suffix(e)))
-        .is_some_and(|what| ![" and ", " then ", ", ", ". "].iter().any(|w| what.contains(w)))
+    let rest = ["open up ", "open ", "load ", "pull up ", "bring up "].iter().find_map(|v| low.strip_prefix(v))?;
+    let what = [" in the background", " in background", " in a background tab", " in the bg"].iter().find_map(|e| rest.strip_suffix(e))?;
+    if what.is_empty() || [" and ", " then ", ", ", ". ", "\n"].iter().any(|w| what.contains(w)) { return None; }
+    let at = what.as_ptr() as usize - lower.as_ptr() as usize;
+    Some(&text[at..at + what.len()])
 }
 
 /// True when a request asks to run in the background without taking the front window.

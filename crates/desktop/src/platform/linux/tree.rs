@@ -235,17 +235,20 @@ impl Native {
         self.bus.as_ref().ok_or_else(|| "Attach first".to_string())
     }
     pub(super) fn take(&mut self, bus: Connection, w: Found) -> Result<()> {
+        self.take_window(bus, w, true)
+    }
+    pub(super) fn take_window(&mut self, bus: Connection, w: Found, watch_input: bool) -> Result<()> {
         crate::keep_out::rules().app(&w.name)?;
         self.menus = Default::default();
         if self.win.as_ref() != Some(&w.win) {
             self.remote = None;
         }
-        if wayland() {
-            if self.shortcut.is_none() {
-                self.shortcut = portal::Shortcut::start();
+        if watch_input {
+            if wayland() {
+                if self.shortcut.is_none() { self.shortcut = portal::Shortcut::start(); }
+            } else {
+                self.monitor.get_or_insert_with(x11::Monitor::start);
             }
-        } else {
-            self.monitor.get_or_insert_with(x11::Monitor::start);
         }
         let about = |what| proxy(&bus, &w.app, "org.a11y.atspi.Application").ok().and_then(|p| p.get_property::<String>(what).ok()).unwrap_or_default();
         self.toolkit = about("ToolkitName");

@@ -2322,6 +2322,8 @@ pub fn against(text: &str) -> bool {
 pub fn with_person(request: &str) -> bool {
     let r = format!(" {} ", request.to_lowercase().replace(['’', '\''], "").replace(|c: char| !c.is_alphanumeric(), " ").split_whitespace().collect::<Vec<_>>().join(" "));
     let any = |k: &[&str]| k.iter().any(|k| r.contains(k));
+    if [" against ", " vs ", " versus "].iter().any(|side| r.rsplit_once(side).is_some_and(|(_, who)|
+        matches!(who.trim_start_matches("the ").trim_start_matches("a ").split_whitespace().next(), Some("computer" | "bot" | "ai" | "cpu")))) { return false; }
     (any(&[" play ", " playing ", " game ", " match "]) && any(&[" with me ", " against me ", " vs me ", " versus me ", " me vs ", " me versus ", " me against you ", " you and me ", " you and i ", " me and you ",
         " with us ", " against us ", " both of us ", " the two of us ", " i am white ", " im white ", " i am black ", " im black ", " i play white ", " i play black ", " ill play white ", " ill play black ", " ill be ", " i go first ", " ill go first ", " ill start ", " i start ", " you go first ", " you start ", " take turns ", " my turn ", " your turn "]))
         || any(&[" lets play ", " let us play "]) && (by_turns(&r) || against(&r))

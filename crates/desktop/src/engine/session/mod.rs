@@ -64,6 +64,8 @@ mod shop;
 mod upload;
 #[cfg(target_os = "macos")]
 pub(crate) use upload::{picker_selected, picker_wait};
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) use upload::enter_picker_path;
 mod editor;
 pub(crate) use editor::EditorEnd;
 mod values;
@@ -406,6 +408,8 @@ pub trait Desktop {
     fn resumes(&self, _stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { vec![] }
     /// On platforms without broad folder access, the person picks their resume once.
     fn ensure_resume(&mut self, _gate: &dyn Gate) -> Result<()> { Ok(()) }
+    /// Remember which system pickers already existed before opening one.
+    fn before_system_picker(&mut self) {}
     /// On platforms where the system picker is a separate app, pick the file there directly.
     fn pick_in_system_picker(&mut self, _path: &std::path::Path, _gate: &dyn Gate) -> Result<Option<bool>> { Ok(None) }
     /// The system's window to choose a file is open: tell it where the file is, and take it.
@@ -1551,12 +1555,16 @@ impl Session {
 
     /// Open what is not open yet, then place both. None: one of them is no app of this computer, or has no window that can be placed.
     fn pair_up(&mut self, a: &str, b: &str, gate: &dyn Gate) -> Option<Result<String>> {
-        let known = |s: &Self, n: &str| s.desk.running(n).or_else(|| if s.desk.has_app(n) { s.desk.resolve(n).ok() } else { None });
-        let (a, b) = (known(self, a)?, known(self, b)?);
+        let known = |n: &str| {
+            if n == "browser" { return self.desk.default_browser(); }
+            self.desk.running(n).or_else(|| if self.desk.has_app(n) { self.desk.resolve(n).ok() } else { None })
+        };
+        let (a, b) = (known(a)?, known(b)?);
         if a.eq_ignore_ascii_case(&b) { return None; }
         if self.ticket.is_some() { if let Err(e) = self.claim() { return Some(Err(e)); } }
         let words = format!("put {} left and {} right", a.to_lowercase(), b.to_lowercase());
         let said = || format!("{a} and {b} are side by side.");
+        // Opened first even when they are: that brings both in front of what covers them.
         for app in [&b, &a] {
             if let Err(e) = self.run(&Step::Open { app: app.clone() }, gate) { return Some(Err(e)); }
         }

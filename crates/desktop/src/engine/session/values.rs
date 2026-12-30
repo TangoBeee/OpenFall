@@ -189,7 +189,7 @@ impl Session {
         if self.mode != Mode::Run { return None; }
         let id = self.follow(id)?;
         if let Some(v) = self.give_file(id, to, gate) { return Some(v); }
-        if let Some(v) = self.save_as(id, to, gate) { return Some(v); }
+        if let Some(v) = self.save_as(id, to, text, gate) { return Some(v); }
         let n = self.nodes[self.index(id).ok()?].clone();
         if !n.edit && kind(&n, to).is_none() && n.role == "text" && !super::targets::boxy(&n) {
             return match self.stands_for(&n, to, gate) {

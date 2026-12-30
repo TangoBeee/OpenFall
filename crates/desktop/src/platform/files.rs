@@ -173,7 +173,8 @@ pub fn want(name: &str) -> Option<Want> {
         // The first one that tells more than "a file".
         if matches!(out.kind, Kind::Any | Kind::File) { out.kind = kind; }
     }
-    if out.latest && out.kind == Kind::File && out.words.is_empty() { out.kind = Kind::Of(WORK); }
+    if out.biggest && out.kind == Kind::Any { out.kind = Kind::File; }
+    if out.latest && !out.biggest && out.kind == Kind::File && out.words.is_empty() { out.kind = Kind::Of(WORK); }
     let enough = out.words.iter().map(|w| w.chars().count()).sum::<usize>() > 1 || out.ending.is_some() && !out.words.is_empty() || out.latest && (out.kind != Kind::Any || out.place.is_some());
     enough.then_some(out)
 }
@@ -191,7 +192,7 @@ pub fn request(said: &str) -> Option<(String, Want)> {
     let media = matches!(w.kind, Kind::Of(l) if l == VIDEOS || l == AUDIO);
     if media && w.place.is_none() && w.ending.is_none() { return None; }
     let named = !w.words.is_empty() && (w.kind == Kind::File || w.place.as_deref().and_then(home_folder).is_some() || media);
-    if !paper && !named && !w.certain() && !(w.latest && matches!(w.kind, Kind::Of(_))) { return None; }
+    if !paper && !named && !w.certain() && !(w.latest && matches!(w.kind, Kind::Of(_))) && !(w.biggest && w.place.is_some()) { return None; }
     if rest == lower && !paper && !w.latest { return None; }
     if paper {
         w.words = vec!["resume".into()];
@@ -338,7 +339,8 @@ pub fn rank(want: &Want, all: Vec<Found>, home: &Path, now: u64) -> Vec<Found> {
     out.sort_by_cached_key(|f| {
         if want.latest {
             let time = f.changed.max(f.added);
-            let order = if want.biggest { u64::MAX - f.size } else if want.oldest { if time == 0 { u64::MAX } else { time } } else { u64::MAX - time };
+            if want.biggest { return (0, 0, u64::MAX - f.size, Reverse(time), f.path.clone()); }
+            let order = if want.oldest { if time == 0 { u64::MAX } else { time } } else { u64::MAX - time };
             return (f.project as u8, f.fit, order, Reverse(time), f.path.clone());
         }
         let days = |t: u64| (now.saturating_sub(t) / 86_400).min(3000);
@@ -608,4 +610,15 @@ fn stuck_index_and_walk_cannot_hold_the_request() {
     let both = [stalled(false), stalled(true)];
     for worker in both { worker.join().unwrap(); }
     assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+
+#[test]
+fn biggest_means_size_for_any_file_in_the_folder() {
+    let (_, want) = request("The biggest file in Drafts").unwrap();
+    assert_eq!(want.kind, Kind::File);
+    let home = Path::new("home");
+    let file = |name, size| Found { path: home.join(name), size, ..Default::default() };
+    let ranked = rank(&want, vec![file("Drafts/page.txt", 5), file("Drafts/projects/export.bin", 20), file("Elsewhere/backup.bin", 100)], home, 0);
+    assert_eq!(ranked[0].path, home.join("Drafts/projects/export.bin"));
 }

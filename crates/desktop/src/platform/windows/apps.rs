@@ -172,6 +172,44 @@ pub fn open_url_os(url: &str, app: Option<&str>) -> Result<()> {
     Command::new(path).arg(url).spawn().map(|_| ()).map_err(err)
 }
 
+pub(super) fn open_behind(url: &str, app: Option<&str>) -> Result<()> {
+    use ::windows::{core::PCWSTR, Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNOACTIVATE}};
+    let executable = app.map(|a| {
+        let exe = browser_exe(a).ok_or("app not installed, or it cannot open links")?;
+        app_path(exe).ok_or("app not installed")
+    }).transpose()?;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let address = wide(url);
+    let file = executable.as_ref().map(|p| {
+        use std::os::windows::ffi::OsStrExt;
+        p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>()
+    });
+    let args = wide(&format!("\"{url}\""));
+    let _turn = crate::engine::acting_lock::focus(false)?;
+    let front = unsafe { GetForegroundWindow() };
+    let pid = owner(front);
+    if pid == 0 { return Err("Could not identify the front window.".into()); }
+    let opened = unsafe {
+        ShellExecuteW(None, PCWSTR::null(), PCWSTR(file.as_ref().unwrap_or(&address).as_ptr()),
+            if file.is_some() { PCWSTR(args.as_ptr()) } else { PCWSTR::null() }, PCWSTR::null(), SW_SHOWNOACTIVATE)
+    };
+    if opened.0 as isize <= 32 { return Err("The browser did not open the page".into()); }
+    let end = Instant::now() + Duration::from_millis(1200);
+    let browser = app.map(str::to_owned).or_else(default_browser_os);
+    while Instant::now() < end && !crate::ui::show::stopped() {
+        let now = unsafe { GetForegroundWindow() };
+        if now != front {
+            let name = process(owner(now)).ok().and_then(|(_, p)| Some(app_name(p.file_stem()?.to_str()?, "")));
+            if name.as_ref().zip(browser.as_ref()).is_none_or(|(a,b)| !a.eq_ignore_ascii_case(b)) { break; }
+            if owner(front) != pid { return Err("The original window closed.".into()); }
+            unsafe { SetForegroundWindow(front); }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if unsafe { GetForegroundWindow() } == front { Ok(()) }
+    else { Err("The page was opened, but the original window could not be kept in front.".into()) }
+}
+
 /// Open a file, a folder or a page of the settings ("ms-settings:bluetooth").
 pub(super) fn show(what: &str) -> Result<()> {
     Command::new("explorer.exe").arg(what).spawn().map(|_| ()).map_err(err)

@@ -404,6 +404,14 @@ impl Session {
             self.place_failed = false;
             return Ok(opened);
         }
+        let window = browser.clone().or_else(|| self.desk.default_browser().and_then(|b| self.desk.resolve(&b).ok()));
+        if let Some(b) = window.as_deref().filter(|_| !self.background) { crate::keep_out::rules().app(b)?; }
+        if !self.background && self.mode == Mode::Run && self.results.is_none() && crate::ui::tasks::opens_behind(&self.user_request) && self.desk.open_behind(&site.url, browser.as_deref())? {
+            self.opened.insert(bare(&site.host).to_owned());
+            self.last_act = Some(Instant::now());
+            let b = window.as_deref().unwrap_or("the browser");
+            return Ok(json!({"verified": true, "note": format!("Opened in {b}, which was not brought to the front. It cannot be seen from here and need not be: if that was all, end with done.")}));
+        }
         // Know the browser by name even when it is the default one: the person may be in
         // another app by the time its window comes.
         #[cfg(feature = "realtime")]
@@ -411,9 +419,7 @@ impl Session {
             && browser.as_deref().map_or_else(|| crate::browser::web::default_browser().is_some(), |b| crate::browser::web::executable(b).is_some()) {
             self.enable_background(&self.user_request.clone());
         }
-        let window = browser.clone().or_else(|| self.desk.default_browser().and_then(|b| self.desk.resolve(&b).ok()));
         if let Some(b) = window.as_deref().filter(|_| !self.background) {
-            crate::keep_out::rules().app(b)?;
             if let Some(v) = self.stay(b, &site, gate)? { return Ok(v); }
             // A tab that was only read in is led on to the next site: no row of left-over tabs.
             if self.results.is_none() && app.is_none() && self.reads_on_here(b) {
@@ -445,12 +451,6 @@ impl Session {
         }
         self.sought = crate::net::results::sought(&url);
         let tabs = if self.begun.is_some() { self.tabs_before() } else { None };
-        if !self.background && self.results.is_none() && self.mode == Mode::Run && crate::ui::tasks::opens_behind(&self.user_request) && self.desk.open_behind(&url, browser.as_deref())? {
-            self.opened.insert(bare(&site.host).to_owned());
-            self.last_act = Some(Instant::now());
-            let b = window.as_deref().unwrap_or("the browser");
-            return Ok(json!({"verified": true, "note": format!("Opened in {b}, which was not brought to the front. It cannot be seen from here and need not be: if that was all, end with done.")}));
-        }
         self.desk.open_url(&url, browser.as_deref())?;
         #[cfg(feature = "realtime")]
         if self.background {
@@ -757,6 +757,29 @@ mod tests {
         fn check(&self) -> Result<()> { Ok(()) }
         fn ask(&self, _: &str, _: &str) -> Result<()> { Ok(()) }
     }
+    #[test]
+    fn opening_behind_leaves_the_attached_browser_alone() {
+        struct Browser;
+        impl Desktop for Browser {
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn app(&self) -> String { "Firefox — Board".into() }
+            fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+            fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { unreachable!() }
+            fn open_url(&mut self, _: &str, _: Option<&str>) -> Result<()> { panic!("Foreground launch") }
+            fn open_behind(&mut self, url: &str, _: Option<&str>) -> Result<bool> {
+                assert_eq!(url, "https://board.example/");
+                Ok(true)
+            }
+        }
+        let mut s = Session::new(Box::new(Browser), false);
+        s.user_request = "Open board.example in the background".into();
+        s.attached = true;
+        let out = s.goto("https://board.example/", None, "", &Allow).unwrap();
+        assert_eq!(out["verified"], true);
+        assert_eq!(s.desk.app(), "Firefox — Board");
+    }
+
     #[test]
     fn the_first_page_can_wake_a_read() {
         struct Page(usize);

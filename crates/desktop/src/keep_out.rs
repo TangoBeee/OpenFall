@@ -201,6 +201,7 @@ impl Desktop for Guard<'_> {
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { self.inner.allow_folders() }
     fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { self.inner.resumes(stop) }
     fn ensure_resume(&mut self, gate: &dyn Gate) -> Result<()> { self.inner.ensure_resume(gate) }
+    fn before_system_picker(&mut self) { if self.here().is_ok() { self.inner.before_system_picker(); } }
     fn pick_in_system_picker(&mut self, path: &std::path::Path, gate: &dyn Gate) -> Result<Option<bool>> { self.inner.pick_in_system_picker(path, gate) }
     fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.here()?; self.inner.path_for_window(path, had, gate) }
     fn file_field(&self, index: usize, path: bool) -> bool { self.inner.file_field(index, path) }

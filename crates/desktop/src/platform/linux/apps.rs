@@ -132,13 +132,21 @@ pub fn default_browser_os() -> Option<String> {
 }
 
 /// `xdg-open url`, or the named browser's launcher with the url.
-pub fn open_url_os(url: &str, app: Option<&str>) -> Result<()> {
+pub fn open_url_os(url: &str, app: Option<&str>) -> Result<()> { launch_url(url, app, false) }
+pub(super) fn open_url_without_activation(url: &str, app: Option<&str>) -> Result<()> { launch_url(url, app, true) }
+
+fn launch_url(url: &str, app: Option<&str>, behind: bool) -> Result<()> {
+    let launcher = |name| {
+        let mut cmd = Command::new(name);
+        if behind { cmd.env_remove("DESKTOP_STARTUP_ID").env_remove("XDG_ACTIVATION_TOKEN"); }
+        cmd
+    };
     let Some(app) = app else {
-        return quiet(Command::new("xdg-open").arg(url)).then_some(()).ok_or_else(|| "The browser did not open the page".into());
+        return quiet(launcher("xdg-open").arg(url)).then_some(()).ok_or_else(|| "The browser did not open the page".into());
     };
     let name = resolve_name(app)?;
     let id = desktop_id(&name).ok_or("app not installed")?;
-    let ok = Command::new("gtk-launch").arg(id).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+    let ok = launcher("gtk-launch").arg(id).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .status().is_ok_and(|s| s.success());
     ok.then_some(()).ok_or_else(|| format!("{name} did not open the page"))
 }

@@ -477,7 +477,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     // A game that draws itself is played live, without being told to; not again where that just ended.
     let (mut to_play, mut played_at) = (false, None::<String>);
     // A sketch did not come about, so what is drawn is looked at before it counts as finished.
-    let mut refused = false;
+    let mut refused = Vec::<String>::new();
     // How often a start was left to what plays.
     let mut begun_there = 0;
     // It could not be begun by itself: then the model is asked, as for anything else.
@@ -1322,6 +1322,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                 }
                                 // What it said is known only now, and it may be what was asked for.
                                 followed |= v["output"].as_str().is_some_and(|o| !o.is_empty());
+                                // Drawn after all, in the same or in other places; or it saw what was missing, and put that right.
+                                if let Step::Sketch { shapes, .. } = &step { if looked_over { refused.clear(); } else { refused.retain(|s| !craft::same_things(s, shapes)); } }
                                 if let Some(p) = picture { (drew, sketched, spared) = (true, true, None); there_now.push(p); }
                                 if matches!(step, Step::CopyType) {
                                     (typed, copied) = (true, true);
@@ -1398,7 +1400,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                             } else if !crate::engine::session::left_out(&e) { (unverified, failed) = (unverified + 1, turn); }
                             feedback.push(format!("✗ {label}: {e}"));
                             // A part of the picture is missing now, whatever is drawn after it.
-                            refused |= matches!(step, Step::Sketch { .. });
+                            if let Step::Sketch { shapes, .. } = &step {
+                                if !looked_over && !refused.contains(shapes) { refused.push(shapes.clone()); }
+                            }
                             halted = true;
                             if e.starts_with("Denied") || e.starts_with("Paused") {
                                 return Err(crate::providers::redact::scrub(e));
@@ -1719,21 +1723,23 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // Small models would go on improving it for ever. One correction is enough for a new picture, and
         // when that one failed the picture is still there.
         retouched += usize::from(touched && looked_over);
+        let partial = !refused.is_empty() && crafts.0;
         let pure = craft::nothing_else(&session.user_request) && !session.recolours();
-        if drew && !gate.waiting() && (retouched > 3 || pure && retouched > 0 && (halted || ending.is_none())) {
+        if drew && !partial && !gate.waiting() && (retouched > 3 || pure && retouched > 0 && (halted || ending.is_none())) {
             let msg = summary(PICTURE, verified, unverified, started);
             session.finish(&msg);
             return Ok(Outcome { message: msg, ok: true });
         }
         // All of a new picture is there, each part in its colour, and by its own word nothing is missing. A
         // second look has never made such a one better: it was done again, or drawn twice.
-        let all_there = drew && pure && !refused && !looked_over && !halted && unverified == 0 && !gate.waiting() && matches!(&ending, Some((true, text)) if !guard::unfinished(text) && !guard::gave_up(text) && !guard::next_step(text)) && session.unpainted().is_empty();
+        let all_there = drew && pure && !partial && !looked_over && !halted && unverified == 0 && !gate.waiting() && matches!(&ending, Some((true, text)) if !guard::unfinished(text) && !guard::gave_up(text) && !guard::next_step(text)) && session.unpainted().is_empty();
         // Any other is looked at once before it counts as finished, and touched up once at most.
-        if (sketched || drew && refused) && !all_there && !looked_over && model.sees() && session.mode == Mode::Run && ending.as_ref().is_none_or(|(done, _)| *done) && !gate.waiting() {
+        if (sketched || drew && partial) && !all_there && !looked_over && model.sees() && session.mode == Mode::Run && ending.as_ref().is_none_or(|(done, _)| *done) && !gate.waiting() {
             (ending, looked_over) = (None, true);
             let white = session.unpainted();
             let white = if white.is_empty() { String::new() } else if session.recolours() { format!(" Parts that have no colour yet, as x y w h: {}. If one of them belongs to what is meant, give it a colour now, with sketch and that box.", white.join("; ")) } else { format!(" Closed shapes that are still white, at these pixels: {}. If one should have a colour, sketch a small box there with \"dot 50 50 red\".", white.join(", ")) };
             feedback.push(format!("(This is what it looks like now. Fix only what is clearly wrong or missing, once, then done.{white} If it is fine, just write done.)"));
+            if partial { feedback.push(format!("(These lines were refused and are not in the picture: {}. Draw them now.)", clip(&refused.join(" / "), 500))); }
         }
         if !unloaded && session.mode == Mode::Run && (acted || !guard::asks(request)) && ending.as_ref().is_some_and(|(_, text)| guard::not_loaded(text) && !guard::declines(text)) {
             (ending, unloaded) = (None, true);
@@ -2104,6 +2110,10 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             } else if done && !halted && !drew && !nudged_draw && session.mode == Mode::Run {
                 nudged_draw = true;
                 feedback.push(if crafts.0 { "(done ignored: nothing has been drawn yet. Draw it now with sketch x y w h \"shapes\", in the drawing area.)" } else { "(done ignored: the request asks for a drawing, but nothing was drawn. Use draw arrow/box/circle/underline/text on the element ids now; find is not drawing.)" }.into());
+            } else if done && !halted && partial && session.mode == Mode::Run {
+                let msg = "I couldn't confirm the whole drawing. Some of the requested lines didn't go through.".to_string();
+                session.finish(&msg);
+                return Ok(Outcome { message: msg, ok: false });
             // Whatever it says: nobody can see a picture.
             } else if done && !halted && blank && !drew && session.mode == Mode::Run {
                 let msg = format!("Stopped: {} did not take my lines, so nothing is drawn. Another drawing app or website may work.", clip(&session.app(), 60));
@@ -2182,7 +2192,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             }
             if attempts.count > 3 {
                 // What is there counts, also when the last touches did nothing.
-                let picture = drew && crafts.0 && craft::nothing_else(&session.user_request);
+                let picture = drew && !partial && crafts.0 && craft::nothing_else(&session.user_request);
                 let msg = if picture && !session.recolours() { summary(PICTURE, verified, unverified, started) }
                     else if picture { summary("I coloured what I could 🎨 A part of it did not take its colour. Which one shall I try again?", verified, unverified, started) }
                     else if other_deed { "I couldn’t find a way to do exactly that here, so I pressed nothing else in its place.".to_string() }

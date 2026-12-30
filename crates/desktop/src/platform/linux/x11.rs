@@ -100,11 +100,13 @@ fn pixels(pid: u32, title: &str, rect: [f64; 4]) -> Option<(Rgb, [f64; 4])> {
 /// Send a left click to an X11 window without moving the real pointer.
 /// Fails with NO_BACKGROUND if X11 cannot deliver it; the caller checks whether the screen changed.
 pub fn background_click(pid: u32, title: &str, rect: [f64; 4], x: i32, y: i32) -> Result<()> {
-    exposed(pid, title, rect, x, y).ok_or("Cannot confirm the attached window is under that point")?;
     let (c, screen) = x11rb::connect(None).map_err(|_| super::NO_BACKGROUND)?;
     let root = c.setup().roots[screen].root;
     let (mut target, _) = window(&c, root, pid, title, Some(rect)).ok_or(super::NO_BACKGROUND)?;
     let (rx, ry) = (i16::try_from(x).map_err(|_| super::NO_BACKGROUND)?, i16::try_from(y).map_err(|_| super::NO_BACKGROUND)?);
+    if let Some(top) = cover_at(&c, root, target, rx, ry)? {
+        return Err(super::super::covered(&covering_name(&c, top, rx, ry, root)));
+    }
     let mut tr = c.translate_coordinates(root, target, rx, ry).map_err(|_| super::NO_BACKGROUND)?
         .reply().map_err(|_| super::NO_BACKGROUND)?;
     for _ in 0..16 {
@@ -160,10 +162,37 @@ pub fn raise(pid: u32, title: &str) -> Option<()> {
     let root = c.setup().roots[screen].root;
     let (id, _) = window(&c, root, pid, title, None)?;
     let active = c.intern_atom(true, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
-    // 2: it comes from a tool that acts for the person, and not from the app itself.
+    request_front(&c, root, active, id)
+}
+
+fn request_front(c: &impl Connection, root: u32, active: u32, id: u32) -> Option<()> {
     let ask = ClientMessageEvent::new(32, id, active, [2u32, 0, 0, 0, 0]);
-    let sent = c.send_event(false, root, Mask::SUBSTRUCTURE_REDIRECT | Mask::SUBSTRUCTURE_NOTIFY, ask).ok()?.check();
-    sent.ok()
+    c.send_event(false, root, Mask::SUBSTRUCTURE_REDIRECT | Mask::SUBSTRUCTURE_NOTIFY, ask).ok()?.check().ok()
+}
+
+pub(super) fn keep_front(app: Option<&str>, launch: impl FnOnce() -> Result<()>) -> Result<()> {
+    let _turn = crate::engine::acting_lock::focus(false)?;
+    let missing = "Could not identify the front window.";
+    let (c, screen) = x11rb::connect(None).map_err(|_| missing)?;
+    let root = c.setup().roots[screen].root;
+    let active = c.intern_atom(true, b"_NET_ACTIVE_WINDOW").ok().and_then(|q| q.reply().ok()).map(|r| r.atom).filter(|&a| a != 0).ok_or(missing)?;
+    let current = || c.get_property(false, root, active, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?.value32()?.next().filter(|&id| id != 0);
+    let browser = app.map(str::to_owned).or_else(super::default_browser_os);
+    let front = current().ok_or(missing)?;
+    launch()?;
+    let end = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < end && !crate::ui::show::stopped() {
+        if let Some(now) = current().filter(|&id| id != front) {
+            let name = window_app_name(&c, now);
+            let expected = browser.as_ref().is_some_and(|b| {
+                name.eq_ignore_ascii_case(b) || super::also_called(b).iter().any(|n| name.eq_ignore_ascii_case(n))
+            });
+            if !expected || request_front(&c, root, active, front).is_none() { break; }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if current() == Some(front) { Ok(()) }
+    else { Err("The page was opened, but the original window could not be kept in front.".into()) }
 }
 
 /// Ask the window manager to close every top-level X11 window belonging to `pid`.
@@ -243,24 +272,36 @@ fn window(c: &impl Connection, root: u32, pid: u32, title: &str, rect: Option<[f
 
 // The isolated frame cannot show an overlapping app. Check the actual
 // topmost root child at the click point, allowing for WM reparenting.
-pub fn exposed(pid: u32, title: &str, rect: [f64; 4], x: i32, y: i32) -> Option<()> {
-    let (c, screen) = x11rb::connect(None).ok()?;
-    let root = c.setup().roots[screen].root;
-    let id = window(&c, root, pid, title, Some(rect))?.0;
-    on_top(&c, root, id, x.try_into().ok()?, y.try_into().ok()?)
+pub(super) fn covered_by(pid: u32, title: &str, rect: [f64; 4], x: i16, y: i16) -> Option<String> {
+    let check = || {
+        let (c, screen) = x11rb::connect(None).ok()?;
+        let root = c.setup().roots[screen].root;
+        let id = window(&c, root, pid, title, Some(rect))?.0;
+        Some(cover_at(&c, root, id, x, y).ok()?.map(|top| covering_name(&c, top, x, y, root)))
+    };
+    check().unwrap_or_else(|| Some(String::new()))
 }
-fn on_top(c: &impl Connection, root: u32, mut id: u32, x: i16, y: i16) -> Option<()> {
-    let top = c.translate_coordinates(root, root, x, y).ok()?.reply().ok()?.child;
+
+fn cover_at(c: &impl Connection, root: u32, mut id: u32, x: i16, y: i16) -> Result<Option<u32>> {
+    let check = || "Could not find the window under that point.".to_owned();
+    let top = c.translate_coordinates(root, root, x, y).map_err(|_| check())?.reply().map_err(|_| check())?.child;
     for _ in 0..16 {
-        if id == top {
-            return Some(());
-        }
-        id = c.query_tree(id).ok()?.reply().ok()?.parent;
-        if id == root {
-            break;
-        }
+        if id == top { return Ok(None); }
+        id = c.query_tree(id).map_err(|_| check())?.reply().map_err(|_| check())?.parent;
+        if id == root { break; }
     }
-    None
+    Ok(Some(top))
+}
+
+fn covering_name(c: &impl Connection, mut id: u32, x: i16, y: i16, root: u32) -> String {
+    for _ in 0..16 {
+        if id == 0 { break; }
+        let name = window_app_name(c, id);
+        if !name.is_empty() { return name; }
+        let child = c.translate_coordinates(root, id, x, y).ok().and_then(|q| q.reply().ok()).map(|r| r.child);
+        id = child.unwrap_or(0);
+    }
+    String::new()
 }
 
 /// One window for as long as live control has it. All goes through a single connection: a look or a
@@ -323,7 +364,18 @@ impl Held {
         Some([at.dst_x as f64, at.dst_y as f64, size.width as f64, size.height as f64])
     }
     /// Is it this window that is seen, and would be clicked, at this place of the screen?
-    pub fn seen_at(&self, x: i16, y: i16) -> bool { on_top(&self.c, self.root, self.id, x, y).is_some() }
+    pub fn covered_by(&self, x: i16, y: i16) -> Option<String> {
+        match cover_at(&self.c, self.root, self.id, x, y) {
+            Ok(None) => None,
+            Ok(Some(id)) => Some(covering_name(&self.c, id, x, y, self.root)),
+            Err(_) => Some(String::new()),
+        }
+    }
+    pub fn raise_for_pointer(&self) {
+        if request_front(&self.c, self.root, self.active, self.id).is_some() {
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
     pub fn pointer(&self) -> Option<(i16, i16)> {
         let p = self.c.query_pointer(self.root).ok()?.reply().ok()?;
         p.same_screen.then_some((p.root_x, p.root_y))

@@ -257,6 +257,42 @@ pub enum Mouse {
     Up,
 }
 
+#[cfg(any(test, windows, target_os = "linux"))]
+fn covered(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    if name.trim().is_empty() { "Another window covers that point".into() }
+    else { format!("Another window covers that point: one of {name}") }
+}
+
+#[cfg(any(test, windows, target_os = "linux"))]
+fn check_pointer(what: Mouse, cover: impl Fn() -> Option<String>, raise: impl FnOnce()) -> Result<()> {
+    if !matches!(what, Mouse::Down | Mouse::Drag) { return Ok(()); }
+    let Some(name) = cover() else { return Ok(()) };
+    if what == Mouse::Down {
+        raise();
+        return cover().map_or(Ok(()), |name| Err(covered(&name)));
+    }
+    Err(covered(&name))
+}
+
+#[test]
+fn only_a_press_raises_a_covered_window() {
+    use std::cell::Cell;
+    let raised = Cell::new(0);
+    let cover = || (raised.get() == 0).then(|| "Oak".to_owned());
+    let raise = || raised.set(raised.get() + 1);
+    for event in [Mouse::Move, Mouse::Up] {
+        assert!(check_pointer(event, || panic!("Move and release never check coverage"), raise).is_ok());
+    }
+    assert_eq!(check_pointer(Mouse::Drag, cover, raise).unwrap_err(), "Another window covers that point: one of Oak");
+    assert_eq!(raised.get(), 0);
+    assert!(check_pointer(Mouse::Down, cover, raise).is_ok());
+    assert_eq!(raised.get(), 1);
+    assert_eq!(check_pointer(Mouse::Down, || Some("Elm\n".into()), raise).unwrap_err(), "Another window covers that point: one of Elm");
+    assert_eq!(raised.get(), 2);
+    assert_eq!(covered("\n"), "Another window covers that point");
+}
+
 // Keep the last attempted position so a failed move or stop still releases there.
 struct Held<'a> {
     send: &'a dyn Fn(Mouse, Point, i64) -> Result<()>,

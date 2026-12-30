@@ -191,3 +191,34 @@ fn the_same_end_is_not_refused_for_ever() {
     assert!(!out.ok && out.message.contains("has not started"), "{}", out.message);
     assert!(told.len() == 4 && told[3].contains("something on it leads on"), "{:?}", told.last());
 }
+
+#[test]
+fn progress_in_the_value_counts() { export_progress(false); }
+
+#[test]
+fn a_missed_read_does_not_end_an_export() { export_progress(true); }
+
+fn export_progress(missed: bool) {
+    struct Progress(usize, bool);
+    impl Desktop for Progress {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { "Cutroom".into() }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { panic!() }
+        fn read(&mut self) -> Result<Vec<Node>> {
+            self.0 += 1;
+            if self.0 == 2 && self.1 { return Err("Sheet changing".into()); }
+            let mut page = if self.1 { vec![] } else { vec![Node::new("s", "text", "", "Saving changes…")] };
+            if self.0 > 3 { page.push(Node::new("end", "text", "Export finished", "")); }
+            else if self.1 { page.push(Node::new("e", "heading", "Exporting…", "")); }
+            else { page.push(Node::new("e", "text", "", "Exporting…")); }
+            Ok(page)
+        }
+    }
+    let mut s = Session::new(Box::new(Progress(0, missed)), false);
+    s.load_for = Duration::from_secs(1);
+    s.observe(None, &Allow).unwrap();
+    let result = s.until_over(&["Saving changes…".into()], &Allow).unwrap();
+    assert_eq!(result, Some(("Exporting…".into(), true)));
+    assert!(s.rows().join(" ").contains("Export finished"));
+}

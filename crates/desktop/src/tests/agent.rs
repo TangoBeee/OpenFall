@@ -1693,3 +1693,62 @@ fn long_task_turns() {
     eprintln!("Context tokens at steps 10 and 500: {n:?}");
     assert!(n[0].abs_diff(n[1]) * 5 <= n[0]);
 }
+
+#[test]
+fn a_slow_upload_needs_more_than_the_old_button_or_a_similar_file() {
+    struct Form(usize);
+    impl Desktop for Form {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { "Forms".into() }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn home(&self) -> Option<std::path::PathBuf> { Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/form-{}", std::process::id()))) }
+        fn read(&mut self) -> Result<Vec<Node>> {
+            let mut nodes = vec![control("b", "button", "Upload portfolio", "", 50.)];
+            if self.0 > 0 {
+                self.0 += 1;
+                nodes.push(control("f", "text", if self.0 < 4 { "portfolio-old.pdf" } else { "portfolio.pdf" }, "", 90.));
+            }
+            Ok(nodes)
+        }
+        fn upload_file(&mut self, _: usize, _: &std::path::Path) -> Result<bool> { self.0 = 1; Ok(true) }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { panic!() }
+    }
+    let home = Form(0).home().unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let path = home.join("portfolio.pdf");
+    std::fs::write(&path, "sample").unwrap();
+    let mut s = Session::new(Box::new(Form(0)), false);
+    s.user_request = "upload portfolio.pdf".into();
+    s.observe(None, &Allow).unwrap();
+    let result = s.run(&Step::Fill { id: 1, text: "~/portfolio.pdf".into() }, &Allow);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(home).unwrap();
+    assert_eq!(result.unwrap()["verified"], true);
+    assert!(s.rows().join(" ").contains("portfolio.pdf"));
+}
+
+#[test]
+fn a_save_sheet_replaced_after_folder_selection_takes_the_name() {
+    struct Save(bool, String);
+    impl Desktop for Save {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { "Studio".into() }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn instance(&self) -> Result<Option<crate::platform::Identity>> {
+            Ok(Some(crate::platform::Identity::new(1, 1, "Studio".into(), self.0.to_string())))
+        }
+        fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![control("n", "textfield", "Save As", &self.1, 60.)]) }
+        fn file_field(&self, _: usize, path: bool) -> bool { !path }
+        fn rebind(&mut self) -> Result<()> { Ok(()) }
+        fn save_folder(&mut self, _: &str, _: &dyn Gate) -> Result<bool> { self.0 = true; Ok(true) }
+        fn perform(&mut self, _: Option<usize>, op: &Op) -> Result<()> {
+            if let Op::Fill(t) = op { assert_eq!(t, "drawing.pdf"); self.1 = t.clone(); }
+            Ok(())
+        }
+    }
+    let mut s = Session::new(Box::new(Save(false, String::new())), false);
+    s.user_request = "save drawing.pdf".into();
+    s.observe(None, &Allow).unwrap();
+    let text = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target").join("drawing.pdf").display().to_string();
+    assert_eq!(s.run(&Step::Fill { id: 1, text }, &Allow).unwrap()["verified"], true);
+}

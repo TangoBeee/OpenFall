@@ -97,13 +97,15 @@ pub(super) fn working(n: &Node) -> bool {
     matches!(n.role.as_str(), "progressbar" | "progressindicator" | "busyindicator") || n.name.trim().to_lowercase().starts_with("loading")
 }
 
+fn progress_text(n: &Node) -> &str { if n.name.trim().is_empty() { n.value.trim() } else { n.name.trim() } }
+
 /// Does this say that something was begun which ends by itself: "Exporting…", "Saving 3 files...", "Uploading 40%"?
 /// Not what goes on until it is stopped, such as a recording, not what a page loads by itself, and not the
 /// title of a text that was cut short: "Saving money when you travel by…".
 pub(super) fn under_way(n: &Node) -> bool {
     const WORKS: &[&str] = &["export", "sav", "upload", "download", "send", "submit", "process", "render", "import", "convert", "creat", "generat", "publish", "post", "install", "updat", "copy", "mov", "delet", "remov", "prepar", "print", "deploy", "encod", "compress", "archiv",
         "pay", "plac", "book", "verif", "calculat", "analy", "finali", "apply", "restor", "duplicat", "merg", "scan", "extract", "optimi", "transcod", "zipp", "unzipp", "compil", "test", "runn", "finish", "complet", "working"];
-    let t = if n.name.trim().is_empty() { &n.value } else { &n.name }.trim().to_lowercase();
+    let t = progress_text(n).to_lowercase();
     let first = t.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
     !n.toolbar && !n.edit && n.role != "link" && t.chars().count() < 40 && t.split_whitespace().count() <= 4
         && (t.starts_with("please wait") || first.ends_with("ing") && WORKS.iter().any(|w| first.starts_with(w)) && (t.ends_with('…') || t.ends_with("...") || t.contains('%')))
@@ -117,7 +119,7 @@ fn work_in_progress_is_told_from_a_title() {
 }
 impl Session {
     /// The signs of work in progress that stand on the screen: "Exporting…".
-    pub fn going_on(&self) -> Vec<String> { self.nodes.iter().filter(|n| under_way(n)).map(|n| n.name.trim().to_owned()).collect() }
+    pub fn going_on(&self) -> Vec<String> { self.nodes.iter().filter(|n| under_way(n)).map(|n| progress_text(n).to_owned()).collect() }
     /// Something that this request began is still going on. Wait for its end: what it was called, and whether it is
     /// over now. `before` are the signs that were there when the request came. A sign that stays as it is and
     /// has neither a bar nor a dialog of its own may be anything: that one is not waited for as long.
@@ -141,8 +143,14 @@ impl Session {
                 self.show.status(&format!("{label} ({secs}s)"));
             }
             gate.sleep(Duration::from_millis(120))?;
-            let Ok(now) = self.sync_instance().and_then(|_| self.read(gate)) else { gate.check()?; break };
-            let on = now.iter().find(|n| under_way(n) && !before.iter().any(|b| b == n.name.trim()));
+            // Its window may close with the end of the work: that is an end as well.
+            let now = match self.sync_instance().and_then(|_| self.read(gate)) {
+                Ok(now) => now,
+                Err(e) if !crate::agent::over(&e) && begun.elapsed() < self.load_for => { gate.check()?; quiet = 0; continue; }
+                Err(e) if crate::agent::over(&e) => return Err(e),
+                Err(_) => break,
+            };
+            let on = now.iter().find(|n| under_way(n) && !before.iter().any(|b| b == progress_text(n)));
             let sure = on.is_some_and(|n| n.layer.is_some()) || now.iter().any(|n| matches!(n.role.as_str(), "progressbar" | "progressindicator" | "busyindicator"));
             quiet = if on.is_some() { 0 } else { quiet + 1 };
             self.adopt(now);

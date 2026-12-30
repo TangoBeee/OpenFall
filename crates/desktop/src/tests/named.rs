@@ -511,3 +511,9 @@ fn the_person_plays_the_other_side() {
     assert!(p[0].contains("The person plays the other side") && p[1].contains("They: black pawn e7 → e5. It is your turn."), "{all}");
     assert_eq!(g.borrow().presses.join(" "), "e2 e4 d1 h5 f1 c4", "{all}");
 }
+
+#[test]
+fn lets_play_against_the_computer_does_not_wait_for_the_person() {
+    let (_, p, ..) = play_it(Chess { mate: 1, ..Chess::new(MATE) }, "let's play chess against the computer", &Allow, vec!["move e2 e4", "done \"I won\""]);
+    assert!(!p[0].contains("The person plays the other side"));
+}

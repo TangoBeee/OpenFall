@@ -152,6 +152,7 @@ impl Desktop for Hybrid {
     fn let_in(&mut self, app: &str) -> bool { self.native.let_in(app) }
     fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { self.native.resumes(stop) }
     fn ensure_resume(&mut self, gate: &dyn Gate) -> Result<()> { self.native.ensure_resume(gate) }
+    fn before_system_picker(&mut self) { if !self.in_browser() && !self.background { self.native.before_system_picker(); } }
     fn pick_in_system_picker(&mut self, path: &std::path::Path, gate: &dyn Gate) -> Result<Option<bool>> { self.native.pick_in_system_picker(path, gate) }
     fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.native.path_for_window(path, had, gate) }
     fn file_field(&self, index: usize, path: bool) -> bool { !self.in_browser() && !self.background && self.native.file_field(index, path) }

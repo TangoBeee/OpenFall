@@ -120,12 +120,15 @@ impl Hands for Quick {
         if !within(&self.x.at, at) { return Err("That point is outside the window".into()); }
         self.front()?;
         let p = (at.0.round() as i16, at.1.round() as i16);
-        if what != Mouse::Down { return self.put(p); }
+        if what != Mouse::Down {
+            crate::platform::check_pointer(what, || self.x.covered_by(p.0, p.1), || {})?;
+            return self.put(p);
+        }
         // A game that holds the pointer takes the button where it is. Moving it would turn the view.
         let ours = self.pointer.placed() || !self.x.no_pointer();
         if ours { self.put(p)?; }
         let Some((x, y)) = self.x.pointer().filter(|now| !ours || now.0.abs_diff(p.0) < 3 && now.1.abs_diff(p.1) < 3) else { return Err("The pointer does not get to that point".into()) };
-        if !self.x.seen_at(x, y) { return Err("Another window covers that point".into()); }
+        crate::platform::check_pointer(what, || self.x.covered_by(x, y), || self.x.raise_for_pointer())?;
         self.button = Some(right);
         self.x.send(4, if right { 3 } else { 1 }, (0, 0))
     }

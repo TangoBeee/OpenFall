@@ -907,3 +907,12 @@ fn a_real_drawing_is_not_only_marked() {
     assert!(said[0].contains("sketch x y w h") && !said[0].contains("copytype") && said[1].contains("only marks the screen"), "{}", said[1]);
     assert!(out.is_ok_and(|o| o.ok) && w.lock().unwrap().log.contains(&"Drag".to_string()));
 }
+
+#[test]
+fn a_refused_roof_before_the_walls_is_not_a_finished_house() {
+    let request = "draw a house with a red roof";
+    let (_, mut s) = colours(request, &["Pencil", "Fill"]);
+    let mut model = Seeing(Script { replies: vec!["look", "sketch 900 900 360 240 \"triangle 8 42 50 8 92 42 red\"", "sketch 20 10 360 240 \"rect 15 40 70 50 yellow\"\ndone \"A house\"", "done \"A house\"", "done \"A house\"", "done \"A house\""], prompts: Default::default() });
+    let out = crate::agent::run(&mut s, &Allow, request, &mut model).unwrap();
+    assert!(!out.ok, "{}", out.message);
+}

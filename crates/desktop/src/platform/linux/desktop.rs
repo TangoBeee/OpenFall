@@ -212,6 +212,65 @@ impl Desktop for Native {
     fn open_windows(&self) -> Vec<(String, String)> {
         connect().map(|bus| all_windows(&bus)).unwrap_or_default()
     }
+    fn file_field(&self, index: usize, path: bool) -> bool {
+        let Some(p) = self.gtk_file_window().and_then(|_| self.bus().ok())
+            .and_then(|bus| proxy(bus, &self.handles.get(index)?.id, ACCESS).ok()) else { return false };
+        self.handles[index].direct && gtk_file_field(&name(&p), path, self.gtk_saves)
+    }
+    fn save_folder(&mut self, folder: &str, gate: &dyn Gate) -> Result<bool> {
+        if !self.gtk_saves || self.gtk_file_window().is_none() { return Ok(false); }
+        let folder = format!("{}/", folder.trim_end_matches('/'));
+        crate::engine::session::enter_picker_path(self, &folder, &Default::default(), gate, true, true)?;
+        Ok(true)
+    }
+    fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> {
+        if self.gtk_file_window().is_none() { return Err("Could not identify a GTK file dialog.".into()); }
+        crate::engine::session::enter_picker_path(self, path, had, gate, false, true)
+    }
+    fn before_system_picker(&mut self) {
+        self.picker_before = self.bus().ok().map(|bus| portal_pickers(bus).into_iter().map(|w| w.win).collect());
+    }
+    fn pick_in_system_picker(&mut self, path: &std::path::Path, gate: &dyn Gate) -> Result<Option<bool>> {
+        let Some(before) = self.picker_before.take() else { return Ok(None) };
+        let bus = self.bus()?.clone();
+        let end = Instant::now() + Duration::from_millis(1400);
+        let picker = loop {
+            gate.check()?;
+            if gate.waiting() { return Err("File selection interrupted.".into()); }
+            let mut new = portal_pickers(&bus).into_iter().filter(|w| !before.contains(&w.win) &&
+                proxy(&bus, &w.win, ACCESS).is_ok_and(|p| state(&p) & ACTIVE != 0));
+            if let Some(w) = new.next() {
+                if new.next().is_some() { return Err("More than one system picker appeared.".into()); }
+                break w;
+            }
+            if self.live().ok().as_ref() != self.win.as_ref() || Instant::now() >= end { return Ok(None); }
+            gate.sleep(Duration::from_millis(70))?;
+        };
+        let path = path.to_str().filter(|p| !p.contains(char::is_control)).ok_or("Cannot enter this path safely.")?;
+        let picked = picker.win.clone();
+        let mut desk = Native::default();
+        desk.take_window(bus.clone(), picker, false)?;
+        desk.bind()?;
+        desk.path_for_window(path, &Default::default(), gate)?;
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            gate.check()?;
+            if gate.waiting() { return Err("File selection interrupted.".into()); }
+            if !proxy(&bus, &picked, ACCESS).is_ok_and(|p| state(&p) & SHOWING != 0) { return Ok(Some(true)); }
+            gate.sleep(Duration::from_millis(75))?;
+        }
+        Ok(Some(false))
+    }
+    fn open_behind(&mut self, url: &str, app: Option<&str>) -> Result<bool> {
+        if wayland() { return Err("This Wayland desktop cannot keep the front window in place when opening a link.".into()); }
+        x11::keep_front(app, || apps::open_url_without_activation(url, app)).map(|_| true)
+    }
+    fn has_window(&self, app: &str) -> bool {
+        let Ok(bus) = connect() else { return false };
+        find(&bus, app, &also_called(app)).ok().flatten().is_some_and(|w| {
+            proxy(&bus, &w.win, ACCESS).is_ok_and(|p| state(&p) & SHOWING != 0 && matches!(role(&p).as_str(), "frame" | "window"))
+        })
+    }
     fn running(&self, name: &str) -> Option<String> {
         let bus = connect().ok()?;
         find(&bus, name, &also_called(name)).ok()?.map(|w| w.name)
@@ -401,6 +460,27 @@ impl Desktop for Native {
             Op::Key(k) => {
                 let _turn = crate::engine::acting_lock::focus(false)?;
                 self.confirm_identity()?;
+                if wayland() && self.remote.is_none() && self.gtk_file_window().is_some() {
+                    if k == "ctrl+l" && index.is_none() {
+                        self.keyboard_target()?;
+                        let mut buttons = self.handles.iter().enumerate().filter(|(_, h)| h.action.is_some() &&
+                            proxy(&bus, &h.id, ACCESS).is_ok_and(|p| location_button(&name(&p), &role(&p))));
+                        if let Some((i, _)) = buttons.next() {
+                            if buttons.next().is_none() { return self.perform(Some(i), &Op::Click); }
+                        }
+                        return Err("The file dialog's location field could not be opened through accessibility.".into());
+                    }
+                    if k == "enter" && index.is_some_and(|i| self.file_field(i, true) || self.handles.get(i).is_some_and(|h| h.direct && h.focused)) {
+                        let h = self.handle(index)?;
+                        self.keyboard_target()?;
+                        let a = proxy(&bus, &h.id, ACTION)?;
+                        let count: i32 = a.get_property("NActions").map_err(e)?;
+                        let n = (0..count.min(16)).find(|i| a.call::<_, _, String>("GetName", &(*i,)).is_ok_and(|n| n.eq_ignore_ascii_case("activate")))
+                            .ok_or("The location field cannot be activated through accessibility.")?;
+                        return if a.call::<_, _, bool>("DoAction", &(n,)).map_err(e)? { Ok(()) }
+                            else { Err("The location field would not take the path.".into()) };
+                    }
+                }
                 if let Some(i) = index {
                     let h = self.handle(Some(i))?;
                     if self.focus(&h.id).is_ok() && h.edit { let _ = self.wait_for_focus(&h.id); }
@@ -456,7 +536,11 @@ impl Desktop for Native {
         let (x,y,code) = if let Some((x,y)) = at {
             self.confirm_identity()?;
             let (x,y) = (x.round() as i32, y.round() as i32);
-            x11::exposed(self.pid()?, &self.title, self.extents()?, x, y).ok_or("Window covered")?;
+            let (pid, rect) = (self.pid()?, self.extents()?);
+            let (px, py) = (i16::try_from(x).map_err(|_| "Outside the window")?, i16::try_from(y).map_err(|_| "Outside the window")?);
+            crate::platform::check_pointer(Mouse::Down, || x11::covered_by(pid, &self.title, rect, px, py), || {
+                if x11::raise(pid, &self.title).is_some() { std::thread::sleep(Duration::from_millis(80)); }
+            })?;
             (x,y,"b1p")
         } else { (-1,-1,"b1r") };
         self.dec()?.call("GenerateMouseEvent", &(x,y,code)).map_err(e)
@@ -482,27 +566,35 @@ impl Desktop for Native {
         let back = x11::pointer_position().ok_or("Cannot save pointer position")?;
         let dec = self.dec()?;
         let emit = |x, y, event: &str| dec.call::<_, _, ()>("GenerateMouseEvent", &(x, y, event)).map_err(e);
-        let exposed = |(x, y): Point| {
+        let inside = |(x, y): Point| {
             if x < r[0] || y < r[1] || x >= r[0] + r[2] || y >= r[1] + r[3] {
                 return Err("Outside the window".into());
             }
-            x11::exposed(pid, &self.title, r, x.round() as i32, y.round() as i32)
-                .ok_or_else(|| "Cannot confirm the attached window is under that point".into())
+            Ok(())
         };
+        let check = |event, (x, y): Point| crate::platform::check_pointer(event,
+            || x11::covered_by(pid, &self.title, r, x.round() as i16, y.round() as i16),
+            || { if x11::raise(pid, &self.title).is_some() { std::thread::sleep(Duration::from_millis(80)); } });
         let restore = || emit(back.0, back.1, "abs");
         if matches!(kind, Gesture::DoubleClick | Gesture::RightClick) {
-            exposed(from)?;
+            inside(from)?;
             gate.check()?;
+            check(Mouse::Down, from)?;
             let code = if kind == Gesture::DoubleClick { "b1d" } else { "b3c" };
             return emit(from.0.round() as i32, from.1.round() as i32, code).and(restore());
         }
-        pointer(kind, from, to, gate, exposed, |event, (x, y), _| {
+        pointer(kind, from, to, gate, inside, |event, at, _| {
+            check(event, at)?;
+            if event == Mouse::Down {
+                if let Some(end) = to { check(Mouse::Drag, end)?; }
+                self.confirm_identity()?;
+            }
             let code = match event {
                 Mouse::Move | Mouse::Drag => "abs",
                 Mouse::Down => "b1p",
                 Mouse::Up => "b1r",
             };
-            emit(x.round() as i32, y.round() as i32, code)
+            emit(at.0.round() as i32, at.1.round() as i32, code)
         }, restore)
     }
     fn own_mouse(&self) -> Option<bool> {
@@ -526,7 +618,12 @@ impl Desktop for Native {
             return self.remote(r)?.click(x - r[0], y - r[1]);
         }
         let (x, y) = (x.round() as i32, y.round() as i32);
-        x11::exposed(self.pid()?, &self.title, r, x, y).ok_or("Cannot confirm the attached window is under that point")?;
+        let pid = self.pid()?;
+        let (px, py) = (i16::try_from(x).map_err(|_| "Outside the window")?, i16::try_from(y).map_err(|_| "Outside the window")?);
+        crate::platform::check_pointer(Mouse::Down, || x11::covered_by(pid, &self.title, r, px, py), || {
+            if x11::raise(pid, &self.title).is_some() { std::thread::sleep(Duration::from_millis(80)); }
+        })?;
+        self.confirm_identity()?;
         self.dec()?.call::<_, _, ()>("GenerateMouseEvent", &(x, y, "b1c")).map_err(e)
     }
     fn hit(&mut self, x: f64, y: f64) -> Option<Node> {
@@ -562,7 +659,40 @@ impl Desktop for Native {
     }
 }
 
+fn location_button(name: &str, role: &str) -> bool {
+    matches!(role, "push button" | "toggle button") && ["Location", "Type a file name", "Toggle location entry"]
+        .iter().any(|label| name.trim().eq_ignore_ascii_case(label))
+}
+
+fn gtk_file_field(name: &str, path: bool, save: bool) -> bool {
+    let name = name.trim().trim_end_matches(':');
+    if path { ["Location", "Path"].iter().any(|label| name.eq_ignore_ascii_case(label)) }
+    else { save && name.eq_ignore_ascii_case("Name") }
+}
+
+fn portal_pickers(bus: &Connection) -> Vec<Found> {
+    let mut out = vec![];
+    for (app, name) in apps(bus).unwrap_or_default() {
+        let Some((_, _, exe)) = pid_of(bus, &app.0).ok().and_then(running) else { continue };
+        if !matches!(exe.file_name().and_then(|n| n.to_str()), Some("xdg-desktop-portal-gtk" | "xdg-desktop-portal-gnome")) { continue; }
+        let Ok(p) = proxy(bus, &app, ACCESS) else { continue };
+        for win in children(&p).into_iter().take(32) {
+            let Ok(p) = proxy(bus, &win, ACCESS) else { continue };
+            if state(&p) & SHOWING != 0 && matches!(role(&p).as_str(), "file chooser" | "dialog") {
+                out.push(Found { app: app.clone(), win: win.clone(), name: name.clone(), title: super::name(&p) });
+            }
+        }
+    }
+    out
+}
+
 impl Native {
+    fn gtk_file_window(&self) -> Option<()> {
+        if !self.toolkit.eq_ignore_ascii_case("gtk") { return None; }
+        let p = proxy(self.bus().ok()?, self.win.as_ref()?, ACCESS).ok()?;
+        matches!(role(&p).as_str(), "file chooser" | "dialog").then_some(())
+    }
+
     fn walk(&mut self) -> Result<Vec<Node>> {
         let bus = self.bus()?.clone();
         let win = self.win.clone().ok_or("Attach first")?;
@@ -592,6 +722,7 @@ impl Native {
             let within = inside(&id, Some("menu"));
             stack.extend(children(&p).into_iter().rev().map(|c| (c, within.clone())));
         }
+        self.gtk_saves = false;
         let mut nodes = vec![];
         let mut later: [Vec<(Id, Area)>; 2] = [vec![], vec![]];
         let (mut limit, mut visits, mut time) = budget(false);
@@ -734,6 +865,8 @@ impl Native {
                 0
             }, || start.elapsed() > time);
         }
+        let button = |label: &str| nodes.iter().any(|n| n.layer == Some("dialog") && n.role == "button" && n.name.trim().trim_start_matches('_').eq_ignore_ascii_case(label));
+        self.gtk_saves = self.gtk_file_window().is_some() && button("Save") && button("Cancel");
         Ok(nodes)
     }
 

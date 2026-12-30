@@ -19,6 +19,15 @@ fn requested_for(words: &str, os: &str) -> Option<String> {
         | "take a screenshot of this" | "screenshot this" | "screenshot the screen" | "capture the screen" | "capture my screen" | "take a picture of the screen" | "take a picture of my screen") {
         return Some("screenshot screen".into());
     }
+    if matches!(os, "linux" | "windows") {
+        let theme = ["switch to ", "change to ", "set appearance to ", "set the appearance to "].iter()
+            .find_map(|prefix| s.strip_prefix(prefix));
+        match theme {
+            Some("light mode" | "light theme") => return Some("dark off".into()),
+            Some("dark mode" | "dark theme") => return Some("dark on".into()),
+            _ => {}
+        }
+    }
     // "Turn dark mode off again", "turn it back on" with its name.
     let s = [" again", " now", " please"].iter().fold(s, |s, end| s.strip_suffix(end).unwrap_or(s));
     let back = s.strip_suffix(" back on").map(|n| format!("{n} on")).or_else(|| s.strip_suffix(" back off").map(|n| format!("{n} off")));
@@ -43,6 +52,7 @@ fn requested_for(words: &str, os: &str) -> Option<String> {
     let state = if on { "on" } else { "off" };
     match name.strip_prefix("system ").unwrap_or(name) {
         "dark mode" | "dark theme" if matches!(os,"macos"|"linux"|"windows"|"android") => Some(format!("dark {state}")),
+        "light mode" | "light theme" if on && matches!(os,"linux"|"windows") => Some("dark off".into()),
         "do not disturb" if matches!(os,"linux"|"android") => Some(format!("quiet {state}")),
         "dnd" if os == "android" => Some(format!("quiet {state}")),
         "flashlight" | "torch" | "flash light" if os == "android" => Some(format!("torch {state}")),
@@ -462,6 +472,16 @@ pub fn run(what: &str,stop: &dyn Fn() -> bool) -> Result<Ran> {
         Ok(String::from_utf8_lossy(&ran.out).trim().to_owned())
     })?;
     Ok(done)
+}
+
+#[test]
+fn explicit_theme_words_use_the_system_setting() {
+    for os in ["windows", "linux"] {
+        assert_eq!(requested_for("Switch to light mode.", os).as_deref(), Some("dark off"));
+        assert_eq!(requested_for("Turn light theme on", os).as_deref(), Some("dark off"));
+        assert_eq!(requested_for("Set appearance to dark theme", os).as_deref(), Some("dark on"));
+        assert_eq!(requested_for("Switch to light mode in the editor", os), None);
+    }
 }
 
 #[test]

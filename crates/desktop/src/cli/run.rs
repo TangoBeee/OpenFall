@@ -1115,7 +1115,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
                     return Ok(out);
                 }
                 Ok(_) => ran = done[..=i].to_vec(),
-                Err(e) if agent::over(&e) => return Err(e),
+                Err(e) if agent::over(&e) || crate::ui::tasks::opens_behind(text) => return Err(e),
                 Err(e) if last && done.len() == 1 && open.is_none() && session.steps > before && matches!(step, agent::early::Certain::App(_) | agent::early::Certain::Keys(_)) => return Err(e),
                 // Nothing was sent: the model does it, and all that comes after it.
                 Err(e) => {

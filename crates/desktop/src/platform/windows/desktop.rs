@@ -219,6 +219,23 @@ impl Desktop for Native {
             (w.name, full)
         }).collect()
     }
+    fn file_field(&self, index: usize, path: bool) -> bool {
+        use ::windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetDlgItem};
+        if class(self.hwnd) != "#32770" { return false; }
+        if !path {
+            let Ok(button) = (unsafe { GetDlgItem(Some(HWND(self.hwnd as *mut _)), 1) }) else { return false };
+            if !window_title(button.0 as isize).trim().trim_start_matches('&').eq_ignore_ascii_case("Save") { return false; }
+        }
+        self.element(Some(index)).is_ok_and(|e| {
+            e.get_control_type().ok() == Some(ControlType::Edit) && (e.get_automation_id().is_ok_and(|a| a == "1148")
+                || e.get_name().is_ok_and(|n| n.trim().trim_end_matches(':').eq_ignore_ascii_case("File name")))
+        })
+    }
+    fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> {
+        crate::engine::session::enter_picker_path(self, path, had, gate, false, false)
+    }
+    fn open_behind(&mut self, url: &str, app: Option<&str>) -> Result<bool> { apps::open_behind(url, app).map(|_| true) }
+    fn has_window(&self, app: &str) -> bool { api().ok().and_then(|ui| find(&ui, app, false)).is_some_and(|w| ordinary(&w)) }
     fn running(&self, name: &str) -> Option<String> {
         let ui = api().ok()?;
         find(&ui, name, true).map(|w| w.name)
@@ -504,14 +521,16 @@ impl Desktop for Native {
         self.confirm_identity()?;
         let _px = PhysicalPixels::new();
         let p = Pt { x: x.round() as i32, y: y.round() as i32 };
+        let [l, t, w, h] = self.geometry().ok_or("The window closed. Observe again.")?;
+        if x < l || y < t || x >= l + w || y >= t + h { return Err("That point is outside the window".into()); }
+        crate::platform::check_pointer(Mouse::Down, || covered_by(self.hwnd, self.pid, p), || raise_for_pointer(self.hwnd, self.pid))?;
         let mut actual = Pt::default();
         unsafe {
-            if GetAncestor(WindowFromPoint(p), 2) != self.hwnd || SetCursorPos(p.x,p.y) == 0
-                || GetCursorPos(&mut actual) == 0 || actual.x != p.x || actual.y != p.y
-                || GetAncestor(WindowFromPoint(actual), 2) != self.hwnd {
+            if SetCursorPos(p.x,p.y) == 0 || GetCursorPos(&mut actual) == 0 || actual.x != p.x || actual.y != p.y {
                 return Err("Cannot reach the attached window".into());
             }
         }
+        crate::platform::check_pointer(Mouse::Drag, || covered_by(self.hwnd, self.pid, actual), || {})?;
         self.confirm_identity()?;
         mouse(2)
     }
@@ -532,19 +551,26 @@ impl Desktop for Native {
             }
             Ok(())
         };
+        let bounds = self.geometry().ok_or("The window closed. Observe again.")?;
+        let point = |(x, y): Point| Pt { x: x.round() as i32, y: y.round() as i32 };
         pointer(kind, from, to, gate, |(x, y)| {
-            let p = Pt { x: x.round() as i32, y: y.round() as i32 };
-            let root = unsafe { GetAncestor(WindowFromPoint(p), 2) };
-            if root != self.hwnd || owner(root) != self.pid {
-                return Err("Another window covers that point".into());
+            if x >= bounds[0] && y >= bounds[1] && x < bounds[0] + bounds[2] && y < bounds[1] + bounds[3] { Ok(()) }
+            else { Err("That point is outside the window".into()) }
+        }, |event, at, _| {
+            crate::platform::check_pointer(event, || covered_by(self.hwnd, self.pid, point(at)), || raise_for_pointer(self.hwnd, self.pid))?;
+            if event == Mouse::Down {
+                if let Some(end) = to {
+                    crate::platform::check_pointer(Mouse::Drag, || covered_by(self.hwnd, self.pid, point(end)), || {})?;
+                }
+                self.confirm_identity()?;
             }
-            Ok(())
-        }, |event, (x, y), _| match event {
-            Mouse::Move | Mouse::Drag => move_to(x.round() as i32, y.round() as i32),
-            Mouse::Down if kind == Gesture::RightClick => mouse(8),
-            Mouse::Up if kind == Gesture::RightClick => mouse(16),
-            Mouse::Down => mouse(2),
-            Mouse::Up => mouse(4),
+            match event {
+                Mouse::Move | Mouse::Drag => move_to(point(at).x, point(at).y),
+                Mouse::Down if kind == Gesture::RightClick => mouse(8),
+                Mouse::Up if kind == Gesture::RightClick => mouse(16),
+                Mouse::Down => mouse(2),
+                Mouse::Up => mouse(4),
+            }
         }, || move_to(back.x, back.y))
     }
     fn own_mouse(&self) -> Option<bool> { Some(false) }
@@ -556,9 +582,13 @@ impl Desktop for Native {
         self.root()?;
         let _px = PhysicalPixels::new();
         let p = Pt { x: x.round() as i32, y: y.round() as i32 };
+        let [l, t, w, h] = self.geometry().ok_or("The window closed. Observe again.")?;
+        if x < l || y < t || x >= l + w || y >= t + h { return Err("That point is outside the window".into()); }
+        crate::platform::check_pointer(if borrow { Mouse::Down } else { Mouse::Drag },
+            || covered_by(self.hwnd, self.pid, p), || raise_for_pointer(self.hwnd, self.pid))?;
         let target = unsafe { WindowFromPoint(p) };
-        if target == 0 || owner(target) != self.pid || unsafe { GetAncestor(target, 2) } != self.hwnd {
-            return Err("Another window covers that point".into());
+        if owner(target) != self.pid || unsafe { GetAncestor(target, 2) } != self.hwnd {
+            return Err(crate::platform::covered(&covered_by(self.hwnd, self.pid, p).unwrap_or_default()));
         }
         if !borrow {
             // Window messages reach the app without touching the pointer.

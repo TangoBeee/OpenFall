@@ -159,6 +159,21 @@ fn owner(hwnd: isize) -> u32 {
     unsafe { GetWindowThreadProcessId(GetAncestor(hwnd, 2), &mut pid) };
     pid
 }
+fn covered_by(hwnd: isize, pid: u32, at: Pt) -> Option<String> {
+    let top = unsafe { GetAncestor(WindowFromPoint(at), 2) };
+    let who = owner(top);
+    (top != hwnd || who != pid).then(|| process(who).ok().and_then(|(_, p)| {
+        Some(app_name(p.file_stem()?.to_str()?, ""))
+    }).unwrap_or_default())
+}
+
+fn raise_for_pointer(hwnd: isize, pid: u32) {
+    use ::windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE}};
+    if owner(hwnd) == pid {
+        unsafe { let _ = SetWindowPos(HWND(hwnd as *mut _), None, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE); }
+    }
+}
+
 /// The window that this one belongs to, as a dialog does. 0 for one that stands on its own.
 fn belongs_to(hwnd: isize) -> isize { unsafe { GetWindow(hwnd, 4) } } // GW_OWNER
 fn class(hwnd: isize) -> String {

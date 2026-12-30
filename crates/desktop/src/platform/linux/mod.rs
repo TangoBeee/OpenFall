@@ -80,6 +80,8 @@ pub struct Native {
     page: Option<Area>,
     left_out: Truncation,
     handles: Vec<Handle>,
+    picker_before: Option<Vec<Id>>,
+    gtk_saves: bool,
     /// Cached visible Document id for the currently attached window (address is never cached).
     doc: std::cell::RefCell<Option<(Id, Id)>>,
     /// Cached focused editable field id for the currently attached window.

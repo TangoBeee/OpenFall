@@ -66,6 +66,7 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
     let layout = if adjust.is_some() { Layout::Full } else { request(&words)? };
     let ui = api().ok()?;
     let wins: Vec<(Win, Rect)> = windows(&ui, false).into_iter().filter_map(|w| {
+        if matches!(layout, Layout::Pair(..)) && !ordinary(&w) { return None; }
         let rect = visible_frame_of(w.hwnd)?;
         (rect[2] > 0. && rect[3] > 0.).then_some((w, rect))
     }).collect();

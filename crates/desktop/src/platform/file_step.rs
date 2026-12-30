@@ -362,6 +362,9 @@ fn typed_files_stay_inside_and_never_replace() {
     fs::write(home.join("Notes/report2.txt"),"a larger report").unwrap();
     let found = step(r#"{"find":{"folder":"~","query":"report","kind":"txt","order":"biggest","limit":1}}"#).unwrap();
     assert!(String::from_utf8(found.out).unwrap().ends_with("report2.txt"));
+    fs::write(home.join("Notes/data.bin"), [0; 100]).unwrap();
+    let found = step(r#"{"find":{"folder":"~/Notes","query":"","kind":"any","order":"biggest","limit":1}}"#).unwrap();
+    assert!(String::from_utf8(found.out).unwrap().ends_with("data.bin"));
     for op in [r#"{"copy":["Notes/final.txt","Notes/report.txt"]}"#,r#"{"move":["Notes/final.txt","Notes/report.txt"]}"#,r#"{"folder":"../bad"}"#,r#"{"folder":"~/.config"}"#,r#"{"folder":"~/Library"}"#,r#"{"delete":"Notes"}"#] { assert!(step(op).is_err()); }
     assert_eq!(fs::read(home.join("Notes/report.txt")).unwrap(),b"two");
     #[cfg(unix)] {

@@ -8,6 +8,19 @@ fn words(text: &str) -> String {
 }
 fn any(text: &str, of: &[&str]) -> bool { of.iter().any(|w| text.contains(&format!(" {w} "))) }
 
+/// Is all that `lost` was to draw in `drawn` too: the same kinds of shapes in the same colours, wherever they are?
+pub fn same_things(lost: &str, drawn: &str) -> bool {
+    let words = |s: &str| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.starts_with(char::is_alphabetic)).map(str::to_owned).collect::<Vec<_>>();
+    let mut there = words(drawn);
+    words(lost).iter().all(|w| there.iter().position(|t| t == w).map(|i| { there.swap_remove(i); }).is_some())
+}
+#[test]
+fn what_was_refused_is_drawn_after_all() {
+    assert!(same_things("triangle 8 42 50 8 92 42 red", "rect 15 40 70 50 yellow\ntriangle 10 40 50 5 90 40 red"));
+    assert!(!same_things("triangle 8 42 50 8 92 42 red", "rect 15 40 70 50 yellow"));
+    assert!(!same_things("rect 1 1 5 5 blue rect 8 8 5 5 blue", "rect 1 1 5 5 blue"));
+}
+
 /// Is this a place to draw in, by its title or by what the request calls it?
 pub fn place(title: &str) -> bool {
     let t = words(title);

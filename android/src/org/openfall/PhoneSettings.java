@@ -256,10 +256,14 @@ final class PhoneSettings {
         if (panel == null) return error("unavailable");
         boolean confirmed = false;
         try {
-            for (int scroll = 0; scroll < 5 && !stopped.getAsBoolean(); scroll++) {
+            // The page may still be filling: only then is there neither the switch nor anything to scroll.
+            long filled = SystemClock.uptimeMillis() + 2000;
+            int clicks = 0;
+            for (int scroll = 0; scroll < 5 && !stopped.getAsBoolean();) {
                 AccessibilityWindowInfo w = service.activeWindow();
                 AccessibilityNodeInfo root = w == null ? null : w.getRoot();
                 if (root == null || !root.refresh()) {
+                    if (SystemClock.uptimeMillis() > filled) break;
                     SystemClock.sleep(100);
                     continue;
                 }
@@ -272,7 +276,7 @@ final class PhoneSettings {
                     long before = service.changes;
                     if (found.click.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                         service.changed(before, stopped);
-                        long waitEnd = SystemClock.uptimeMillis() + 1200;
+                        long waitEnd = SystemClock.uptimeMillis() + 1500;
                         while (!stopped.getAsBoolean() && SystemClock.uptimeMillis() < waitEnd) {
                             AccessibilityWindowInfo cur = service.activeWindow();
                             AccessibilityNodeInfo r = cur == null ? null : cur.getRoot();
@@ -284,16 +288,28 @@ final class PhoneSettings {
                             SystemClock.sleep(100);
                         }
                     }
-                    break;
+                    // A page that is being drawn anew may swallow the tap: look again, and tap once more if it is still off.
+                    if (confirmed || ++clicks > 1) break;
+                    continue;
                 }
                 AccessibilityNodeInfo scroller = findScrollable(root, 0);
-                if (scroller == null || !scroller.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) break;
+                if (scroller == null || !scroller.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+                    if (SystemClock.uptimeMillis() > filled) break;
+                    SystemClock.sleep(100);
+                    continue;
+                }
+                scroll++;
                 SystemClock.sleep(200);
             }
         } finally {
             long beforeBack = service.changes;
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
             try { service.changed(beforeBack, stopped); } catch (InterruptedException ignored) {}
+            // Until it is really gone, or this "back" closes the next page that is opened.
+            for (long gone = SystemClock.uptimeMillis() + 1000; SystemClock.uptimeMillis() < gone; SystemClock.sleep(50)) {
+                AccessibilityWindowInfo now = service.activeWindow();
+                if (now != null && now.getId() != panel.getId()) break;
+            }
         }
         return ok(new JSONObject().put("confirmed", confirmed));
     }

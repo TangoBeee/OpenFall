@@ -60,6 +60,7 @@ public final class Check extends BroadcastReceiver {
             try {
                 boolean ok = "record-allow".equals(test) ? allowRecording(context) : Endpoint.run(context,test);
                 setResultCode(ok ? 71 : 72);
+                if (!ok && test.startsWith("live")) setResultData(Endpoint.liveStatus(Session.get(context)));
                 if (!ok && !"record-allow".equals(test) && test.startsWith("record"))
                     setResultData(recordingStatus(Session.get(context)));
             } catch (Exception failed) {

@@ -49,6 +49,11 @@ final class Turn {
         return !off;
     }
 
+    // The reply without its last part, " · 3 steps verified · 2.5s": that is for the log.
+    static String words(String reply) {
+        return reply.replaceFirst("( ?· \\d+( steps?)? verified(, \\d+ not)?)?( ?· \\d+(\\.\\d+)?s)?$","");
+    }
+
     static boolean stop(String s) { String rest = addressed(s);
         return STOPS.contains(shortcut(rest == null ? s : rest).replaceFirst("^please ","").replaceFirst(" please$","").replaceAll("[.,!]","")); }
 

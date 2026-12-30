@@ -68,6 +68,29 @@ enum Ai {
         return !root.isEmpty() && url.startsWith(root) && !url.contains("..") && url.substring(root.length()).matches("[A-Za-z0-9_./:?=-]{1,200}");
     }
 
+    // Which of them can be spoken with, and where.
+    boolean speaks() { return this == OPENAI || this == GEMINI; }
+    String host() { return this == GEMINI ? "generativelanguage.googleapis.com" : "api.openai.com"; }
+
+    // The engine's request for a live connection with the key in it. Null when it asks for anything else.
+    String live(String head,String key) {
+        if (!speaks() || key.isEmpty() || !head.endsWith("\r\n\r\n")) return null;
+        String path = this == GEMINI ? "/ws/google\\.ai\\.generativelanguage\\.v1beta\\.GenerativeService\\.BidiGenerateContent"
+            : "/v1/realtime\\?model=[A-Za-z0-9._-]{1,120}";
+        String[] lines = head.substring(0,head.length()-4).split("\r\n",-1);
+        boolean host = false;
+        for (int i=1;i<lines.length;i++) {
+            String low = lines[i].toLowerCase(java.util.Locale.ROOT);
+            if (low.startsWith("host:")) {
+                if (host || !low.substring(5).trim().equals(host())) return null;
+                host = true;
+            } else if (!low.matches("(connection|upgrade|sec-websocket-(version|key)): ?[!-~ ]{1,200}")) return null;
+        }
+        if (!host || !lines[0].matches("GET "+path+" HTTP/1\\.1")) return null;
+        lines[0] += "\r\n"+(this == GEMINI ? "x-goog-api-key: " : "Authorization: Bearer ")+key;
+        return String.join("\r\n",lines)+"\r\n\r\n";
+    }
+
     void sign(HttpURLConnection c,byte[] secret) {
         if (secret == null || secret.length == 0) return;
         String key = new String(secret,StandardCharsets.UTF_8);

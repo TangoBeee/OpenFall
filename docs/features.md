@@ -83,7 +83,7 @@ The same words work everywhere. Where a system cannot do something, it says so.
 | Draw, and play live games | yes | yes | X11 only | turn-based games only |
 | Read buttons that are only drawn | yes | yes | needs tesseract | by the AI, from the picture |
 | Listening on the device, room talk left out, only my voice | yes | yes | yes | only my voice: Android 13 or later |
-| Live voice session (OpenAI Realtime, Gemini Live) | yes | yes | yes | not yet |
+| Live voice session (OpenAI Realtime, Gemini Live) | yes | yes | yes | yes, off until you switch it on |
 | Shared memory between your devices, tasks sent to your computer | yes | yes | yes | yes |
 | Asks before paying and other real risks; auto mode; keep-out list | yes | yes | yes | yes |
 | Update from within the app | yes | yes | AppImage only | not yet |

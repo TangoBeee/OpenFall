@@ -16,7 +16,6 @@ use serde_json::{json, Value};
 use std::{
     env,
     io::ErrorKind,
-    net::TcpStream,
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
         mpsc, Arc, Mutex,
@@ -36,7 +35,11 @@ pub(crate) use tools::*;
 mod live;
 pub use live::live;
 
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+#[cfg(not(target_os = "android"))]
+type Wires = std::net::TcpStream;
+#[cfg(target_os = "android")]
+type Wires = std::os::unix::net::UnixStream;
+type Socket = WebSocket<MaybeTlsStream<Wires>>;
 type Shared = Arc<Mutex<Socket>>;
 
 #[derive(Clone)]
@@ -122,6 +125,30 @@ impl AudioSink {
             Wire::Gemini(s) => gemini::send_audio(s, pcm16),
         }
     }
+}
+
+/// On Android the app itself connects to the service and puts the key in.
+fn dial(req: tungstenite::handshake::client::Request) -> std::result::Result<Socket, tungstenite::Error> {
+    #[cfg(not(target_os = "android"))]
+    let mut ws = tungstenite::connect(req)?.0;
+    #[cfg(target_os = "android")]
+    let mut ws = {
+        let lost = |_| tungstenite::Error::Io(ErrorKind::NotConnected.into());
+        let stream = crate::platform::live_link().map_err(lost)?;
+        stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+        tungstenite::client(req, MaybeTlsStream::Plain(stream)).map_err(|e| match e {
+            tungstenite::HandshakeError::Failure(e) => e,
+            tungstenite::HandshakeError::Interrupted(_) => tungstenite::Error::Io(ErrorKind::TimedOut.into()),
+        })?.0
+    };
+    let short = Some(Duration::from_millis(8));
+    let _ = match ws.get_mut() {
+        MaybeTlsStream::Plain(s) => s.set_read_timeout(short),
+        #[cfg(not(target_os = "android"))]
+        MaybeTlsStream::Rustls(s) => s.sock.set_read_timeout(short),
+        _ => Ok(()),
+    };
+    Ok(ws)
 }
 
 fn key() -> Result<String> {
@@ -223,21 +250,18 @@ impl Realtime {
         let mut req = format!("wss://api.openai.com/v1/realtime?model={model}")
             .into_client_request()
             .map_err(|e| crate::providers::redact::scrub(e.to_string()))?;
-        let key = key()?;
-        crate::providers::redact::register(&key);
-        let auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| "The stored OpenAI key is malformed".to_string())?;
-        req.headers_mut().insert("Authorization", auth);
-        let (mut ws, _) = tungstenite::connect(req).map_err(|e| match e {
+        if !cfg!(target_os = "android") {
+            let key = key()?;
+            crate::providers::redact::register(&key);
+            let auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| "The stored OpenAI key is malformed".to_string())?;
+            req.headers_mut().insert("Authorization", auth);
+        }
+        let mut ws = dial(req).map_err(|e| match e {
             tungstenite::Error::Http(r) if r.status().as_u16() == 401 => "OpenAI rejected the API key.".to_string(),
             tungstenite::Error::Http(r) if r.status().as_u16() == 404 => format!("Model {model} is not available to this key."),
             tungstenite::Error::Http(r) => format!("OpenAI Realtime refused the connection ({}).", r.status()),
             other => format!("Cannot reach OpenAI Realtime: {other}"),
         }).map_err(crate::providers::redact::scrub)?;
-        let _ = match ws.get_mut() {
-            MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(Duration::from_millis(8))),
-            MaybeTlsStream::Rustls(s) => s.sock.set_read_timeout(Some(Duration::from_millis(8))),
-            _ => Ok(()),
-        };
         let mut session = json!({
             "type":"realtime",
             "output_modalities":["text"],
@@ -272,12 +296,24 @@ impl Realtime {
             }
         }
     }
+    /// Ends what is being done; the talk goes on.
+    pub fn stopper(&self) -> impl Fn() + Send + 'static {
+        let interruptions = self.interruptions.clone();
+        move || interruptions.stop()
+    }
     pub fn sink(&self) -> AudioSink {
         AudioSink(self.wire.clone())
     }
     /// Refresh on entry, during speech, or immediately after actions settle.
     pub fn refresh_screen(&mut self, session: &mut Session, gate: &dyn Gate) -> Result<()> {
-        session.observe(None, gate)?;
+        if let Err(why) = session.observe(None, gate) {
+            // A phone shows many windows that no app may read. The talk goes on without one.
+            gate.check()?;
+            if !cfg!(target_os = "android") { return Err(why); }
+            self.screen.checked = Some(Instant::now());
+            let text = format!("Screen now: it cannot be read ({why}) Open the app that is needed.");
+            return self.screen.replace(&text, None, |v| Self::write(&self.wire, v));
+        }
         // Look uses the platform password masks and refuses missing bounds.
         // Never reuse a queued image if this capture fails.
         let image = if session.thin() && session.run(&crate::engine::session::Step::Look, gate).is_ok() {
@@ -417,6 +453,7 @@ fn reader(ws: Shared, tx: mpsc::Sender<Value>, interruptions: Arc<live::Interrup
                 let heard = ev["transcript"].as_str().unwrap_or_default().trim();
                 let task = aside.remove(id);
                 interruptions.understood(id, heard, task);
+                if task.is_some() { overheard(heard); }
                 if task.is_some() {
                     let _ = Realtime::write_openai(&ws, json!({"type":"conversation.item.delete","item_id":id}));
                 } else {
@@ -436,9 +473,30 @@ fn reader(ws: Shared, tx: mpsc::Sender<Value>, interruptions: Arc<live::Interrup
     }
 }
 
+/// Said while a task runs. The phone's app finds out whether it is a yes, a change or talk with others.
+fn overheard(words: &str) {
+    if cfg!(target_os = "android") && !words.is_empty() { emit(json!({"ev":"aside","text":words})); }
+}
+
 fn error_text(ev: &Value) -> String {
+    // The service takes the connection first and looks at the key only then.
+    match ev["error"]["code"].as_str().unwrap_or_default() {
+        "invalid_api_key" => return "OpenAI rejected the API key.".into(),
+        "model_not_found" => return "This model is not available to this key.".into(),
+        _ => {}
+    }
     let msg = ev["error"]["message"].as_str().unwrap_or("unknown error");
     crate::providers::redact::scrub(format!("OpenAI Realtime: {msg}"))
+}
+
+#[test]
+fn a_wrong_key_is_told_in_plain_words_and_without_the_key() {
+    let ev = |code: &str| json!({"type":"error","error":{"code":code,"message":"Incorrect API key provided: sk-pretend."}});
+    let told = error_text(&ev("invalid_api_key"));
+    assert_eq!(told, "OpenAI rejected the API key.");
+    assert_eq!(crate::providers::failure::phone_error(&told).0, "key");
+    assert_eq!(crate::providers::failure::phone_error(&error_text(&ev("model_not_found"))).1, "This model isn’t available, check your provider access.");
+    assert_eq!(crate::providers::failure::phone_error("Cannot reach OpenAI Realtime: refused").0, "retry");
 }
 
 impl Model for Realtime {

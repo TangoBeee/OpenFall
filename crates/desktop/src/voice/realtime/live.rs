@@ -66,6 +66,13 @@ impl Interruptions {
         self.1.notify_all();
     }
 
+    /// Stop was pressed: only the task ends, not the talk.
+    pub(super) fn stop(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.stopped |= state.active;
+        self.1.notify_all();
+    }
+
     pub(super) fn check(&self) -> Result<()> {
         if self.0.lock().unwrap().stopped { Err("Interrupted".into()) } else { Ok(()) }
     }
@@ -93,6 +100,13 @@ impl Gate for Voice<'_> {
         self.interruptions.check()
     }
     fn settle(&self) -> Result<()> { self.interruptions.settle(self.inner) }
+    fn waiting(&self) -> bool { self.inner.waiting() }
+    fn murmur(&self) -> bool { self.inner.murmur() }
+    fn added(&self) -> Vec<String> { self.inner.added() }
+    fn confirm(&self, question: &str, about: &str, detail: &str) -> Result<bool> {
+        self.settle()?;
+        self.inner.confirm(question, about, detail)
+    }
     fn ask(&self, title: &str, detail: &str) -> Result<()> {
         self.settle()?;
         self.inner.ask(title, detail)
@@ -141,6 +155,24 @@ impl Speech {
     }
 }
 
+const NOT_MEANT: &str = "Not meant for this";
+
+/// What was said, if it was said to the phone. Right after the microphone was turned on it is.
+fn meant(said: &str, open: Duration, last: Option<Duration>) -> Option<String> {
+    use crate::voice::meant::{meaning, Meaning, Moment};
+    let moment = Moment { first: open < Duration::from_secs(20) && last.is_none(), since: last.map_or(f64::INFINITY, |t| t.as_secs_f64()), ..Default::default() };
+    match meaning(said, &moment) { Meaning::Request(words) => Some(words), _ => None }
+}
+
+#[test]
+fn room_talk_starts_nothing_on_the_phone() {
+    let (long, soon) = (Duration::from_secs(600), Some(Duration::from_secs(5)));
+    assert_eq!(meant("open the calendar", long, None).as_deref(), Some("open the calendar"));
+    assert_eq!(meant("Openfall, what is on my list?", long, None).as_deref(), Some("what is on my list?"));
+    assert!(meant("she said that she would come later with her brother", long, None).is_none());
+    assert!(meant("okay", long, soon).is_none());
+}
+
 /// The live loop: listen, and each time the person finishes speaking, run
 /// the reply through the normal engine. Typed requests share the session.
 /// Ends when `gate` closes (the bar stopped the session).
@@ -150,6 +182,7 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
     emit(json!({"ev":"ready"}));
     if !session.demo { session.later = later::Later::load(); }
     let mut speech = Speech::default();
+    let (opened, mut last) = (Instant::now(), None::<Instant>);
     loop {
         gate.check()?;
         if rt.speech.load(SeqCst) && rt.screen.due(Instant::now()) {
@@ -200,6 +233,7 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
             _ => continue,
         };
         rt.interruptions.working(true);
+        if typed_request.is_some() || due.is_some() { emit(json!({"ev":"working"})); }
         let voice = Voice { inner: gate, interruptions: rt.interruptions.clone() };
         let result = (|| {
             if let Some(task) = due {
@@ -211,6 +245,10 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
                 rt.start_spoken_reply(&voice)?;
                 request = std::mem::take(&mut speech).resolve(&rt.events, &mut rt.buffered, &voice)?;
                 if is_stop(&request) { return Err("Interrupted".into()); }
+                if cfg!(target_os = "android") {
+                    request = meant(&request, opened.elapsed(), last.map(|t| t.elapsed())).ok_or(NOT_MEANT)?;
+                }
+                emit(json!({"ev":"working"}));
             }
             voice.check()?;
             let previous = std::mem::replace(&mut session.user_request, request.clone());
@@ -234,14 +272,19 @@ pub fn live(session: &mut Session, gate: &dyn Gate, rt: &mut Realtime, typed: mp
         if rt.spoken_reply.take().is_some() { rt.cancel(); }
         rt.buffered.clear();
         rt.interruptions.working(false);
+        // Too late for this task: the next one starts without it.
+        if gate.murmur() { let _ = gate.added(); }
         let _ = rt.close_pending("Finished.");
         match result {
             Ok(o) => {
+                last = Some(Instant::now());
                 emit(json!({"ev":"done","text":o.message,"ok":o.ok}));
                 rt.refresh_screen(session, gate)?;
             }
+            Err(e) if e == NOT_MEANT => { emit(json!({"ev":"ignored"})); }
             Err(e) => {
                 gate.check()?;
+                last = Some(Instant::now());
                 emit(json!({"ev":"stopped","text":e}));
             }
         }

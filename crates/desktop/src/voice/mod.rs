@@ -6,7 +6,7 @@ pub(crate) mod ear;
 pub(crate) mod audio;
 #[cfg(all(feature = "mic", not(any(target_os = "macos", target_os = "android"))))]
 pub(crate) mod mic;
-#[cfg(feature = "realtime")]
+#[cfg(feature = "live")]
 pub(crate) mod realtime;
 #[cfg(all(feature = "mic", not(target_os = "android"), any(test, not(target_os = "macos"))))]
 #[cfg_attr(test, allow(dead_code))]

@@ -53,6 +53,9 @@ pub(crate) fn completion(url: &str, headers: &[String], body: &Value, gate: &dyn
     super::events(io,gate,line)
 }
 
+/// The app's own connection to the live voice service: it checks where it goes and adds the key.
+pub(crate) fn live_link() -> Result<UnixStream> { connect(".live").map(BufReader::into_inner) }
+
 fn call(request: Value) -> Result<Value> {
     static LINK: OnceLock<Mutex<Result<Link>>> = OnceLock::new();
     let mut link = LINK.get_or_init(|| Mutex::new(connect(""))).lock().map_err(|_| LOST)?;

@@ -702,6 +702,17 @@ public final class Main extends Activity {
                 .setPositiveButton("Set up",(d,w) -> { voice.startVoicePrint(); show(5); });
             dialog.setNegativeButton("Close",null).show();
         });
+        Ai speaker = new Vault(this).ai();
+        boolean speaks = speaker != null && speaker.speaks(), live = prefs.getBoolean("live_voice",false);
+        row(phone,"Live voice",!speaks ? "Unavailable" : voice.printOn() ? "Off" : live,() -> {
+            if (speaks && live) { session.setLiveVoice(false); show(5); return; }
+            android.app.AlertDialog.Builder dialog = new android.app.AlertDialog.Builder(this).setTitle("Live voice");
+            if (!speaks) dialog.setMessage("This needs an OpenAI or Gemini key.");
+            else if (voice.printOn()) dialog.setMessage("Turn off Only my voice first.");
+            else dialog.setMessage("Answers start sooner. While the microphone is on, what is said near the phone goes to "+speaker.title+" as sound, and it costs more than normal requests.")
+                .setPositiveButton("Turn on",(d,w) -> { session.setLiveVoice(true); show(5); });
+            dialog.setNegativeButton("Close",null).show();
+        });
         boolean free = getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
         row(phone,"Battery",free ? "Always ready" : "Limited",() -> { away = true; settings(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS); });
         row(phone,"Modify system settings",on(Settings.System.canWrite(this)),() -> {

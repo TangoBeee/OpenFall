@@ -128,7 +128,7 @@ fn run() -> Result<(), String> {
         Some("doctor") => cli::doctor::doctor(),
         Some("workflow") => cli::workflow::command(&args[1..], demo)?,
         Some("watch") => cli::watch::command(&args[1..], demo)?,
-        #[cfg(feature = "realtime")]
+        #[cfg(feature = "live")]
         Some("live") => cli::live::live(
             flag(&args, "--provider").unwrap_or_else(|| "realtime".into()),
             flag(&args, "--model").unwrap_or_default(),

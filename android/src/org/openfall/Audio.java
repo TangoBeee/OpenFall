@@ -15,7 +15,10 @@ final class Audio implements Runnable {
     private volatile VoicePrint.Capture samples;
     VoicePrint.Capture samples() { return samples; }
 
-    Audio(Voice voice) { this.voice = voice; }
+    // Speech goes here instead of to the recognizer, at 24 kHz. Silence does not.
+    final OutputStream sink;
+
+    Audio(Voice voice, OutputStream sink) { this.voice = voice; this.sink = sink; }
 
     void reset(long delay) {
         resume = android.os.SystemClock.elapsedRealtime()+delay;
@@ -23,7 +26,7 @@ final class Audio implements Runnable {
         pipe = null;
         samples = null;
         pending = false;
-        if (old != null) try { old.close(); } catch (IOException ignored) {}
+        if (old != null && old != sink) try { old.close(); } catch (IOException ignored) {}
     }
 
     ParcelFileDescriptor source(boolean checkVoice) throws IOException {
@@ -36,15 +39,16 @@ final class Audio implements Runnable {
     public void run() {
         AudioRecord record = null;
         try {
-            record = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,16000,
+            int rate = sink == null ? 16000 : 24000;
+            record = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,rate,
                 AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT,
-                Math.max(8192,AudioRecord.getMinBufferSize(16000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT)));
+                Math.max(8192,AudioRecord.getMinBufferSize(rate,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT)));
             record.startRecording();
             ArrayDeque<byte[]> recent = new ArrayDeque<>();
             int loud = 0, quiet = 0, frames = 0;
             double floor = 80;
             while (!closed) {
-                byte[] data = new byte[640];
+                byte[] data = new byte[rate/25];
                 int n = record.read(data,0,data.length);
                 if (n <= 0) break;
                 if (closed) return;
@@ -76,7 +80,8 @@ final class Audio implements Runnable {
                 if (recent.size() > (pending ? 60 : 16)) recent.remove();
                 if (loud >= 3 && !pending) {
                     pending = true;
-                    voice.begin(this);
+                    if (sink == null) voice.begin(this);
+                    else pipe = sink;
                 }
                 OutputStream out = pipe;
                 if (out != null) {
@@ -87,7 +92,11 @@ final class Audio implements Runnable {
                             if (capture != null) capture.add(next);
                             out.write(next);
                         }
-                        if (quiet > 45 && out == pipe) { out.close(); pipe = null; }
+                        if (quiet > 45 && out == pipe) {
+                            pipe = null;
+                            if (sink == null) out.close();
+                            else pending = false;
+                        }
                     } catch (IOException ended) { if (pipe == out) pipe = null; }
                 }
             }

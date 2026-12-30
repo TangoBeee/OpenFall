@@ -138,6 +138,9 @@ final class Voice {
     }
 
     void listen() {
+        if (!owner.canListen()) return;
+        boolean live = owner.liveVoice();
+        if (audio != null && (audio.sink != null) != live) quiet();
         if (!owner.canListen() || mic != null || speaker != null || audio != null) return;
         if ((profile != null || enrollment != null) && !canCheckVoice()) {
             enrollment = null;
@@ -147,12 +150,17 @@ final class Voice {
             owner.draw();
             return;
         }
+        if (live) {
+            audio = new Audio(this,owner.openLive());
+            new Thread(audio).start();
+            return;
+        }
         if (!available(context)) {
             noSpeech();
             return;
         }
         if (Build.VERSION.SDK_INT >= 33 && !fallback) {
-            audio = new Audio(this);
+            audio = new Audio(this,null);
             new Thread(audio).start();
         } else recognize();
     }

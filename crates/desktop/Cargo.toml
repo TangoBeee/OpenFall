@@ -17,15 +17,22 @@ flate2 = "1"
 getrandom = "0.3"
 ring = "0.17"
 tempfile = "3"
-# Realtime voice and low-latency models.
-tungstenite = { version = "0.26", optional = true, default-features = false, features = ["handshake", "rustls-tls-native-roots"] }
-rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [features]
 default = ["realtime", "mic"]
-realtime = ["dep:tungstenite", "dep:rustls"]
+realtime = ["live", "dep:rustls"]
+# The live voice session alone. On Android the app makes the connection, with the key it keeps.
+live = ["dep:tungstenite"]
 # Microphone capture for live voice on Windows and Linux (Linux needs libasound2-dev to build).
 mic = ["realtime", "dep:cpal", "dep:rten", "dep:rten-tensor"]
+
+# Realtime voice and low-latency models.
+[target.'cfg(not(target_os="android"))'.dependencies]
+tungstenite = { version = "0.26", optional = true, default-features = false, features = ["handshake", "rustls-tls-native-roots"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[target.'cfg(target_os="android")'.dependencies]
+tungstenite = { version = "0.26", optional = true, default-features = false, features = ["handshake"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

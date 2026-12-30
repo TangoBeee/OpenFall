@@ -11,7 +11,7 @@ pub(crate) mod notes;
 pub(crate) mod tools;
 pub(crate) mod workflow;
 pub(crate) mod watch;
-#[cfg(feature = "realtime")]
+#[cfg(feature = "live")]
 pub(crate) mod live;
 #[cfg(feature = "realtime")]
 pub(crate) mod browser;

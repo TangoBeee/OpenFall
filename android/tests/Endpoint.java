@@ -21,6 +21,89 @@ final class Endpoint {
         return (HttpURLConnection)new URL("http://127.0.0.1:"+server.getLocalPort()+"/"+url).openConnection(Proxy.NO_PROXY);
     }
 
+    // The live connection: the real service with a key that does not exist, or the pretend one below.
+    static Socket tunnel(String host) throws IOException {
+        if (mode.equals("live-tls")) {
+            javax.net.ssl.SSLSocket s = (javax.net.ssl.SSLSocket)javax.net.ssl.SSLSocketFactory.getDefault().createSocket(host,443);
+            s.startHandshake();
+            return s;
+        }
+        return new Socket(InetAddress.getByName("127.0.0.1"),server.getLocalPort());
+    }
+
+    private static void say(OutputStream out,String text) throws IOException {
+        byte[] b = text.getBytes(StandardCharsets.UTF_8);
+        out.write(0x81);
+        if (b.length < 126) out.write(b.length);
+        else { out.write(126); out.write(b.length>>8); out.write(b.length&255); }
+        out.write(b);
+        out.flush();
+    }
+
+    private static volatile int sounds;
+    static String liveStatus(Session s) {
+        return "open=" + (s.live != null) + " ready=" + (s.live != null && s.live.ready) + " running=" + s.running()
+            + " calls=" + calls + " sounds=" + sounds + " listening=" + s.listening + " reply=" + s.reply + " step=" + s.step;
+    }
+
+    private static void talk(ServerSocket socket) {
+        while (!socket.isClosed()) try (Socket peer = socket.accept()) {
+            DataInputStream in = new DataInputStream(new BufferedInputStream(peer.getInputStream()));
+            OutputStream out = peer.getOutputStream();
+            StringBuilder head = new StringBuilder();
+            while (head.indexOf("\r\n\r\n") < 0) head.append((char)in.readUnsignedByte());
+            java.util.regex.Matcher key = java.util.regex.Pattern.compile("(?i)sec-websocket-key: (\\S+)").matcher(head);
+            if (!key.find() || !head.toString().contains("Authorization: Bearer sk-pretend\r\n") || !head.toString().startsWith("GET /v1/realtime?model=")) continue;
+            String accept = android.util.Base64.encodeToString(java.security.MessageDigest.getInstance("SHA-1")
+                .digest((key.group(1)+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(StandardCharsets.US_ASCII)),android.util.Base64.NO_WRAP);
+            out.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+accept+"\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            String screen = "";
+            sounds = 0;
+            while (true) {
+                int op = in.readUnsignedByte()&15, size = in.readUnsignedByte()&127;
+                long length = size == 126 ? in.readUnsignedShort() : size == 127 ? in.readLong() : size;
+                byte[] mask = new byte[4], data = new byte[(int)length];
+                in.readFully(mask);
+                in.readFully(data);
+                if (op == 8) break;
+                if (op != 1) continue;
+                for (int i=0;i<data.length;i++) data[i] ^= mask[i&3];
+                JSONObject e = new JSONObject(new String(data,StandardCharsets.UTF_8));
+                switch (e.getString("type")) {
+                    case "session.update" -> say(out,"{\"type\":\"session.updated\"}");
+                    case "conversation.item.create" -> {
+                        JSONArray content = e.getJSONObject("item").optJSONArray("content");
+                        String text = content == null ? "" : content.getJSONObject(0).optString("text");
+                        if (text.contains("Star")) screen = text;
+                    }
+                    case "input_audio_buffer.append" -> {
+                        if (++sounds != 10) continue;
+                        String id = "\",\"item_id\":\"said1\"";
+                        say(out,"{\"type\":\"input_audio_buffer.speech_started"+id+"}");
+                        say(out,"{\"type\":\"input_audio_buffer.speech_stopped"+id+"}");
+                        say(out,"{\"type\":\"input_audio_buffer.committed"+id+"}");
+                        say(out,"{\"type\":\"conversation.item.input_audio_transcription.completed"+id+",\"transcript\":\"Please find the star control and switch it on\"}");
+                    }
+                    case "response.create" -> {
+                        String n = String.valueOf(++calls);
+                        JSONObject body = new JSONObject().put("messages",new JSONArray().put(new JSONObject().put("role","user").put("content",screen)));
+                        String star = calls == 1 ? Check.elementId(body,"Star") : null;
+                        JSONObject act = new JSONObject().put("steps",star == null ? new JSONArray()
+                            : new JSONArray().put(new JSONObject().put("op","click").put("id",star)));
+                        if (star == null) act.put("done","Finished");
+                        say(out,new JSONObject().put("type","response.created").put("response",new JSONObject().put("id","r"+n)
+                            .put("metadata",e.getJSONObject("response").getJSONObject("metadata"))).toString());
+                        say(out,new JSONObject().put("type","response.function_call_arguments.done").put("response_id","r"+n)
+                            .put("call_id","c"+n).put("name","act").put("arguments",act.toString()).toString());
+                        say(out,"{\"type\":\"response.done\",\"response\":{\"id\":\"r"+n+"\",\"status\":\"completed\"}}");
+                    }
+                    default -> { }
+                }
+            }
+        } catch (Exception over) { }
+    }
+
     private static void serve(ServerSocket socket) {
         while (!socket.isClosed()) try (Socket peer = socket.accept()) {
             peer.setSoTimeout(4000);
@@ -184,6 +267,22 @@ final class Endpoint {
             s.submit("Please find the star control on this screen and switch it on for me",false);
             return true;
         }
+        if (test.equals("live") || test.equals("live-tls")) {
+            if (!s.active || s.running() || s.work == null || !Check.fixture()) return false;
+            if (server != null) server.close();
+            server = new ServerSocket(0,4,InetAddress.getByName("127.0.0.1"));
+            ServerSocket socket = server;
+            mode = test;
+            calls = 0;
+            if (test.equals("live")) new Thread(() -> talk(socket)).start();
+            s.setLiveVoice(true);
+            // The emulator has no voice: this stands for half a second of one.
+            if (test.equals("live")) for (int i=0;i<25;i++) s.openLive().write(new byte[960]);
+            return true;
+        }
+        if (test.equals("live-check")) return s.live != null && s.live.ready && !s.running() && s.reply.equals("Finished") && calls > 1;
+        if (test.equals("live-refused")) return s.live == null && s.listening && s.reply.startsWith("The provider refused your key") && !s.reply.contains("pretend");
+        if (test.equals("live-off")) { s.setLiveVoice(false); return s.live == null; }
         if (test.equals("end")) { s.end(); return true; }
         if (!test.matches("rest|listening|words|working|reply|question|text|dot|clear")) return false;
         if (s.active || !Hands.connected()) return false;

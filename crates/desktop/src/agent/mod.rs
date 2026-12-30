@@ -173,7 +173,7 @@ pub struct Outcome {
 }
 
 /// Run a request through a model until done, ask, failure or a limit.
-#[cfg(any(test, feature = "realtime"))]
+#[cfg(any(test, feature = "live"))]
 pub fn run(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut dyn Model) -> Result<Outcome> {
     with_history(session, request, |s| plan(s, gate, request, model, &mut Default::default()))
 }

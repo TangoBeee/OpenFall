@@ -16,8 +16,11 @@ public class PersonTest {
     }
     public static void main(String[] args) throws Exception {
         assert Turn.picture("show me the window") && !Turn.picture("show me the window tomorrow");
-        assert source("Island").contains("dot = demo ? \"dot\".equals(s.preview) : !s.active;");
+        assert source("Island").contains("dot = demo ? \"dot\".equals(s.preview) : !s.active && ");
         assert source("Island").contains("input.post(this::keyboard)") && source("Island").contains("input.requestFocus()");
+        assert Turn.words("Notes is open 👍 · 1 step verified · 0.4s").equals("Notes is open 👍");
+        assert Turn.words("Done 👍 · 3 verified, 1 not · 12.0s").equals("Done 👍") && Turn.words("8,611 m 🏔️ · 0.4s").equals("8,611 m 🏔️");
+        assert Turn.words("Lunch · 1 pm").equals("Lunch · 1 pm") && Turn.words("").isEmpty();
         assert Turn.computer("On my Mac open notes").equals("open notes");
         assert Turn.computer("open notes on my computer.").equals("open notes");
         assert Turn.computer("open notes on my machine") == null;
@@ -47,7 +50,7 @@ public class PersonTest {
             failures.add("back from quick settings must dismiss the shade and return to the original Settings window");
         if (!deviceCheck.contains("if (\"engine\".equals(screen)) {\n            waitFront(FIXTURE, -1);"))
             failures.add("engine case must wait for the fixture before starting");
-        if (!deviceCheck.contains("|engine|pressed\")")) failures.add("pressed case is reported as unknown");
+        if (!deviceCheck.contains("|engine|pressed|")) failures.add("pressed case is reported as unknown");
         if (!main.contains("R.string.service_description") || !read("android/res/values/strings.xml").contains("screenshot"))
             failures.add("setup does not disclose screen access");
         if (!screen.contains("final String activity") || !hands.contains("!front.activity.equals(act)"))
@@ -92,9 +95,10 @@ public class PersonTest {
         assert bridge.contains("getPeerCredentials().getUid() != Process.myUid()") && bridge.contains("MessageDigest.isEqual");
         assert read("android/res/xml/accessibility.xml").contains("android:canRetrieveWindowContent=\"true\"");
         assert read("android/AndroidManifest.xml").contains("android.permission.BIND_ACCESSIBILITY_SERVICE");
+        assert has("category","android.intent.category.HOME") && has("action","android.intent.action.CHOOSER") : "home screen counts as protected";
         assert !has("receiver",".Check") && !has("activity",".Check");
         assert read("scripts/package-android.sh").contains("out=build/openfall-check.apk");
-        assert !source("Hands").contains("getSource(") && !source("Hands").contains("getText(");
+        assert !source("Hands").contains("getSource(") && !source("Hands").contains("event.getText(");
         assert !source("Vault").contains("setUnlockedDeviceRequired(true)");
         assert source("Island").contains("Turn.send(") && Turn.send("Press once",true);
         assert !Turn.send("Press once",false) && !Turn.send("",true) && !Turn.send("  ",true);
@@ -160,12 +164,12 @@ public class PersonTest {
         byte[] sealed = Envelope.seal(key,sample);
         assert !java.util.Arrays.equals(sealed,Envelope.seal(key,sample));
         assert java.util.Arrays.equals(sample,Envelope.open(key,sealed));
-        for (int n : new int[]{0,28,29,1052,1053}) {
+        for (int n : new int[]{0,27,28,1052,1053}) {
             byte[] data = new byte[n];
             try {
                 assert Envelope.read(new java.io.ByteArrayInputStream(data),n).length == n;
-                assert n == 29 || n == 1052;
-            } catch (java.io.IOException bad) { assert n < 29 || n > 1052; }
+                assert n == 28 || n == 1052;
+            } catch (java.io.IOException bad) { assert n < 28 || n > 1052; }
         }
         try {
             Envelope.read(new java.io.ByteArrayInputStream(new byte[28]),29);

@@ -94,9 +94,12 @@ they share what Openfall remembers, and the phone can send a task to a computer.
   or lose the network, and tells you when the window you are in shows what you wait for.
 - Learns a task by watching you do it once: say “watch me”, then “done”, then a name.
 - Attaches your resume to a form, after you chose the file once.
+- Talks through OpenAI Realtime or Gemini Live, if you switch on **Live voice** and use a key of
+  theirs. What you say then goes to them as sound, which costs more. Tested with a pretend
+  service, and with the real one only up to the check of the key.
 
 It cannot close other apps, install apps without your tap, or enter passwords and card codes.
-A live voice session and live games are not there yet. [All functions by system](features.md#on-which-system).
+Live games are not there yet. [All functions by system](features.md#on-which-system).
 
 ## Emulator check
 

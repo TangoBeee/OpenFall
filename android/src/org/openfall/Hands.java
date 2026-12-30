@@ -183,6 +183,7 @@ public final class Hands extends AccessibilityService {
                 if (s.dictating) s.stop();
                 s.lastEdit = "";
                 s.voice.quiet();
+                if (!s.running()) s.closeLive();
                 s.laterChanged();
                 s.dismiss();
                 s.typing = false;

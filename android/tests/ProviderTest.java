@@ -39,6 +39,12 @@ public final class ProviderTest {
     }
 
     public static void main(String[] args) throws Exception {
+        String get = "GET /v1/realtime?model=gpt-realtime-2.1-mini HTTP/1.1\r\n", rest = "Host: api.openai.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: abc=\r\n\r\n";
+        assert Ai.OPENAI.live(get+rest,"k").equals(get+"Authorization: Bearer k\r\n"+rest);
+        for (String bad : new String[]{"GET /v1/files HTTP/1.1\r\n"+rest,get+rest.replace("api.openai.com","example.com"),
+            get+"Authorization: x\r\n"+rest,get+rest.replace("Host: api.openai.com\r\n",""),get.replace("GET","POST")+rest})
+            assert Ai.OPENAI.live(bad,"k") == null;
+        assert Ai.GEMINI.live(get+rest,"k") == null && Ai.ANTHROPIC.live(get+rest,"k") == null;
         for (int code : new int[]{401,403,404,429,500}) check(code,"private body",code+" refused 3\n");
         check(429,"{\"code\":\"insufficient_quota\",\"message\":\"private\"}","429 quota 3\n");
         check(400,"bad reasoning_effort","400 effort 3\n");

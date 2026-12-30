@@ -35,7 +35,7 @@ mkdir -p "$work/classes" "$work/lib/arm64-v8a"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 # Slower to build and a sixth smaller; only packages need that.
 export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-cargo build --offline --locked --release --no-default-features -p openfall --target aarch64-linux-android
+cargo build --offline --locked --release --no-default-features --features live -p openfall --target aarch64-linux-android
 "$bin/llvm-strip" -o "$work/lib/arm64-v8a/libopenfall.so" "${CARGO_TARGET_DIR:-target}/aarch64-linux-android/release/openfall"
 "$CC_aarch64_linux_android" -O2 -shared -Wl,-z,max-page-size=16384 native/voice/print.c native/voice/android.c -lm -o "$work/lib/arm64-v8a/libopenfall_voice.so"
 "$tools/aapt2" compile --dir android/res -o "$work/res.zip"

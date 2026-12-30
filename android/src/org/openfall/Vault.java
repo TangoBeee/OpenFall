@@ -90,6 +90,21 @@ final class Vault {
         return Envelope.open(key(NAME,false),sealed);
     }
 
+    // Opens the live connection and sends the engine's request with the key in it.
+    java.net.Socket live(Ai ai, String head) throws Exception {
+        byte[] secret = read(ai);
+        try {
+            String signed = ai.live(head,new String(secret,StandardCharsets.UTF_8));
+            if (signed == null) throw new IOException();
+            java.net.Socket far = Endpoint.tunnel(ai.host());
+            try {
+                far.getOutputStream().write(signed.getBytes(StandardCharsets.US_ASCII));
+                far.getOutputStream().flush();
+                return far;
+            } catch (IOException lost) { far.close(); throw lost; }
+        } finally { Arrays.fill(secret,(byte)0); }
+    }
+
     java.util.List<String> models(Ai ai, String customBase) {
         String root = ai == Ai.CUSTOM ? Ai.normalizeCustomBase(customBase) : ai.base;
         if (root.isEmpty()) return java.util.Collections.emptyList();

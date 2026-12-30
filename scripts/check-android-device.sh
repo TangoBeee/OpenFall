@@ -205,8 +205,29 @@ keypath() {
     device shell input tap 540 1500
     look touched || { echo "touched failed" >&2; return 1; }
     look idle || { echo "idle failed" >&2; return 1; }
+    await live || return 1
+    await live-check || return 1
+    look pressed || { echo "live pressed nothing" >&2; return 1; }
+    island live-off || return 1
+    echo "live voice passed"
+    # The real service answers that it does not know this key: the encrypted way there works.
+    if device shell ping -c 1 -W 3 api.openai.com >/dev/null 2>&1; then
+        page
+        await live-tls && await live-refused || return 1
+        island live-off || return 1
+        echo "live voice connection passed"
+    else echo "live voice connection skipped, no network"; fi
+    page
     for test in good 401 403 404 quota 429 500 cut network offline; do one "$test" || return 1; done
     island end
+}
+await() {
+    n=0
+    until island "$1"; do
+        n=$((n+1))
+        if [ "$n" -ge 25 ]; then echo "$1 timed out: $(broadcast_island "$1" | tail -1)" >&2; return 1; fi
+        sleep 1
+    done
 }
 # Paste a key and see whose it was taken for.
 keep() {
@@ -224,8 +245,9 @@ engine() {
     island start || return 1
     sleep 1
     device shell input keyevent KEYCODE_HOME
-    device shell am start -W -S -n org.openfall.fixture/.Page --es screen engine --ez verify true >/dev/null
+    page
 }
+page() { device shell am start -W -S -n org.openfall.fixture/.Page --es screen engine --ez verify true >/dev/null; }
 one() {
     test=$1
     n=0

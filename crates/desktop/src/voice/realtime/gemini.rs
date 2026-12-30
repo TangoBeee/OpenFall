@@ -16,7 +16,6 @@ use std::{
 use tungstenite::{
     client::IntoClientRequest,
     protocol::frame::coding::CloseCode,
-    stream::MaybeTlsStream,
     Message,
 };
 
@@ -827,28 +826,18 @@ fn build_url(base: &str, api_key: &str) -> String {
     format!("{base}{sep}key={api_key}")
 }
 
-fn set_timeout(ws: &mut Socket) {
-    let _ = match ws.get_mut() {
-        MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(Duration::from_millis(8))),
-        MaybeTlsStream::Rustls(s) => s.sock.set_read_timeout(Some(Duration::from_millis(8))),
-        _ => Ok(()),
-    };
-}
-
 fn open_ws(url: &str) -> Result<Socket> {
     let req = url
         .into_client_request()
         .map_err(|e| crate::providers::redact::scrub(format!("Cannot reach Gemini Live: {e}")))?;
-    let (mut ws, _) = tungstenite::connect(req)
+    super::dial(req)
         .map_err(|e| match e {
             tungstenite::Error::Http(r) if matches!(r.status().as_u16(), 401 | 403) => "Gemini rejected the API key.".to_string(),
             tungstenite::Error::Http(r) if r.status().as_u16() == 404 => "That Gemini Live model is not available to this key.".to_string(),
             tungstenite::Error::Http(r) => format!("Gemini Live refused the connection ({}).", r.status()),
             other => format!("Cannot reach Gemini Live: {other}"),
         })
-        .map_err(crate::providers::redact::scrub)?;
-    set_timeout(&mut ws);
-    Ok(ws)
+        .map_err(crate::providers::redact::scrub)
 }
 
 fn parse_frame(msg: Message) -> Option<Value> {
@@ -915,8 +904,7 @@ pub(crate) fn connect(
     interruptions: Arc<live::Interruptions>,
     speech: Arc<AtomicBool>,
 ) -> Result<(SharedGemini, mpsc::Receiver<Value>, String)> {
-    let api_key = key()?;
-    let url = build_url(ENDPOINT, &api_key);
+    let url = if cfg!(target_os = "android") { ENDPOINT.to_owned() } else { build_url(ENDPOINT, &key()?) };
     connect_url(&url, model, standing, gate, interruptions, speech)
 }
 
@@ -1215,7 +1203,7 @@ fn reader(
                     interruptions.understood(id, heard, task);
                     if task.is_none() {
                         emit(json!({"ev": "heard", "text": heard}));
-                    }
+                    } else { super::overheard(heard); }
                 }
                 _ => {}
             }

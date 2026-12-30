@@ -78,7 +78,13 @@ pub(crate) fn phone_error(error: &str) -> (&'static str,&'static str) {
             return (action,words);
         }
     }
-    if error.contains("needs an AI") { ("key","This needs AI, add a key in settings.") }
+    // The live voice connection, which says it in the computer's words.
+    if error.contains("rejected the API key") { ("key",PHONE[6]) }
+    else if error.contains("is not available to this key") { ("none",PHONE[7]) }
+    else if error.contains("refused the connection (429") { ("retry",PHONE[8]) }
+    else if error.contains("refused the connection (5") { ("retry",PHONE[9]) }
+    else if error.contains("Cannot reach") { ("retry",PHONE[4]) }
+    else if error.contains("needs an AI") { ("key","This needs AI, add a key in settings.") }
     else if ["declined this request","rejected or interrupted"].iter().any(|w| error.contains(w)) { ("none","The AI declined this, say it in other words.") }
     else if error.contains("time limit") || error.contains("timed out") { ("retry","Time ran out, try a smaller task.") }
     else if error.contains("safe to read") { ("none","Leave the protected screen and try again.") }

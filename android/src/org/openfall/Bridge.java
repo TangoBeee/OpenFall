@@ -26,6 +26,8 @@ final class Bridge implements Closeable {
     private final LocalServerSocket fetch;
     private final java.util.Set<Completion> calls = new java.util.HashSet<>();
     private final java.util.Set<Fetch> fetches = new java.util.HashSet<>();
+    private final LocalServerSocket live;
+    private final java.util.Set<Tunnel> tunnels = new java.util.HashSet<>();
 
     Bridge(Session session) throws IOException {
         this.session = session;
@@ -39,6 +41,78 @@ final class Bridge implements Closeable {
             if (model != null) try { model.close(); } catch (IOException ignored) {}
             server.close();
             throw failed;
+        }
+        try { live = ai != null && ai.speaks() ? new LocalServerSocket(name + ".live") : null; }
+        catch (IOException failed) {
+            model.close();
+            fetch.close();
+            server.close();
+            throw failed;
+        }
+    }
+
+    // The live voice connection. The key and the encryption stay on this side.
+    private void talks() {
+        while (!closed) {
+            LocalSocket socket;
+            try { socket = live.accept(); }
+            catch (IOException stopped) { return; }
+            Tunnel talk = new Tunnel(socket);
+            synchronized (this) {
+                if (closed || tunnels.size() >= 2) { try { socket.close(); } catch (IOException ignored) {} continue; }
+                tunnels.add(talk);
+            }
+            new Thread(talk).start();
+        }
+    }
+
+    final class Tunnel implements Runnable {
+        final LocalSocket socket;
+        volatile java.net.Socket far;
+        Tunnel(LocalSocket socket) { this.socket = socket; }
+
+        void close() {
+            // The other thread may sit in a read, which only this ends.
+            try { socket.shutdownInput(); } catch (IOException ignored) {}
+            try { socket.shutdownOutput(); } catch (IOException ignored) {}
+            java.net.Socket s = far;
+            if (s != null) new Thread(() -> { try { s.close(); } catch (IOException ignored) {} }).start();
+        }
+
+        private void copy(java.io.InputStream in, OutputStream out) throws IOException {
+            byte[] part = new byte[16384];
+            for (int n; (n = in.read(part)) != -1;) { out.write(part,0,n); out.flush(); }
+        }
+
+        @Override public void run() {
+            try (LocalSocket near = socket) {
+                BufferedInputStream in = new BufferedInputStream(near.getInputStream());
+                if (!authorized(near,in)) return;
+                OutputStream out = near.getOutputStream();
+                send(out,new JSONObject().put("ok",true));
+                StringBuilder head = new StringBuilder();
+                while (head.length() < 4096 && head.indexOf("\r\n\r\n") < 0) {
+                    int c = in.read();
+                    if (c < 0) return;
+                    head.append((char)c);
+                }
+                far = vault.live(ai,head.toString());
+                if (closed) return;
+                near.setSoTimeout(0);
+                java.net.Socket to = far;
+                Thread down = new Thread(() -> {
+                    try { copy(to.getInputStream(),out); }
+                    catch (IOException ended) { }
+                    finally { close(); }
+                });
+                down.start();
+                copy(in,to.getOutputStream());
+            } catch (Exception | OutOfMemoryError failed) {
+                // The engine sees the connection end. Nothing of it is logged.
+            } finally {
+                close();
+                synchronized (Bridge.this) { tunnels.remove(this); }
+            }
         }
     }
 
@@ -185,6 +259,7 @@ final class Bridge implements Closeable {
     void serve() {
         if (ai != null) new Thread(this::completions).start();
         new Thread(this::fetchLoop).start();
+        if (live != null) new Thread(this::talks).start();
         try {
             while (!closed) {
                 LocalSocket next = server.accept();
@@ -223,6 +298,10 @@ final class Bridge implements Closeable {
         synchronized (this) { if (closed) return; closed = true; notifyAll(); }
         if (model != null) try { model.close(); } catch (IOException ignored) {}
         try { fetch.close(); } catch (IOException ignored) {}
+        if (live != null) try { live.close(); } catch (IOException ignored) {}
+        Tunnel[] talks;
+        synchronized (this) { talks = tunnels.toArray(new Tunnel[0]); }
+        for (Tunnel talk : talks) talk.close();
         Completion[] active;
         Fetch[] activeFetches;
         synchronized (this) {

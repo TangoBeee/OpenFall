@@ -98,6 +98,7 @@ final class Session {
         typing = text || !mic();
         listening = !typing;
         addressedUntil = listening ? SystemClock.elapsedRealtime()+20000 : 0;
+        liveFailed = false;
         if (listening) refreshSpeech();
         if (!running()) dismiss();
         try { app.startForegroundService(new Intent(app,Work.class)); }
@@ -120,6 +121,7 @@ final class Session {
         voice.abandonEnrollment();
         listening = typing = false;
         voice.quiet();
+        if (!running()) closeLive();
         draw();
     }
 
@@ -155,6 +157,7 @@ final class Session {
         ReminderAlarm.sync(app);
         voice.quiet();
         finish("");
+        closeLive();
         if (work != null) work.end();
         if (was && !locked()) android.widget.Toast.makeText(app,"Session ended",android.widget.Toast.LENGTH_SHORT).show();
     }
@@ -364,6 +367,77 @@ final class Session {
             if (child.waitFor() != 0) throw new IOException("Engine command failed");
             return new String(bytes.toByteArray(),StandardCharsets.UTF_8).trim();
         } finally { if (child.isAlive()) child.destroyForcibly(); }
+    }
+
+    LiveVoice live;
+    private boolean liveFailed;
+
+    // Speech goes straight to the service, for those who switched it on. Anything else uses the phone's own recognition.
+    boolean liveVoice() {
+        if (liveFailed || !app.getSharedPreferences("setup",0).getBoolean("live_voice",false)
+            || voice.printOn() || voice.enrolling() || job != null && job.live == null) return false;
+        Ai ai = new Vault(app).ai();
+        return ai != null && ai.speaks();
+    }
+
+    void setLiveVoice(boolean on) {
+        app.getSharedPreferences("setup",0).edit().putBoolean("live_voice",on).apply();
+        liveFailed = false;
+        if (running()) return;
+        closeLive();
+        voice.quiet();
+        voice.listen();
+        draw();
+    }
+
+    OutputStream openLive() {
+        if (live == null) {
+            live = new LiveVoice(this);
+            new Thread(live).start();
+        }
+        return live.sink;
+    }
+
+    void closeLive() {
+        LiveVoice old = live;
+        live = null;
+        if (old != null) old.close();
+    }
+
+    Job beginLive(LiveVoice from) {
+        if (from != live || running() || locked()) return null;
+        words = "";
+        begin(new Job(from));
+        return job;
+    }
+
+    void liveEnded(LiveVoice from, String why, long lasted) {
+        if (from != live) return;
+        live = null;
+        voice.quiet();
+        // A service ends a long talk by itself. One that ends at once would do so again.
+        if (lasted < 60000) liveFailed = true;
+        if (job != null && job.live == from) finish(why.isEmpty() ? "The connection was lost." : why);
+        else {
+            if (liveFailed && active && !locked()) {
+                dismiss();
+                reply = (why.isEmpty() ? "Live voice is not available." : why) + " I’m listening the usual way.";
+                ui.postDelayed(hide,8000);
+            }
+            voice.listen();
+        }
+        draw();
+    }
+
+    // Said into a live talk, and done by the app itself.
+    boolean local(String text) {
+        if (locked() || text.isEmpty()) return false;
+        String called = Turn.addressed(text);
+        String request = called == null ? text.trim() : called;
+        if (learnWatch.handleCommand(this,request) || recordingCommand(request,true)) return true;
+        if (!offeringAuto && Turn.autoWish(request) == null && Look.wish(request) == null) return false;
+        submit(request,true,false);
+        return true;
     }
 
     void refreshSpeech() {
@@ -771,7 +845,10 @@ final class Session {
         dismiss();
         job = next;
         job.started = true;
-        new Thread(job).start();
+        if (next.live == null) {
+            closeLive();
+            new Thread(job).start();
+        }
         voice.listen();
     }
 
@@ -925,7 +1002,8 @@ final class Session {
 
     void stop() { waiting = null; finish("Stopped."); }
 
-    void finish(String message) {
+    void finish(String said) {
+        String message = Turn.words(said);
         Job old = job;
         job = null;
         dictating = false;
@@ -944,6 +1022,7 @@ final class Session {
         question = step = "";
         dismiss();
         Hands.idle();
+        if (!listening || locked()) closeLive();
         if (!locked() && active && !message.isEmpty()) {
             reply = message;
             copyable = old != null && old.copyable;
@@ -976,11 +1055,22 @@ final class Session {
         boolean nothing, refreshShortcuts, noNotifications, copyable, asks;
         Parts plan;
         final Parts parts;
+        final LiveVoice live;
+
+        // A request inside a live talk: its engine goes on when this is over.
+        Job(LiveVoice talk) {
+            live = talk;
+            bridge = talk.bridge;
+            request = "";
+            remote = ambient = false;
+            parts = null;
+        }
 
         Job(String text,boolean spoken,boolean ambient,JSONObject dueTask) {
             this(text,spoken,ambient,dueTask,null,null);
         }
         Job(String text,boolean spoken,boolean ambient,JSONObject dueTask,Parts group,String previous) {
+            live = null;
             parts = group;
             this.ambient = ambient;
             String directed = group == null && dueTask == null ? Turn.computer(text) : null;
@@ -1003,8 +1093,15 @@ final class Session {
             write(text);
         }
 
-        void write(String line) { lines.offer(line); }
+        void write(String line) {
+            if (live != null) live.line(line);
+            else lines.offer(line);
+        }
         void cancel() {
+            if (live != null) {
+                if (live.busy == this) { live.busy = null; live.stopTask(); }
+                return;
+            }
             if (remote && !cancelled) {
                 lines.clear();
                 lines.offer("stop");

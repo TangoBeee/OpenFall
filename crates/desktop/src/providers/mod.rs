@@ -229,9 +229,9 @@ pub fn connect(provider: &str, model: &str, system: &str, gate: &dyn Gate) -> Re
     match provider {
         "codex" => Ok(Box::new(Codex::start(model, system, gate)?)),
         "claude" => Ok(Box::new(Claude::start(model, system)?)),
-        #[cfg(feature = "realtime")]
+        #[cfg(feature = "live")]
         p if models::is_live(p) => Ok(Box::new(crate::voice::realtime::Realtime::start_provider(p, model, gate)?)),
-        #[cfg(not(feature = "realtime"))]
+        #[cfg(not(feature = "live"))]
         p if models::is_live(p) => Err("This build has no realtime support.".into()),
         "anthropic" => Ok(Box::new(Anthropic::new(model, system)?)),
         "openai" | "openrouter" => Ok(Box::new(OpenAi::new(provider, model, system)?)),

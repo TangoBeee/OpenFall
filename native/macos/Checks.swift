@@ -1672,7 +1672,7 @@ extension Composer {
   func checkTour() throws {
     Island.still = { false }
     func every(_ step: Double, _ count: Int, from: Double = 0) -> [Double] { (0..<count).map { from + Double($0) * step } }
-    let keys = ["OpenAI API", "Codex", "Claude Code", "Claude API", "Gemini"], ids = ["openai", "codex", "claude", "anthropic", "gemini"]
+    let keys = ["OpenAI API", "ChatGPT", "Codex", "Claude Code", "Claude API", "Gemini"], ids = ["openai", "chatgpt", "codex", "claude", "anthropic", "gemini"]
     func some(_ ready: Set<String>) -> [AgentChoice] {
       zip(ids, keys).map { AgentChoice(id: $0, name: $1, route: "builtin", available: ready.contains($0), models: [], hint: nil, usual: nil) } + [AgentChoice(id: "local", name: "Direct commands only", route: "local", available: true, models: [], hint: nil, usual: nil)]
     }

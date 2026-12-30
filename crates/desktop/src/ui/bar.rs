@@ -98,6 +98,7 @@ enum TaskEvent {
     Automatic,
     Bg(crate::ui::cards::CardEvent),
     Mini(String),
+    Explain(String),
     Done(End, bool, Option<String>),
 }
 
@@ -169,6 +170,9 @@ struct Bar {
     started: Instant,
     draft: String,
     movie: movie::Movie,
+    /// The pictures of the answer that is shown, and of the one that comes.
+    picture: picture::Picture,
+    drawn: Option<(String, String)>,
     result: String,
     /// Since when the tick is there that says it is done.
     ticked: Option<Instant>,
@@ -1321,6 +1325,8 @@ impl Bar {
                                 let _ = updates.send(TaskEvent::Plan(plan));
                             } else if let Some(ev) = crate::ui::cards::parse_wire(&line) {
                                 let _ = updates.send(TaskEvent::Bg(ev));
+                            } else if let Some(scene) = line.strip_prefix("\u{1}explain ") {
+                                let _ = updates.send(TaskEvent::Explain(scene.to_owned()));
                             } else if line.starts_with("\u{1}mini ") {
                                 let _ = updates.send(TaskEvent::Mini(line));
                             } else if let Some(point) = line.strip_prefix("\u{1}aim ").and_then(|p| serde_json::from_str(p).ok()) {
@@ -1465,6 +1471,7 @@ impl Bar {
                         let now_ms = self.started.elapsed().as_millis() as u64;
                         self.cards.apply(ev, now_ms);
                     }
+                    TaskEvent::Explain(scene) => self.drawn = Some((id.clone(), scene)),
                     TaskEvent::Mini(line) => {
                         if let Some(proc) = self.procs.get(&id) {
                             let tx = proc.tx.clone();
@@ -1521,6 +1528,8 @@ impl Bar {
                     self.sync_height(ctx);
                 }
                 self.result = text;
+                self.picture.clear();
+                if let Some((_, scene)) = self.drawn.take_if(|(from, _)| *from == id) { self.picture.set(&scene, &self.result); }
             } else if self.procs.is_empty() {
                 self.result.clear();
             }
@@ -1685,6 +1694,7 @@ fn drawable(ctx: &egui::Context, text: &str) -> String {
 
 mod view;
 mod movie;
+mod picture;
 mod keys;
 mod linked;
 pub(super) mod mini;
@@ -1824,6 +1834,8 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 started: Instant::now(),
                 draft: String::new(),
                 movie: Default::default(),
+                picture: Default::default(),
+                drawn: None,
                 result: String::new(),
                 ticked: None,
                 tasks: Tasks::default(),

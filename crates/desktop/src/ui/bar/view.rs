@@ -515,6 +515,7 @@ impl eframe::App for Bar {
                     }
                     if !self.result.is_empty() {
                         egui::ScrollArea::vertical().show(ui, |ui| {
+                            if self.picture.of(&self.result) { self.picture.show(ui); }
                             ui.label(drawable(ctx, &self.result));
                             self.movie.show(ui, &self.result);
                         });
@@ -877,7 +878,8 @@ impl Bar {
             || self.watch.is_recording()
             || self.live.is_some()
             || voice_notice;
-        bar_height(self.expanded, self.watch.pending.is_some(), has_content)
+        let picture = if !self.expanded && self.picture.of(&self.result) { self.picture.height(330.) } else { 0. };
+        bar_height(self.expanded, self.watch.pending.is_some(), has_content) + picture
     }
 
     pub(super) fn sync_height(&mut self, ctx: &egui::Context) {

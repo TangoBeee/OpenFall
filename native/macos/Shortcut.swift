@@ -6,6 +6,9 @@ enum ShortcutAgent {
   static let plist = "org.openfall.shortcut.plist"
   static let claim = Notification.Name("org.openfall.shortcut.claim")
   static let released = Notification.Name("org.openfall.shortcut.released")
+  /// The build whose helper would not start however it was put in: it is left alone until there is another one,
+  /// because macOS shows a notice each time.
+  static let gaveUp = "openfall.shortcut.gaveUp"
   static let path = "openfall.shortcut.path", build = "openfall.shortcut.build"
   static let enabled = "openfall.shortcut.afterQuit"
   static let microphone = "openfall.shortcut.microphone"

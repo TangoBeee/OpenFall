@@ -1340,14 +1340,16 @@ extension Composer {
     switch ShortcutAgent.registration(wanted: afterQuit, approved: status != .requiresApproval,
       registered: status == .enabled, changed: changed) {
     case .wait: return
-    case .keep: if afterQuit { checkAgent() }
+    case .keep:
+      if afterQuit && setupDefaults.string(forKey: ShortcutAgent.gaveUp) != build { checkAgent() }
     case .remove:
       do {
         try service.unregister()
         setupDefaults.removeObject(forKey: ShortcutAgent.build)
         setupDefaults.removeObject(forKey: ShortcutAgent.path)
       } catch { agentProblem = "Remove Openfall in Login Items" }
-    case .replace: replaceAgent()
+    // Looked at anew before it is put in, so that once is enough.
+    case .replace: kickAgent { [weak self] in self?.replaceAgent() }
     case .register: putAgent()
     }
     #endif
@@ -1374,19 +1376,27 @@ extension Composer {
     DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
       guard let self, !self.agentAnswers, self.afterQuit, !self.leaving, self.shortcutService.status == .enabled else { return }
       self.log("shortcut helper does not answer")
-      if last { self.agentProblem = "Shortcut works until Quit. Use Close to keep it."; return }
-      // Tried: after a helper has changed, macOS keeps the old one's fingerprint however often it is taken off and put
-      // back. Only a start by hand, which fails, makes it look again the next time.
-      let kick = Process()
-      (kick.executableURL, kick.arguments) = (URL(fileURLWithPath: "/bin/launchctl"), ["kickstart", "gui/\(getuid())/org.openfall.shortcut"])
-      (kick.standardOutput, kick.standardError) = (FileHandle.nullDevice, FileHandle.nullDevice)
-      kick.terminationHandler = { _ in DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.replaceAgent(last: true) } }
-      do { try kick.run() } catch { self.replaceAgent(last: true) }
+      if last {
+        self.agentProblem = "Shortcut works until Quit. Use Close to keep it."
+        self.setupDefaults.set(self.setupDefaults.string(forKey: ShortcutAgent.build), forKey: ShortcutAgent.gaveUp)
+        return
+      }
+      self.kickAgent { self.replaceAgent(last: true) }
     }
+  }
+  /// Tried: after a helper has changed, macOS keeps the old one's fingerprint however often it is taken off and put
+  /// back. Only a start by hand, which fails, makes it look again the next time.
+  private func kickAgent(then go: @escaping () -> Void) {
+    let kick = Process()
+    (kick.executableURL, kick.arguments) = (URL(fileURLWithPath: "/bin/launchctl"), ["kickstart", "-k", "gui/\(getuid())/org.openfall.shortcut"])
+    (kick.standardOutput, kick.standardError) = (FileHandle.nullDevice, FileHandle.nullDevice)
+    kick.terminationHandler = { _ in DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: go) }
+    do { try kick.run() } catch { go() }
   }
   #endif
   @objc func toggleAfterQuit() {
     setupDefaults.set(!afterQuit, forKey: ShortcutAgent.enabled)
+    setupDefaults.removeObject(forKey: ShortcutAgent.gaveUp)
     claimKeys()
     configureAgent()
   }

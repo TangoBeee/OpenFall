@@ -3272,6 +3272,8 @@ extension Composer {
     var stopped: [String] = []
     var taken: [(String, String)] = []
     var givenBack: [String] = []
+    precondition(BgCardController.level(.done, aside: false) == .normal && BgCardController.level(.running, aside: false) == .floating)
+    precondition(BgCardController.level(.running, aside: true) == .screenSaver)
     let ctrl = BgCardController(
       onStop: { stopped.append($0) },
       onTakeOver: { taken.append(($0, $1)) },

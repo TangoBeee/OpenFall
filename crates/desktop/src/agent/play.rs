@@ -362,7 +362,7 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
     }
     session.playing = true;
     let person = super::guard::with_person(&own(session, whole));
-    let mut keeps = person || super::guard::keeps_on(&own(session, whole));
+    let mut keeps = super::guard::keeps_on(&own(session, whole));
     let mut live = Live::start(hands, session.fences(), session.in_browser());
     super::trace(started, "live control began");
     session.show.status("Looking at the game");
@@ -403,6 +403,7 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
     if world { super::trace(started, "a world in 3D"); }
     if touch { prompt.push_str(PHONE); }
     if keeps { prompt.push_str(KEEPS); }
+    if person { prompt.push_str(super::named::OTHERS); }
     if several { prompt.push_str(&format!("{NEXT}\n{}", played(session))); }
     if let Some(b) = &best { prompt.push_str(&format!("The best reflex from an earlier time here ({}) runs already:\n{}end\n", b.says(), b.source)); }
     // How often it was told that its round is not over, and what had been pressed by then.
@@ -439,7 +440,7 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
             session.memory.notice(&more);
             prompt = format!("The person now says: {more}\n(Heard while you play. If it is about this, it changes or adds to the request; the newest words win.)\n{prompt}");
             let had = keeps;
-            keeps = person || super::guard::keeps_on(&own(session, whole));
+            keeps = super::guard::keeps_on(&own(session, whole));
             // They have had enough. Nothing of the game is asked about any more: the usual commands close it.
             if super::guard::gives_up(&more) {
                 live.halt();
@@ -455,7 +456,7 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
         if let Some(gone) = &r.gone {
             super::trace(started, "live control let go");
             // They said to keep playing: the hands are off at once, and go on when theirs are.
-            if gone.starts_with("You took over") && keeps {
+            if gone.starts_with("You took over") && (keeps || person) {
                 super::trace(started, "their hands are on it: waiting");
                 live = again(session, gate, started)?;
                 if let Some(t) = &now { live.program(&t.name, &t.source); }
@@ -519,7 +520,7 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
         let lists = !world && (turn == 0 || !still);
         if lists { live.facts(); }
         let r = waited(&live, gate, if lists { 0.6 } else { 0. }, |r| r.facts.is_some())?;
-        let to_the_end = (still || now.is_none() && !world) && super::guard::to_the_end(&own(session, whole)) || keeps;
+        let to_the_end = (still || now.is_none() && !world) && super::guard::to_the_end(&own(session, whole)) || keeps || person;
         prompt.push_str(&told(&r, why.as_ref(), &best, now.as_ref()));
         if why == Some(Why::Walks) { prompt.push_str("(On the way. Where is it now? Give the same command again with its place in this picture, or keep when it is hidden just now.)\n"); }
         if let Some(t) = r.tells.iter().rev().find(|t| ["go: ", "mine: ", "use: "].iter().any(|k| t.starts_with(k))) { last = Some(t.clone()); }
@@ -647,7 +648,7 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
         if !noted.is_empty() { super::diary::add(&format!("  > {}", noted.join(" · "))); }
         // Nothing but waiting is to be done elsewhere: that goes on here.
         let idle = onward.iter().all(|l| matches!(l.split_whitespace().next().unwrap_or_default().to_lowercase().as_str(), "wait" | "look" | "play" | "say" | "sleep" | ""));
-        if let (true, true, Some(End::Leave(_))) = (keeps || !drawings.is_empty(), idle && !several && (stays < 2 || !drawings.is_empty()), &end) {
+        if let (true, true, Some(End::Leave(_))) = (keeps || person || !drawings.is_empty(), idle && !several && (stays < 2 || !drawings.is_empty()), &end) {
             stays += 1;
             end = None;
             onward.clear();

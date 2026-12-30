@@ -258,8 +258,22 @@ final class PhoneSettings {
         try {
             // The page may still be filling: only then is there neither the switch nor anything to scroll.
             long filled = SystemClock.uptimeMillis() + 2000;
+            long end = SystemClock.uptimeMillis() + 9000;
+            long calm = 0;
             int clicks = 0;
-            for (int scroll = 0; scroll < 5 && !stopped.getAsBoolean();) {
+            int seen = -1;
+            boolean again = false;
+            for (int scroll = 0; !stopped.getAsBoolean() && SystemClock.uptimeMillis() < end;) {
+                if (scroll >= 5) {
+                    // Scrolled through and not there: it may have been another settings page. Once more from its top.
+                    if (again) break;
+                    again = true;
+                    scroll = 0;
+                    seen = -1;
+                    service.startActivity(new Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP));
+                    filled = SystemClock.uptimeMillis() + 2000;
+                    SystemClock.sleep(200);
+                }
                 AccessibilityWindowInfo w = service.activeWindow();
                 AccessibilityNodeInfo root = w == null ? null : w.getRoot();
                 if (root == null || !root.refresh()) {
@@ -267,7 +281,18 @@ final class PhoneSettings {
                     SystemClock.sleep(100);
                     continue;
                 }
+                if (w.getId() != seen) {
+                    // Another page came to the front: it is looked through from its start.
+                    seen = w.getId();
+                    panel = w;
+                    scroll = 0;
+                    calm = SystemClock.uptimeMillis() + 400;
+                }
                 SwitchPair found = findSwitch(root, keywords, 0);
+                if (found == null && SystemClock.uptimeMillis() < calm) {
+                    SystemClock.sleep(50);
+                    continue;
+                }
                 if (found != null) {
                     if (found.toggle.isChecked() == wantOn) {
                         confirmed = true;
@@ -280,8 +305,8 @@ final class PhoneSettings {
                         while (!stopped.getAsBoolean() && SystemClock.uptimeMillis() < waitEnd) {
                             AccessibilityWindowInfo cur = service.activeWindow();
                             AccessibilityNodeInfo r = cur == null ? null : cur.getRoot();
-                            SwitchPair again = r != null && r.refresh() ? findSwitch(r, keywords, 0) : null;
-                            if (again != null && again.toggle.isChecked() == wantOn) {
+                            SwitchPair after = r != null && r.refresh() ? findSwitch(r, keywords, 0) : null;
+                            if (after != null && after.toggle.isChecked() == wantOn) {
                                 confirmed = true;
                                 break;
                             }
@@ -294,7 +319,7 @@ final class PhoneSettings {
                 }
                 AccessibilityNodeInfo scroller = findScrollable(root, 0);
                 if (scroller == null || !scroller.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
-                    if (SystemClock.uptimeMillis() > filled) break;
+                    if (SystemClock.uptimeMillis() > filled) scroll = 5;
                     SystemClock.sleep(100);
                     continue;
                 }

@@ -62,7 +62,6 @@ fn requested_for(words: &str, os: &str) -> Option<String> {
 type Volume<'a> = dyn FnMut(Option<u8>, Option<bool>) -> Result<(u8, bool)> + 'a;
 
 /// "30", "up 12", "down 12", "mute", "unmute": done and read again.
-#[cfg(any(test, windows, not(target_os = "macos")))]
 fn loudness(what: &str, volume: &mut Volume) -> Result<()> {
     let (to, muted) = match what.split_once(' ') {
         None if what == "mute" => (None, Some(true)),

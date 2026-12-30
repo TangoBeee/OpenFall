@@ -54,9 +54,13 @@ fn store_apps(ask: bool) -> Vec<(String, String)> {
     if ask && !known.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
         use std::os::windows::process::CommandExt;
         let list = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-StartApps | ForEach-Object { $_.AppID + [char]9 + $_.Name }";
-        let out = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", list])
-            .creation_flags(0x08000000).stdin(Stdio::null()).stderr(Stdio::null()).output();
-        let found = out.map(|o| listed(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", list]).creation_flags(0x08000000);
+        let found = crate::platform::command::run(&mut cmd, Duration::from_secs(8), 512 * 1024, &|| false)
+            .ok().filter(|o| o.code == Some(0) && !o.late && !o.cut)
+            .map(|o| listed(&String::from_utf8_lossy(&o.out))).unwrap_or_default();
+        // A list that did not come is asked for again the next time.
+        if found.is_empty() { return known.as_ref().map(|(_, apps)| apps.clone()).unwrap_or_default(); }
         *known = Some((Instant::now(), found));
     }
     known.as_ref().map(|(_, apps)| apps.clone()).unwrap_or_default()
@@ -131,13 +135,12 @@ fn browser_exe(name: &str) -> Option<&'static str> {
 fn app_path(exe: &str) -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
     ["HKCU", "HKLM"].iter().find_map(|hive| {
-        let out = Command::new("reg")
-            .args(["query", &format!(r"{hive}\Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}"), "/ve"])
-            .creation_flags(0x08000000)
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut cmd = Command::new("reg");
+        cmd.args(["query", &format!(r"{hive}\Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}"), "/ve"])
+            .creation_flags(0x08000000);
+        let out = crate::platform::command::run(&mut cmd, Duration::from_secs(2), 16384, &|| false).ok()?;
+        if out.code != Some(0) || out.late || out.cut { return None; }
+        let text = String::from_utf8_lossy(&out.out);
         let value = text.lines().find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim().trim_matches('"').to_owned()))?;
         Some(PathBuf::from(value)).filter(|p| p.is_file())
     })

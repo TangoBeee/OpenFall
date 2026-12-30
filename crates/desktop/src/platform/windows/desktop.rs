@@ -223,10 +223,10 @@ impl Desktop for Native {
         let ui = api().ok()?;
         find(&ui, name, true).map(|w| w.name)
     }
-    fn quit(&mut self, name: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
+    fn quit(&mut self, name: &str, asked: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
         const WM_CLOSE: u32 = 0x0010;
         let ui = api()?;
-        let target = find(&ui, name, true).ok_or("It is not open")?;
+        let target = find(&ui, asked, true).filter(|w| w.name == name).ok_or("It is not open")?;
         crate::keep_out::rules().app(&target.name)?;
         let shared = target.exe.eq_ignore_ascii_case("explorer") || target.exe.eq_ignore_ascii_case("applicationframehost");
         let hwnds: Vec<isize> = if shared {
@@ -238,7 +238,7 @@ impl Desktop for Native {
         };
         let mut sent = false;
         for &hwnd in &hwnds {
-            if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+            if owner(hwnd) == target.pid && unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
                 sent = true;
             }
         }
@@ -252,7 +252,7 @@ impl Desktop for Native {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        Ok(if shared { unsafe { IsWindow(target.hwnd) == 0 } } else { process(target.pid).is_err() || find(&ui, &target.name, true).is_none() })
+        Ok(if shared { unsafe { IsWindow(target.hwnd) == 0 } } else { process(target.pid).is_err() || hwnds.iter().all(|&h| owner(h) != target.pid) })
     }
     fn read(&mut self) -> Result<Vec<Node>> {
         self.confirm_identity()?;
@@ -425,8 +425,13 @@ impl Desktop for Native {
                 let _turn = crate::engine::acting_lock::focus(false)?;
                 self.confirm_identity()?;
                 self.front()?;
-                let key = if *pages > 0 { "{pagedown}" } else { "{pageup}" };
-                Keyboard::new().interval(0).send_keys(key).map_err(err)
+                let key = if *pages > 0 { 0x22 } else { 0x21 };
+                for _ in 0..if half { 1 } else { times } {
+                    self.front()?;
+                    one_key(key, 0, 1)?; // Extended navigation key.
+                    one_key(key, 0, 3)?;
+                }
+                Ok(())
             }
         }
     }

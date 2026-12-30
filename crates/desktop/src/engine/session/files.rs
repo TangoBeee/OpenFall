@@ -579,7 +579,7 @@ mod tests {
             fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
             fn open(&mut self, _: &str) -> Result<()> { self.open = true; Ok(()) }
             fn running(&self, name: &str) -> Option<String> { (name == "OBS").then(|| "OBS".into()) }
-            fn quit(&mut self, _: &str, _: &dyn Fn() -> bool) -> Result<bool> { self.quits.set(self.quits.get() + 1); Ok(true) }
+            fn quit(&mut self, _: &str, _: &str, _: &dyn Fn() -> bool) -> Result<bool> { self.quits.set(self.quits.get() + 1); Ok(true) }
             fn resolve(&self, name: &str) -> Result<String> { if name == "OBS" { Ok("OBS".into()) } else { self.shelf.resolve(name) } }
             fn files(&mut self, want: &Want, stop: &dyn Fn() -> bool) -> Vec<Found> { self.shelf.files(want, stop) }
             fn show(&mut self, _: &str) -> Result<()> { Ok(()) }

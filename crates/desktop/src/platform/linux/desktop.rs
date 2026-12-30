@@ -188,7 +188,7 @@ impl Desktop for Native {
         let bus = connect()?;
         let w = match app {
             Some(name) => find(&bus, name, &also_called(name))?.ok_or_else(|| format!("{name} is not open. Use open first.{}", hint()))?,
-            None => window(&bus, |_, _, s| s & ACTIVE != 0)?.ok_or_else(|| format!("No active app window. Click the app you want, then ask again.{}", hint()))?,
+            None => active_window(&bus)?.ok_or_else(|| format!("No active app window. Click the app you want, then ask again.{}", hint()))?,
         };
         self.take(bus, w)?;
         self.bind()
@@ -216,10 +216,10 @@ impl Desktop for Native {
         let bus = connect().ok()?;
         find(&bus, name, &also_called(name)).ok()?.map(|w| w.name)
     }
-    fn quit(&mut self, name: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
+    fn quit(&mut self, name: &str, asked: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
         let bus = connect()?;
-        let others = also_called(name);
-        let target = find(&bus, name, &others)?.ok_or("It is not open")?;
+        let others = also_called(asked);
+        let target = find(&bus, asked, &others)?.filter(|w| w.name == name).ok_or("It is not open")?;
         crate::keep_out::rules().app(&target.name)?;
         let pid = pid_of(&bus, &target.win.0)?;
         let sent = (!wayland() && x11::close_pid(pid).is_some()) || close_action(&bus, &target.win);
@@ -229,7 +229,7 @@ impl Desktop for Native {
             if running(pid).is_none() { return Ok(true); }
             std::thread::sleep(Duration::from_millis(25));
         }
-        Ok(running(pid).is_none() || find(&bus, &target.name, &others).ok().flatten().is_none())
+        Ok(running(pid).is_none() || matches!(find(&bus, asked, &others), Ok(None)))
     }
     fn read(&mut self) -> Result<Vec<Node>> {
         self.confirm_identity()?;

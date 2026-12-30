@@ -6,7 +6,6 @@ pub(super) use crate::platform::arrange::Placement;
 extern "system" {
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn IsZoomed(hwnd: isize) -> i32;
-    fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
 }
 #[link(name = "dwmapi")]
 extern "system" {
@@ -14,6 +13,7 @@ extern "system" {
 }
 
 const SW_RESTORE: i32 = 9;
+const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
@@ -121,22 +121,29 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
             if !visible_frame_of(hwnd).is_some_and(|r| near(r, old)) {
                 return Err("A window moved during arrangement.".into());
             }
-            unsafe {
-                if IsZoomed(hwnd) != 0 {
-                    ShowWindow(hwnd, SW_RESTORE);
+            if unsafe { IsZoomed(hwnd) } != 0 {
+                unsafe { ShowWindowAsync(hwnd, SW_RESTORE); }
+                let end = Instant::now() + Duration::from_millis(600);
+                while unsafe { IsZoomed(hwnd) } != 0 {
+                    gate.check()?;
+                    if Instant::now() >= end { return Err("The window stayed maximized.".into()); }
+                    std::thread::sleep(Duration::from_millis(15));
                 }
             }
             let border = frame_of(hwnd).and_then(|wr| dwm_frame_of(hwnd).map(|vr| border_insets(wr, vr))).unwrap_or([0.; 4]);
             let [x, y, w, h] = with_border(target, border);
             unsafe {
-                if SetWindowPos(hwnd, 0, x.round() as i32, y.round() as i32, w.round() as i32, h.round() as i32, SWP_NOZORDER | SWP_NOACTIVATE) == 0 {
+                if SetWindowPos(hwnd, 0, x.round() as i32, y.round() as i32, w.round() as i32, h.round() as i32, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) == 0 {
                     return Err("A window refused the new layout.".into());
                 }
             }
         }
         let close = |a: Rect, b: Rect| a.into_iter().zip(b).all(|(x, y)| (x - y).abs() <= 16.);
-        if jobs.iter().any(|&(hwnd, _, target)| !visible_frame_of(hwnd).is_some_and(|r| close(r, target))) {
-            return Err("Could not verify every window's position and size.".into());
+        let end = Instant::now() + Duration::from_millis(600);
+        while jobs.iter().any(|&(hwnd, _, target)| !visible_frame_of(hwnd).is_some_and(|r| close(r, target))) {
+            gate.check()?;
+            if Instant::now() >= end { return Err("Could not verify every window's position and size.".into()); }
+            std::thread::sleep(Duration::from_millis(15));
         }
         Ok(if jobs.len() == 1 {
             let (hwnd, before, after) = jobs[0];

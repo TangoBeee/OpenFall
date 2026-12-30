@@ -60,7 +60,17 @@ pub(super) struct Found {
     pub(super) title: String,
 }
 pub(crate) fn front_app() -> Option<String> {
-    window(&connect().ok()?, |_, _, s| s & ACTIVE != 0).ok()?.map(|w| w.name)
+    active_window(&connect().ok()?).ok()?.map(|w| w.name)
+}
+
+pub(super) fn active_window(bus: &Connection) -> Result<Option<Found>> {
+    let active = window(bus, |_, _, s| s & ACTIVE != 0)?;
+    if active.is_some() || wayland() { return Ok(active); }
+    // The bar can have focus. Match the window below it by both title and owner.
+    let Some((Some(id), wins)) = x11::arrange_windows() else { return Ok(None) };
+    let Some((_, pid, _, title, _)) = wins.first().filter(|w| w.0 == id && !w.3.is_empty()) else { return Ok(None) };
+    let found = window(bus, |_, t, state| t == title && state & SHOWING != 0)?;
+    Ok(found.filter(|w| pid_of(bus, &w.win.0).ok() == Some(*pid)))
 }
 
 /// All open windows as `(app_name, full_title)`.

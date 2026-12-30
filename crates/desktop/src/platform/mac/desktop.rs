@@ -371,7 +371,7 @@ impl Desktop for Native {
     fn came_up(&self, since: std::time::SystemTime) -> Option<(String, bool)> { apps::came_up(self.pid, since) }
     fn leave(&mut self, since: std::time::SystemTime) -> bool { !excluded().contains(&self.pid) && apps::leave(self.pid, since) }
     fn running(&self, name: &str) -> Option<String> { apps::open_now(name).map(|(_, name)| name) }
-    fn quit(&mut self, name: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
+    fn quit(&mut self, name: &str, _: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
         let (pid, owner) = apps::open_now(name).filter(|(pid, _)| !excluded().contains(pid)).ok_or("It is not open")?;
         crate::keep_out::rules().app(&owner)?;
         apps::end(pid, Duration::from_millis(2000), stop)

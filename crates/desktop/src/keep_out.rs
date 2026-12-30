@@ -156,9 +156,9 @@ impl Desktop for Guard<'_> {
         if let Ok(found) = self.inner.resolve(&browser) { self.rules.app(&found)?; }
         self.inner.open_url(url, app)
     }
-    fn quit(&mut self, name: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
+    fn quit(&mut self, name: &str, asked: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
         self.rules.app(name)?;
-        self.inner.quit(name, stop)
+        self.inner.quit(name, asked, stop)
     }
     fn command_line(&mut self, job: &crate::engine::shell::Job, stop: &dyn Fn() -> bool) -> Result<platform::command::Ran> {
         if !job.line.starts_with("files ") { return Err(BLOCKED.into()); }

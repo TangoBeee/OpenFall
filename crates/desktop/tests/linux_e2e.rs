@@ -2,7 +2,7 @@
 
 #[test]
 #[ignore = "requires OPENFALL_E2E=1 and a dedicated desktop"]
-fn type_click_and_cancel() {
+fn everyday_requests_and_mcp() {
     if std::env::var("OPENFALL_E2E").as_deref() != Ok("1") {
         return;
     }

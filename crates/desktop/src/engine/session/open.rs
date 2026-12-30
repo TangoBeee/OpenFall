@@ -110,8 +110,11 @@ impl Session {
         self.desk.running(name).or_else(|| self.desk.resolve(name).ok().and_then(|name| self.desk.running(&name)))
     }
     /// The same, but only by its own name or one that everybody uses for it: "the player" is no "QuickTime Player".
-    pub fn open_exactly(&self, name: &str) -> Option<String> {
-        self.desk.running(name).or_else(|| if self.has_app(name) { self.open_app(name) } else { None })
+    pub fn open_exactly(&self, name: &str) -> Option<(String, String)> {
+        // Keep the title that picked this instance. An installed alias needs its resolved name.
+        if let Some(app) = self.desk.running(name) { return Some((app, name.into())); }
+        let app = self.has_app(name).then(|| self.open_app(name))??;
+        Some((app.clone(), app))
     }
     /// Is the site of this name in front?
     pub fn is_at_site(&self, name: &str) -> bool { navigation::known(name).is_some_and(|host| self.on_site(&host)) }
@@ -143,7 +146,7 @@ impl Session {
         if self.mode != Mode::Run { return self.preview(&[], &course.risk(), gate); }
         self.cleared(course, &format!("Quit {}", visible(&app)), text, gate)?;
         gate.check()?;
-        let gone = self.desk.quit(&app, &|| gate.check().is_err())?;
+        let gone = self.desk.quit(&app, name.trim(), &|| gate.check().is_err())?;
         gate.check()?;
         self.last_act = Some(Instant::now());
         if gone {

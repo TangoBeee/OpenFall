@@ -26,7 +26,8 @@ pub(super) fn windows(ui: &UIAutomation, minimized: bool) -> Vec<Win> {
     let me = std::process::id();
     let mut out: Vec<Win> = vec![];
     let mut next = walker.get_first_child(&root).ok();
-    while let Some(w) = next {
+    for _ in 0..512 {
+        let Some(w) = next else { break };
         next = walker.get_next_sibling(&w).ok();
         let pid = w.get_process_id().unwrap_or(0);
         let title = clean(&w.get_name().unwrap_or_default());

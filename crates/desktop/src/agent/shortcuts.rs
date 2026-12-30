@@ -938,8 +938,10 @@ fn is_to_end(session: &mut Session, name: &str, look: &mut dyn FnMut(&mut Sessio
         return Ok(session.open_app(&session.app_name()));
     }
     let browser = crate::platform::the_browser(name);
-    let app = if browser && is_browser(&session.app_name()) { session.open_app(&session.app_name()) } else { session.open_exactly(name) };
-    let Some(app) = app else { return Ok(None) };
+    let target = if browser && is_browser(&session.app_name()) {
+        session.open_app(&session.app_name()).map(|app| (app.clone(), app))
+    } else { session.open_exactly(name) };
+    let Some((app, target)) = target else { return Ok(None) };
     // "Close Slack" with the page of Slack in front, while its app is open somewhere behind.
     if session.app_name() != app && is_browser(&session.app_name()) {
         look(session)?;
@@ -949,7 +951,7 @@ fn is_to_end(session: &mut Session, name: &str, look: &mut dyn FnMut(&mut Sessio
         look(session)?;
         if session.app_name() != app && session.names_a_part(name) { return Ok(None); }
     }
-    Ok(Some(app))
+    Ok(Some(target))
 }
 
 /// The same for just these words. `read`: the window has been read for them.

@@ -73,8 +73,10 @@ pub(crate) fn take(stop: &dyn Fn() -> bool) -> Result<String> {
     let img = whole_screen().ok_or(FAILED)?;
     if stop() { return Err(FAILED.into()); }
     let home = PathBuf::from(std::env::var_os("HOME").ok_or(FAILED)?);
-    let pictures = std::process::Command::new("xdg-user-dir").arg("PICTURES").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()
-        .filter(|o| o.status.success()).map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim())).filter(|p| p.is_absolute() && *p != home);
+    let pictures = command::run(std::process::Command::new("xdg-user-dir").arg("PICTURES"), std::time::Duration::from_millis(500), 4096, stop).ok()
+        .filter(|o| o.code == Some(0) && !o.late && !o.cut)
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.out).trim())).filter(|p| p.is_absolute() && *p != home);
+    if stop() { return Err(FAILED.into()); }
     keep(&img, &pictures.unwrap_or_else(|| home.join("Pictures")).join("Screenshots")).map(|f| told(&f))
 }
 

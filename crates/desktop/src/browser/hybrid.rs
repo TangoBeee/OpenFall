@@ -278,7 +278,7 @@ impl Desktop for Hybrid {
     fn came_up(&self, since: std::time::SystemTime) -> Option<(String, bool)> { self.native.came_up(since) }
     fn leave(&mut self, since: std::time::SystemTime) -> bool { self.native.leave(since) }
     fn running(&self, name: &str) -> Option<String> { self.native.running(name) }
-    fn quit(&mut self, name: &str, stop: &dyn Fn() -> bool) -> Result<bool> { self.native.quit(name, stop) }
+    fn quit(&mut self, name: &str, asked: &str, stop: &dyn Fn() -> bool) -> Result<bool> { self.native.quit(name, asked, stop) }
     fn resolve(&self, name: &str) -> Result<String> {
         self.native.resolve(name)
     }

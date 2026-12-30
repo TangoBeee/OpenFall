@@ -373,7 +373,7 @@ pub trait Desktop {
     fn running(&self, _name: &str) -> Option<String> { None }
     /// Ask that app to quit, as its own menu does it, and wait a moment for it. False: it is still
     /// open, for it asks about unsaved work or has much to put away.
-    fn quit(&mut self, _name: &str, _stop: &dyn Fn() -> bool) -> Result<bool> { Err("Not on this system".into()) }
+    fn quit(&mut self, _name: &str, _: &str, _stop: &dyn Fn() -> bool) -> Result<bool> { Err("Not on this system".into()) }
     /// The installed app a name means, or an error listing candidates / saying none match.
     fn resolve(&self, name: &str) -> Result<String> {
         // A test means the same on every computer, whatever is installed there.

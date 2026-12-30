@@ -170,18 +170,25 @@ jobs:
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          python -m pip install psutil pywinauto
-          cargo test --locked -p openfall --no-default-features --test windows_e2e -- --ignored
+          python -m pip install psutil pywinauto pillow pycaw
+          cargo test --locked -p openfall --no-default-features --test windows_e2e -- --ignored --nocapture
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xdotool python3-psutil xvfb xauth dbus-x11 at-spi2-core python3-gi gir1.2-gtk-3.0 libatk-adaptor libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev libx11-dev
+          sudo apt-get install -y --no-install-recommends openbox xdg-user-dirs gsettings-desktop-schemas python3-pil pulseaudio-utils xdotool python3-psutil xvfb xauth dbus-x11 at-spi2-core python3-gi gir1.2-gtk-3.0 libatk-adaptor libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev libx11-dev
           # shellcheck disable=SC2016
           xvfb-run -a dbus-run-session -- bash -ec '
             export PATH=/usr/bin:$PATH NO_AT_BRIDGE=0 GTK_MODULES=gail:atk-bridge
             gsettings set org.gnome.desktop.interface toolkit-accessibility true
-            cargo test --locked -p openfall --no-default-features --test linux_e2e -- --ignored
+            openbox --sm-disable &
+            cargo test --locked -p openfall --no-default-features --test linux_e2e -- --ignored --nocapture
           '
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-failure-${{ matrix.name }}
+          path: crates/desktop/desktop-failures/*.png
+          retention-days: 5
 
   # Only with the permanent key: phones refuse an update that was signed with another one.
   android:
@@ -238,6 +245,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: dist
+          pattern: Openfall-*
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}

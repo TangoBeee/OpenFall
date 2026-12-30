@@ -35,6 +35,7 @@ struct State { app: String, site: String, focus: &'static str, filled: Vec<(Stri
     /// What this computer says of its sound, where that can be asked for.
     sound: &'static str,
     /// The apps that are open besides, and the one of them that asks about unsaved work first.
+    quit_title: Option<String>,
     open: Vec<&'static str>, unsaved: &'static str,
     /// Focused text field content, selection range, and whether rich-text formatting stayed intact.
     text: Option<crate::engine::session::FocusedText>,
@@ -98,11 +99,13 @@ impl Desktop for Computer {
     }
     fn running(&self, name: &str) -> Option<String> {
         let s = self.0.borrow();
+        if s.titled.iter().any(|(_, title)| title.eq_ignore_ascii_case(name)) { return Some(s.app.clone()); }
         let one = s.open.iter().copied().chain([s.app.as_str()]).find(|n| n.eq_ignore_ascii_case(name)).map(str::to_string);
         one
     }
-    fn quit(&mut self, name: &str, _: &dyn Fn() -> bool) -> Result<bool> {
+    fn quit(&mut self, name: &str, asked: &str, _: &dyn Fn() -> bool) -> Result<bool> {
         let mut s = self.0.borrow_mut();
+        s.quit_title = Some(asked.into());
         s.log.push(format!("quit {name}"));
         if s.unsaved == name { return Ok(false); }
         s.open.retain(|n| *n != name);
@@ -510,6 +513,15 @@ fn the_volume_is_set_at_once() {
     let mut c = Command::new();
     c.state.borrow_mut().sound = "output volume:missing value, input volume:50, alert volume:100, output muted:missing value";
     assert_eq!(c.with("louder", &["done \"This screen has a knob of its own\""], false).2, "osascript -e 'get volume settings'");
+}
+
+#[test]
+fn quit_keeps_the_title_that_picked_the_instance() {
+    let mut c = Command::new();
+    c.state.borrow_mut().app = "Canvas".into();
+    c.state.borrow_mut().titled.push(("", "Violet"));
+    c.with("quit Violet", &[], false);
+    assert_eq!(c.state.borrow().quit_title.as_deref(), Some("violet"));
 }
 
 /// An app that is open is quit by its name, without going there first. It asks about unsaved work itself.

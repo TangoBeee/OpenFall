@@ -555,8 +555,11 @@ pub fn work_areas() -> Option<Vec<[f64; 4]>> {
     let (c, screen) = x11rb::connect(None).ok()?;
     let root = c.setup().roots[screen].root;
     let atom = c.intern_atom(true, b"_NET_WORKAREA").ok()?.reply().ok()?.atom;
+    let desktop = c.intern_atom(true, b"_NET_CURRENT_DESKTOP").ok()?.reply().ok()?.atom;
+    let offset = (desktop != 0).then(|| c.get_property(false, root, desktop, AtomEnum::CARDINAL, 0, 1)
+        .ok()?.reply().ok()?.value32()?.next()?.checked_mul(4)).flatten().unwrap_or(0);
     let work: Option<[f64; 4]> = (atom != 0)
-        .then(|| c.get_property(false, root, atom, AtomEnum::CARDINAL, 0, 4).ok()?.reply().ok())
+        .then(|| c.get_property(false, root, atom, AtomEnum::CARDINAL, offset, 4).ok()?.reply().ok())
         .flatten()
         .and_then(|p| p.value32()?.map(f64::from).collect::<Vec<_>>().try_into().ok());
     let screens: Vec<[f64; 4]> = crate::platform::displays().into_iter().map(|(_, r)| r).collect();

@@ -410,12 +410,20 @@ pub trait Desktop {
     fn pick_in_system_picker(&mut self, _path: &std::path::Path, _gate: &dyn Gate) -> Result<Option<bool>> { Ok(None) }
     /// The system's window to choose a file is open: tell it where the file is, and take it.
     fn path_for_window(&mut self, path: &str, had: &HashSet<String>, gate: &dyn Gate) -> Result<()> { upload::choose(self, path, had, gate) }
+    /// Is this the field for the name in the system's window to save a file?
+    fn names_saved_file(&self, _index: usize) -> bool { false }
+    /// The system's window to save a file is open: go to this folder in it. False where its name field takes a whole path.
+    fn save_folder(&mut self, _folder: &str, _gate: &dyn Gate) -> Result<bool> { Ok(false) }
     /// The system asks whether this app, new here, may be opened: say yes. False while it does not ask.
     fn let_in(&mut self, _app: &str) -> bool { false }
     /// Put the app in this download where apps belong. None: that is done by hand, once it is open.
     fn install(&mut self, _file: &std::path::Path, _stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { Ok(None) }
     /// The app that a file or folder opens in, by its name, where the system tells.
     fn opens_with(&self, _path: &std::path::Path) -> Option<String> { None }
+    /// Does this app have an ordinary window on the screen, not only a question of its own?
+    fn has_window(&self, _app: &str) -> bool { true }
+    /// Open an address without bringing its browser to the front. False: that cannot be done here.
+    fn open_behind(&mut self, _url: &str, _app: Option<&str>) -> Result<bool> { Ok(false) }
     fn arrange(&mut self, _words: &str, _gate: &dyn Gate, _adjust: Option<(repeat::Placement, f64)>) -> Option<Result<(String, Option<repeat::Placement>)>> { None }
     /// Names of apps with an open on-screen window, front to back.
     fn open_apps(&self) -> Vec<String> { vec![] }
@@ -1541,7 +1549,35 @@ impl Session {
         crate::ui::show::asks();
     }
 
+    /// Open what is not open yet, then place both. None: one of them is no app of this computer, or has no window that can be placed.
+    fn pair_up(&mut self, a: &str, b: &str, gate: &dyn Gate) -> Option<Result<String>> {
+        let known = |s: &Self, n: &str| s.desk.running(n).or_else(|| if s.desk.has_app(n) { s.desk.resolve(n).ok() } else { None });
+        let (a, b) = (known(self, a)?, known(self, b)?);
+        if a.eq_ignore_ascii_case(&b) { return None; }
+        if self.ticket.is_some() { if let Err(e) = self.claim() { return Some(Err(e)); } }
+        let words = format!("put {} left and {} right", a.to_lowercase(), b.to_lowercase());
+        let said = || format!("{a} and {b} are side by side.");
+        for app in [&b, &a] {
+            if let Err(e) = self.run(&Step::Open { app: app.clone() }, gate) { return Some(Err(e)); }
+        }
+        if let Some(done) = self.desk.arrange(&words, gate, None) { return Some(done.map(|_| said())); }
+        // One of them stands there without a window of its own, such as an editor that asks which file to open.
+        for app in [&b, &a] {
+            if self.desk.has_window(app) { continue; }
+            if self.run(&Step::Open { app: app.clone() }, gate).is_err() { continue; }
+            let new = if cfg!(target_os = "macos") { "cmd+n" } else { "ctrl+n" };
+            let _ = self.run(&Step::Key { keys: new.into() }, gate);
+            for _ in 0..20 {
+                if self.desk.has_window(app) { break; }
+                if let Err(e) = gate.sleep(std::time::Duration::from_millis(50)) { return Some(Err(e)); }
+            }
+        }
+        self.desk.arrange(&words, gate, None).map(|done| done.map(|_| said()))
+    }
+
     pub fn arrange(&mut self, words: &str, gate: &dyn Gate) -> Option<Result<String>> {
+        let low = words.trim().to_lowercase();
+        if let Some((a, b)) = crate::platform::side_by_side(&low) { return self.pair_up(a, b, gate); }
         let adjust = self.history.change.filter(|c| c.kind == repeat::Kind::Window).and_then(|_| {
             let how = crate::agent::words::follow(&words.trim().trim_end_matches(['.', '!']).to_lowercase())?.factor()?;
             Some((self.last_change()?.window?, how))

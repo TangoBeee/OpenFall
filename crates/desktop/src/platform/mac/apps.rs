@@ -238,6 +238,14 @@ pub fn open_url_os(url: &str, app: Option<&str>) -> Result<()> {
     quiet(c.arg(url)).map_err(|_| "The browser did not open the page".to_string())
 }
 
+/// The same, with the browser left where it is: what is in front stays there.
+pub(super) fn open_behind(url: &str, app: Option<&str>) -> Result<()> {
+    let mut c = Command::new("/usr/bin/open");
+    c.arg("-g");
+    if let Some(a) = app { c.args(["-a", &resolve_name(a)?]); }
+    quiet(c.arg(url)).map_err(|_| "The browser did not open the page".to_string())
+}
+
 /// Open a file, a folder or a page of the settings with what macOS has for it.
 pub(super) fn show(what: &str) -> Result<()> {
     quiet(Command::new("/usr/bin/open").arg(what)).map_err(|_| "Nothing on this Mac opened it".to_string())

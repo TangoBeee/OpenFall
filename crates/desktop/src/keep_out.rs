@@ -156,6 +156,14 @@ impl Desktop for Guard<'_> {
         if let Ok(found) = self.inner.resolve(&browser) { self.rules.app(&found)?; }
         self.inner.open_url(url, app)
     }
+    fn open_behind(&mut self, url: &str, app: Option<&str>) -> Result<bool> {
+        self.rules.url(url)?;
+        let browser = app.map(str::to_owned).or_else(|| self.inner.default_browser()).ok_or(BLOCKED)?;
+        self.rules.app(&browser)?;
+        if let Ok(found) = self.inner.resolve(&browser) { self.rules.app(&found)?; }
+        self.inner.open_behind(url, app)
+    }
+    fn has_window(&self, app: &str) -> bool { self.inner.has_window(app) }
     fn quit(&mut self, name: &str, asked: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
         self.rules.app(name)?;
         self.inner.quit(name, asked, stop)
@@ -195,6 +203,8 @@ impl Desktop for Guard<'_> {
     fn ensure_resume(&mut self, gate: &dyn Gate) -> Result<()> { self.inner.ensure_resume(gate) }
     fn pick_in_system_picker(&mut self, path: &std::path::Path, gate: &dyn Gate) -> Result<Option<bool>> { self.inner.pick_in_system_picker(path, gate) }
     fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.here()?; self.inner.path_for_window(path, had, gate) }
+    fn names_saved_file(&self, index: usize) -> bool { self.inner.names_saved_file(index) }
+    fn save_folder(&mut self, folder: &str, gate: &dyn Gate) -> Result<bool> { self.here()?; self.inner.save_folder(folder, gate) }
     fn opens_with(&self, path: &std::path::Path) -> Option<String> { self.inner.opens_with(path) }
     fn settings(&self, words: &str) -> Option<(String, bool)> { self.inner.settings(words) }
     fn home(&self) -> Option<std::path::PathBuf> { self.inner.home() }

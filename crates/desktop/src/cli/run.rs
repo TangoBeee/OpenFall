@@ -963,7 +963,7 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     // A question that has nothing to do with the screen: nobody has to look at it, and nothing opens.
     if plainly { if let Some(done) = agent::ask::known(session, gate, text, open).map_err(providers::redact::scrub)? { return Ok(done); } }
     if plainly && !session.starts.fired() && session.mode == session::Mode::Run && !session.demo {
-        if open.is_none() && early.is_empty() && !gate.talking() && !gate.waiting() {
+        if open.is_none() && (early.is_empty() || platform::side_by_side(&text.trim().to_lowercase()).is_some()) && !gate.talking() && !gate.waiting() {
             if cfg!(target_os = "android") || session.approve == session::Approve::Risky && !session.consent_per_app {
                 if session.ticket.is_some() && providers::limit::parse(text).is_some() { session.claim()?; }
                 if let Some(result) = providers::limit::command(text, gate).or_else(|| {

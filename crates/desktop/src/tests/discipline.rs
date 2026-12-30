@@ -388,6 +388,9 @@ fn review_1_unrelated_followups_and_explicit_switches_go_on_at_once() {
     assert!(!crate::agent::guard::belongs_in_tool("write a script to rename files", "clipstudio.example"));
     assert!(!crate::agent::guard::belongs_in_tool("go to wikipedia", "clipstudio.example"));
     assert!(!crate::agent::guard::belongs_in_tool("open Settings", "clipstudio.example"));
+    assert!(!crate::agent::guard::belongs_in_tool("draw a small house with a blue door in the paint website", "news.example"));
+    assert!(!crate::agent::guard::belongs_in_tool("make a table with the numbers app", "news.example"));
+    assert!(crate::agent::guard::belongs_in_tool("make a poster in this app", "clipstudio.example"));
     assert!(crate::agent::guard::belongs_in_tool("create a 15-second video", "clipstudio.example"));
     assert!(crate::agent::guard::belongs_in_tool("export it in clipstudio", "clipstudio.example"));
 }

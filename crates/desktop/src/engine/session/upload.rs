@@ -27,7 +27,12 @@ pub(crate) fn picker_wait<T>(desk: &mut (impl Desktop + ?Sized), gate: &dyn Gate
     loop {
         gate.check()?;
         if gate.waiting() || !desk.in_front() { return Err("File selection interrupted.".into()); }
-        let nodes = desk.read()?;
+        // A sheet that comes up or goes away is another window of the same app.
+        let nodes = match desk.read() {
+            Ok(nodes) => nodes,
+            Err(e) if start.elapsed() >= Duration::from_secs(3) => return Err(e),
+            Err(_) => { desk.rebind()?; gate.sleep(Duration::from_millis(35))?; continue; }
+        };
         if let Some(value) = ready(&nodes) {
             gate.check()?;
             if !gate.waiting() && desk.in_front() { return Ok(value); }
@@ -106,6 +111,25 @@ pub(super) fn choose<D: Desktop + ?Sized>(desk: &mut D, path: &str, had: &HashSe
 }
 
 impl Session {
+    /// The name field of the system's window to save a file, while one is open.
+    fn save_field(&self) -> Option<usize> {
+        self.nodes.iter().enumerate().filter(|(_, n)| n.edit && n.enabled && !n.toolbar && n.role == "textfield").take(20).map(|(i, _)| i).find(|&i| self.desk.names_saved_file(i))
+    }
+    pub fn saving(&self) -> bool { self.save_field().is_some() }
+    /// `fill <the name in a save window> "~/Documents/plan/list.pdf"`: its folder first, then the name.
+    /// Such a field takes no path, and the way to the folder by hand is long.
+    pub(super) fn save_as(&mut self, id: usize, to: &str, gate: &dyn Gate) -> Option<Result<Value>> {
+        if !(to.starts_with("~/") || to.starts_with('/')) || to.contains(char::is_control) || self.save_field()? != self.index(id).ok()? { return None; }
+        let path = to.strip_prefix("~/").map_or_else(|| Some(std::path::PathBuf::from(to)), |r| self.desk.home().map(|h| h.join(r)))?;
+        let (folder, name) = (path.parent()?.to_str()?.to_owned(), path.file_name()?.to_str()?.to_owned());
+        if !std::path::Path::new(&folder).is_dir() { return Some(Err(format!("There is no folder {folder:?} to save in."))); }
+        match self.desk.save_folder(&folder, gate) { Ok(true) => {} Ok(false) => return None, Err(e) => return Some(Err(e)) }
+        if let Err(e) = self.again_now(gate) { return Some(Err(e)); }
+        let Some(i) = self.save_field() else { return Some(Err("The window to save in is not there any more. Look at the window.".into())); };
+        let key = self.nodes[i].key.clone();
+        let id = self.id_of(&key);
+        Some(self.run(&Step::Fill { id, text: name }, gate))
+    }
     /// `fill <button> "~/Documents/resume.pdf"`. None when that is no button for a file, or no path.
     pub(super) fn give_file(&mut self, id: usize, to: &str, gate: &dyn Gate) -> Option<Result<Value>> {
         let n = self.nodes[self.index(id).ok()?].clone();

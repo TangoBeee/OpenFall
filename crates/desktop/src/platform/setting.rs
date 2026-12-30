@@ -19,6 +19,10 @@ fn requested_for(words: &str, os: &str) -> Option<String> {
         | "take a screenshot of this" | "screenshot this" | "screenshot the screen" | "capture the screen" | "capture my screen" | "take a picture of the screen" | "take a picture of my screen") {
         return Some("screenshot screen".into());
     }
+    // "Turn dark mode off again", "turn it back on" with its name.
+    let s = [" again", " now", " please"].iter().fold(s, |s, end| s.strip_suffix(end).unwrap_or(s));
+    let back = s.strip_suffix(" back on").map(|n| format!("{n} on")).or_else(|| s.strip_suffix(" back off").map(|n| format!("{n} off")));
+    let s = back.as_deref().unwrap_or(s);
     // "Turn wi fi on", "dark mode off", "switch on the wifi".
     let bare = s.strip_prefix("turn ").or_else(|| s.strip_prefix("switch ")).unwrap_or(s);
     let (name,on) = if let Some(s) = bare.strip_prefix("on ").filter(|_| bare != s).or_else(|| s.strip_prefix("enable ")) { (s,true) }
@@ -306,6 +310,23 @@ fn set_windows_volume(what: &str) -> Result<()> {
     res
 }
 
+/// Light or dark by the system's own call: System Events would need a permission of its own, and is slower.
+#[cfg(target_os = "macos")]
+fn set_macos_dark(on: bool) -> Result<()> {
+    let lib = unsafe { libc::dlopen(c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight".as_ptr(), libc::RTLD_LAZY) };
+    if lib.is_null() { return Err(FAILED.into()); }
+    let (set, get) = unsafe { (libc::dlsym(lib, c"SLSSetAppearanceThemeLegacy".as_ptr()), libc::dlsym(lib, c"SLSGetAppearanceThemeLegacy".as_ptr())) };
+    if set.is_null() || get.is_null() { return Err(FAILED.into()); }
+    let set: unsafe extern "C" fn(bool) = unsafe { std::mem::transmute(set) };
+    let get: unsafe extern "C" fn() -> bool = unsafe { std::mem::transmute(get) };
+    unsafe { if get() != on { set(on); } }
+    for _ in 0..20 {
+        if unsafe { get() } == on { return Ok(()); }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Err(FAILED.into())
+}
+
 #[cfg(target_os = "macos")]
 fn set_macos_brightness(n: u8) -> Result<()> {
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -424,6 +445,8 @@ pub fn run(what: &str,stop: &dyn Fn() -> bool) -> Result<Ran> {
         });
     }
     #[cfg(target_os = "macos")]
+    if what.starts_with("dark ") && set_macos_dark(what == "dark on").is_ok() { return Ok(done); }
+    #[cfg(target_os = "macos")]
     if let Some(v) = what.strip_prefix("brightness ") {
         set_macos_brightness(parse_percent("brightness", v)?)?;
         return Ok(done);
@@ -473,6 +496,7 @@ fn only_named_settings_and_verified_changes() {
     assert_eq!(requested_for("set volume to 35%", "windows").as_deref(), Some("volume 35"));
     assert_eq!(requested_for("turn on dark mode", "windows").as_deref(), Some("dark on"));
     assert_eq!(requested_for("turn off dark mode", "windows").as_deref(), Some("dark off"));
+    for said in ["turn dark mode off again", "turn dark mode back off", "switch off dark mode now"] { assert_eq!(requested_for(said, "macos").as_deref(), Some("dark off"), "{said}"); }
     assert_eq!(requested_for("turn on Wi-Fi", "windows").as_deref(), Some("wifi on"));
     assert_eq!(requested_for("turn on bluetooth", "windows").as_deref(), Some("bluetooth on"));
     assert_eq!(requested_for("set volume to 35%", "macos"), None);

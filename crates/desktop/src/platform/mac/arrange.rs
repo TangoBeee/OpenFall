@@ -26,6 +26,11 @@ fn screens() -> Option<Vec<Rect>> {
     }
 }
 
+pub(super) fn has_window(app: &str) -> bool {
+    window_list().into_iter().filter(|w| w.layer == 0 && w.name.eq_ignore_ascii_case(app)).any(|w| Element::app(w.pid).is_some_and(|a|
+        a.elements("AXWindows").iter().any(|e| e.string("AXSubrole").as_deref() == Some("AXStandardWindow"))))
+}
+
 pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(Placement, f64)>) -> Option<Result<(String, Option<Placement>)>> {
     let words = words.trim().trim_end_matches('.').to_lowercase();
     let layout = if adjust.is_some() { Layout::Full } else { request(&words)? };
@@ -47,13 +52,17 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
         None => plan(layout, &entries, &screens()?)?,
     };
     let placed_window = (planned.len() == 1).then(|| wins[planned[0].0].number);
+    let planned_count = planned.len();
     for (i, target) in planned {
         let win = &wins[i];
         if crate::keep_out::rules().app(&win.name).is_err() { return Some(Err(crate::keep_out::BLOCKED.into())); }
         let mut matches = Element::app(win.pid)?.elements("AXWindows").into_iter().filter(|e| e.rect().is_some_and(|r| near(r, win.rect)));
         let e = matches.next()?;
-        if matches.next().is_some() || e.string("AXSubrole")? != "AXStandardWindow" || !e.settable("AXPosition") || !e.settable("AXSize") { return None; }
-        jobs.push((e, win.rect, target));
+        if matches.next().is_some() || e.string("AXSubrole")? != "AXStandardWindow" || !e.settable("AXPosition") { return None; }
+        // One that has a single size, as a calculator has, is only moved.
+        let sized = e.settable("AXSize");
+        if !sized && planned_count == 1 { return None; }
+        jobs.push((e, win.rect, if sized { target } else { [target[0], target[1], win.rect[2], win.rect[3]] }));
     }
     Some((|| {
         gate.settle()?;
@@ -63,11 +72,13 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
             for (key, kind, pair) in [("AXSize", kAXValueTypeCGSize, [*w, *h]), ("AXPosition", kAXValueTypeCGPoint, [*x, *y]), ("AXSize", kAXValueTypeCGSize, [*w, *h])] {
                 unsafe {
                     let v = AXValueCreate(kind, pair.as_ptr().cast());
-                    if v.is_null() || e.set(key, &CFType::wrap_under_create_rule(v.cast())) != 0 { return Err("A window refused the new layout.".into()); }
+                    if v.is_null() || e.set(key, &CFType::wrap_under_create_rule(v.cast())) != 0 && !(key == "AXSize" && jobs.len() == 2) { return Err("A window refused the new layout.".into()); }
                 }
             }
         }
-        if jobs.iter().any(|(e, _, target)| !e.rect().is_some_and(|r| near(r, *target))) { return Err("Could not verify every window's position and size.".into()); }
+        // In a pair, an app may keep to its smallest or largest size: what counts is that it stands at its place.
+        let there = |r: Rect, t: Rect| near(r, t) || jobs.len() == 2 && (r[0] - t[0]).abs() <= 2. && (r[1] - t[1]).abs() <= 2.;
+        if jobs.iter().any(|(e, _, target)| !e.rect().is_some_and(|r| there(r, *target))) { return Err("Could not verify every window's position and size.".into()); }
         Ok(if jobs.len() == 1 {
             ("Window placed.".into(), Some(Placement { number: placed_window.unwrap_or(wins[0].number), before: jobs[0].1, after: jobs[0].2 }))
         } else { (format!("Arranged {} windows.", jobs.len()), None) })

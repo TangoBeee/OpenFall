@@ -119,6 +119,8 @@ impl Desktop for Hybrid {
     fn opens_with(&self, path: &std::path::Path) -> Option<String> {
         self.native.opens_with(path)
     }
+    fn has_window(&self, app: &str) -> bool { self.native.has_window(app) }
+    fn open_behind(&mut self, url: &str, app: Option<&str>) -> Result<bool> { if self.background { Ok(false) } else { self.native.open_behind(url, app) } }
     fn arrange(&mut self, words: &str, gate: &dyn crate::engine::session::Gate, adjust: Option<(crate::engine::session::repeat::Placement, f64)>) -> Option<crate::engine::session::Result<(String, Option<crate::engine::session::repeat::Placement>)>> {
         self.native.arrange(words, gate, adjust)
     }
@@ -152,6 +154,8 @@ impl Desktop for Hybrid {
     fn ensure_resume(&mut self, gate: &dyn Gate) -> Result<()> { self.native.ensure_resume(gate) }
     fn pick_in_system_picker(&mut self, path: &std::path::Path, gate: &dyn Gate) -> Result<Option<bool>> { self.native.pick_in_system_picker(path, gate) }
     fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.native.path_for_window(path, had, gate) }
+    fn names_saved_file(&self, index: usize) -> bool { !self.in_browser() && !self.background && self.native.names_saved_file(index) }
+    fn save_folder(&mut self, folder: &str, gate: &dyn Gate) -> Result<bool> { self.native.save_folder(folder, gate) }
     fn install(&mut self, file: &std::path::Path, stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { self.native.install(file, stop) }
     fn show(&mut self, what: &str) -> Result<()> {
         if self.background { return Err("Background tasks do not open desktop windows.".into()); }

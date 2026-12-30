@@ -353,17 +353,35 @@ impl Native {
     }
     /// The window to choose a file belongs to another program of the system, which hears nothing of keys that go to
     /// the app alone. So these go where a keyboard's go, and only while the app is in front.
-    pub(super) fn give_path(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> {
-        load_layout();
+    pub(super) fn give_path(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.tell_path(path, Some(had), gate) }
+    /// The window to save a file in goes to this folder.
+    pub(super) fn go_to_folder(&mut self, folder: &str, gate: &dyn Gate) -> Result<()> { self.tell_path(folder, None, gate) }
+    /// That sheet is a window of its own, and slides in: the same app, taken hold of anew before each key.
+    /// Which field has the cursor is looked at each time besides.
+    fn keys_follow(&mut self) -> Result<InputTurn> {
         let began = Instant::now();
+        loop {
+            match self.rebind_window().and_then(|_| self.guard(Input::Keyboard)) {
+                Err(_) if began.elapsed() < Duration::from_millis(600) => thread::sleep(Duration::from_millis(20)),
+                other => return other,
+            }
+        }
+    }
+    fn tell_path(&mut self, path: &str, had: Option<&std::collections::HashSet<String>>, gate: &dyn Gate) -> Result<()> {
+        load_layout();
+        // Presses that go this way count like a keyboard's: any beyond our own are the person's.
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" { fn CGEventSourceCounterForEventType(state: i32, kind: u32) -> u32; }
+        let pressed = || unsafe { CGEventSourceCounterForEventType(1, 10) };
+        let (before, ours) = (pressed(), std::cell::Cell::new(0u32));
         let press = |desk: &Self, code: u16, flags: u64, text: &[u16]| -> Result<()> {
             if frontmost() != Some(desk.pid) { return Err("Another app came to the front, so the file was not chosen.".into()); }
             gate.check()?;
             if gate.waiting() || crate::ui::show::stopped() { return Err("Stopped".into()); }
-            let theirs = unsafe { CGEventSourceSecondsSinceLastEventType(1, 10) };
-            if theirs < began.elapsed().as_secs_f64() && frontmost() == Some(desk.pid) {
+            if pressed().wrapping_sub(before) > ours.get() && frontmost() == Some(desk.pid) {
                 return Err("You typed at the same time, so the rest was not typed".into());
             }
+            ours.set(ours.get() + 1);
             for down in [true, false] {
                 unsafe {
                     let ev = CGEventCreateKeyboardEvent(ptr::null(), code, down);
@@ -389,7 +407,7 @@ impl Native {
         let mut chars = path.chars().peekable();
         let mut first = true;
         while first || chars.peek().is_some() {
-            let _turn = self.guard(Input::Keyboard)?;
+            let _turn = self.keys_follow()?;
             if !self.read()?.iter().any(|n| n.key == key && n.focused && n.edit && n.enabled) {
                 return Err("File path field lost focus.".into());
             }
@@ -406,13 +424,17 @@ impl Native {
         let entered = |nodes: &[Node]| nodes.iter().any(|n| n.key == key && n.focused && n.value == path);
         picker_wait(self, gate, |nodes| entered(nodes).then_some(()))?;
         {
-            let _turn = self.guard(Input::Keyboard)?;
+            let _turn = self.keys_follow()?;
             if crate::engine::acting_lock::shared() && !entered(&self.read()?) { return Err("File path changed.".into()); }
             press(self, 36, 0, &[])?;
         }
+        let Some(had) = had else {
+            picker_wait(self, gate, |nodes| (!nodes.iter().any(|n| n.key == key)).then_some(()))?;
+            return self.rebind_window();
+        };
         let file = std::path::Path::new(path).file_name().and_then(|f| f.to_str()).ok_or("Missing filename")?;
         picker_wait(self, gate, |nodes| picker_selected(nodes, &key, file, had).then_some(()))?;
-        let _turn = self.guard(Input::Keyboard)?;
+        let _turn = self.keys_follow()?;
         if crate::engine::acting_lock::shared() && !picker_selected(&self.read()?, &key, file, had) {
             return Err("File selection changed.".into());
         }

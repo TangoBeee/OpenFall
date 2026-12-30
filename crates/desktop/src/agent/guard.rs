@@ -2633,6 +2633,14 @@ pub fn creates_work(request: &str) -> bool {
     found
 }
 
+/// "Draw a house in the paint website", "make a table with the numbers app": the work has a place of its own.
+fn names_another_place(low: &str) -> bool {
+    let w: Vec<&str> = words(low).collect();
+    w.iter().enumerate().any(|(i, x)| matches!(*x, "in" | "on" | "at" | "with" | "using" | "into")
+        && w[i + 1..].iter().take(6).position(|e| matches!(*e, "app" | "application" | "program" | "website" | "site" | "webpage"))
+            .is_some_and(|n| n > 0 && !matches!(w[i + 1], "this" | "that" | "same" | "it") && !w[i + 1..i + 1 + n].iter().any(|m| matches!(*m, "this" | "that" | "same" | "current"))))
+}
+
 /// Does this follow-up request belong inside the previously opened `tool`?
 /// When in doubt it is unrelated: file/shell/sum/volume/lookup/other-app requests go on at once.
 pub fn belongs_in_tool(request: &str, tool: &str) -> bool {
@@ -2649,6 +2657,7 @@ pub fn belongs_in_tool(request: &str, tool: &str) -> bool {
         || super::opening::wish(request).is_some();
     if starts_other && !names_tool { return false; }
     if names_tool { return true; }
+    if names_another_place(&low) { return false; }
     let refers_back = ["in it", "in there", "in this tool", "in this app", "in this editor", "using it", "with it"]
         .iter().any(|p| low.contains(p));
     refers_back || creates_work(&low)

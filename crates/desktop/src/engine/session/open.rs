@@ -445,6 +445,12 @@ impl Session {
         }
         self.sought = crate::net::results::sought(&url);
         let tabs = if self.begun.is_some() { self.tabs_before() } else { None };
+        if !self.background && self.results.is_none() && self.mode == Mode::Run && crate::ui::tasks::opens_behind(&self.user_request) && self.desk.open_behind(&url, browser.as_deref())? {
+            self.opened.insert(bare(&site.host).to_owned());
+            self.last_act = Some(Instant::now());
+            let b = window.as_deref().unwrap_or("the browser");
+            return Ok(json!({"verified": true, "note": format!("Opened in {b}, which was not brought to the front. It cannot be seen from here and need not be: if that was all, end with done.")}));
+        }
         self.desk.open_url(&url, browser.as_deref())?;
         #[cfg(feature = "realtime")]
         if self.background {

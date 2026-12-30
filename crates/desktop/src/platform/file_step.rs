@@ -20,6 +20,8 @@ impl Action {
     pub fn parse(s: &str) -> Result<Self> {
         let action: Self = serde_json::from_str(s).map_err(|_| "Give one file operation and its paths.")?;
         let (a,b) = action.args();
+        // "The biggest file in here" has no name to look for.
+        let b = if matches!(&action, Self::Find(Search::Ordered { query, .. }) if query.is_empty()) { None } else { b };
         if [a,b.unwrap_or(a)].iter().any(|s| s.is_empty() || s.chars().any(char::is_control) || s.contains(['*','?','[','\\']) || s.starts_with("//")) {
             return Err("Give plain names without wildcards.".into());
         }

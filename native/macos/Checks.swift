@@ -3309,6 +3309,8 @@ extension Composer {
 
     precondition(!Destination.isBackgroundText("Play lofi music in the background"))
     precondition(!Destination.isBackgroundText("Remove the tree in the background"))
+    precondition(!Destination.isBackgroundText("Open an article about black holes in the background"))
+    precondition(Destination.isBackgroundText("Open three shops and compare laptops in the background"))
     // A finished card keeps its answer; one that was cut off never stays "running".
     ctrl.ended("t1")
     precondition(ctrl.deck.card("t1")?.state == .done)

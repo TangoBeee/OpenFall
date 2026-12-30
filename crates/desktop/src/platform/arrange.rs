@@ -73,6 +73,24 @@ pub(crate) fn request(words: &str) -> Option<Layout<'_>> {
     })
 }
 
+/// Two apps that shall stand side by side, whether they are open or not: "open Notes and Calculator side by side".
+pub(crate) fn side_by_side(words: &str) -> Option<(&str, &str)> {
+    let words = words.trim().trim_end_matches(['.', '!']);
+    let words = ["please ", "can you ", "could you "].iter().fold(words, |w, p| w.strip_prefix(p).unwrap_or(w));
+    let rest = ["open up ", "open ", "put ", "place ", "arrange ", "show me ", "show ", "tile ", "have ", "set ", "bring up "].iter().find_map(|v| words.strip_prefix(v))?;
+    let pair = [" side by side", " side-by-side", " next to each other", " beside each other"].iter().find_map(|e| rest.strip_suffix(e)).and_then(|r| r.split_once(" and "))
+        .or_else(|| [" side by side with ", " next to ", " beside "].iter().find_map(|m| rest.split_once(m)))?;
+    let bare = |s: &'_ str| -> Option<(usize, usize)> {
+        let mut t = s.trim();
+        for p in ["both ", "the ", "my "] { t = t.strip_prefix(p).unwrap_or(t); }
+        t = t.strip_suffix(" app").unwrap_or(t).trim();
+        let ok = !t.is_empty() && t.split(' ').count() <= 4 && !matches!(t, "it" | "this" | "that" | "them" | "this window" | "the window" | "window") && ![" and ", ",", " then "].iter().any(|w| t.contains(w));
+        ok.then(|| { let at = t.as_ptr() as usize - words.as_ptr() as usize; (at, at + t.len()) })
+    };
+    let (a, b) = (bare(pair.0)?, bare(pair.1)?);
+    Some((&words[a.0..a.1], &words[b.0..b.1]))
+}
+
 pub(crate) fn recognizes(words: &str) -> bool { request(words).is_some() }
 
 pub(crate) fn named_apps(words: &str) -> Vec<&str> {
@@ -87,9 +105,9 @@ pub(crate) fn plan(layout: Layout, windows: &[Entry], screens: &[Rect]) -> Optio
     let screen = |[x, y, w, h]: Rect| screens.iter().position(|&[l, t, a, b]| (l..l + a).contains(&(x + w / 2.)) && (t..t + b).contains(&(y + h / 2.)));
     let named = |name: &str| {
         if name.is_empty() { return None; }
-        let mut found = windows.iter().enumerate().filter(|(_, w)| w.name.to_lowercase() == name || w.title.to_lowercase() == name);
-        let i = found.next()?.0;
-        found.next().is_none().then_some(i)
+        let found: Vec<_> = windows.iter().enumerate().filter(|(_, w)| w.name.to_lowercase() == name || w.title.to_lowercase() == name).collect();
+        // Several windows of that one app: the one in front of the others.
+        (found.len() == 1 || found.iter().all(|(_, w)| w.name.to_lowercase() == name)).then(|| found.first().map(|f| f.0))?
     };
     if let Layout::Single { app, place } = layout {
         let i = match app { Some(a) => named(a)?, None => 0 };
@@ -141,6 +159,16 @@ pub(crate) fn adjusted(p: Placement, factor: f64, win: &Entry, screens: &[Rect])
 }
 
 #[test]
+fn two_apps_side_by_side() {
+    for said in ["open calculator and textedit side by side", "put the calculator app and textedit side by side.", "open calculator next to textedit", "please open both calculator and textedit next to each other", "tile calculator and textedit side-by-side"] {
+        assert_eq!(side_by_side(said), Some(("calculator", "textedit")), "{said}");
+    }
+    for said in ["open calculator and textedit", "put it next to notes", "open notes, mail and chess side by side", "what is side by side", "put this next to that", "open notes and write a list side by side with my plan for the next week"] {
+        assert_eq!(side_by_side(said), None, "{said}");
+    }
+}
+
+#[test]
 fn arrange_named() {
     let screens = [[-900., 0., 900., 600.], [0., 0., 1200., 800.]];
     let mut wins: Vec<_> = ["Oak", "Elm", "Ash"].into_iter().map(|name| Entry { name: name.into(), title: String::new(), number: 1, rect: [10., 10., 400., 300.] }).collect();
@@ -158,6 +186,8 @@ fn arrange_named() {
     assert_eq!(run("put elm left"), [(1, [0., 0., 600., 800.])]);
     assert_eq!(run("put oak top right"), [(0, [600., 0., 600., 400.])]);
     assert_eq!(run("maximize elm"), [(1, [0., 0., 1200., 800.])]);
+    wins.push(Entry { name: "Elm".into(), title: "second".into(), number: 9, rect: [20., 20., 400., 300.] });
+    assert_eq!(plan(request("put elm left and oak right").unwrap(), &wins, &screens).unwrap()[0].0, 1);
     wins[2].title = "Elm".into();
     assert!(plan(request("put elm left and oak right").unwrap(), &wins, &screens).is_none());
 }

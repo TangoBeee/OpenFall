@@ -101,11 +101,23 @@ enum Destination: Equatable {
     let want = tags(line)
     return jobs.indices.filter { !tags(jobs[$0]).isDisjoint(with: want) }
   }
+  /// "Open an article in the background": a page for later in their own browser, no errand out of sight.
+  static func opensBehind(_ line: String) -> Bool {
+    var s = line.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .!"))
+    for p in ["please ", "can you ", "could you ", "also "] where s.hasPrefix(p) { s.removeFirst(p.count) }
+    if s.hasSuffix(" please") { s.removeLast(7) }
+    guard let v = ["open up ", "open ", "load ", "pull up ", "bring up "].first(where: s.hasPrefix) else { return false }
+    s.removeFirst(v.count)
+    guard let e = [" in the background", " in background", " in a background tab", " in the bg"].first(where: s.hasSuffix) else { return false }
+    s.removeLast(e.count)
+    return ![" and ", " then ", ", ", ". "].contains(where: s.contains)
+  }
   static func isBackgroundText(_ line: String) -> Bool {
     let words = line.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
     // Music that plays in the background and things in the background of a picture are not web errands.
     let other: Set<String> = ["play","listen","put","remove","blur","change","replace","erase","crop","set","make","add","keep","leave","edit","draw"]
     if words.prefix(4).contains(where: other.contains) { return false }
+    if opensBehind(line) { return false }
     let padded = " " + words.joined(separator: " ") + " "
     return padded.contains(" in the background ")
       || padded.contains(" in background ")

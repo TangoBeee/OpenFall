@@ -347,10 +347,15 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     } else if session.mode == Mode::Run {
         session.history.tool_in_front(session).filter(|t| guard::belongs_in_tool(&guard_req, t))
     } else { None };
-    if let Some(ref tool) = bound_tool {
+    if let Some(tool) = bound_tool.as_ref().filter(|_| !bound_by_request) {
+        prompt.push_str(&format!("\n({tool:?} was opened just before. If this request goes on with that, do the work inside it, not with shell commands or scripts. If it names or needs another place, go there.)"));
+    } else if let Some(ref tool) = bound_tool {
         prompt.push_str(&format!("\n(Stay in {tool:?}: that tool is part of the request. Do the work inside it. Never leave it to build the result with shell commands, scripts or another app unless real tries inside it fail; if you must switch, say why in one short sentence with say \"...\" first.)"));
     }
     let (mut tool_tries, mut tool_used, mut switch_announced, mut switched_away, mut honesty_checked) = (0usize, false, false, false, false);
+    // That the work belongs in what was opened before is only a guess: asked about once, never insisted on.
+    let mut leaves = false;
+    let mut saves = false;
     if let Some(last) = session.history.unfinished_task().filter(|_| session.mode == Mode::Run && guard::bare_continue(request)) {
         prompt.push_str(&format!("\n\n(With that they mean Openfall's last unfinished task, {last:?}: continue that task. Never click a 'Continue' menu item or type 'Continue' into the app.)"));
     } else if let Some(last) = session.history.last_request().filter(|_| session.mode == Mode::Run && guard::once_more(request) && session.history.change.is_none()) {
@@ -1143,7 +1148,14 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         };
                         let leaving_via_app = other_target && !named_target;
                         if other_target && named_target { explicit_switch = true; }
-                        if leaving_via_shell || leaving_via_app {
+                        if leaving_via_app && !bound_by_request {
+                            if !std::mem::replace(&mut leaves, true) {
+                                feedback.push(format!("(not done yet: {tool:?} is open from the request before. If this one goes on with that, do it there. If it is about another place, give {label} once more: it will be done.)"));
+                                halted = true;
+                                return Ok(());
+                            }
+                            explicit_switch = true;
+                        } else if leaving_via_shell || leaving_via_app {
                             if tool_tries < 2 {
                                 feedback.push(if leaving_via_shell {
                                     format!("✗ {label}: refused. {tool:?} is in front and is part of the request — do the work in {tool:?} instead of making it with a shell command or script. Only try another way after real tries in {tool:?} fail.")
@@ -2093,14 +2105,14 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 session.finish(&msg);
                 return Ok(Outcome { message: msg, ok: false });
             } else if let Some(missing) = (done && !halted && !honesty_checked && !question && !nothing && !crafts.0 && session.mode == Mode::Run)
-                .then(|| guard::missing_from_result(request, &did_so(&log, &feedback), &text, bound_tool.as_deref().filter(|_| bound_by_request || guard::creates_work(request)), tool_used && !switched_away))
+                .then(|| guard::missing_from_result(request, &did_so(&log, &feedback), &text, bound_tool.as_deref().filter(|t| guard::creates_work(request) || bound_by_request && !session.at_tool(t)), tool_used && !switched_away))
                 .filter(|m| !m.is_empty()) {
                 honesty_checked = true;
                 let where_in = bound_tool.as_deref().map(|t| format!(" in {t:?}")).unwrap_or_default();
                 feedback.push(format!("(before this counts: compare what you made with the request. Not confirmed yet: {}. If you can still add them{where_in}, do that now; otherwise call done again and say plainly what is missing.)", missing.join(", ")));
             } else if done && !halted {
                 let missing = if !question && !nothing && !crafts.0 && session.mode == Mode::Run {
-                    guard::missing_from_result(request, &did_so(&log, &feedback), &text, bound_tool.as_deref().filter(|_| bound_by_request || guard::creates_work(request)), tool_used && !switched_away)
+                    guard::missing_from_result(request, &did_so(&log, &feedback), &text, bound_tool.as_deref().filter(|t| guard::creates_work(request) || bound_by_request && !session.at_tool(t)), tool_used && !switched_away)
                 } else { vec![] };
                 let text = if missing.is_empty() { text } else { format!("{} (Missing or unconfirmed: {}.)", text.trim_end(), missing.join(", ")) };
                 recording.verified = session.mode == Mode::Run && unverified == 0 && uncertain_keys == 0 && missing.is_empty();
@@ -2302,6 +2314,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 offered = Some(session.app_name());
                 feedback.push(line);
             }
+        }
+        if std::mem::replace(&mut saves, session.saving()) != session.saving() && saves {
+            feedback.push("(This window saves a file. For another folder, fill its name field with the whole path, such as \"~/Documents/plans/list.pdf\": the folder is chosen and the name put in at once. Then press its button to save.)".into());
         }
         // The page of the thing it picked, with one button that puts it in the cart: that is the next
         // step, and no model has to say so. What came of it is for the model.

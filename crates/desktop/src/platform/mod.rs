@@ -467,6 +467,14 @@ pub(crate) fn layout_requested(said: &str) -> bool {
     { let _ = said; false }
 }
 
+/// Two apps to stand side by side, open or not.
+pub(crate) fn side_by_side(said: &str) -> Option<(&str, &str)> {
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    return arrange::side_by_side(said);
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    { let _ = said; None }
+}
+
 #[cfg(any(test, target_os = "android"))]
 pub(crate) mod android;
 #[cfg(target_os = "android")]

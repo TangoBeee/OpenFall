@@ -23,6 +23,18 @@ pub fn bare(text: &str) -> &str {
     s
 }
 
+/// "Open an article on tides in the background": that page is wanted afterwards, only not in front now.
+/// It belongs in the person's own browser, not in a hidden one that closes with the task.
+pub fn opens_behind(text: &str) -> bool {
+    let low = text.trim().to_lowercase();
+    let mut low = low.trim_end_matches(['.', '!']);
+    for p in ["please ", "can you ", "could you ", "also "] { low = low.strip_prefix(p).unwrap_or(low); }
+    let low = low.strip_suffix(" please").unwrap_or(low);
+    let rest = ["open up ", "open ", "load ", "pull up ", "bring up "].iter().find_map(|v| low.strip_prefix(v));
+    rest.and_then(|r| [" in the background", " in background", " in a background tab", " in the bg"].iter().find_map(|e| r.strip_suffix(e)))
+        .is_some_and(|what| ![" and ", " then ", ", ", ". "].iter().any(|w| what.contains(w)))
+}
+
 /// True when a request asks to run in the background without taking the front window.
 pub fn is_background_text(text: &str) -> bool {
     let low = text.to_lowercase();
@@ -32,6 +44,7 @@ pub fn is_background_text(text: &str) -> bool {
         "play", "listen", "put", "remove", "blur", "change", "replace", "erase", "crop", "set", "make", "add", "keep", "leave", "edit", "draw",
     ];
     if words.iter().take(4).any(|w| OTHER.contains(w)) { return false; }
+    if opens_behind(text) { return false; }
     let padded = format!(" {} ", words.join(" "));
     [" in the background ", " in background ", " background research ", " in the bg "].iter().any(|p| padded.contains(p))
 }
@@ -944,6 +957,10 @@ mod tests {
     fn background_tasks_get_own_processes_cap_at_three_and_never_hijack_foreground() {
         for other in ["Play lofi music in the background", "Can you blur the people in the background", "remove the tree in the background"] {
             assert!(!is_background_text(other), "{other}");
+        }
+        for said in ["Open an article about black holes in the background", "please open example.org in a background tab"] { assert!(opens_behind(said) && !is_background_text(said), "{said}"); }
+        for other in ["open three shops and compare laptops in the background", "compare laptops in the background", "open example.org"] {
+            assert!(!opens_behind(other), "{other}");
         }
         let mut tasks = Tasks::default();
         // 4 background requests: first 3 start immediately, 4th waits in line.

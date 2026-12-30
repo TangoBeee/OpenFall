@@ -12,6 +12,8 @@ impl Desktop for Native {
     fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { crate::platform::facts::answer(_fact, _stop) }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { files::find(want, stop) }
     fn opens_with(&self, path: &std::path::Path) -> Option<String> { apps::app_for(path) }
+    fn has_window(&self, app: &str) -> bool { arrange::has_window(app) }
+    fn open_behind(&mut self, url: &str, app: Option<&str>) -> Result<bool> { apps::open_behind(url, app).map(|_| true) }
     fn arrange(&mut self, words: &str, gate: &dyn Gate, adjust: Option<(arrange::Placement, f64)>) -> Option<Result<(String, Option<arrange::Placement>)>> { arrange::run(self, words, gate, adjust) }
     fn open_apps(&self) -> Vec<String> {
         let mut seen = Vec::new();
@@ -92,6 +94,8 @@ impl Desktop for Native {
     fn let_in(&mut self, app: &str) -> bool { install::let_in(app) }
     fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { let all = resume::find(stop); all.into_iter().enumerate().map(|(i, p)| { let t = if i == 0 { resume::text(&p, stop) } else { String::new() }; (p, t) }).collect() }
     fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.give_path(path, had, gate) }
+    fn names_saved_file(&self, index: usize) -> bool { self.handles.get(index).is_some_and(|(e, _)| e.string("AXIdentifier").as_deref() == Some("saveAsNameTextField")) }
+    fn save_folder(&mut self, folder: &str, gate: &dyn Gate) -> Result<bool> { self.go_to_folder(folder, gate).map(|_| true) }
     fn install(&mut self, file: &std::path::Path, stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { install::install(file, std::path::Path::new("/Applications"), stop) }
     fn command_line(&mut self, job: &crate::engine::shell::Job, stop: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> {
         shell::run(job, &crate::platform::folder_path("Home").ok_or("There is no home folder")?, stop)

@@ -626,7 +626,7 @@ pub enum Approve {
     All,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode { Run, DryRun, Guide }
 
 /// What is to be done with a page once it is there. For a look around it has to be complete and

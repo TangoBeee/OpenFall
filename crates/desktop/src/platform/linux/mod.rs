@@ -33,6 +33,7 @@ const VALUE: &str = "org.a11y.atspi.Value";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const DOCUMENT: &str = "org.a11y.atspi.Document";
 
+pub(crate) use input::WatchProbe;
 pub(crate) fn wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
         || std::env::var_os("WAYLAND_SOCKET").is_some()

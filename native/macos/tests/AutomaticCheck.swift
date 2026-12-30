@@ -16,6 +16,7 @@ final class Composer: NSObject {
   var island: Composer { self }
   var watching = false, stringValue = ""
   var signals: Signals?, laterTimer: Timer?, laterStarts = false, laterPlace = "", laterFile = ""
+  var laterRows: [Due]?
   var work = Work(), running = [Work](), suppressUntil = 0.0, now = 1.0
   var offers = false, watches = false, recording = false, settingUp = false, cancelled = false, leftWatch = false
   var run: Int?, live: Int?, captureID: Int?, asking: Int?, dragHelp: Int?, browserTarget: Int?, selection: Int?
@@ -34,6 +35,7 @@ final class Composer: NSObject {
   func stop(_ w: Work) { fatalError() }
   func reply(_ s: String, for seconds: Double = 0, asked: Bool = false) { fatalError() }
   func show(_ s: String) {}
+  func refreshMenuState() {}
   func add(_ menu: NSMenu, _ label: String, _ selector: Selector, _ id: String) -> NSMenuItem { fatalError() }
   func launch(_ text: String, _ snapshot: Data?) { precondition(laterStarts); launches.append(text) }
   func askLater(_ args: [String]) -> String {

@@ -543,9 +543,9 @@ pub fn looks_like_secret(text: &str, field_label: &str) -> bool {
     }
     // Standalone 4..=8 digit code in a code/verification/otp/pin field, or standalone 6-digit OTP.
     let label_low = field_label.to_ascii_lowercase();
-    let code_field = ["code", "otp", "pin", "verify", "verification", "2fa", "mfa", "cvv", "cvc", "pass"]
-        .iter()
-        .any(|w| label_low.contains(w));
+    let code_field = label_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| matches!(w, "code" | "otp" | "pin" | "verify" | "verification" | "2fa" | "mfa" | "cvv" | "cvc" | "pass" | "passcode" | "password"));
     if code_field && (3..=10).contains(&digits.len()) && digits.len() == trimmed.len() {
         return true;
     }
@@ -706,4 +706,27 @@ pub fn coarse_region(rect: [f64; 4], win: [f64; 4]) -> String {
     let v = if ry < 0.33 { "top" } else if ry > 0.66 { "bottom" } else { "middle" };
     let h = if rx < 0.33 { "left" } else if rx > 0.66 { "right" } else { "center" };
     if v == "middle" && h == "center" { "center".into() } else { format!("{v}-{h}") }
+}
+
+#[cfg(test)]
+mod sensitivity_tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_checks_compare_whole_words() {
+        let field = |label: &str| ControlRef {
+            role: "textfield".into(),
+            label: label.into(),
+            place: ControlPlace::default(),
+            secure: false,
+        };
+        for safe in ["Shipping address", "Opinion", "Typing"] {
+            assert!(!is_sensitive_control(&field(safe)), "{safe} should not be sensitive");
+            assert!(!looks_like_secret("1234", safe), "{safe} should not trigger code check");
+        }
+        for sens in ["PIN", "Enter PIN", "Card PIN"] {
+            assert!(is_sensitive_control(&field(sens)), "{sens} should be sensitive");
+            assert!(looks_like_secret("1234", sens), "{sens} should trigger code check");
+        }
+    }
 }

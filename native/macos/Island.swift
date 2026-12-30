@@ -240,6 +240,9 @@ final class Island: NSView {
     }
   }
   private let meter = NSView()
+  private let modeTag = NSTextField(labelWithString: "")
+  private(set) var runMode = ""
+  private var modeGap: CGFloat { modeTag.isHidden ? 0 : ceil(modeTag.intrinsicContentSize.width) + 6 }
   func typingLevel(_ level: Double) { meter.frame.size.width = Self.still() ? 14 : 4 + 18 * level }
   func dictating(_ on: Bool) {
     guard meter.isHidden == on else { return }
@@ -247,6 +250,7 @@ final class Island: NSView {
     mark.isHidden = on
     mic.isHidden = on
     watchMark?.isHidden = on
+    modeTag.isHidden = on || runMode.isEmpty
     meter.isHidden = !on
     line.lineBreakMode = on ? .byTruncatingHead : .byTruncatingTail
     if !on { line.stringValue = "" }
@@ -301,7 +305,9 @@ final class Island: NSView {
     meter.layer?.backgroundColor = NSColor.white.cgColor
     meter.frame = NSRect(x: 11, y: 17, width: 4, height: 2)
     meter.isHidden = true
-    for view in [middle, bolt, mark, mic, meter, recordMark] { body.addSubview(view) }
+    modeTag.font = .systemFont(ofSize: 10, weight: .semibold)
+    modeTag.isHidden = true
+    for view in [middle, bolt, mark, modeTag, mic, meter, recordMark] { body.addSubview(view) }
     recordMark.isBordered = false
     recordMark.contentTintColor = .systemRed
     recordMark.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
@@ -385,6 +391,17 @@ final class Island: NSView {
     if !Self.still() { bolt.layer?.add(Spring.grow(bolt.bounds.size, from: CGPoint(x: 0.5, y: 0.5), by: 0.3), forKey: "pop") }
   }
 
+  func wear(mode: String) {
+    let next = (mode == "preview" || mode == "guide") ? mode : ""
+    guard next != runMode else { return }
+    runMode = next
+    let label = next == "preview" ? "Preview" : next == "guide" ? "Guide" : ""
+    modeTag.stringValue = label
+    modeTag.textColor = next == "preview" ? .amber : .leaf
+    modeTag.isHidden = label.isEmpty || !meter.isHidden
+    arrange(in: width)
+  }
+
   /// Shows this, with the middle of its upper edge at `top`. Under the pointer it only gets wider:
   /// the stop button must not run away from a click.
   func take(_ next: Form, _ text: String, top at: NSPoint, pointer: NSPoint) {
@@ -392,7 +409,8 @@ final class Island: NSView {
     let was = form, said = line.stringValue
     form = next
     if next == .line { line.stringValue = text }
-    var wide = Self.width(next, text: line.intrinsicContentSize.width) + recordingRoom
+    let gap = modeGap
+    var wide = Self.width(next, text: line.intrinsicContentSize.width) + recordingRoom + (next == .open ? 0 : gap)
     if was != .open, next != .open, window.isVisible, window.frame.contains(pointer) { wide = max(wide, width) }
     if next != was {
       line.isHidden = next != .line
@@ -410,7 +428,7 @@ final class Island: NSView {
     // Its edge may have moved away from a pointer that stands still.
     defer { if close, !window.isVisible || !NSRect(x: at.x - wide / 2, y: at.y - Self.height, width: wide, height: Self.height).contains(pointer) { near(false) } }
     guard wide != width || at != top else {
-      if middle.frame.width != width - 72 - recordingRoom { arrange(in: window.frame.width) }
+      if middle.frame.width != max(0, width - 72 - recordingRoom - gap) { arrange(in: window.frame.width) }
       return
     }
     let moves = window.isVisible && at == top && !Self.still()
@@ -447,16 +465,20 @@ final class Island: NSView {
   }
   private var recordingRoom: CGFloat { recordMark.isHidden ? 0 : 55 }
   private func arrange(in room: CGFloat) {
+    let tagW: CGFloat = modeTag.isHidden ? 0 : ceil(modeTag.intrinsicContentSize.width)
+    let gap: CGFloat = tagW > 0 ? tagW + 6 : 0
     body.frame = NSRect(x: (room - width) / 2, y: 0, width: width, height: Self.height)
     rim.fit(width)
-    bolt.frame = NSRect(x: width / 2 - 7, y: 11, width: 14, height: 14)
+    bolt.frame = NSRect(x: tagW > 0 ? width - 48 - recordingRoom : width / 2 - 7, y: 11, width: 14, height: 14)
     mark.frame = NSRect(x: 4, y: 4, width: 28, height: 28)
+    modeTag.frame = NSRect(x: 34, y: 12, width: tagW, height: 13)
     shut.frame = NSRect(x: body.frame.minX, y: Self.height - Shut.size, width: Shut.size, height: Shut.size)
     mic.frame = NSRect(x: width - 32, y: 4, width: 28, height: 28)
     recordMark.frame = NSRect(x: width - 86, y: 4, width: 52, height: 28)
-    middle.frame = NSRect(x: 36, y: 0, width: width - 72 - recordingRoom, height: Self.height)
-    line.frame = NSRect(x: 0, y: 10, width: width - 78 - recordingRoom, height: 16)
-    field.frame = NSRect(x: 0, y: 7, width: width - 76 - recordingRoom, height: 20)
+    let free = width - 72 - recordingRoom - gap
+    middle.frame = NSRect(x: 36 + gap, y: 0, width: max(0, free), height: Self.height)
+    line.frame = NSRect(x: 0, y: 10, width: max(0, free - 6), height: 16)
+    field.frame = NSRect(x: 0, y: 7, width: max(0, free - 4), height: 20)
   }
   /// From the width it had to the new one: the body, what is in it, and the button at its end.
   private func stretch(in room: CGFloat, after delay: Double = 0) {
@@ -466,13 +488,14 @@ final class Island: NSView {
     }
     // The layer of a view is placed by the corner it calls its anchor.
     func edge(_ view: NSView) -> CGFloat { view.layer?.anchorPoint.x ?? 0 }
+    let gap = modeGap
     move(body.layer, "bounds.size.width") { $0 }
     move(body.layer, "position.x") { [a = edge(body)] in (room - $0) / 2 + a * $0 }
-    move(middle.layer, "bounds.size.width") { max(0, $0 - 72 - recordingRoom) }
+    move(middle.layer, "bounds.size.width") { max(0, $0 - 72 - recordingRoom - gap) }
     move(recordMark.layer, "position.x") { if recordMark.isHidden { return 0 }; return $0 - 60 }
-    move(middle.layer, "position.x") { [a = edge(middle)] in 36 + a * max(0, $0 - 72 - recordingRoom) }
+    move(middle.layer, "position.x") { [a = edge(middle)] in 36 + gap + a * max(0, $0 - 72 - recordingRoom - gap) }
     move(mic.layer, "position.x") { [a = edge(mic)] in $0 - 32 + a * 28 }
-    move(bolt.layer, "position.x") { [a = edge(bolt)] in $0 / 2 - 7 + a * 14 }
+    move(bolt.layer, "position.x") { [a = edge(bolt)] in (gap > 0 ? $0 - 48 - recordingRoom : $0 / 2 - 7) + a * 14 }
     move(shut.layer, "position.x") { [a = edge(shut)] in (room - $0) / 2 + a * Shut.size }
     for part in rim.parts { move(part, "bounds.size.width") { $0 } }
   }
@@ -540,6 +563,7 @@ extension Composer {
     }
     let line = line
     island.wear(auto: autoWorks && live == nil)
+    island.wear(mode: runMode)
     island.take(typing || heardAt > 0 && !works ? .open : line.isEmpty ? .small : .line, line,
                 top: NSPoint(x: screen.visibleFrame.midX.rounded(), y: top), pointer: Self.pointer())
     if works { island.mark.untick() }

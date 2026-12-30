@@ -205,3 +205,102 @@ impl Routine {
         out
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyMods {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub alt_gr: bool,
+    pub win: bool,
+    pub shift: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyRound {
+    pub clicked: bool,
+    pub activate_key: bool,
+    pub keys: Vec<char>,
+    pub mods: KeyMods,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoundAction {
+    pub click: bool,
+    pub activate: bool,
+    pub shortcuts: Vec<String>,
+}
+
+/// Pure decision for one polling round: newly pressed keys/click + held modifiers + whether the
+/// foreground place may be watched -> click / activate / shortcuts.
+pub fn decide_round(round: &KeyRound, watchable: bool) -> RoundAction {
+    if !watchable {
+        return RoundAction::default();
+    }
+    let has_mod = !round.mods.alt_gr && (round.mods.ctrl || round.mods.alt || round.mods.win);
+    let activate = round.activate_key
+        && !round.mods.alt_gr
+        && !round.mods.ctrl
+        && !round.mods.alt
+        && !round.mods.win;
+    let shortcuts = if has_mod {
+        round
+            .keys
+            .iter()
+            .map(|&ch| {
+                let mut parts = Vec::new();
+                if round.mods.win { parts.push("super".to_owned()); }
+                if round.mods.ctrl { parts.push("ctrl".to_owned()); }
+                if round.mods.alt { parts.push("alt".to_owned()); }
+                if round.mods.shift { parts.push("shift".to_owned()); }
+                parts.push(ch.to_ascii_lowercase().to_string());
+                parts.join("+")
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    RoundAction {
+        click: round.clicked,
+        activate,
+        shortcuts,
+    }
+}
+
+#[cfg(test)]
+mod round_tests {
+    use super::*;
+
+    #[test]
+    fn round_decision_isolates_shortcuts_altgr_and_kept_out_rounds() {
+        // Letters typed first (even with Shift) give nothing; next round with Ctrl+S gives only ctrl+s.
+        let r1 = decide_round(
+            &KeyRound { keys: vec!['h', 'e', 'l', 'l', 'o'], mods: KeyMods { shift: true, ..Default::default() }, ..Default::default() },
+            true,
+        );
+        assert_eq!(r1, RoundAction::default());
+        let r2 = decide_round(
+            &KeyRound { keys: vec!['s'], mods: KeyMods { ctrl: true, ..Default::default() }, ..Default::default() },
+            true,
+        );
+        assert_eq!(r2.shortcuts, vec!["ctrl+s"]);
+
+        // Letters typed and a click in a kept-out app are discarded in that round and never appear later.
+        let r3 = decide_round(
+            &KeyRound { clicked: true, activate_key: true, keys: vec!['p', 'w'], mods: KeyMods { ctrl: true, ..Default::default() } },
+            false,
+        );
+        assert_eq!(r3, RoundAction::default());
+        let r4 = decide_round(
+            &KeyRound { mods: KeyMods { ctrl: true, ..Default::default() }, ..Default::default() },
+            true,
+        );
+        assert_eq!(r4, RoundAction::default());
+
+        // AltGr+Q (Windows reports Ctrl+Alt+RMENU) types a character and is never a shortcut.
+        let r5 = decide_round(
+            &KeyRound { keys: vec!['q'], mods: KeyMods { ctrl: true, alt: true, alt_gr: true, ..Default::default() }, ..Default::default() },
+            true,
+        );
+        assert_eq!(r5, RoundAction::default());
+    }
+}

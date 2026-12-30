@@ -132,6 +132,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     if !CommandLine.arguments.contains(ShortcutAgent.dictate) && (!CommandLine.arguments.contains(ShortcutAgent.flag) || unfinishedSetup) {
       checkUpdate()
       loadAgents()
+      refreshMenuState()
     }
     SCContentSharingPicker.shared.add(self)
     #endif
@@ -447,18 +448,87 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     }
   }
 
+  func refreshMenuState() {
+    if menuRefreshing {
+      menuAgain = true
+      return
+    }
+    menuRefreshing = true
+    menuAgain = false
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      guard let self else { return }
+      let raw = self.engine(["--menu-state"])
+      let parsed = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.menuRefreshing = false
+        if self.menuAgain {
+          self.menuAgain = false
+          self.refreshMenuState()
+          return
+        }
+        if let parsed {
+          self.menuState = parsed
+          let raw = self.clockEnabled ? ((parsed[self.automatic ? "later_all" : "later_timers"] as? [[String: Any]]) ?? []) : []
+          self.laterRows = raw.compactMap(Due.init)
+          let m = parsed["mode"] as? String ?? "run"
+          let next = (m == "preview" || m == "guide") ? m : ""
+          if next != self.runMode {
+            self.runMode = next
+            self.layout()
+          }
+        }
+      }
+    }
+  }
+  private func loadMenuStateSync() -> [String: Any] {
+    let raw = engine(["--menu-state"])
+    let parsed = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] ?? [:]
+    menuState = parsed
+    let m = parsed["mode"] as? String ?? "run"
+    let next = (m == "preview" || m == "guide") ? m : ""
+    if next != runMode {
+      runMode = next
+      layout()
+    }
+    return parsed
+  }
+  func menuDidClose(_ menu: NSMenu) {
+    refreshMenuState()
+  }
+  private static func formatWorkflowRun(_ name: String, _ pairs: [(String, String)]) -> String {
+    guard !pairs.isEmpty else { return "run workflow \(name)" }
+    let parts: [String] = pairs.map { k, v in
+      let needsQuote = v.isEmpty
+        || v.trimmingCharacters(in: .whitespacesAndNewlines) != v
+        || v.contains(where: { ";=\"\\\n\r".contains($0) })
+      if needsQuote,
+         let data = try? JSONSerialization.data(withJSONObject: [v]),
+         let arr = String(data: data, encoding: .utf8),
+         arr.count >= 2 {
+        let quoted = String(arr.dropFirst().dropLast())
+        return "\(k)=\(quoted)"
+      }
+      return "\(k)=\(v)"
+    }
+    return "run workflow \(name) with " + parts.joined(separator: "; ")
+  }
+
   @objc func toggleMemory(_ item: NSMenuItem) {
     engine(["memory", item.state == .on ? "off" : "on"])
     if listening { refreshVoiceShortcuts() }
+    refreshMenuState()
     show(item.state == .on ? "Memory is off, and the log is empty" : "Memory is on. It stays on this Mac.")
   }
   @objc func toggleExtension(_ item: NSMenuItem) {
     if item.state == .on {
       engine(["extension", "off"])
+      refreshMenuState()
       show("Browser extension is off.")
       return
     }
     let code = engine(["extension", "on"])
+    refreshMenuState()
     guard !code.isEmpty else { show("Could not enable the browser extension."); return }
     let alert = NSAlert()
     alert.messageText = "Browser extension enabled"
@@ -480,12 +550,14 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   @objc func toggleExternalTools(_ item: NSMenuItem) {
     let next = item.state == .on ? "off" : "on"
     engine(["tools", next])
+    refreshMenuState()
     show(next == "on" ? "External tools enabled." : "External tools are off.")
   }
   @objc func toggleOneTool(_ item: NSMenuItem) {
     guard let name = item.representedObject as? String else { return }
     let action = item.state == .on ? "disable" : "enable"
     let out = engine(["tools", action, name])
+    refreshMenuState()
     if !out.isEmpty { show(out) }
   }
   @objc func addExternalTool() {
@@ -519,12 +591,112 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     if !envName.isEmpty { args += isHttps ? ["--bearer-env", envName] : ["--env", envName] }
     if readOnly.state == .on { args.append("--read-only") }
     let out = engine(args)
+    refreshMenuState()
     show(out.isEmpty ? "Could not save tool. Check the name, URL or env var." : out)
   }
   @objc func openToolsSettings() {
     let path = engine(["tools", "path"])
     guard !path.isEmpty else { return }
     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+  }
+  @objc func setRunMode(_ item: NSMenuItem) {
+    guard let id = item.representedObject as? String else { return }
+    _ = engine(["mode", id])
+    runMode = (id == "preview" || id == "guide") ? id : ""
+    layout()
+    refreshMenuState()
+    show(id == "preview" ? "Preview (dry run) is on." : id == "guide" ? "Guide mode is on." : "Normal mode.")
+  }
+  @objc func addAppNote() {
+    promptAppNote(app: "", current: "")
+  }
+  @objc func editAppNote(_ item: NSMenuItem) {
+    guard let app = item.representedObject as? String else { return }
+    promptAppNote(app: app, current: engine(["notes", app]))
+  }
+  private func promptAppNote(app: String, current: String) {
+    let appField = NSTextField(frame: NSRect(x: 0, y: 34, width: 320, height: 24))
+    appField.placeholderString = "App name"
+    appField.stringValue = app
+    let noteField = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+    noteField.placeholderString = "Instruction for this app"
+    noteField.stringValue = current
+    let box = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 64))
+    box.addSubview(appField); box.addSubview(noteField)
+    let alert = NSAlert()
+    alert.messageText = "App note"
+    alert.accessoryView = box
+    alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Cancel")
+    alert.window.initialFirstResponder = app.isEmpty ? appField : noteField
+    NSApp.activate(ignoringOtherApps: true)
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    let name = appField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let text = noteField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty else { show("Enter an app name."); return }
+    _ = engine(["notes", name, text.isEmpty ? "--clear" : text])
+    refreshMenuState()
+    show(text.isEmpty ? "Cleared note for \(name)." : "Saved note for \(name).")
+  }
+  @objc func removeAppNote(_ item: NSMenuItem) {
+    guard let app = item.representedObject as? String else { return }
+    _ = engine(["notes", app, "--clear"])
+    refreshMenuState()
+    show("Cleared note for \(app).")
+  }
+  @objc func runWorkflowFromMenu(_ item: NSMenuItem) {
+    guard let raw = item.representedObject as? String else { return }
+    let parts = raw.split(separator: "\n").map(String.init)
+    guard let name = parts.first else { return }
+    let params = Array(parts.dropFirst())
+    var pairs: [(String, String)] = []
+    if !params.isEmpty {
+      let h = CGFloat(params.count * 32)
+      let box = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: h))
+      var fields: [(String, NSTextField)] = []
+      for (i, p) in params.enumerated() {
+        let y = h - CGFloat((i + 1) * 32) + 4
+        let f = NSTextField(frame: NSRect(x: 0, y: y, width: 320, height: 24))
+        f.placeholderString = p
+        box.addSubview(f)
+        fields.append((p, f))
+      }
+      let alert = NSAlert()
+      alert.messageText = name
+      alert.accessoryView = box
+      alert.addButton(withTitle: "Run"); alert.addButton(withTitle: "Cancel")
+      alert.window.initialFirstResponder = fields.first?.1
+      NSApp.activate(ignoringOtherApps: true)
+      guard alert.runModal() == .alertFirstButtonReturn else { return }
+      for (p, f) in fields {
+        pairs.append((p, f.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)))
+      }
+    }
+    startTask(Work(), Self.formatWorkflowRun(name, pairs), false)
+  }
+  @objc func forgetWorkflowFromMenu(_ item: NSMenuItem) {
+    guard let name = item.representedObject as? String else { return }
+    _ = engine(["workflow", "forget", name])
+    refreshMenuState()
+    show("Forgot workflow \(name).")
+  }
+  @objc func saveWorkflowFromMenu() {
+    let nameField = NSTextField(frame: NSRect(x: 0, y: 34, width: 320, height: 24))
+    nameField.placeholderString = "Name (e.g. daily-mail)"
+    let reqField = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+    reqField.placeholderString = "Request to record"
+    let box = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 64))
+    box.addSubview(nameField); box.addSubview(reqField)
+    let alert = NSAlert()
+    alert.messageText = "Save workflow"
+    alert.accessoryView = box
+    alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Cancel")
+    alert.window.initialFirstResponder = nameField
+    NSApp.activate(ignoringOtherApps: true)
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let req = reqField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty, !req.isEmpty else { show("Enter a name and request."); return }
+    startTask(Work(), "save workflow \(name): \(req)", false)
   }
   @objc func setSpendingLimit() {
     let alert = NSAlert()
@@ -539,6 +711,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     if alert.runModal() == .alertFirstButtonReturn {
       let value = amount.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       let result = engine(["spending", value])
+      refreshMenuState()
       show(result.isEmpty ? "Enter a positive dollar amount or “off”." : result)
     }
   }
@@ -898,15 +1071,25 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     let automaticRow = row("Automatic tasks", "clock.arrow.circlepath", #selector(toggleAutomatic))
     automaticRow.state = automatic ? .on : .off
     automaticRow.isEnabled = automatic || warmable.contains(agent)
+    let state = menuState ?? loadMenuStateSync()
     let watchRow = row("Learn by watching", "eye", #selector(toggleLearnByWatching))
     watchRow.state = learnByWatching ? .on : .off
     watchRow.toolTip = "Off by default. When on, say “watch me” to teach Openfall a routine on this Mac."
     if learnByWatching {
-      row(watchRecorder != nil ? "● Watching…" : "Routines", "list.bullet.rectangle").submenu = routinesMenu()
+      let cachedRoutines = (state["routines"] as? [[String: Any]]) ?? []
+      row(watchRecorder != nil ? "● Watching…" : "Routines", "list.bullet.rectangle").submenu = routinesMenu(cachedRoutines)
     }
     let mode = row("Auto mode","bolt",#selector(toggleAuto))
     (mode.state, mode.isEnabled) = (self.auto ? .on : .off, warmable.contains(agent))
     mode.toolTip = mode.isEnabled ? "Skips questions for direct requests. Automatic tasks still ask before risky steps." : "Not with this agent: it asks as ever"
+    let curMode = (state["mode"] as? String) ?? "run"
+    let modeLabel = curMode == "preview" ? "Dry run" : curMode == "guide" ? "Guide" : "Off"
+    let previewMenu = NSMenu()
+    previewMenu.autoenablesItems = false
+    add(previewMenu, "Off", #selector(setRunMode(_:)), "run").state = (curMode != "preview" && curMode != "guide") ? .on : .off
+    add(previewMenu, "Preview (dry run)", #selector(setRunMode(_:)), "preview").state = curMode == "preview" ? .on : .off
+    add(previewMenu, "Guide me", #selector(setRunMode(_:)), "guide").state = curMode == "guide" ? .on : .off
+    setting("Preview", modeLabel, "eye.circle").submenu = previewMenu
     let shortcuts = NSMenu()
     for (name, _) in SummonShortcut.choices {
       add(shortcuts,name,#selector(setShortcut(_:)),name).state = shortcut.name == name ? .on : .off
@@ -947,30 +1130,63 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     }
     row("Look", "paintbrush").submenu = look
     row("My instructions…", "text.quote", #selector(editInstructions))
+    let notesMenu = NSMenu()
+    notesMenu.autoenablesItems = false
+    let notesMap = (state["notes"] as? [String: String]) ?? [:]
+    for app in notesMap.keys.sorted() {
+      let note = notesMap[app] ?? ""
+      let short = note.count > 48 ? String(note.prefix(48)) + "…" : note
+      let sub = NSMenu()
+      sub.autoenablesItems = false
+      add(sub, "Edit…", #selector(editAppNote(_:)), app)
+      add(sub, "Remove", #selector(removeAppNote(_:)), app)
+      let item = NSMenuItem(title: "\(app): \(short)", action: nil, keyEquivalent: "")
+      item.submenu = sub
+      notesMenu.addItem(item)
+    }
+    if !notesMap.isEmpty { notesMenu.addItem(.separator()) }
+    add(notesMenu, "Add app note…", #selector(addAppNote))
+    row("App notes", "note.text").submenu = notesMenu
+    let wfMenu = NSMenu()
+    wfMenu.autoenablesItems = false
+    let wfRows = (state["workflows"] as? [[String: Any]]) ?? []
+    for wf in wfRows {
+      guard let name = wf["name"] as? String else { continue }
+      let params = (wf["params"] as? [String]) ?? []
+      let sub = NSMenu()
+      sub.autoenablesItems = false
+      add(sub, params.isEmpty ? "Run" : "Run…", #selector(runWorkflowFromMenu(_:)), ([name] + params).joined(separator: "\n"))
+      add(sub, "Forget", #selector(forgetWorkflowFromMenu(_:)), name)
+      let item = NSMenuItem(title: name, action: nil, keyEquivalent: "")
+      item.submenu = sub
+      wfMenu.addItem(item)
+    }
+    if !wfRows.isEmpty { wfMenu.addItem(.separator()) }
+    add(wfMenu, "Save workflow…", #selector(saveWorkflowFromMenu))
+    row("Workflows", "arrow.triangle.2.circlepath").submenu = wfMenu
     let memory = NSMenu()
     memory.autoenablesItems = false
-    let remembers = engine(["memory","state"]) != "off"
-    add(memory,"Remember on this Mac",#selector(toggleMemory)).state = remembers ? .on : .off
+    let remembers = (state["memory"] as? Bool) ?? true
+    add(memory,"Remember between tasks",#selector(toggleMemory)).state = remembers ? .on : .off
     add(memory,"What Openfall remembers…",#selector(showMemory))
     add(memory,"What Openfall did lately…",#selector(showLog)).isEnabled = remembers
     add(memory,"Linked devices…",#selector(linkedDevices))
     row("Memory","brain").submenu = memory
-    setting("API spending today", engine(["spending"]), "dollarsign.circle").submenu = {
+    setting("API spending today", (state["spending"] as? String) ?? "", "dollarsign.circle").submenu = {
       let menu = NSMenu()
       add(menu, "Change daily limit…", #selector(setSpendingLimit))
       return menu
     }()
     let ext = NSMenu()
     ext.autoenablesItems = false
-    let extStatus = engine(["extension","status"])
+    let extStatus = (state["extension"] as? String) ?? "off"
     let extOn = extStatus.hasPrefix("on")
     add(ext,"Enable browser extension",#selector(toggleExtension)).state = extOn ? .on : .off
     add(ext,"New pairing code…",#selector(pairExtension)).isEnabled = extOn
     row("Browser extension","puzzlepiece.extension").submenu = ext
     let tools = NSMenu()
     tools.autoenablesItems = false
-    let toolsJson = engine(["tools","list"])
-    let toolsObj = (try? JSONSerialization.jsonObject(with: Data(toolsJson.utf8))) as? [String: Any]
+    let toolsObj = state["tools"] as? [String: Any]
     let toolsOn = (toolsObj?["enabled"] as? Bool) ?? false
     add(tools,"Enable external tools",#selector(toggleExternalTools)).state = toolsOn ? .on : .off
     let serverRows = (toolsObj?["servers"] as? [[String: Any]]) ?? []
@@ -989,7 +1205,9 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     add(tools,"Add external tool…",#selector(addExternalTool))
     add(tools,"Show tools.json in Finder…",#selector(openToolsSettings))
     row("External tools","wrench.and.screwdriver").submenu = tools
-    let later = waiting()
+    let later: [Due] = clockEnabled
+      ? (laterRows ?? ((state[automatic ? "later_all" : "later_timers"] as? [[String: Any]]) ?? []).compactMap(Due.init))
+      : []
     if !later.isEmpty { row("Later (\(later.count))","alarm").submenu = laterMenu(later) }
     let permissions = NSMenu()
     permissions.autoenablesItems = false

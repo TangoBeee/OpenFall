@@ -257,6 +257,7 @@ extension Composer {
       show("Learn by watching is on. Say “watch me” to record a routine.")
     }
     dropWarm()
+    refreshMenuState()
   }
 
   @objc func startWatching() {
@@ -298,6 +299,7 @@ extension Composer {
       let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
       let chosen = name.isEmpty ? "My Routine" : name
       let saved = engine(["watch", "finish", chosen, "--save"], input: json)
+      refreshMenuState()
       show(saved.isEmpty ? "Saved routine “\(chosen)”." : "Saved routine “\(chosen)”.")
     } else {
       show("Discarded.")
@@ -313,7 +315,7 @@ extension Composer {
     return list
   }
 
-  func routinesMenu() -> NSMenu {
+  func routinesMenu(_ cached: [[String: Any]]? = nil) -> NSMenu {
     let m = NSMenu()
     m.autoenablesItems = false
     if watchRecorder != nil {
@@ -321,7 +323,7 @@ extension Composer {
     } else {
       add(m, "Start watching", #selector(startWatching))
     }
-    let list = routinesList()
+    let list = cached ?? routinesList()
     if !list.isEmpty {
       m.addItem(.separator())
       for item in list {
@@ -341,8 +343,7 @@ extension Composer {
 
   @objc func runRoutineFromMenu(_ item: NSMenuItem) {
     guard let name = item.representedObject as? String else { return }
-    let out = engine(["watch", "run", name])
-    if !out.isEmpty { show(out) }
+    startTask(Work(), "run routine " + name, false)
   }
 
   @objc func renameRoutineFromMenu(_ item: NSMenuItem) {
@@ -358,6 +359,7 @@ extension Composer {
       let newName = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
       if !newName.isEmpty {
         show(engine(["watch", "rename", oldName, newName]))
+        refreshMenuState()
       }
     }
   }
@@ -365,5 +367,6 @@ extension Composer {
   @objc func deleteRoutineFromMenu(_ item: NSMenuItem) {
     guard let name = item.representedObject as? String else { return }
     show(engine(["watch", "delete", name]))
+    refreshMenuState()
   }
 }

@@ -118,6 +118,8 @@ fn run() -> Result<(), String> {
         Some("memory") => cli::memory::command(&args[1..])?,
         Some("instructions") => cli::memory::instructions(&args[1..])?,
         Some("look") => cli::memory::look(&args[1..])?,
+        Some("mode") => cli::memory::mode(&args[1..])?,
+        Some("--menu-state") => cli::memory::menu_state()?,
         Some("checkpoint") => agent::checkpoint::command(&args[1..]),
         Some("later") => cli::memory::later(&args[1..])?,
         Some("log") => cli::memory::log(&args[1..])?,

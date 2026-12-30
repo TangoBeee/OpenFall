@@ -326,7 +326,7 @@ public final class Main extends Activity {
             at.topMargin = dp(16);
             column.addView(mark,at);
         }
-        TextView title = text(new String[]{"Openfall","Let it use the screen","Talk to it","Choose your AI","Openfall","Settings",maker.title,"Linked devices","Memory","API spending","Scheduled tasks","What Openfall did lately","Look","My instructions"}[page],28,ink);
+        TextView title = text(new String[]{"Openfall","Let it use the screen","Talk to it","Choose your AI","Openfall","Settings",maker.title,"Linked devices","Memory","API spending","Scheduled tasks","What Openfall did lately","Look","My instructions","Preview","App notes","Workflows","External tools"}[page],28,ink);
         title.setAccessibilityHeading(true);
         add(title,page == 5 ? 8 : 16);
         switch (page) {
@@ -356,7 +356,7 @@ public final class Main extends Activity {
             case 7:
                 linkedPage();
                 break;
-            case 8: case 9: case 10: case 11: case 13:
+            case 8: case 9: case 10: case 11: case 13: case 14: case 15: case 16: case 17:
                 enginePage();
                 break;
             case 12:
@@ -645,7 +645,11 @@ public final class Main extends Activity {
             }
         });
         row(first,"Look","→",() -> show(12));
+        row(first,"Preview","→",() -> openEnginePage(14));
         row(first,"My instructions","→",() -> openEnginePage(13));
+        row(first,"App notes","→",() -> openEnginePage(15));
+        row(first,"Workflows","→",() -> openEnginePage(16));
+        row(first,"External tools","→",() -> openEnginePage(17));
         row(first,"Linked devices","→",this::openLinks);
         row(first,"Memory","→",() -> openEnginePage(8));
         row(first,"API spending","→",() -> openEnginePage(9));
@@ -714,13 +718,25 @@ public final class Main extends Activity {
         new Thread(() -> {
             String content, state = "";
             try {
-                String command = current == 8 ? "memory" : current == 9 ? "spending" : current == 10 ? "later" : current == 13 ? "instructions" : "log";
-                if (change != null) {
-                    if (current == 13) session.settingInput(change, "instructions", "set");
-                    else session.setting(command, change);
+                if (current == 14) {
+                    if (change != null) session.setting("mode", change);
+                    content = session.setting("mode");
+                    prefs.edit().putString("run_mode", content.trim()).apply();
+                } else if (current == 15) {
+                    content = session.setting("notes", "list");
+                } else if (current == 16) {
+                    content = session.setting("workflow", "list", "--json");
+                } else if (current == 17) {
+                    content = session.setting("tools", "list");
+                } else {
+                    String command = current == 8 ? "memory" : current == 9 ? "spending" : current == 10 ? "later" : current == 13 ? "instructions" : "log";
+                    if (change != null) {
+                        if (current == 13) session.settingInput(change, "instructions", "set");
+                        else session.setting(command, change);
+                    }
+                    content = current == 11 ? session.setting(command,"30") : session.setting(command);
+                    if (current == 8) state = session.setting("memory","state");
                 }
-                content = current == 11 ? session.setting(command,"30") : session.setting(command);
-                if (current == 8) state = session.setting("memory","state");
             } catch (Exception failed) {
                 content = "Could not read or update this setting.";
             }
@@ -733,6 +749,29 @@ public final class Main extends Activity {
                     show(page);
                 } else if (!isDestroyed() && page >= 8 && page != current) loadEnginePage(null);
                 if (change != null && current == 8) session.refreshSpeech();
+                if (current == 14) session.draw();
+            });
+        }).start();
+    }
+
+    private void runEngineAction(String input, String... args) {
+        if (readingSetting || Endpoint.preview() || isDestroyed()) return;
+        if (session.running()) {
+            Toast.makeText(this,"Finish the current task first.",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        readingSetting = true;
+        new Thread(() -> {
+            String msg = "";
+            try { msg = session.settingInput(input, args); }
+            catch (Exception failed) { msg = "Could not update this setting."; }
+            String out = msg;
+            runOnUiThread(() -> {
+                readingSetting = false;
+                if (!isDestroyed()) {
+                    if (!out.isEmpty()) Toast.makeText(this, out, Toast.LENGTH_SHORT).show();
+                    loadEnginePage(null);
+                }
             });
         }).start();
     }
@@ -807,6 +846,145 @@ public final class Main extends Activity {
             });
             LinearLayout mem = group();
             row(mem, "What Openfall remembers", "→", () -> openEnginePage(8));
+            return;
+        } else if (page == 14) {
+            String cur = settingText.trim();
+            LinearLayout actions = group();
+            row(actions,"Off",!"preview".equals(cur) && !"guide".equals(cur),() -> loadEnginePage("run"));
+            row(actions,"Preview (dry run)","preview".equals(cur),() -> loadEnginePage("preview"));
+            row(actions,"Guide me","guide".equals(cur),() -> loadEnginePage("guide"));
+            return;
+        } else if (page == 15) {
+            try {
+                JSONObject notes = new JSONObject(settingText.isEmpty() ? "{}" : settingText);
+                java.util.ArrayList<String> apps = new java.util.ArrayList<>();
+                java.util.Iterator<String> it = notes.keys();
+                while (it.hasNext()) apps.add(it.next());
+                java.util.Collections.sort(apps);
+                if (!apps.isEmpty()) {
+                    LinearLayout list = group();
+                    for (String app : apps) {
+                        String note = notes.optString(app, "");
+                        String shortNote = note.length() > 48 ? note.substring(0, 48) + "…" : note;
+                        row(list, app + ": " + shortNote, "Remove", () -> runEngineAction(null, "notes", app, "--clear"));
+                    }
+                }
+            } catch (Exception ignored) {}
+            LinearLayout form = group();
+            EditText appField = linkField(form, "App name", false);
+            EditText noteField = linkField(form, "Instruction for this app", false);
+            row(form, "Save", "→", () -> {
+                String a = appField.getText().toString().trim();
+                String t = noteField.getText().toString().trim();
+                if (a.isEmpty()) { appField.setError("Enter an app name."); return; }
+                runEngineAction(null, "notes", a, t.isEmpty() ? "--clear" : t);
+            });
+            return;
+        } else if (page == 16) {
+            try {
+                JSONArray arr = new JSONArray(settingText.isEmpty() ? "[]" : settingText);
+                if (arr.length() > 0) {
+                    LinearLayout list = group();
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject wf = arr.optJSONObject(i);
+                        if (wf == null) continue;
+                        String name = wf.optString("name", "");
+                        if (name.isEmpty()) continue;
+                        JSONArray params = wf.optJSONArray("params");
+                        row(list, name, "→", () -> {
+                            android.app.AlertDialog.Builder dlg = new android.app.AlertDialog.Builder(this).setTitle(name);
+                            java.util.ArrayList<String> keys = new java.util.ArrayList<>();
+                            java.util.ArrayList<EditText> inputs = new java.util.ArrayList<>();
+                            if (params != null && params.length() > 0) {
+                                LinearLayout box = new LinearLayout(this);
+                                box.setOrientation(LinearLayout.VERTICAL);
+                                box.setPadding(dp(20), dp(8), dp(20), 0);
+                                for (int j = 0; j < params.length(); j++) {
+                                    String p = params.optString(j, "");
+                                    if (p.isEmpty()) continue;
+                                    EditText f = new EditText(this);
+                                    f.setHint(p);
+                                    f.setSingleLine();
+                                    box.addView(f);
+                                    keys.add(p);
+                                    inputs.add(f);
+                                }
+                                dlg.setView(box);
+                            }
+                            dlg.setPositiveButton("Run", (d, w) -> {
+                                if (keys.isEmpty()) {
+                                    start("run workflow " + name);
+                                } else {
+                                    StringBuilder sb = new StringBuilder("run workflow ").append(name).append(" with ");
+                                    for (int j = 0; j < keys.size(); j++) {
+                                        if (j > 0) sb.append("; ");
+                                        String v = inputs.get(j).getText().toString().trim();
+                                        boolean quote = v.isEmpty() || v.indexOf(';') >= 0 || v.indexOf('=') >= 0
+                                            || v.indexOf('"') >= 0 || v.indexOf('\\') >= 0
+                                            || v.indexOf('\n') >= 0 || v.indexOf('\r') >= 0;
+                                        sb.append(keys.get(j)).append('=').append(quote ? JSONObject.quote(v) : v);
+                                    }
+                                    start(sb.toString());
+                                }
+                            });
+                            dlg.setNeutralButton("Forget", (d, w) -> runEngineAction(null, "workflow", "forget", name));
+                            dlg.setNegativeButton("Cancel", null);
+                            dlg.show();
+                        });
+                    }
+                }
+            } catch (Exception ignored) {}
+            LinearLayout form = group();
+            EditText wfNameField = linkField(form, "Name (e.g. daily-mail)", false);
+            EditText wfReqField = linkField(form, "Request to record", false);
+            row(form, "Save workflow", "→", () -> {
+                String n = wfNameField.getText().toString().trim();
+                String r = wfReqField.getText().toString().trim();
+                if (n.isEmpty() || r.isEmpty()) { wfNameField.setError("Enter a name and request."); return; }
+                start("save workflow " + n + ": " + r);
+            });
+            return;
+        } else if (page == 17) {
+            boolean enabled = false;
+            JSONArray servers = null;
+            try {
+                JSONObject obj = new JSONObject(settingText.isEmpty() ? "{}" : settingText);
+                enabled = obj.optBoolean("enabled", false);
+                servers = obj.optJSONArray("servers");
+            } catch (Exception ignored) {}
+            final boolean on = enabled;
+            LinearLayout actions = group();
+            row(actions, "Enable external tools", on, () -> runEngineAction(null, "tools", on ? "off" : "on"));
+            if (servers != null && servers.length() > 0) {
+                LinearLayout list = group();
+                for (int i = 0; i < servers.length(); i++) {
+                    JSONObject s = servers.optJSONObject(i);
+                    if (s == null) continue;
+                    String name = s.optString("name", "");
+                    if (name.isEmpty()) continue;
+                    String kind = s.optString("kind", "stdio");
+                    String ro = s.optBoolean("read_only", false) ? " · read-only" : "";
+                    boolean srvOn = s.optBoolean("enabled", false);
+                    row(list, name + " (" + kind + ro + ")", srvOn ? "On" : "Off", () -> new android.app.AlertDialog.Builder(this)
+                        .setTitle(name)
+                        .setPositiveButton(srvOn ? "Disable" : "Enable", (d, w) -> runEngineAction(null, "tools", srvOn ? "disable" : "enable", name))
+                        .setNeutralButton("Remove", (d, w) -> runEngineAction(null, "tools", "remove", name))
+                        .setNegativeButton("Cancel", null)
+                        .show());
+                }
+            }
+            LinearLayout form = group();
+            EditText nameField = linkField(form, "Name (e.g. calendar)", false);
+            EditText urlField = linkField(form, "https://...", false);
+            EditText keyField = linkField(form, "Key (optional)", true);
+            row(form, "Add external tool", "→", () -> {
+                String n = nameField.getText().toString().trim();
+                String u = urlField.getText().toString().trim();
+                String k = keyField.getText().toString().trim();
+                if (n.isEmpty() || u.isEmpty()) { nameField.setError("Name and URL are required."); return; }
+                if (k.isEmpty()) runEngineAction(null, "tools", "add", n, "--url", u);
+                else runEngineAction(k + "\n", "tools", "add", n, "--url", u, "--bearer-stdin");
+            });
             return;
         } else {
             label("Tasks and reminders run during an unlocked Openfall session. Say “what is scheduled” or “cancel the reminder”.");

@@ -423,6 +423,117 @@ pub fn pointer_position() -> Option<(i32, i32)> {
     p.same_screen.then_some((p.root_x.into(), p.root_y.into()))
 }
 
+/// Events observed by polling X11 pointer/keyboard state every 20–30 ms while learning by watching.
+#[derive(Default)]
+pub struct WatchPoll {
+    pub click: Option<(i32, i32)>,
+    pub activate: bool,
+    pub shortcut: Option<String>,
+}
+
+/// Keeps one X11 connection open for low-cost pointer button & shortcut polling during Learn by watching.
+pub struct PointerWatch {
+    c: RustConnection,
+    root: u32,
+    was_down: bool,
+    prev_keys: [u8; 32],
+    /// Keycode -> name for Return/Space and printable/common shortcut keys.
+    first_kc: u8,
+    per_kc: usize,
+    syms: Vec<u32>,
+}
+
+impl PointerWatch {
+    pub fn open() -> Option<Self> {
+        let (c, screen) = x11rb::connect(None).ok()?;
+        let setup = c.setup();
+        let root = setup.roots[screen].root;
+        let first_kc = setup.min_keycode;
+        let map = c.get_keyboard_mapping(first_kc, setup.max_keycode - first_kc + 1).ok()?.reply().ok()?;
+        let prev_keys = c.query_keymap().ok().and_then(|q| q.reply().ok()).map(|r| r.keys).unwrap_or([0; 32]);
+        let was_down = c.query_pointer(root).ok().and_then(|q| q.reply().ok())
+            .is_some_and(|p| p.mask.contains(KeyButMask::BUTTON1));
+        Some(Self {
+            c,
+            root,
+            was_down,
+            prev_keys,
+            first_kc,
+            per_kc: map.keysyms_per_keycode.max(1) as usize,
+            syms: map.keysyms,
+        })
+    }
+
+    pub fn poll(&mut self) -> WatchPoll {
+        let mut out = WatchPoll::default();
+        let Some(p) = self.c.query_pointer(self.root).ok().and_then(|q| q.reply().ok()) else {
+            return out;
+        };
+        let down = p.mask.contains(KeyButMask::BUTTON1);
+        if down && !self.was_down && p.same_screen {
+            out.click = Some((p.root_x.into(), p.root_y.into()));
+        }
+        self.was_down = down;
+
+        let Some(km) = self.c.query_keymap().ok().and_then(|q| q.reply().ok()) else {
+            return out;
+        };
+        let ctrl = p.mask.contains(KeyButMask::CONTROL);
+        let alt = p.mask.contains(KeyButMask::MOD1);
+        let meta = p.mask.contains(KeyButMask::MOD4);
+        let shift = p.mask.contains(KeyButMask::SHIFT);
+        for kc in self.first_kc..=255u8 {
+            let byte = (kc / 8) as usize;
+            let bit = 1u8 << (kc % 8);
+            let now = (km.keys[byte] & bit) != 0;
+            let before = (self.prev_keys[byte] & bit) != 0;
+            if !now || before {
+                continue;
+            }
+            let idx = (kc - self.first_kc) as usize * self.per_kc;
+            let sym = self.syms.get(idx).copied().unwrap_or(0);
+            if matches!(sym, 0xff0d | 0xff8d | 0x0020) && !ctrl && !alt && !meta {
+                out.activate = true;
+            } else if ctrl || alt || meta {
+                if let Some(key_name) = shortcut_key_name(sym) {
+                    let mut parts = Vec::new();
+                    if meta { parts.push("super"); }
+                    if ctrl { parts.push("ctrl"); }
+                    if alt { parts.push("alt"); }
+                    if shift { parts.push("shift"); }
+                    parts.push(key_name);
+                    out.shortcut = Some(parts.join("+"));
+                }
+            }
+        }
+        self.prev_keys = km.keys;
+        out
+    }
+}
+
+fn shortcut_key_name(sym: u32) -> Option<&'static str> {
+    match sym {
+        0x0061 | 0x0041 => Some("a"), 0x0062 | 0x0042 => Some("b"), 0x0063 | 0x0043 => Some("c"),
+        0x0064 | 0x0044 => Some("d"), 0x0065 | 0x0045 => Some("e"), 0x0066 | 0x0046 => Some("f"),
+        0x0067 | 0x0047 => Some("g"), 0x0068 | 0x0048 => Some("h"), 0x0069 | 0x0049 => Some("i"),
+        0x006a | 0x004a => Some("j"), 0x006b | 0x004b => Some("k"), 0x006c | 0x004c => Some("l"),
+        0x006d | 0x004d => Some("m"), 0x006e | 0x004e => Some("n"), 0x006f | 0x004f => Some("o"),
+        0x0070 | 0x0050 => Some("p"), 0x0071 | 0x0051 => Some("q"), 0x0072 | 0x0052 => Some("r"),
+        0x0073 | 0x0053 => Some("s"), 0x0074 | 0x0054 => Some("t"), 0x0075 | 0x0055 => Some("u"),
+        0x0076 | 0x0056 => Some("v"), 0x0077 | 0x0057 => Some("w"), 0x0078 | 0x0058 => Some("x"),
+        0x0079 | 0x0059 => Some("y"), 0x007a | 0x005a => Some("z"),
+        0x0030 => Some("0"), 0x0031 => Some("1"), 0x0032 => Some("2"), 0x0033 => Some("3"),
+        0x0034 => Some("4"), 0x0035 => Some("5"), 0x0036 => Some("6"), 0x0037 => Some("7"),
+        0x0038 => Some("8"), 0x0039 => Some("9"),
+        0xff0d | 0xff8d => Some("return"),
+        0xff09 => Some("tab"),
+        0xff1b => Some("escape"),
+        0xff08 => Some("backspace"),
+        0xffff => Some("delete"),
+        _ => None,
+    }
+}
+
 fn frame_extents(c: &impl Connection, id: u32, atom: u32) -> [f64; 4] {
     if atom == 0 { return [0.; 4]; }
     c.get_property(false, id, atom, AtomEnum::CARDINAL, 0, 4).ok()

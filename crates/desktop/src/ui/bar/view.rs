@@ -106,7 +106,10 @@ impl eframe::App for Bar {
                         .clicked()
                     {
                         self.expanded = !self.expanded;
-                        if !self.expanded {
+                        if self.expanded {
+                            self.extras.refresh();
+                            self.watch.refresh();
+                        } else {
                             self.preview = None;
                             self.preview_at = None;
                             self.practice = None;
@@ -115,6 +118,15 @@ impl eframe::App for Bar {
                             350.,
                             if self.expanded { 260. } else { 46. },
                         )));
+                    }
+                    match self.extras.run_mode {
+                        crate::engine::session::Mode::DryRun => {
+                            ui.label(egui::RichText::new("Preview").small().color(Color32::from_rgb(255, 181, 61)));
+                        }
+                        crate::engine::session::Mode::Guide => {
+                            ui.label(egui::RichText::new("Guide").small().color(Color32::from_rgb(134, 224, 157)));
+                        }
+                        crate::engine::session::Mode::Run => {}
                     }
                     if let Some(mode) = &self.dictation {
                         let width = if recording { 152. } else { 212. };
@@ -141,10 +153,11 @@ impl eframe::App for Bar {
                         } else {
                             "Ask Openfall…"
                         };
+                        let edit_w = if self.extras.run_mode == crate::engine::session::Mode::Run { 205. } else { 155. };
                         let edit = ui.add(
                             egui::TextEdit::singleline(&mut self.draft)
                                 .hint_text(hint)
-                                .desired_width(if recording { 145. } else { 205. }),
+                                .desired_width(edit_w - if recording { 60. } else { 0. }),
                         );
                         if std::mem::take(&mut self.focus_input) { edit.request_focus(); }
                         if edit.changed() {
@@ -270,8 +283,20 @@ impl eframe::App for Bar {
                                 self.memory_facts = crate::agent::memory::Memory::load().all_facts();
                                 self.instructions_open = true;
                             }
-                            if ui.button("What Openfall did lately…").clicked() {
-                                self.diary = Some(crate::agent::diary::show(30));
+                            let mut start_task = None;
+                            let mut mctx = super::menu::MenuCtx {
+                                result: &mut self.result,
+                                diary: &mut self.diary,
+                                memory_facts: &mut self.memory_facts,
+                                start_task: &mut start_task,
+                            };
+                            self.extras.draw(ui, &mut mctx);
+                            self.watch.draw_menu(ui, &mut self.result, &self.send, ctx, &mut start_task);
+                            if let Some(line) = start_task {
+                                self.expanded = false;
+                                let cmds = self.tasks.start_task(&line, false);
+                                self.apply_cmds(cmds);
+                                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
                             }
                             let previous = self.shortcut;
                             egui::ComboBox::from_label("Summon shortcut")
@@ -442,6 +467,15 @@ impl eframe::App for Bar {
                             self.apply_cmds(cmds);
                         }
                     }
+                    if self.watch.is_recording() {
+                        ui.horizontal(|ui| {
+                            ui.small("● Watching…");
+                            if ui.small_button("Stop").clicked() {
+                                self.watch.stop(false, &mut self.result, self.send.clone(), ctx.clone());
+                            }
+                        });
+                    }
+                    self.watch.draw_save_prompt(ui, &mut self.result, &self.send, ctx);
                     if !self.result.is_empty() {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             ui.label(drawable(ctx, &self.result));

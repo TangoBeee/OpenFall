@@ -118,8 +118,15 @@ fn finish(bar: i32, old: &Path) {
 #[cfg(any(target_os = "macos", test))]
 fn ours(old: &Path) -> bool { old.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(".Openfall-old-")?.strip_suffix(".app")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) }
 
+fn able_with(key: &str, repo: &str, needs_appimage: bool, appimage: Option<&Path>) -> bool {
+    !key.is_empty() && !repo.is_empty() && (!needs_appimage || appimage.is_some_and(|p| p.is_file()))
+}
+
 /// Can this build update itself? If not, the page of the new version is opened, as before.
-pub fn able() -> bool { !KEY.is_empty() && !super::update::REPOSITORY.is_empty() }
+pub fn able() -> bool {
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    able_with(KEY, super::update::REPOSITORY, cfg!(all(unix, not(target_os = "macos"))), appimage.as_deref())
+}
 
 /// Afterwards the bar has to close: the new one opens by itself.
 pub fn install(tag: &str, bar: u32) -> Result<()> {
@@ -189,6 +196,19 @@ mod tests {
         swap(&at("new"), &at("Openfall.app"), &at(".Openfall-old-1.app")).unwrap();
         assert!(fs::read_to_string(at("Openfall.app/which")).unwrap() == "new" && at(".Openfall-old-1.app").exists());
         assert!(ours(&at(".Openfall-old-12.app")) && !ours(&at("Openfall.app")) && !ours(&at(".Openfall-old-.app")) && !ours(Path::new("")));
+    }
+
+    #[test]
+    fn linux_requires_appimage_file_for_self_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Openfall.AppImage");
+        fs::write(&file, b"appimage").unwrap();
+        assert!(!able_with("k", "r", true, None));
+        assert!(!able_with("k", "r", true, Some(&dir.path().join("missing.AppImage"))));
+        assert!(!able_with("k", "r", true, Some(dir.path())));
+        assert!(able_with("k", "r", true, Some(&file)));
+        assert!(!able_with("", "r", true, Some(&file)));
+        assert!(able_with("k", "r", false, None));
     }
 
     /// Runs from inside a made-up bundle, with a made-up image: UPGRADE_DMG, UPGRADE_DIR, UPGRADE_BAR.

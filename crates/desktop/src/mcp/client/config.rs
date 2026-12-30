@@ -89,6 +89,34 @@ pub fn seen_path(config: &Path) -> PathBuf {
     config.with_file_name("tools_seen.json")
 }
 
+pub fn secret_dir(config_path: &Path) -> PathBuf {
+    config_path.parent().unwrap_or_else(|| Path::new(".")).join("tool-secrets")
+}
+
+/// Remove a configured tool server by name, saving `tools.json` and deleting any managed
+/// secret file inside `tool-secrets/` that belonged to it.
+pub fn remove_server_in(path: &Path, name: &str) -> Result<ToolsConfig, String> {
+    let mut cfg = ToolsConfig::load(path)?;
+    let old_secret = cfg
+        .servers
+        .iter()
+        .find(|s| s.name == name)
+        .and_then(|s| s.secret_file.clone());
+    let before = cfg.servers.len();
+    cfg.servers.retain(|s| s.name != name);
+    if cfg.servers.len() == before {
+        return Err(format!("No tool server named {name:?}."));
+    }
+    cfg.save(path)?;
+    if let Some(sf) = old_secret {
+        let p = PathBuf::from(sf);
+        if p.parent() == Some(secret_dir(path).as_path()) {
+            let _ = fs::remove_file(p);
+        }
+    }
+    Ok(cfg)
+}
+
 pub fn valid_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > 48 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return Err("Tool server name must be 1-48 ASCII letters, digits, '-' or '_'.".into());
@@ -121,6 +149,85 @@ pub fn validate_https_url(url: &str) -> Result<String, String> {
         return Err("Tool URL must have a valid host and must not contain embedded credentials.".into());
     }
     Ok(trimmed.to_string())
+}
+
+/// Split a command line like a shell: double and single quotes, and on Windows backslashes stay literal.
+/// Returns `(command, args)`.
+pub fn split_command(input: &str) -> Result<(String, Vec<String>), String> {
+    split_command_with(input, cfg!(windows))
+}
+
+pub fn split_command_with(input: &str, windows: bool) -> Result<(String, Vec<String>), String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    if windows {
+                        if chars.peek() == Some(&'"') {
+                            cur.push(chars.next().unwrap());
+                        } else {
+                            cur.push('\\');
+                        }
+                    } else if let Some(&next) = chars.peek() {
+                        if next == '"' || next == '\\' {
+                            cur.push(chars.next().unwrap());
+                        } else {
+                            cur.push('\\');
+                        }
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c.is_whitespace() {
+                    if in_word {
+                        words.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                } else if c == '\'' || c == '"' {
+                    quote = Some(c);
+                    in_word = true;
+                } else if c == '\\' && !windows {
+                    in_word = true;
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    cur.push(c);
+                    in_word = true;
+                }
+            }
+            Some(_) => unreachable!(),
+        }
+    }
+    if quote.is_some() {
+        return Err("Unclosed quote in command.".into());
+    }
+    if in_word {
+        words.push(cur);
+    }
+    let mut it = words.into_iter();
+    let cmd = it.next().filter(|s| !s.is_empty()).ok_or_else(|| "Command is required.".to_string())?;
+    Ok((cmd, it.collect()))
 }
 
 /// Reject args that look like raw inline secrets (tokens, Bearer headers, API keys).
@@ -352,4 +459,50 @@ pub fn resolve_https_headers(cfg: &ServerConfig) -> Result<Vec<(String, String)>
         }
     }
     Ok(headers.into_iter().collect())
+}
+
+#[cfg(test)]
+mod remove_tests {
+    use super::*;
+
+    #[test]
+    fn remove_server_in_deletes_managed_secret_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tools.json");
+        let managed_dir = secret_dir(&path);
+        fs::create_dir_all(&managed_dir).unwrap();
+        let managed_secret = managed_dir.join("cal.secret");
+        write_private(&managed_secret, b"BEARER_TOKEN=abc\n").unwrap();
+        let external_secret = dir.path().join("other.secret");
+        write_private(&external_secret, b"BEARER_TOKEN=xyz\n").unwrap();
+
+        let mk = |name: &str, sf: &Path| ServerConfig {
+            name: name.into(),
+            enabled: false,
+            read_only: false,
+            summary: String::new(),
+            command: None,
+            args: vec![],
+            env_vars: vec![],
+            url: Some("https://example.invalid/mcp".into()),
+            bearer_env: None,
+            header_env: BTreeMap::new(),
+            secret_file: Some(sf.to_string_lossy().into_owned()),
+            oauth: None,
+        };
+        let cfg = ToolsConfig {
+            enabled: true,
+            servers: vec![mk("cal", &managed_secret), mk("ext", &external_secret)],
+        };
+        cfg.save(&path).unwrap();
+
+        let after = remove_server_in(&path, "cal").unwrap();
+        assert_eq!(after.servers.len(), 1);
+        assert!(!managed_secret.exists());
+
+        let after = remove_server_in(&path, "ext").unwrap();
+        assert!(after.servers.is_empty());
+        assert!(external_secret.exists());
+        assert!(remove_server_in(&path, "missing").is_err());
+    }
 }

@@ -137,9 +137,20 @@ extension Composer {
     laterTimer?.invalidate()
     laterTimer = nil
     stopCallWatch?(); stopCallWatch = nil
-    guard clockEnabled else { stopAllWindowWatches(); return }
+    guard clockEnabled else {
+      stopAllWindowWatches()
+      if laterRows != [] {
+        laterRows = []
+        refreshMenuState()
+      }
+      return
+    }
     let all = waiting()
     if !automatic { timers = !all.isEmpty }
+    if laterRows != all {
+      laterRows = all
+      refreshMenuState()
+    }
     signals?.update(all, self)
     syncWindowWatches(all)
     island.watching = all.contains { !$0.paused }
@@ -271,9 +282,9 @@ extension Composer {
   }
   @objc func cancelLater(_ item: NSMenuItem) {
     guard let id = item.representedObject as? String else { return }
-    _ = askLater(["cancel", id])
+    let reply = askLater(["cancel", id])
     planLater()
-    show("Cancelled 👍")
+    show(reply.hasPrefix("Nothing") ? reply : "Cancelled 👍")
   }
   /// The rows of the menu: one for each that waits, and a click cancels it.
   func laterMenu(_ all: [Due]) -> NSMenu {

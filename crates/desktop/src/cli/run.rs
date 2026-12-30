@@ -16,7 +16,7 @@ const NO_ACCESS: &str = "Enable Accessibility for desktop control.";
 /// One request from the command bar. Started when the person begins typing,
 /// so the app they were in is captured and the agent connection is warm by
 /// the time they press Return.
-pub(crate) fn request(provider: String, model: String, demo: bool, mode: session::Mode) -> Result<(), String> {
+pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: session::Mode) -> Result<(), String> {
     use session::Gate;
     let gate = Arc::new(mcp::Control::default());
     // The bar that started this asks the person itself, and hears what they say to it.
@@ -126,6 +126,16 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
             if !session.private_task && !session.private_place() { crate::link::sync_soon(); }
             session.memory = agent::memory::Memory::load();
             session.instructions = agent::instructions::load();
+            if !demo && platform::from_the_bar() && mode == session::Mode::Run && !session.starts.fired() {
+                let bar_mode = crate::cli::memory::load_bar_mode();
+                if bar_mode != session::Mode::Run {
+                    mode = bar_mode;
+                    session.mode = bar_mode;
+                    session.yield_to_user = false;
+                    early_live = false;
+                    early_hear.stop();
+                }
+            }
             remembered = true;
         }
         // The voice says that this is all of it. It is thought about, and nothing is done yet.
@@ -236,8 +246,9 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
     let link_settings = crate::link::words(&text);
     let linked = link_settings.is_some() || session.memory.wish(&text).is_some();
     let shortcut_allowed = mode == session::Mode::Run && !heard && !session.starts.fired() && open_question.is_none() && place.is_none() && early.is_empty();
-    let shortcut = (shortcut_allowed && !linked).then(|| session.memory.match_shortcut(&text).cloned()).flatten();
-    let shortcut_words = linked || shortcut_allowed && agent::memory::shortcut_command(&text);
+    let workflow_cmd = !heard && !session.starts.fired() && open_question.is_none() && place.is_none() && early.is_empty() && agent::workflows::is_command(&text);
+    let shortcut = (shortcut_allowed && !linked && !workflow_cmd).then(|| session.memory.match_shortcut(&text).cloned()).flatten();
+    let shortcut_words = linked || workflow_cmd || shortcut_allowed && agent::memory::shortcut_command(&text);
     if shortcut.is_none() && !shortcut_words && early_live && !agent::later::mentions(&text) && !needs_final(&text, session.starts.on()) {
         let can_arrange = !demo && session.approve == session::Approve::Risky && !session.consent_per_app;
         let open = if can_arrange { session.open_apps() } else { vec![] };
@@ -524,6 +535,20 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mode: session
                 }
             } else if shortcut.is_some() {
                 return Err("Shortcut unavailable in private work.".into());
+            }
+            if workflow_cmd {
+                gate.settle()?;
+                if gate.waiting() { return Err("The request changed.".into()); }
+                if let Some((name, wf_args)) = agent::workflows::parse_run(request) {
+                    let outcome = crate::cli::workflow::run_from_text(s, gate.as_ref(), &name, &wf_args)?;
+                    s.finish(&outcome.message);
+                    return Ok(outcome);
+                }
+                if let Some((name, wf_req)) = agent::workflows::parse_save(request) {
+                    let outcome = crate::cli::workflow::save_from_text(s, gate.as_ref(), &name, &wf_req, warm.take(), &provider, &model)?;
+                    s.finish(&outcome.message);
+                    return Ok(outcome);
+                }
             }
             if let Some(question) = late.take() { gate.confirm(&question, request, &question)?; }
             if let Some(file) = arrival.take() {
@@ -1207,7 +1232,7 @@ mod tests {
 
 // Local wishes bypass the agent. A pause must never settle which wish it was.
 fn needs_final(text: &str, automatic: bool) -> bool {
-    text.trim_start().get(..8).is_some_and(|w| w.eq_ignore_ascii_case("remember")) || crate::link::words(text).is_some() || agent::memory::shared::wish(text).is_some() || mini::wait_for_words(text) || agent::memory::shortcut_command(text) || automatic && agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
+    text.trim_start().get(..8).is_some_and(|w| w.eq_ignore_ascii_case("remember")) || crate::link::words(text).is_some() || agent::memory::shared::wish(text).is_some() || mini::wait_for_words(text) || agent::memory::shortcut_command(text) || agent::workflows::is_command(text) || automatic && agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
 }
 
 #[test]

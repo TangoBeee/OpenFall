@@ -235,3 +235,186 @@ pub fn look(args: &[String]) -> Result<()> {
     }
     Ok(())
 }
+
+const MODE_FILE: &str = "run-mode";
+
+pub fn load_mode_in(dir: &std::path::Path) -> crate::engine::session::Mode {
+    use crate::engine::session::Mode;
+    match std::fs::read_to_string(dir.join(MODE_FILE)).ok().as_deref().map(str::trim) {
+        Some("dry-run" | "preview") => Mode::DryRun,
+        Some("guide") => Mode::Guide,
+        _ => Mode::Run,
+    }
+}
+
+pub fn save_mode_in(dir: &std::path::Path, mode: crate::engine::session::Mode) -> std::io::Result<()> {
+    use crate::engine::session::Mode;
+    let path = dir.join(MODE_FILE);
+    match mode {
+        Mode::Run => match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+        Mode::DryRun | Mode::Guide => {
+            std::fs::create_dir_all(dir)?;
+            let next = dir.join(format!(".{MODE_FILE}-{}", std::process::id()));
+            std::fs::write(&next, if mode == Mode::DryRun { "dry-run" } else { "guide" })?;
+            std::fs::rename(next, path)
+        }
+    }
+}
+
+pub fn load_bar_mode() -> crate::engine::session::Mode {
+    crate::providers::config_dir().map(|d| load_mode_in(&d)).unwrap_or(crate::engine::session::Mode::Run)
+}
+
+pub fn save_bar_mode(mode: crate::engine::session::Mode) -> std::io::Result<()> {
+    let dir = crate::providers::config_dir().ok_or_else(|| std::io::Error::other("No settings directory"))?;
+    save_mode_in(&dir, mode)
+}
+
+/// `openfall mode [run|preview|guide]`: bar preview / guided mode setting.
+pub fn mode(args: &[String]) -> Result<()> {
+    use crate::engine::session::Mode;
+    let label = |m: Mode| match m { Mode::Run => "run", Mode::DryRun => "preview", Mode::Guide => "guide" };
+    match args.first().map(String::as_str) {
+        None | Some("show") => println!("{}", label(load_bar_mode())),
+        Some("run" | "off") => { save_bar_mode(Mode::Run).map_err(|e| e.to_string())?; println!("run"); }
+        Some("preview" | "dry-run") => { save_bar_mode(Mode::DryRun).map_err(|e| e.to_string())?; println!("preview"); }
+        Some("guide") => { save_bar_mode(Mode::Guide).map_err(|e| e.to_string())?; println!("guide"); }
+        _ => return Err("mode [run|preview|guide]".into()),
+    }
+    Ok(())
+}
+
+/// Hidden `openfall --menu-state`: print everything the macOS menu needs in one JSON object.
+/// If any one part fails, that part is empty and the others are still returned.
+pub fn menu_state() -> Result<()> {
+    let dir = crate::providers::config_dir();
+    println!("{}", menu_state_in(dir.as_deref()));
+    Ok(())
+}
+
+fn menu_state_in(dir: Option<&std::path::Path>) -> serde_json::Value {
+    use crate::engine::session::Mode;
+    let mode_str = match dir.map(load_mode_in).unwrap_or(Mode::Run) {
+        Mode::Run => "run",
+        Mode::DryRun => "preview",
+        Mode::Guide => "guide",
+    };
+    let notes = dir
+        .map(|d| crate::agent::app_notes::list_at(&d.join("notes.json")))
+        .unwrap_or_default();
+    let workflows: Vec<_> = dir
+        .map(|d| crate::cli::workflow::list_at(&d.join("workflows")))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, params)| serde_json::json!({ "name": name, "params": params }))
+        .collect();
+    let memory = !Memory::load().off;
+    let spending = crate::providers::limit::summary();
+    #[cfg(feature = "realtime")]
+    let extension = crate::browser::bridge::state_dir()
+        .ok()
+        .map(|d| match crate::browser::bridge::status(&d) {
+            crate::browser::bridge::Status::Off => "off",
+            crate::browser::bridge::Status::WaitingPair => "on (waiting for pairing)",
+            crate::browser::bridge::Status::Paired { connected: true } => "on (connected)",
+            crate::browser::bridge::Status::Paired { connected: false } => "on (paired)",
+        })
+        .unwrap_or("off");
+    #[cfg(not(feature = "realtime"))]
+    let extension = "off";
+    let tools_cfg = dir
+        .map(|d| d.join("tools.json"))
+        .or_else(crate::mcp::client::config::config_path)
+        .and_then(|p| crate::mcp::client::config::ToolsConfig::load(&p).ok())
+        .unwrap_or_default();
+    let tool_rows: Vec<_> = tools_cfg
+        .servers
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "name": s.name,
+                "enabled": s.enabled,
+                "read_only": s.read_only,
+                "kind": if s.is_https() { "https" } else { "stdio" },
+                "summary": s.summary,
+            })
+        })
+        .collect();
+    let routines: Vec<_> = dir
+        .map(|d| crate::agent::watch::store::Store::in_dir(d.join("routines")))
+        .and_then(|s| s.list().ok().map(|names| (s, names)))
+        .map(|(store, names)| {
+            names
+                .into_iter()
+                .filter_map(|name| {
+                    let r = store.load(&name).ok()?;
+                    Some(serde_json::json!({
+                        "name": r.name,
+                        "steps": r.steps.len(),
+                        "params": r.params.iter().map(|p| &p.key).collect::<Vec<_>>(),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let (later_all, later_timers) = {
+        let l = crate::agent::later::Later::load();
+        let now = chrono::Local::now();
+        let row = |t: &crate::agent::later::Task| {
+            serde_json::json!({
+                "id": t.id, "at": t.at, "when": t.label(now), "event": t.event,
+                "paused": t.paused, "text": t.text, "remind": t.remind,
+                "late": (now.timestamp() - t.at).max(0), "place": t.place
+            })
+        };
+        let all: Vec<_> = l.all().iter().map(row).collect();
+        let timers: Vec<_> = l.all().iter().filter(|t| t.timer() || t.spoken_window_watch()).map(row).collect();
+        (all, timers)
+    };
+    serde_json::json!({
+        "mode": mode_str,
+        "notes": notes,
+        "workflows": workflows,
+        "memory": memory,
+        "spending": spending,
+        "extension": extension,
+        "tools": { "enabled": tools_cfg.enabled, "servers": tool_rows },
+        "routines": routines,
+        "later_all": later_all,
+        "later_timers": later_timers,
+    })
+}
+
+#[test]
+fn menu_state_returns_other_parts_when_one_file_is_damaged() {
+    use crate::engine::session::Mode;
+    let dir = tempfile::tempdir().unwrap();
+    save_mode_in(dir.path(), Mode::Guide).unwrap();
+    std::fs::write(dir.path().join("notes.json"), b"{\"mail\":\"archive\"}").unwrap();
+    std::fs::write(dir.path().join("tools.json"), b"{corrupt").unwrap();
+    let v = menu_state_in(Some(dir.path()));
+    assert_eq!(v["mode"], "guide");
+    assert_eq!(v["notes"]["mail"], "archive");
+    assert_eq!(v["tools"]["enabled"], false);
+    assert_eq!(v["tools"]["servers"], serde_json::json!([]));
+    assert!(v["workflows"].is_array());
+    assert!(v["routines"].is_array());
+}
+
+#[test]
+fn bar_run_mode_roundtrips_and_recovers_from_corrupt_file() {
+    use crate::engine::session::Mode;
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(load_mode_in(dir.path()), Mode::Run);
+    save_mode_in(dir.path(), Mode::DryRun).unwrap();
+    assert_eq!(load_mode_in(dir.path()), Mode::DryRun);
+    save_mode_in(dir.path(), Mode::Guide).unwrap();
+    assert_eq!(load_mode_in(dir.path()), Mode::Guide);
+    std::fs::write(dir.path().join(MODE_FILE), b"corrupt\0junk").unwrap();
+    assert_eq!(load_mode_in(dir.path()), Mode::Run);
+    save_mode_in(dir.path(), Mode::Run).unwrap();
+    assert_eq!(load_mode_in(dir.path()), Mode::Run);
+}

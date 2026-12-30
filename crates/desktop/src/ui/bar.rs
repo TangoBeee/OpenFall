@@ -10,7 +10,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod menu;
 mod typing;
+mod watch;
 pub(super) use typing::typing_target;
 const SHORTCUTS: [&str; 4] = ["Alt-Space", "Ctrl-Alt-Space", "Shift-Alt-Space", "Off"];
 
@@ -33,6 +35,8 @@ enum Event {
     Updated(Result<(), String>),
     Key(Result<(&'static str, String), String>),
     Said(String),
+    WatchAutoStopped,
+    WatchReady { json: String, preview: String, auto_stopped: bool },
 }
 
 fn preview() -> Result<String, String> {
@@ -79,6 +83,7 @@ enum TaskEvent {
     Confirm(Confirm),
     Settled(usize),
     Watch(bool),
+    LearnWatch(bool),
     Timer,
     Bg(crate::ui::cards::CardEvent),
     Mini(String),
@@ -165,6 +170,8 @@ struct Bar {
     instructions_open: bool,
     instructions_draft: String,
     memory_facts: Vec<String>,
+    extras: menu::MenuExtras,
+    watch: watch::WatchUi,
     #[cfg(feature = "mic")]
     voice_print: Option<crate::voice::print::Profile>,
     #[cfg(feature = "mic")]
@@ -364,7 +371,18 @@ impl Bar {
                         (self.provider, self.model) = (id.into(), String::new());
                     }
                 }
-                Event::Said(text) => self.setup = text,
+                Event::Said(text) => {
+                    self.result = text.clone();
+                    self.setup = text;
+                    if self.extras.loaded { self.extras.refresh(); }
+                    self.watch.refresh();
+                }
+                Event::WatchAutoStopped => self.watch.stop(true, &mut self.result, self.send.clone(), ctx.clone()),
+                Event::WatchReady { json, preview, auto_stopped } => {
+                    self.watch.pending = Some(watch::WatchPending { json, preview, name: String::new(), auto_stopped });
+                    self.result.clear();
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 220.)));
+                }
                 Event::Detected(names) => self.servers = Some(names),
                 Event::Progress(n) => self.setup = format!("Downloading · {n}%"),
                 Event::Pulled(status) => {
@@ -1119,6 +1137,7 @@ impl Bar {
         let edit = (!shared && !fired).then(|| self.edit.take().filter(|_| inside)).flatten();
         let auto = self.auto && inside && !fired;
         let starts = self.automatic && inside && !fired;
+        let learn_watch = self.watch.enabled && !shared && !fired;
         self.procs.insert(id.clone(), TaskProc { tx: cancel, rx, dir: dir.clone() });
         let run_id = id.clone();
         std::thread::spawn(move || {
@@ -1146,6 +1165,9 @@ impl Bar {
                         None => writeln!(input, "\u{1}heard")?,
                     }
                 }
+                if learn_watch {
+                    writeln!(input, "\u{1}watch")?;
+                }
                 writeln!(input, "{}", text.replace(['\r', '\n'], " "))?;
                 input.flush()?;
                 let events = {
@@ -1167,10 +1189,14 @@ impl Bar {
                                 let _ = updates.send(TaskEvent::Status(msg.to_owned()));
                             } else if line == "\u{1}acted" {
                                 let _ = updates.send(TaskEvent::Acted);
-                            } else if line == "\u{1}watch-start" {
+                            } else if line == "\u{1}awaits" {
                                 let _ = updates.send(TaskEvent::Watch(true));
-                            } else if line == "\u{1}watch-stop" {
+                            } else if line == "\u{1}awaits over" {
                                 let _ = updates.send(TaskEvent::Watch(false));
+                            } else if line == "\u{1}watch-start" {
+                                let _ = updates.send(TaskEvent::LearnWatch(true));
+                            } else if line == "\u{1}watch-stop" {
+                                let _ = updates.send(TaskEvent::LearnWatch(false));
                             } else if line == "\u{1}timer" {
                                 let _ = updates.send(TaskEvent::Timer);
                             } else if let Some(json) = line.strip_prefix("\u{1}confirm ") {
@@ -1257,6 +1283,8 @@ impl Bar {
                             w.watches = on;
                         }
                     }
+                    TaskEvent::LearnWatch(true) => self.watch.start(&mut self.result, self.send.clone(), ctx.clone()),
+                    TaskEvent::LearnWatch(false) => self.watch.stop(false, &mut self.result, self.send.clone(), ctx.clone()),
                     TaskEvent::Confirm(c) => self.tasks.on_confirm(&id, c),
                     TaskEvent::Settled(n) => self.tasks.on_settled(&id, n),
                     TaskEvent::Timer => {
@@ -1549,6 +1577,12 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 instructions_open: false,
                 instructions_draft: String::new(),
                 memory_facts: Vec::new(),
+                extras: {
+                    let mut e = menu::MenuExtras::default();
+                    if !review { e.run_mode = crate::cli::memory::load_bar_mode(); }
+                    e
+                },
+                watch: watch::WatchUi::load(!review && dir.as_ref().is_some_and(|d| d.join("learn-by-watching").exists())),
                 #[cfg(feature = "mic")]
                 voice_print: if review { None } else { dir.as_deref().and_then(crate::voice::print::load) },
                 #[cfg(feature = "mic")]

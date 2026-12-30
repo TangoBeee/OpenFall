@@ -17,7 +17,7 @@ final class Island {
     private final SharedPreferences prefs;
     private final WindowManager windows;
     private final Panel pill, bubble;
-    private final TextView label, recording;
+    private final TextView label, recording, modeTag;
     private final EditText input;
     private final ImageView bird, stop, send;
     private final Wave wave;
@@ -190,6 +190,12 @@ final class Island {
         bird = new ImageView(service);
         bird.setImageResource(R.drawable.mark);
         pill.addView(bird,dp(20),dp(20));
+        modeTag = text("");
+        modeTag.setTextSize(11);
+        modeTag.setSingleLine();
+        LinearLayout.LayoutParams tagAt = new LinearLayout.LayoutParams(WRAP_CONTENT,WRAP_CONTENT);
+        tagAt.leftMargin = dp(6);
+        pill.addView(modeTag,tagAt);
         label = text("");
         label.setSingleLine();
         label.setEllipsize(TextUtils.TruncateAt.END);
@@ -409,6 +415,14 @@ final class Island {
         pill.setPadding(p,0,dot ? 0 : focus || working ? dp(2) : p,0);
         send.setVisibility(focus ? View.VISIBLE : View.GONE);
         bird.setVisibility(dot ? View.GONE : View.VISIBLE);
+        String runMode = prefs.getString("run_mode", "run");
+        String modeWord = "preview".equals(runMode) ? "Preview" : "guide".equals(runMode) ? "Guide" : "";
+        boolean showMode = !dot && !modeWord.isEmpty();
+        modeTag.setVisibility(showMode ? View.VISIBLE : View.GONE);
+        if (showMode) {
+            modeTag.setText(modeWord);
+            modeTag.setTextColor("preview".equals(runMode) ? 0xffffb53d : 0xff86e09d);
+        }
         label.setVisibility(dot || focus ? View.GONE : View.VISIBLE);
         label.setText(words);
         stop.setVisibility(working && !dot ? View.VISIBLE : View.GONE);
@@ -418,7 +432,8 @@ final class Island {
         editing = focus;
         pill.setContentDescription(dot ? "Start Openfall" : focus ? "Close keyboard" :
             (live ? "Pause microphone" : "Listen") + (words.isEmpty() ? "" : ", "+words));
-        int need = Math.round(label.getPaint().measureText(words))+dp((working ? 132 : 98) + (recordingNow ? 52 : 0));
+        int modeExtra = showMode ? Math.round(modeTag.getPaint().measureText(modeWord)) + dp(6) : 0;
+        int need = Math.round(label.getPaint().measureText(words)) + modeExtra + dp((working ? 132 : 98) + (recordingNow ? 52 : 0));
         resize(dot ? dp(24) : Math.min(max,focus ? dp(380) : Math.max(dp(120),need)));
         if (tick && live) tick();
         if (open) {

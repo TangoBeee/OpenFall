@@ -131,6 +131,11 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var autoAgent = (UserDefaults.standard.string(forKey:"openfall.agent") ?? "auto") == "auto"
   var currentAgent: AgentChoice? {agents.first(where:{$0.id == agent})}
   var model = ""
+  var runMode = ""
+  var menuState: [String: Any]?
+  var menuRefreshing = false
+  var menuAgain = false
+  var laterRows: [Due]?
   var receipts: [String] = []
   var started: TimeInterval { get { work.started } set { work.started = newValue } }
 
@@ -706,6 +711,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     if work.automatic { suppressUntil = now + 3; work.automatic = false }
     // It may have put something off, or something came due meanwhile.
     planLater()
+    refreshMenuState()
     // The task got stuck on something only the window shows: ask for that permission here.
     if running.isEmpty, !cancelled, status == 77 || status != 0 && message.localizedCaseInsensitiveContains("Screen Recording") && !CGPreflightScreenCaptureAccess() {
       let key = status == 77 ? "Accessibility" : "ScreenCapture"

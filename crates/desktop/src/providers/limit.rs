@@ -128,17 +128,34 @@ pub(super) fn inspect() {
     if let Ok(mut notice) = NOTICE.lock() { if near { *notice = Some(NEAR); } }
 }
 
+pub fn summary_in(dir: &Path) -> String {
+    let day = super::usage::day();
+    let (total, unknown) = super::usage::spent_on(dir, day);
+    let limit = maximum(dir);
+    let cap = if limit == 0. { ", no limit".into() } else { format!(" of ${limit:.2}") };
+    format!("${total:.2}{cap}{}", if unknown { ", some prices unknown" } else { "" })
+}
+
+pub fn summary() -> String {
+    home().map(|d| summary_in(&d)).unwrap_or_else(|| "$0.00 of $5.00".into())
+}
+
+pub fn set_text_in(dir: &Path, value: &str) -> Result<String> {
+    let v = value.trim().to_lowercase();
+    set(dir, amount(&v).ok_or("Enter a positive dollar amount or off.")?)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+pub fn set_text(value: &str) -> Result<String> {
+    let dir = home().ok_or("No settings directory")?;
+    set_text_in(&dir, value)
+}
+
 pub(crate) fn cli(args: &[String]) -> Result<()> {
     let dir = super::config_dir().ok_or("No settings directory")?;
     match args {
-        [] => {
-            let day = super::usage::day();
-            let (total, unknown) = super::usage::spent_on(&dir, day);
-            let limit = maximum(&dir);
-            let cap = if limit == 0. { ", no limit".into() } else { format!(" of ${limit:.2}") };
-            println!("${total:.2}{cap}{}", if unknown { ", some prices unknown" } else { "" });
-        }
-        [value] => println!("{}", set(&dir, amount(value).ok_or("Enter a positive dollar amount or off.")?)?),
+        [] => println!("{}", summary_in(&dir)),
+        [value] => println!("{}", set_text_in(&dir, value)?),
         _ => return Err("openfall spending [dollars|off]".into()),
     }
     Ok(())
@@ -173,6 +190,11 @@ fn a_daily_limit_asks_once_and_never_blocks_by_mistake() {
     fs::write(decision(&dir, day), "ye").unwrap();
     assert!(confirm(&dir, day, || Ok(())).is_ok());
     // More money, and a broken setting falls back to the usual limit.
+    assert_eq!(set_text_in(&dir, "20").unwrap(), "Daily API spending limit: $20.");
+    assert!(summary_in(&dir).contains("of $20.00"));
+    assert_eq!(set_text_in(&dir, "off").unwrap(), "Daily spending limit off.");
+    assert!(summary_in(&dir).contains("no limit"));
+    assert!(set_text_in(&dir, "nope").is_err());
     set(&dir, 20.).unwrap();
     assert_eq!(status(&dir, day), "");
     fs::write(dir.join(FILE), "?").unwrap();

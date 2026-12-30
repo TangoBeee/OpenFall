@@ -244,3 +244,126 @@ impl Native {
         Ok(TextFormat::Style(pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(";")))
     }
 }
+
+/// Lightweight AT-SPI + X11 probe for Learn by watching on Linux.
+/// Never walks the whole window like `desk.read()` does: asks only for the focused control
+/// and (on X11 clicks) the single control at `(x, y)` via `GetAccessibleAtPoint`.
+pub(crate) struct WatchProbe {
+    bus: Option<Connection>,
+    pointer: Option<x11::PointerWatch>,
+    last_focused: Option<Id>,
+    last_win: Option<Id>,
+}
+
+impl WatchProbe {
+    pub(crate) fn new() -> Self {
+        let pointer = (!wayland()).then(x11::PointerWatch::open).flatten();
+        Self { bus: connect().ok(), pointer, last_focused: None, last_win: None }
+    }
+
+    pub(crate) fn has_x11_pointer(&self) -> bool {
+        self.pointer.is_some()
+    }
+
+    pub(crate) fn poll_x11(&mut self) -> x11::WatchPoll {
+        self.pointer.as_mut().map_or_else(Default::default, x11::PointerWatch::poll)
+    }
+
+    /// Return `(app_name, window_title, win_id)` of the active window without reading its controls.
+    pub(crate) fn active_window(&mut self) -> Option<(String, String, Id)> {
+        if self.bus.is_none() {
+            self.bus = connect().ok();
+        }
+        let bus = self.bus.as_ref()?;
+        let found = window(bus, |_, _, s| s & ACTIVE != 0).ok()??;
+        let app = known_as(&found.name).unwrap_or(found.name);
+        if self.last_win.as_ref() != Some(&found.win) {
+            self.last_win = Some(found.win.clone());
+            self.last_focused = None;
+        }
+        Some((app, found.title, found.win))
+    }
+
+    /// Ask AT-SPI for the single control at screen point `(x, y)` without reading its value.
+    pub(crate) fn control_at_point(&self, win: &Id, x: i32, y: i32) -> Option<(String, String, bool)> {
+        let bus = self.bus.as_ref()?;
+        let id: Id = proxy(bus, win, COMPONENT).ok()?.call("GetAccessibleAtPoint", &(x, y, 0u32)).ok()?;
+        let p = proxy(bus, &id, ACCESS).ok()?;
+        let raw_role = role(&p);
+        let secure = raw_role.contains("password");
+        let simple = simple_role(&raw_role);
+        let label = name(&p);
+        Some((if simple.is_empty() { raw_role } else { simple.to_owned() }, label, secure))
+    }
+
+    /// Ask AT-SPI only for the focused control (checking the cached focused node first).
+    /// Never reads the text value of a password or sensitive field.
+    pub(crate) fn focused_control(&mut self, win: &Id) -> Option<(String, String, bool, Option<String>)> {
+        let bus = self.bus.as_ref()?;
+        let is_focused = |id: &Id| -> Option<(String, String, bool)> {
+            let p = proxy(bus, id, ACCESS).ok()?;
+            if states(&p)[0] & FOCUSED == 0 {
+                return None;
+            }
+            let raw_role = role(&p);
+            let secure = raw_role.contains("password");
+            let simple = simple_role(&raw_role);
+            let label = name(&p);
+            Some((if simple.is_empty() { raw_role } else { simple.to_owned() }, label, secure))
+        };
+        let (id, r, label, secure) = if let Some(cached) = self.last_focused.clone() {
+            if let Some((r, l, s)) = is_focused(&cached) {
+                (cached, r, l, s)
+            } else {
+                self.last_focused = None;
+                self.find_focused_in(win, &is_focused)?
+            }
+        } else {
+            self.find_focused_in(win, &is_focused)?
+        };
+        self.last_focused = Some(id.clone());
+        let cref = crate::agent::watch::ControlRef {
+            role: r.clone(),
+            label: label.clone(),
+            place: Default::default(),
+            secure,
+        };
+        if crate::agent::watch::record::is_sensitive_control(&cref) {
+            return Some((r, label, true, None));
+        }
+        let text = if matches!(r.as_str(), "textfield" | "textarea" | "combobox" | "edit" | "document" | "text" | "entry" | "search") {
+            proxy(bus, &id, TEXT).ok().and_then(|t| {
+                let count = t.get_property::<i32>("CharacterCount").ok()?;
+                if !(0..=200_000).contains(&count) { return None; }
+                let s: String = t.call("GetText", &(0i32, count)).ok()?;
+                (!s.is_empty()).then_some(s)
+            })
+        } else {
+            None
+        };
+        Some((r, label, false, text))
+    }
+
+    fn find_focused_in(
+        &self,
+        win: &Id,
+        check: &dyn Fn(&Id) -> Option<(String, String, bool)>,
+    ) -> Option<(Id, String, String, bool)> {
+        let bus = self.bus.as_ref()?;
+        let start = Instant::now();
+        let mut stack = vec![win.clone()];
+        let mut visited = 0usize;
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > 1500 || start.elapsed() > Duration::from_millis(120) {
+                break;
+            }
+            if let Some((r, l, s)) = check(&id) {
+                return Some((id, r, l, s));
+            }
+            let Ok(p) = proxy(bus, &id, ACCESS) else { continue };
+            stack.extend(children(&p).into_iter().take(120).rev());
+        }
+        None
+    }
+}

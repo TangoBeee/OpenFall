@@ -2755,7 +2755,7 @@ extension Composer {
     defer { Composer.testEngine = { nil }; if let before { UserDefaults.standard.set(before, forKey: "openfall.agent") } else { UserDefaults.standard.removeObject(forKey: "openfall.agent") } }
     for key in ["openfall.setup.step", "openfall.setup.tour", "openfall.welcome.v2", "openfall.auto"] { setupDefaults.removeObject(forKey: key) }
     Self.lacks = true
-    know([ai("openai", "OpenAI API"), ai("codex", "Codex"), ai("claude", "Claude Code", false), local])
+    know([ai("openai", "OpenAI API"), ai("codex", "Codex"), ai("chatgpt", "ChatGPT", false), ai("claude", "Claude Code", false), local])
     chooseAuto()
     precondition(agent == "openai" && autoAgent)
 
@@ -2783,11 +2783,11 @@ extension Composer {
     // Which AI: the best one that is ready, or the one that is pressed.
     press(guide.next)
     func picked() -> [String] { guide.page.choices.filter(\.on).map(\.id) }
-    precondition(step == .brain && guide.page.choices.map(\.id) == ["auto", "openai", "codex", "claude"] && picked() == ["auto"], "\(guide.page.choices.map(\.id))")
+    precondition(step == .brain && guide.page.choices.map(\.id) == ["auto", "openai", "codex", "chatgpt"] && picked() == ["auto"], "\(guide.page.choices.map(\.id))")
     press(guide.page.choices[2])
     precondition(agent == "codex" && !autoAgent && picked() == ["codex"])
-    // Not ready: it says what to do, and cannot be taken.
-    precondition(!guide.page.choices[3].isEnabled && guide.page.choices[3].accessibilityHelp()!.contains("sign in"))
+    // Not signed in yet: pressing it opens the sign-in and picks nothing.
+    precondition(guide.page.choices[3].isEnabled && guide.page.choices[3].accessibilityRole() == .button && guide.page.choices[3].accessibilityHelp()!.contains("Sign in"))
     press(guide.page.choices[3])
     precondition(agent == "codex" && picked() == ["codex"])
     press(guide.page.choices[0])
@@ -2804,7 +2804,7 @@ extension Composer {
     chooseAuto()
     know([ai("codex", "Codex", false), local])
     present(.brain)
-    precondition(guide.page.choices.map(\.isEnabled) == [true, false, false, false] && label(guide.next) == "Later" && guide.next.look == .soft && picked() == ["auto"])
+    precondition(guide.page.choices.map(\.isEnabled) == [true, true, false] && label(guide.next) == "Later" && guide.next.look == .soft && picked() == ["auto"])
     know([ai("openai", "OpenAI API"), local])
     chooseAuto()
 

@@ -9,9 +9,9 @@ impl Gate for Go {
     fn ask(&self, _: &str, _: &str) -> Result<()> { Ok(()) }
 }
 
-type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+pub(super) type Seen = Arc<Mutex<Vec<(String, Value)>>>;
 /// Answers each request with the next reply, and keeps the path and the body of what was asked.
-fn stub(replies: Vec<(u16, String)>) -> (String, Seen) {
+pub(super) fn stub(replies: Vec<(u16, String)>) -> (String, Seen) {
     let door = TcpListener::bind("127.0.0.1:0").unwrap();
     let root = format!("http://{}", door.local_addr().unwrap());
     let seen = Seen::default();

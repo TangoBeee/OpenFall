@@ -36,6 +36,9 @@ enum Event {
     Updated(Result<(), String>),
     Key(Result<(&'static str, String), String>),
     Said(String),
+    /// Signed out: what to say, and what is left to think with.
+    #[cfg(feature = "realtime")]
+    Left(String, serde_json::Value),
     WatchAutoStopped,
     WatchReady { json: String, preview: String, auto_stopped: bool },
 }
@@ -431,6 +434,13 @@ impl Bar {
                         (self.provider, self.model) = (id.into(), String::new());
                     }
                     if let Some(text) = again { self.submit_text(text, false); }
+                }
+                #[cfg(feature = "realtime")]
+                Event::Left(said, agents) => {
+                    self.drop_warm();
+                    self.agents = agents;
+                    if self.provider == "chatgpt" { (self.provider, self.model) = (keys::first_that_thinks(&self.agents).unwrap_or_else(|| "local".into()), String::new()); }
+                    self.keys.told(said);
                 }
                 Event::Said(text) => {
                     self.result = text.clone();

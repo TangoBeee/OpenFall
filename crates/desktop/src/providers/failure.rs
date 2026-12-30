@@ -115,7 +115,11 @@ pub(crate) fn phone(f: Failure, kind: &str) -> String {
 }
 
 /// Said when nothing is there that could think. The phone knows it by these words too.
-pub(crate) const NO_AI: &str = "That needs an AI. Add a key, or sign in to Codex or Claude Code.";
+pub(crate) const NO_AI: &str = "That needs an AI. Sign in with ChatGPT, add a key, or use Codex or Claude Code.";
+
+pub(crate) const CHATGPT_AGAIN: &str = "ChatGPT needs you to sign in again. Choose Continue with ChatGPT.";
+pub(crate) const CHATGPT_LIMIT: &str = "Your ChatGPT plan has reached its limit. Look at chatgpt.com/settings/usage, or pick another AI.";
+pub(crate) const CHATGPT_NOT_HERE: &str = "ChatGPT does not allow your account to be used in other apps. Pick another AI, or add an API key.";
 
 /// What went wrong with the AI, for somebody who never saw a status code, and whether something about the AI
 /// has to be set right before it can go on. Only the beginnings that are written in this program count: how a
@@ -125,6 +129,7 @@ pub(crate) fn told(e: &str) -> Option<(bool, String)> {
     let wait = |words: &str| Some((false, words.to_string()));
     let whose = || e.rsplit_once("(openfall key ").map_or("The provider", |(_, p)| super::whose::title(p.trim_end_matches(')')));
     let code = |start: &str| e.strip_prefix(start).and_then(|r| r.get(..3)).and_then(|n| n.parse::<u16>().ok());
+    if [CHATGPT_AGAIN, CHATGPT_LIMIT, CHATGPT_NOT_HERE].contains(&e) { return fix(e); }
     if e == NO_AI || e.starts_with("This API key has reached its own spending limit.") { return fix(e); }
     if e.starts_with("No Anthropic credentials.") || e.starts_with("No ") && e.contains(" key. Run `openfall key") { return fix(NO_AI); }
     if e.starts_with("Network error: ") {

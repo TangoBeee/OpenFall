@@ -38,7 +38,7 @@ fn broke_off(why: &str) -> Result<bool> {
 }
 
 /// A message of the chat history in the form this route takes.
-fn item(m: &Value) -> Value {
+pub(super) fn item(m: &Value) -> Value {
     let role = m["role"].as_str().unwrap_or("user");
     let kind = if role == "assistant" { "output_text" } else { "input_text" };
     let content = match &m["content"] {
@@ -56,6 +56,8 @@ impl Socket {
         Self { url: format!("{}/responses", base.trim_end_matches('/').replacen("http", "ws", 1)), key: key.into(),
             wire: None, last: None, open: false, pictures: 0, failed: false }
     }
+    /// The permission changes every hour; the open connection keeps the one it began with.
+    pub(super) fn with_key(&mut self, key: &str) { if self.key != key { self.key = key.into(); } }
     /// False once this route turned out not to work here.
     pub(super) fn usable(&self) -> bool { !self.failed }
     /// May earlier screenshots stay in the history? They are in the server's memory anyway,

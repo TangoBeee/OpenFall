@@ -3,6 +3,7 @@
 //!
 //! - codex: the person's own Codex CLI (ChatGPT plan) via `codex app-server`,
 //!   locked down: no shell, no MCP, no web, read-only, ephemeral thread.
+//! - chatgpt: the person's ChatGPT plan, over OpenAI's own sign-in for other programs.
 //! - claude: the person's own Claude Code, with one tool: this engine.
 //! - anthropic: Messages API with the person's own key or `ant` sign-in.
 //! - gemini: Google's API with the person's own key.
@@ -47,6 +48,10 @@ pub(crate) mod stuck;
 pub(crate) mod usage;
 pub(crate) mod limit;
 pub(crate) mod plan;
+#[cfg(feature = "realtime")]
+pub(crate) mod chatgpt;
+#[cfg(feature = "realtime")]
+pub(crate) mod signin;
 
 use anthropic::Anthropic;
 use claude::Claude;
@@ -229,6 +234,8 @@ pub fn connect(provider: &str, model: &str, system: &str, gate: &dyn Gate) -> Re
     match provider {
         "codex" => Ok(Box::new(Codex::start(model, system, gate)?)),
         "claude" => Ok(Box::new(Claude::start(model, system)?)),
+        #[cfg(feature = "realtime")]
+        chatgpt::NAME => Ok(Box::new(chatgpt::ChatGpt::new(model, system)?)),
         #[cfg(feature = "live")]
         p if models::is_live(p) => Ok(Box::new(crate::voice::realtime::Realtime::start_provider(p, model, gate)?)),
         #[cfg(not(feature = "live"))]
@@ -382,6 +389,8 @@ pub fn has_key(provider: &str) -> bool {
         "openai" => env::var_os("OPENAI_API_KEY").is_some() || key_saved("openai"),
         "openrouter" => env::var_os("OPENROUTER_API_KEY").is_some() || key_saved("openrouter"),
         plan::NAME => key_saved(plan::NAME),
+        #[cfg(feature = "realtime")]
+        chatgpt::NAME => chatgpt::signed_in(),
         _ => false,
     }
 }

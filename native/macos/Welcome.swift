@@ -170,13 +170,14 @@ final class Choice: Row {
   let id: String
   private let ring = CALayer(), dot = CALayer()
   private(set) var on = false
-  init(_ id: String, _ icon: String, _ name: String, _ why: String, _ width: CGFloat, ready: Bool = true, _ target: AnyObject, _ action: Selector) {
+  init(_ id: String, _ icon: String, _ name: String, _ why: String, _ width: CGFloat, ready: Bool = true, opens: Bool = false, _ target: AnyObject, _ action: Selector) {
     self.id = id
     super.init(icon, name, why, width, room: 52)
-    (self.target, self.action, isEnabled) = (target, action, ready)
-    setAccessibilityRole(.radioButton)
+    (self.target, self.action, isEnabled) = (target, action, ready || opens)
+    setAccessibilityRole(ready ? .radioButton : .button)
+    if ready || opens { ground = (0, 0.05) }
+    // One that only opens a sign-in has no ring: it cannot be picked yet.
     guard ready else { return }
-    ground = (0, 0.05)
     CALayer.quiet {
       for (layer, side) in [(ring, 18), (dot, 8)] as [(CALayer, CGFloat)] {
         (layer.bounds, layer.cornerRadius) = (CGRect(x: 0, y: 0, width: side, height: side), side / 2)
@@ -847,18 +848,27 @@ extension Composer: NSWindowDelegate {
   private func brain(_ page: Page) {
     if let brainTrouble { page.head(brains.isEmpty ? "I need an AI" : "My AI can’t go on", brainTrouble) }
     else { page.head("Pick my brain", "Which AI should think for me?\nYou can change it any time in the menu bar.") }
-    let icons = ["codex": "terminal", "claude": "terminal", "ollama": "desktopcomputer", "lmstudio": "desktopcomputer", "local": "command"]
-    let why = ["openfall": "The AI is included in your plan", "openai": "Your API key", "anthropic": "Your API key", "gemini": "Your API key", "gemini-live": "Your Gemini key, live voice", "openrouter": "Your API key, with many models", "realtime": "Your OpenAI key, live voice", "codex": "On this Mac, with your ChatGPT plan",
+    let icons = ["chatgpt": "bubble.left.and.bubble.right", "codex": "terminal", "claude": "terminal", "ollama": "desktopcomputer", "lmstudio": "desktopcomputer", "local": "command"]
+    let why = ["openfall": "The AI is included in your plan", "openai": "Your API key", "anthropic": "Your API key", "gemini": "Your API key", "gemini-live": "Your Gemini key, live voice", "openrouter": "Your API key, with many models", "realtime": "Your OpenAI key, live voice", "chatgpt": "Your ChatGPT plan", "codex": "On this Mac, with your ChatGPT plan",
                "claude": "On this Mac, with your own sign-in", "ollama": "On this Mac: nothing leaves it", "lmstudio": "On this Mac: nothing leaves it", "agy": "Your Antigravity", "local": "No AI, only simple commands"]
-    let how = [("codex", "Codex", "Install it and sign in, to use your ChatGPT plan"), ("claude", "Claude Code", "Install it and sign in"), ("ollama", "Ollama", "Free, on this Mac. The menu bar can set it up")]
+    // An engine without that sign-in does not name it.
+    let signable = agents.contains { $0.id == "chatgpt" } ? ["chatgpt", "claude"] : ["claude"]
+    let how = [("chatgpt", "Continue with ChatGPT", "Uses your ChatGPT plan. Sign in once in your browser"), ("claude", "Claude Code", "Your own sign-in there. Openfall opens it for you"), ("ollama", "Ollama", "Free, on this Mac. The menu bar can set it up")]
     // Three that are ready, and among them always the one that was picked in the menu. With fewer, also what else there is.
     let ready = brains, other = agents.filter { a in !autoAgent && a.id == agent && !ready.prefix(3).contains { $0.id == a.id } }, some = ready.prefix(3 - other.count) + other
     let best = agents.first { $0.id == bestAgent() }
     let auto = ready.isEmpty ? "Takes the best one that is ready. So far none is" : "Takes the best one that is ready. Now: \(best?.name ?? "")"
     page.choices = [Choice("auto", "sparkles", "Auto", auto, page.wide, self, #selector(pickBrain(_:)))]
       + some.map { Choice($0.id, icons[$0.id] ?? "key.fill", $0.name, why[$0.id] ?? "Your own server", page.wide, self, #selector(pickBrain(_:))) }
-      + how.filter { h in !ready.contains { $0.id == h.0 } }.prefix(max(0, 3 - some.count)).map { Choice($0.0, icons[$0.0]!, $0.1, $0.2, page.wide, ready: false, self, #selector(pickBrain(_:))) }
+      + how.filter { h in (h.0 != "chatgpt" || signable.contains(h.0)) && !ready.contains { $0.id == h.0 } }.prefix(max(0, 3 - some.count)).map { Choice($0.0, icons[$0.0]!, $0.1, $0.2, page.wide, ready: false, opens: signable.contains($0.0), self, #selector(pickBrain(_:))) }
     page.card(page.choices, gap: 24)
+    // Installed, but nobody is signed in there: its own sign-in, without typing anything.
+    if let brainTrouble, let program = ["Claude Code", "Codex"].first(where: { brainTrouble.hasPrefix($0 + " is not signed in") }) {
+      let enter = Key("Sign in to " + program, .main, self, #selector(enterBrain(_:)))
+      enter.identifier = NSUserInterfaceItemIdentifier(program == "Codex" ? "codex" : "claude")
+      enter.fit(32)
+      page.add(enter, gap: 14)
+    }
     let add = Key("Add an API key…", .soft, self, #selector(addBrain))
     add.fit(32)
     page.add(add, gap: 14)
@@ -916,9 +926,11 @@ extension Composer: NSWindowDelegate {
   }
   private func showBrain(on page: Page?) { for choice in page?.choices ?? [] { choice.set(autoAgent ? choice.id == "auto" : choice.id == agent) } }
   @objc func pickBrain(_ choice: Choice) {
+    if ["chatgpt", "claude"].contains(choice.id), run == nil, !agents.contains(where: { $0.id == choice.id && $0.available }) { signIn(choice.id); return }
     if choice.id == "auto" { chooseAuto() } else { let item = NSMenuItem(); item.representedObject = choice.id; chooseAgent(item) }
     showBrain(on: page)
   }
+  @objc func enterBrain(_ sender: NSView) { if let what = sender.identifier?.rawValue { signIn(what) } }
   @objc func addBrain() {
     addKey()
     if step == .brain, accessPanel != nil { present(.brain) }

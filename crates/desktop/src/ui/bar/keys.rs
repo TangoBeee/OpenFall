@@ -12,6 +12,8 @@ impl Keys {
         self.said.clear();
     }
     pub(super) fn wrong(&self) -> bool { self.trouble.is_some() }
+    #[cfg(feature = "realtime")]
+    pub(super) fn told(&mut self, said: String) { self.said = said; }
     /// Something else is asked now.
     pub(super) fn settled(&mut self) { self.trouble = None; }
     /// Gives back what is to be asked once more.
@@ -27,7 +29,7 @@ impl Keys {
 pub(super) fn thinks(agents: &serde_json::Value) -> bool {
     agents.as_array().into_iter().flatten().any(|a| a["available"] == true && a["id"] != "local")
 }
-fn first_that_thinks(agents: &serde_json::Value) -> Option<String> {
+pub(super) fn first_that_thinks(agents: &serde_json::Value) -> Option<String> {
     agents.as_array()?.iter().find(|a| a["available"] == true && a["id"] != "local")?["id"].as_str().map(str::to_owned)
 }
 impl Bar {
@@ -57,12 +59,35 @@ impl Bar {
                 if !self.keys.busy && ui.button("Cancel").clicked() { self.keys.open = false; self.keys.text.clear(); self.keys.said.clear(); }
             });
         }
+        #[cfg(feature = "realtime")]
+        ui.horizontal_wrapped(|ui| {
+            let in_chatgpt = self.agents.as_array().into_iter().flatten().any(|a| a["id"] == "chatgpt" && a["available"] == true);
+            let mut start = None;
+            if !in_chatgpt && ui.button("Continue with ChatGPT").clicked() { start = Some("chatgpt"); }
+            ui.menu_button("Sign in to…", |ui| {
+                for (what, title) in [("openrouter", "OpenRouter"), ("claude", "Claude Code"), ("codex", "Codex")] { if ui.button(title).clicked() { start = Some(what); ui.close_menu(); } }
+            });
+            if in_chatgpt { ui.menu_button("ChatGPT…", |ui| {
+                if ui.button("Manage usage").clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab("https://chatgpt.com/settings/usage")); ui.close_menu(); }
+                if ui.button("Sign out").clicked() {
+                    let (tx, ctx) = (self.send.clone(), ui.ctx().clone());
+                    std::thread::spawn(move || { let said = crate::providers::chatgpt::sign_out("chatgpt").unwrap_or_else(|e| e); let _ = tx.send(Event::Left(said, crate::providers::models::catalog())); ctx.request_repaint(); });
+                    ui.close_menu();
+                }
+            }); }
+            // The browser may stay open for minutes: meanwhile a key can still be pasted.
+            if let Some(what) = start {
+                self.keys.said = if ["claude", "codex"].contains(&what) { "Opening its own sign-in…" } else { "Finish signing in in your browser." }.into();
+                let (tx, ctx) = (self.send.clone(), ui.ctx().clone());
+                std::thread::spawn(move || { let _ = tx.send(Event::Key(crate::providers::signin::run(what))); ctx.request_repaint(); });
+            }
+        });
         if !self.keys.said.is_empty() { ui.label(&self.keys.said); }
         // They signed in somewhere else, or take another AI from the list below.
         if self.keys.trouble.as_ref().is_some_and(|t| t.is_some()) && !self.keys.busy && self.procs.is_empty() && ui.button("Try again").clicked() {
             self.agents = crate::providers::models::catalog();
             if self.provider == "local" { if let Some(id) = first_that_thinks(&self.agents) { (self.provider, self.model) = (id, String::new()); } }
-            if self.provider == "local" { self.keys.said = "There is still no AI. Add a key, or sign in to Codex or Claude Code.".into(); return; }
+            if self.provider == "local" { self.keys.said = "There is still no AI. Continue with ChatGPT, add a key, or sign in to Codex or Claude Code.".into(); return; }
             self.keys.open = false;
             if let Some(text) = self.keys.trouble.take().flatten() { self.submit_text(text, false); }
         }

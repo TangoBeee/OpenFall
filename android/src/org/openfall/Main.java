@@ -558,7 +558,7 @@ public final class Main extends Activity {
         field.setBackground(shape(soft,16));
         EditText key = new EditText(this);
         key.setSingleLine(true);
-        key.setHint(maker == Ai.CUSTOM ? "Key (optional on localhost)" : maker.title+" key");
+        key.setHint(maker == Ai.CUSTOM ? "Key (optional on localhost)" : maker == Ai.OPENROUTER && !session.signing.isEmpty() ? "Code from the page" : maker.title+" key");
         key.setTextSize(16);
         key.setTextColor(ink);
         key.setHintTextColor(quiet);
@@ -587,7 +587,7 @@ public final class Main extends Activity {
         wrong.setTextColor(ink);
         wrong.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         space();
-        button("Save key",true,() -> {
+        button(maker == Ai.OPENROUTER && !session.signing.isEmpty() ? "Go on" : "Save key",true,() -> {
             String base = "";
             if (maker == Ai.CUSTOM) {
                 base = Ai.normalizeCustomBase(serverInput == null ? "" : serverInput.getText().toString());
@@ -603,8 +603,17 @@ public final class Main extends Activity {
                 return;
             }
             key.getText().clear();
-            if (!value.isEmpty()) maker = Ai.of(value,maker);
+            if (!value.isEmpty() && (maker != Ai.OPENROUTER || session.signing.isEmpty() || value.startsWith("sk-"))) maker = Ai.of(value,maker);
             save(value,base);
+        });
+        if (maker == Ai.OPENROUTER) button("Sign in with OpenRouter",false,() -> {
+            try {
+                String secret = Provider.secret();
+                startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(Provider.signIn(secret))));
+                session.signing = secret;
+                problem = "Allow Openfall there, copy the code and paste it here.";
+                render();
+            } catch (ActivityNotFoundException | java.security.GeneralSecurityException none) { wrong.setText("There is no browser on this phone. Paste a key instead."); }
         });
         if (!maker.site.isEmpty()) button("Get a key",false,() -> {
             try { startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(maker.site))); }

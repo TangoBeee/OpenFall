@@ -37,6 +37,44 @@ final class Provider {
     }
 
     // Whether the service says that it does not know this key. Anything else, such as no network, is no answer.
+    // Signing in to OpenRouter: only the fingerprint of the secret goes to the page, the secret itself with the code.
+    static String secret() {
+        byte[] random = new byte[48];
+        new java.security.SecureRandom().nextBytes(random);
+        return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+    }
+    static String signIn(String secret) throws java.security.GeneralSecurityException {
+        byte[] print = java.security.MessageDigest.getInstance("SHA-256").digest(secret.getBytes(StandardCharsets.US_ASCII));
+        return "https://openrouter.ai/auth?code_challenge="+java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(print)
+            +"&code_challenge_method=S256&key_label=Openfall";
+    }
+    // The key for this code. Null when the code was refused.
+    static String key(HttpURLConnection c,String code,String secret) throws IOException {
+        if (!code.matches("[A-Za-z0-9._~+/=-]{1,512}")) return null;
+        try {
+            c.setInstanceFollowRedirects(false);
+            c.setUseCaches(false);
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(10000);
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type","application/json");
+            byte[] body = ("{\"code\":\""+code+"\",\"code_verifier\":\""+secret+"\",\"code_challenge_method\":\"S256\"}").getBytes(StandardCharsets.US_ASCII);
+            c.setFixedLengthStreamingMode(body.length);
+            try (OutputStream out = c.getOutputStream()) { out.write(body); }
+            int status = c.getResponseCode();
+            if (status >= 400 && status < 500) return null;
+            if (status != 200 && status != 201) throw new IOException("status "+status);
+            ByteArrayOutputStream all = new ByteArrayOutputStream();
+            try (InputStream in = c.getInputStream()) {
+                byte[] part = new byte[4096];
+                for (int n; all.size() < 65536 && (n = in.read(part)) > 0;) all.write(part,0,n);
+            }
+            java.util.regex.Matcher found = java.util.regex.Pattern.compile("\"key\"\\s*:\\s*\"(sk-or-[A-Za-z0-9_-]{8,500})\"").matcher(all.toString("UTF-8"));
+            if (!found.find()) throw new IOException("no key");
+            return found.group(1);
+        } finally { c.disconnect(); }
+    }
+
     static boolean wrong(HttpURLConnection c, Ai ai, byte[] secret) {
         try {
             c.setInstanceFollowRedirects(false);

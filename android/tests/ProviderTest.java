@@ -14,6 +14,36 @@ public final class ProviderTest {
         return out.toString("UTF-8");
     }
 
+    // The secret goes with the code and never into the address of the page.
+    private static String signIn(int code,String response,String given) throws Exception {
+        try (ServerSocket server = new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))) {
+            FutureTask<Void> reply = new FutureTask<>(() -> {
+                try (Socket socket = server.accept()) {
+                    socket.setSoTimeout(3000);
+                    InputStream in = socket.getInputStream();
+                    StringBuilder all = new StringBuilder();
+                    while (!all.toString().endsWith("\"S256\"}")) all.append((char)in.read());
+                    assert all.toString().startsWith("POST /auth/keys ") && all.toString().contains("{\"code\":\"c-1\",\"code_verifier\":\"hidden\"");
+                    socket.getOutputStream().write(("HTTP/1.1 "+code+" Test\r\nConnection: close\r\n\r\n"+response).getBytes(StandardCharsets.US_ASCII));
+                }
+                return null;
+            });
+            if (given.equals("c-1")) new Thread(reply).start();
+            String key = Provider.key((HttpURLConnection)new URL("http://127.0.0.1:"+server.getLocalPort()+"/auth/keys").openConnection(Proxy.NO_PROXY),given,"hidden");
+            if (given.equals("c-1")) reply.get();
+            return key;
+        }
+    }
+    private static void signIns() throws Exception {
+        assert Provider.signIn("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").contains("code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&");
+        assert Provider.secret().length() == 64 && !Provider.secret().equals(Provider.secret());
+        assert "sk-or-v1-pretend-key".equals(signIn(200,"{\"key\": \"sk-or-v1-pretend-key\",\"user\":null}","c-1"));
+        assert signIn(403,"{}","c-1") == null && signIn(200,"","c\",\"x\":\"") == null;
+        for (String odd : new String[]{"{}","{\"key\":\"evil\\nheader\"}"}) {
+            try { signIn(200,odd,"c-1"); assert false; } catch (IOException right) { }
+        }
+    }
+
     private static void check(int code,String response,String expected) throws Exception {
         try (ServerSocket server = new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))) {
             FutureTask<Boolean> reply = new FutureTask<>(() -> {
@@ -39,6 +69,7 @@ public final class ProviderTest {
     }
 
     public static void main(String[] args) throws Exception {
+        signIns();
         String get = "GET /v1/realtime?model=gpt-realtime-2.1-mini HTTP/1.1\r\n", rest = "Host: api.openai.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: abc=\r\n\r\n";
         assert Ai.OPENAI.live(get+rest,"k").equals(get+"Authorization: Bearer k\r\n"+rest);
         for (String bad : new String[]{"GET /v1/files HTTP/1.1\r\n"+rest,get+rest.replace("api.openai.com","example.com"),

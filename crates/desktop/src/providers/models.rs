@@ -8,6 +8,19 @@ fn said_of(what: &str) -> Option<String> { described(&cached()?, what) }
 /// that is described as made for computers, it was done two to four times sooner on most jobs, just as right, and it
 /// reads pictures as well.
 pub fn usual() -> Option<String> { said_of("everyday work").or_else(|| said_of("computer use")) }
+/// The same for a list that came from somewhere else: what to offer, and which one is usual.
+#[cfg(feature = "realtime")]
+pub(crate) fn choice(bytes: &[u8]) -> (Vec<String>, Option<String>) {
+    let usual = described(bytes, "everyday work").or_else(|| described(bytes, "computer use")).or_else(|| parse(bytes).into_iter().next());
+    first(major(parse(bytes)), usual)
+}
+/// How much thinking this one offers.
+#[cfg(feature = "realtime")]
+pub(crate) fn levels(bytes: &[u8], model: &str) -> Option<Vec<String>> {
+    let data: Value = serde_json::from_slice(bytes).ok()?;
+    let row = data["models"].as_array()?.iter().find(|row| row["slug"] == model)?;
+    Some(row["supported_reasoning_levels"].as_array()?.iter().filter_map(|l| l["effort"].as_str().map(str::to_owned)).collect())
+}
 fn described(bytes: &[u8], what: &str) -> Option<String> {
     let offered = parse(bytes);
     let data: Value = serde_json::from_slice(bytes).ok()?;
@@ -145,6 +158,9 @@ fn entries((codex, made): (Vec<String>, Option<String>), ollama: Vec<String>, lm
         all.push(json!({"id":"openfall","name":"Openfall plan","route":"builtin","available":crate::providers::has_key("openfall"),"models":[],
             "hint":"The AI is included. Needs your Openfall licence."}));
     }
+    #[cfg(feature = "realtime")]
+    all.push(json!({"id":"chatgpt","name":"ChatGPT","route":"builtin","available":crate::providers::has_key("chatgpt"),"models":crate::providers::chatgpt::models().0,
+        "hint":"Your own ChatGPT plan. Sign in once in your browser; what is done here counts towards the limits of that plan."}));
     all.extend([
         json!({"id":"realtime","name":"OpenAI Realtime","route":"builtin","available":crate::providers::has_key("openai") && cfg!(feature = "realtime"),"models":["gpt-realtime-2.1-mini","gpt-realtime-2.1"],
          "hint":"Fastest: one live session, first step in about a second. Needs an OpenAI API key."}),
@@ -241,7 +257,7 @@ pub struct Server {
 }
 
 pub(crate) fn file(name: &str) -> Result<PathBuf> {
-    if !valid_name(name) || matches!(name,"auto"|"openai"|"anthropic"|"gemini"|"gemini-live"|"openrouter"|"realtime"|"local"|"lmstudio"|"ollama"|"codex"|"claude"|"agy"|"openfall") {
+    if !valid_name(name) || matches!(name,"auto"|"openai"|"anthropic"|"gemini"|"gemini-live"|"openrouter"|"realtime"|"local"|"lmstudio"|"ollama"|"codex"|"chatgpt"|"claude"|"agy"|"openfall") {
         return Err("Invalid or reserved server name".into());
     }
     Ok(crate::providers::config_dir().ok_or("No config folder")?.join("servers").join(format!("server-{name}.json")))

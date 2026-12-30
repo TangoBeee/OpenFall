@@ -866,7 +866,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   }
   /// Fastest first among what is set up: an OpenAI key, other API keys, then signed-in agents, then local.
   func bestAgent() -> String? {
-    let order = ["openfall","openai","anthropic","realtime","gemini","gemini-live","openrouter","codex","claude","ollama","lmstudio"]
+    let order = ["openfall","openai","anthropic","realtime","gemini","gemini-live","openrouter","chatgpt","codex","claude","ollama","lmstudio"]
     return order.first { id in agents.contains { $0.id == id && $0.available } }
       // Then a server the person saved, before no AI at all.
       ?? agents.first { $0.available && $0.route == "builtin" }?.id ?? "local"
@@ -906,24 +906,39 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     alert.messageText = plan ? "Add a licence or an API key" : "Add an API key"
     alert.informativeText = "Paste " + (plan ? "your Openfall licence, or " : "") + "a key from OpenAI, Anthropic, Gemini or OpenRouter. Openfall finds out whose it is and tries it once."
     alert.accessoryView = key
-    alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Cancel")
+    alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Cancel"); alert.addButton(withTitle: "Sign in to OpenRouter")
     alert.window.initialFirstResponder = key
     NSApp.activate(ignoringOtherApps: true)
-    guard alert.runModal() == .alertFirstButtonReturn, !key.stringValue.isEmpty else { return }
-    let pasted = key.stringValue
+    let chosen = alert.runModal()
+    if chosen == .alertThirdButtonReturn { signIn("openrouter"); return }
+    guard chosen == .alertFirstButtonReturn, !key.stringValue.isEmpty else { return }
     show("Trying the key…")
+    askEngine(["key", "auto"], input: key.stringValue + "\n", else: "The key could not be saved.")
+  }
+  /// A key or a sign-in: the engine says which AI can be used now, and what to tell about it.
+  private func askEngine(_ arguments: [String], input: String? = nil, else failed: String) {
     DispatchQueue.global(qos: .userInitiated).async { [self] in
-      let told = (try? JSONSerialization.jsonObject(with: Data(engine(["key", "auto"], input: pasted + "\n").utf8))) as? [String: Any]
+      let told = (try? JSONSerialization.jsonObject(with: Data(engine(arguments, input: input).utf8))) as? [String: Any]
       DispatchQueue.main.async { [self] in
-        let said = told?["said"] as? String ?? "The key could not be saved.", id = told?["id"] as? String
+        let said = told?["said"] as? String ?? failed, id = told?["id"] as? String
         show(said)
         // One that stands ready has the old key.
         if run == nil { dropWarm() }
         loadAgents()
         if brainTrouble != nil { keyCame(id, said) }
+        // Who has just signed in wants to use it.
+        else if arguments.first == "signin", let id, agent != id { let item = NSMenuItem(); item.representedObject = id; chooseAgent(item); show(said) }
       }
     }
   }
+  /// In the person's own browser, or in the window of the program it belongs to.
+  func signIn(_ what: String) {
+    show(["claude", "codex"].contains(what) ? "Opening its own sign-in…" : "Finish signing in in your browser.")
+    askEngine(["signin", what], else: "Signing in did not work. Try again.")
+  }
+  @objc func signInFrom(_ sender: NSMenuItem) { if let what = sender.representedObject as? String { signIn(what) } }
+  @objc func signOutOfChatGPT() { askEngine(["signout", "chatgpt"], else: "Signing out did not work. Try again.") }
+  @objc func openUsage() { if let page = URL(string: "https://chatgpt.com/settings/usage") { NSWorkspace.shared.open(page) } }
   @objc func openPlan() {
     DispatchQueue.global(qos: .userInitiated).async { [self] in
       let wrong = engine(["plan", "open"])
@@ -1005,7 +1020,7 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     auto.state = autoAgent ? .on : .off
     providers.addItem(.separator())
     for choice in agents {
-      let hint = choice.id == "agy" ? "requires agy" : choice.id == "openfall" ? "needs your licence" : (choice.isLive || ["anthropic","openai","gemini","openrouter"].contains(choice.id)) ? "needs an API key" : ["ollama","lmstudio"].contains(choice.id) ? "start it, then refresh" : "unavailable"
+      let hint = choice.id == "agy" ? "requires agy" : choice.id == "openfall" ? "needs your licence" : choice.id == "chatgpt" ? "sign in below" : (choice.isLive || ["anthropic","openai","gemini","openrouter"].contains(choice.id)) ? "needs an API key" : ["ollama","lmstudio"].contains(choice.id) ? "start it, then refresh" : "unavailable"
       let option = add(providers,choice.name + (choice.available ? "" : "  ·  " + hint),#selector(chooseAgent(_:)),choice.id)
       option.isEnabled = choice.available
       option.state = !autoAgent && choice.id == agent ? .on : .off
@@ -1014,6 +1029,16 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     providers.addItem(.separator())
     if agents.contains(where: { $0.id == "openfall" && $0.available }) { add(providers,"Your plan…",#selector(openPlan)) }
     add(providers,agents.contains { $0.id == "openfall" } ? "Add a licence or API key…" : "Add an API key…",#selector(addKey))
+    if agents.contains(where: { $0.id == "chatgpt" && $0.available }) {
+      add(providers,"ChatGPT: Manage usage…",#selector(openUsage))
+      add(providers,"Sign out of ChatGPT",#selector(signOutOfChatGPT))
+    } else if agents.contains(where: { $0.id == "chatgpt" }) { add(providers,"Continue with ChatGPT…",#selector(signInFrom(_:)),"chatgpt") }
+    let others = NSMenu()
+    others.autoenablesItems = false
+    for (id, title) in [("openrouter", "OpenRouter…"), ("claude", "Claude Code…"), ("codex", "Codex…")] { add(others,title,#selector(signInFrom(_:)),id) }
+    let signIns = NSMenuItem(title: "Sign in to", action: nil, keyEquivalent: "")
+    signIns.submenu = others
+    providers.addItem(signIns)
     add(providers,"Refresh agents",#selector(refreshAgents))
     let agentRow = setting("Agent",(autoAgent ? "Auto · " : "") + (currentAgent?.name ?? agent),"person.crop.circle")
     agentRow.submenu = providers

@@ -207,21 +207,29 @@ final class Session {
 
     // Tried once with the service: only a clear no keeps a key out, not a missing connection.
     // For custom servers, address and key are saved together only on success.
-    void save(Ai ai, String value, String customBase) {
+    // The secret of a sign-in that is under way in the browser. Good for ten minutes there, and once.
+    String signing = "";
+    void save(Ai ai, String given, String customBase) {
         saving = true;
+        String secret = ai == Ai.OPENROUTER && !given.startsWith("sk-") ? signing : "";
         String root = ai == Ai.CUSTOM ? Ai.normalizeCustomBase(customBase) : ai.base;
         boolean allowEmpty = ai == Ai.CUSTOM && Ai.isLocalBase(root);
         new Thread(() -> {
-            String result = "";
+            String result = "", value = given;
             boolean offline = false;
+            if (!secret.isEmpty()) try {
+                value = Provider.key(Endpoint.open(root + "auth/keys"), given, secret);
+                if (value == null) { value = ""; result = "OpenRouter didn’t accept this code. Sign in again and paste the new one."; }
+            } catch (IOException lost) { value = ""; result = "OpenRouter can’t be reached, check your internet and try again."; }
             try {
-                if (!root.isEmpty() && (!value.isEmpty() || allowEmpty)
+                if (result.isEmpty() && !root.isEmpty() && (!value.isEmpty() || allowEmpty)
                     && Provider.wrong(Endpoint.open(root + ai.probe), ai, value.getBytes(StandardCharsets.UTF_8)))
                     result = ai.title + " doesn’t know this key. Copy it again and paste all of it.";
             } catch (IOException lost) { offline = true; }
             try {
                 if (result.isEmpty()) {
                     new Vault(app).save(ai, value, allowEmpty);
+                    signing = "";
                     SharedPreferences.Editor ed = app.getSharedPreferences("setup", 0).edit();
                     if (ai == Ai.CUSTOM) ed.putString("custom_base", root);
                     else ed.remove("custom_base");

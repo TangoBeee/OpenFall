@@ -535,6 +535,10 @@ final class Screen {
             require("public".equals(verdict));
             return ok(bring(q, stopped));
         }
+        if (op.equals("edge")) {
+            require("public".equals(verdict));
+            return ok(edge(q.getBoolean("down"), stopped));
+        }
         require(seen != null && ticket == q.getLong("ticket"));
         if (op.equals("click")) return click(q.getString("id"), stopped);
         if (op.equals("values")) {
@@ -551,6 +555,49 @@ final class Screen {
         }
         check();
         return act(q, stopped);
+    }
+
+    /** To the top or the bottom of the largest thing here that scrolls up and down. A feed without an end is left after some seconds. */
+    private JSONObject edge(boolean down, BooleanSupplier stopped) throws Exception {
+        AccessibilityNodeInfo best = null;
+        long most = 0;
+        java.util.ArrayDeque<AccessibilityNodeInfo> open = new java.util.ArrayDeque<>();
+        AccessibilityNodeInfo root = activeWindow().getRoot();
+        if (root != null) open.add(root);
+        for (int n = 0; !open.isEmpty() && n < 4000; n++) {
+            AccessibilityNodeInfo node = open.poll();
+            List<AccessibilityAction> can = node.getActionList();
+            boolean along = can.contains(AccessibilityAction.ACTION_SCROLL_UP) || can.contains(AccessibilityAction.ACTION_SCROLL_DOWN);
+            boolean across = can.contains(AccessibilityAction.ACTION_SCROLL_LEFT) || can.contains(AccessibilityAction.ACTION_SCROLL_RIGHT);
+            if (node.isScrollable() && node.isVisibleToUser() && (along || !across)) {
+                Rect r = new Rect();
+                node.getBoundsInScreen(r);
+                long size = (long) r.width() * r.height();
+                if (size > most) { most = size; best = node; }
+            }
+            for (int i = 0; i < node.getChildCount(); i++) { AccessibilityNodeInfo c = node.getChild(i); if (c != null) open.add(c); }
+        }
+        JSONObject told = new JSONObject().put("found", best != null);
+        if (best == null) return told;
+        seen = null;
+        afterScroll = true;
+        AccessibilityAction vertical = down ? AccessibilityAction.ACTION_SCROLL_DOWN : AccessibilityAction.ACTION_SCROLL_UP;
+        AccessibilityAction step = down ? AccessibilityAction.ACTION_SCROLL_FORWARD : AccessibilityAction.ACTION_SCROLL_BACKWARD;
+        long until = SystemClock.uptimeMillis() + 6000;
+        int still = 0;
+        while (SystemClock.uptimeMillis() < until) {
+            require(!stopped.getAsBoolean());
+            activeWindow();
+            if (!best.refresh()) break;
+            List<AccessibilityAction> can = best.getActionList();
+            AccessibilityAction use = can.contains(vertical) ? vertical : can.contains(step) ? step : null;
+            long before = service.changes;
+            // The end is where it can go no further, asked twice: a list may still be moving or loading.
+            if (use != null && best.performAction(use.getId())) { still = 0; service.changed(before, stopped); continue; }
+            if (++still > 2) return told.put("end", true);
+            SystemClock.sleep(150);
+        }
+        return told.put("end", false);
     }
 
     private List<Item> fresh(String targetId) throws Exception {

@@ -729,6 +729,7 @@ public final class Hands extends AccessibilityService {
                     .putExtra(AlarmClock.EXTRA_SKIP_UI, false);
                 break;
             case "dial": intent = new Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", q.getString("number"), null)); break;
+            case "map": intent = new Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(q.getString("place")))); break;
             case "dialer": intent = new Intent(Intent.ACTION_DIAL); break;
             case "messages": intent = new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:")); break;
             case "drafttext":

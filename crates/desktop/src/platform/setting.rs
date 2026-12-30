@@ -11,17 +11,7 @@ pub fn requested(words: &str) -> Option<String> {
 fn requested_for(words: &str, os: &str) -> Option<String> {
     let words = words.trim().trim_end_matches(['.','!']).to_ascii_lowercase();
     let s = words.strip_prefix("please ").unwrap_or(&words);
-    if os == "android" {
-        match s {
-            "volume up" | "turn up the volume" | "turn the volume up" | "turn volume up"
-                | "raise the volume" | "raise volume" | "increase the volume" | "increase volume" | "louder" => return Some("volume up".into()),
-            "volume down" | "turn down the volume" | "turn the volume down" | "turn volume down"
-                | "lower the volume" | "lower volume" | "decrease the volume" | "decrease volume" | "quieter" => return Some("volume down".into()),
-            "mute" | "mute volume" | "mute the volume" | "mute sound" | "mute the sound" => return Some("volume mute".into()),
-            "unmute" | "unmute volume" | "unmute the volume" | "unmute sound" | "unmute the sound" => return Some("volume unmute".into()),
-            _ => {}
-        }
-    }
+    if os == "android" { if let Some(what) = on_phone(s) { return Some(what); } }
     if matches!(os,"windows"|"linux") {
         if let Some(volume) = crate::agent::shortcuts::volume_setting(s) { return Some(volume); }
     }
@@ -51,11 +41,57 @@ fn requested_for(words: &str, os: &str) -> Option<String> {
         "dark mode" | "dark theme" if matches!(os,"macos"|"linux"|"windows"|"android") => Some(format!("dark {state}")),
         "do not disturb" if matches!(os,"linux"|"android") => Some(format!("quiet {state}")),
         "dnd" if os == "android" => Some(format!("quiet {state}")),
-        "flashlight" | "torch" if os == "android" => Some(format!("torch {state}")),
+        "flashlight" | "torch" | "flash light" if os == "android" => Some(format!("torch {state}")),
+        "auto rotate" | "auto-rotate" | "autorotate" | "auto rotation" | "screen rotation" if os == "android" => Some(format!("rotate {state}")),
+        "rotation lock" | "portrait lock" if os == "android" => Some(format!("rotate {}", if on { "off" } else { "on" })),
+        "silent mode" | "silent" if os == "android" => Some(format!("ringer {}", if on { "silent" } else { "normal" })),
+        "vibrate mode" | "vibration mode" | "vibrate" if os == "android" => Some(format!("ringer {}", if on { "vibrate" } else { "normal" })),
         "wi-fi" | "wifi" | "wi fi" if os == "android" || on && matches!(os,"macos"|"linux"|"windows") => Some(format!("wifi {state}")),
         "bluetooth" if os == "android" || on && matches!(os,"linux"|"windows") => Some(format!("bluetooth {state}")),
         _ => None,
     }
+}
+
+/// What a phone has one sure way for in every app. Only whole sentences: "mute Ana" and "skip the ad" are something else.
+fn on_phone(s: &str) -> Option<String> {
+    match s { "mute" => return Some("volume mute".into()), "unmute" => return Some("volume unmute".into()), _ => {} }
+    if let Some(volume) = crate::agent::shortcuts::volume_setting(s) { return Some(volume); }
+    let words: Vec<&str> = s.split_whitespace().filter(|w| !matches!(*w, "the" | "my" | "this" | "a" | "current")).collect();
+    let said = words.join(" ");
+    let what = match said.as_str() {
+        "screenshot" | "take screenshot" | "take screen shot" | "take screenshot of" | "take screenshot of screen" | "take screenshot of phone" | "take screenshot of page" | "screenshot screen"
+            | "screenshot page" | "capture screen" | "take picture of screen" => "screenshot screen",
+        "lock screen" | "lock phone" | "lock device" | "turn off screen" | "turn screen off" | "switch off screen" | "switch screen off" => "lock screen",
+        // Android lets no app do this by itself: its own menu comes up, and the person taps.
+        "turn off phone" | "turn phone off" | "switch off phone" | "switch phone off" | "shut down phone" | "shut phone down" | "power off" | "power off phone" | "restart phone" | "reboot phone" | "reboot"
+            | "open power menu" | "show power menu" => "power menu",
+        "put phone on silent" | "set phone to silent" | "silence phone" | "phone on silent" | "make phone silent" => "ringer silent",
+        "put phone on vibrate" | "set phone to vibrate" | "phone on vibrate" => "ringer vibrate",
+        "take phone off silent" | "turn on ringer" | "turn ringer on" | "unsilence phone" => "ringer normal",
+        "brightness up" | "increase brightness" | "raise brightness" | "turn up brightness" | "turn brightness up" | "more brightness" | "brighter" | "make it brighter" | "make screen brighter" | "brighten screen"
+            | "increase screen brightness" => "brightness up",
+        "brightness down" | "decrease brightness" | "reduce brightness" | "lower brightness" | "turn down brightness" | "turn brightness down" | "less brightness" | "dim screen" | "make screen dimmer"
+            | "make screen darker" | "reduce screen brightness" => "brightness down",
+        "full brightness" | "max brightness" | "maximum brightness" | "brightness max" | "brightness full" | "set brightness to max" | "set brightness to maximum" | "set brightness to full"
+            | "turn brightness all way up" => "brightness 100",
+        "minimum brightness" | "lowest brightness" | "set brightness to minimum" | "turn brightness all way down" => "brightness 5",
+        _ => "",
+    };
+    if !what.is_empty() { return Some(what.into()); }
+    if let ["brightness", rest @ ..] = words.as_slice() {
+        let n = match rest { ["to" | "at", n] | [n] | [n, "percent"] | ["to" | "at", n, "percent"] => n.trim_end_matches('%').parse::<u8>().ok()?, _ => return None };
+        return (1..=100).contains(&n).then(|| format!("brightness {n}"));
+    }
+    let sound = |w: &str| matches!(w, "music" | "song" | "track" | "podcast" | "playback" | "audio" | "audiobook");
+    let one = |w: &str| matches!(w, "song" | "track" | "episode");
+    Some(match words.as_slice() {
+        ["pause" | "stop", w] if sound(w) => "media pause",
+        ["stop", "playing", w] if sound(w) => "media pause",
+        ["resume" | "continue" | "unpause", w] if sound(w) => "media play",
+        ["next", w] | ["play" | "skip", "next", w] | ["skip" | "go", "to", "next", w] | ["skip", w] if one(w) => "media next",
+        ["previous", w] | ["play", "previous", w] | ["go", "to", "previous", w] | ["go", "back", "to", "previous", w] if one(w) => "media previous",
+        _ => return None,
+    }.into())
 }
 
 /// How loud it is and whether it is muted, after setting what is given.
@@ -406,6 +442,29 @@ pub fn run(what: &str,stop: &dyn Fn() -> bool) -> Result<Ran> {
 }
 
 #[test]
+fn a_phone_does_the_everyday_things_by_itself() {
+    for (said, want) in [
+        ("Volume 30.", "volume 30"), ("make it a bit louder", "volume up 6"), ("quieter", "volume down 12"), ("turn it up", "volume up 12"), ("full volume", "volume 100"), ("volume to half", "volume 50"),
+        ("turn the volume all the way down", "volume 0"), ("mute", "volume mute"), ("unmute", "volume unmute"), ("mute the volume", "volume mute"),
+        ("take a screenshot", "screenshot screen"), ("Screenshot this.", "screenshot screen"), ("take a screenshot of my screen", "screenshot screen"), ("capture the screen", "screenshot screen"),
+        ("lock the screen", "lock screen"), ("lock my phone", "lock screen"), ("turn off the screen", "lock screen"),
+        ("restart my phone", "power menu"), ("switch off the phone", "power menu"), ("power off", "power menu"),
+        ("brightness up", "brightness up"), ("dim the screen", "brightness down"), ("make the screen brighter", "brightness up"), ("brightness 40", "brightness 40"), ("brightness to 70%", "brightness 70"),
+        ("set the brightness to 40 percent", "brightness 40"), ("full brightness", "brightness 100"), ("minimum brightness", "brightness 5"),
+        ("turn on auto rotate", "rotate on"), ("auto-rotate off", "rotate off"), ("turn on rotation lock", "rotate off"),
+        ("put my phone on silent", "ringer silent"), ("turn off silent mode", "ringer normal"), ("vibrate mode on", "ringer vibrate"),
+        ("pause the music", "media pause"), ("stop the music", "media pause"), ("resume the music", "media play"), ("next song", "media next"), ("play the next song", "media next"),
+        ("skip this song", "media next"), ("skip to the next track", "media next"), ("previous song", "media previous"), ("go back to the previous track", "media previous"),
+        ("flashlight on", "torch on"), ("switch off the torch", "torch off"), ("please turn on do not disturb", "quiet on"), ("dark mode off", "dark off"), ("wifi off", "wifi off"), ("bluetooth on", "bluetooth on"),
+    ] { assert_eq!(requested_for(said, "android").as_deref(), Some(want), "{said}"); }
+    for said in ["mute ana", "mute this chat", "volume of a box 3x4x5", "take a screenshot and send it to ana", "take a screenshot of the first chart", "lock", "lock the door", "lock this note", "restart", "restart the game",
+        "turn off the phone at 10", "turn off the lights", "brightness", "brightness 0", "brightness 300", "increase the brightness of this photo", "pause", "pause the video", "pause for a minute", "play", "play some music",
+        "stop", "stop the timer", "next", "next page", "skip", "skip the ad", "play the 5th song", "previous email", "rotate this photo", "silence", "screenshot folder", "turn it down to 20"] {
+        assert_eq!(requested_for(said, "android"), None, "{said}");
+    }
+}
+
+#[test]
 fn only_named_settings_and_verified_changes() {
     for words in ["turn off Wi-Fi","turn off bluetooth","turn on wifi and send","set brightness to 101%","turn on dark mode in a document"] {
         for os in ["macos","linux","windows"] { assert_eq!(requested_for(words, os), None); }
@@ -418,7 +477,7 @@ fn only_named_settings_and_verified_changes() {
     assert_eq!(requested_for("turn on bluetooth", "windows").as_deref(), Some("bluetooth on"));
     assert_eq!(requested_for("set volume to 35%", "macos"), None);
     for (words, expected) in [
-        ("volume up", "volume up"), ("turn down the volume.", "volume down"),
+        ("volume up", "volume up 12"), ("turn down the volume.", "volume down 12"),
         ("mute", "volume mute"), ("unmute the volume", "volume unmute"),
         ("set volume to 50%", "volume 50"), ("set brightness to 70%", "brightness 70"),
         ("turn on the flashlight", "torch on"), ("turn off torch", "torch off"),

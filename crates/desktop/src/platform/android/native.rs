@@ -336,13 +336,29 @@ pub(crate) fn direct(session:&mut Session, gate:&dyn Gate, text:&str) -> Result<
         session.finish(&message);
         return Ok(Some(agent::Outcome { message, ok: true }));
     }
-    if let Some(what) = crate::platform::setting::requested(text) {
+    // "Could you turn it up for me", "awaz badhao".
+    let english = agent::words::normalize(text);
+    let mut ways = agent::opening::less_and_less(text);
+    ways.extend(english.as_deref());
+    if let Some(what) = ways.iter().find_map(|t| crate::platform::setting::requested(t)) {
         session.begin_acting()?;
         let message = run_setting(&what, gate, call)?;
         session.finish(&message);
         return Ok(Some(agent::Outcome { message, ok: true }));
     }
-    let request = if let Some(command) = shortcut(text) {
+    if let Some(down) = ways.iter().find_map(|t| agent::shortcuts::to_an_end(t)).filter(|_| !keep_out::rules().active()) {
+        let (app, window) = front()?;
+        call(json!({"op":"tree","package":app.package,"window":window}))?;
+        let got = call(json!({"op":"edge","package":app.package,"window":window,"down":down}))?;
+        // Without anything that scrolls by itself, looking is needed.
+        if got["found"].as_bool() == Some(true) {
+            session.begin_acting()?;
+            let message = match (got["end"].as_bool(), down) { (Some(true), true) => "At the bottom 👇", (Some(true), false) => "At the top 👆", _ => "It keeps going, so I stopped here." };
+            session.finish(message);
+            return Ok(Some(agent::Outcome { message: message.into(), ok: true }));
+        }
+    }
+    let request = if let Some(command) = shortcut(text).or_else(|| ways.iter().find_map(|t| shortcut(t))) {
         if keep_out::rules().active() { return Err(keep_out::BLOCKED.into()); }
         command
     } else if let Some(name) = agent::early::app(text,&has_app) {
@@ -350,7 +366,12 @@ pub(crate) fn direct(session:&mut Session, gate:&dyn Gate, text:&str) -> Result<
         json!({"op":"open","package":app.package})
     } else { return Ok(None) };
     session.begin_acting()?;
-    let message = dispatch(request, text, session.approve, gate, call)?;
+    let map = request["op"] == "map";
+    let message = match dispatch(request, text, session.approve, gate, call) {
+        // No map on this phone: the web has one.
+        Err(_) if map && gate.check().is_ok() => return Ok(None),
+        done => done?,
+    };
     session.finish(message);
     Ok(Some(agent::Outcome {message:message.into(),ok:true}))
 }

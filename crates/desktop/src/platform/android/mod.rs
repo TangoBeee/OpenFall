@@ -214,17 +214,29 @@ pub(super) fn format_fact(fact: crate::platform::facts::Fact, data: &Value) -> O
 #[cfg(any(test, target_os = "android"))]
 pub(super) fn setting_reply(what: &str) -> String {
     match what.split_once(' ') {
-        Some(("volume", "up")) => "Turned the volume up.".into(),
-        Some(("volume", "down")) => "Turned the volume down.".into(),
         Some(("volume", "mute")) => "Muted the volume.".into(),
         Some(("volume", "unmute")) => "Unmuted the volume.".into(),
+        Some(("volume", v)) if v.starts_with("up") => "Turned the volume up.".into(),
+        Some(("volume", v)) if v.starts_with("down") => "Turned the volume down.".into(),
         Some(("volume", n)) => format!("Volume set to {n}%."),
+        Some(("brightness", "up")) => "Brighter now ☀️".into(),
+        Some(("brightness", "down")) => "Dimmed it 👍".into(),
         Some(("brightness", n)) => format!("Brightness set to {n}%."),
         Some(("torch", s)) => format!("Flashlight is {s}."),
         Some(("quiet", s)) => format!("Do Not Disturb is {s}."),
         Some(("dark", s)) => format!("Dark mode is {s}."),
         Some(("wifi", s)) => format!("Wi-Fi is {s}."),
         Some(("bluetooth", s)) => format!("Bluetooth is {s}."),
+        Some(("rotate", s)) => format!("Auto-rotate is {s}."),
+        Some(("ringer", "normal")) => "Ringing is on again 🔔".into(),
+        Some(("ringer", s)) => format!("Your phone is on {s} 🤫"),
+        Some(("screenshot", _)) => "Took a screenshot 📸".into(),
+        Some(("lock", _)) => "Locked 🔒".into(),
+        Some(("power", _)) => "Here is the power menu, tap what you want 👇".into(),
+        Some(("media", "pause")) => "Paused ⏸️".into(),
+        Some(("media", "play")) => "Playing again ▶️".into(),
+        Some(("media", "next")) => "Next one ⏭️".into(),
+        Some(("media", _)) => "Previous one ⏮️".into(),
         _ => "Updated the setting.".into(),
     }
 }
@@ -236,8 +248,8 @@ pub(super) fn run_setting(what: &str, gate: &dyn Gate, mut call: impl FnMut(Valu
     let mut res = call(json!({"op": "setting", "key": key, "value": value}))?;
     if let Some(right) = res["need_right"].as_str() {
         let prompt = match right {
-            "write_settings" => "Allow Openfall to modify system settings so it can change brightness?",
-            "dnd_access" => "Allow Openfall Do Not Disturb access so it can switch it for you?",
+            "write_settings" => "Allow Openfall to modify system settings so it can change this for you?",
+            "dnd_access" => "Allow Openfall Do Not Disturb access so it can switch that for you?",
             _ => return Err("That setting needs a permission in Android Settings.".into()),
         };
         gate.confirm(prompt, "", prompt)?;
@@ -258,6 +270,9 @@ pub(super) fn run_setting(what: &str, gate: &dyn Gate, mut call: impl FnMut(Valu
         }
         let _ = call(json!({"op": "back"}));
         res = call(json!({"op": "setting", "key": key, "value": value}))?;
+    }
+    if res["silent"].as_bool() == Some(true) {
+        return Ok(if value == "play" { "I found nothing to resume.".into() } else { "Nothing is playing right now.".into() });
     }
     if res["confirmed"].as_bool() == Some(false) {
         return Err("Could not confirm that setting.".into());
@@ -705,11 +720,11 @@ fn shortcut(text: &str) -> Option<Value> {
     let text = raw.trim_end_matches(['.','!']);
     let low = draft.trim_end_matches(['.','!']);
     match low {
-        "go home" => return Some(json!({"op":"home"})),
+        "go home" | "home screen" | "go to the home screen" | "go to home screen" | "show the home screen" | "take me to the home screen" => return Some(json!({"op":"home"})),
         "back" | "go back" => return Some(json!({"op":"back"})),
-        "show recent apps" => return Some(json!({"op":"recents"})),
-        "show notifications" => return Some(json!({"op":"notifications"})),
-        "show quick settings" | "open quick settings" => return Some(json!({"op":"quicksettings"})),
+        "show recent apps" | "recent apps" | "open recent apps" | "show my recent apps" | "show the recent apps" | "show open apps" => return Some(json!({"op":"recents"})),
+        "show notifications" | "notifications" | "show my notifications" | "open notifications" | "open my notifications" | "open the notifications" | "show the notifications" => return Some(json!({"op":"notifications"})),
+        "show quick settings" | "open quick settings" | "quick settings" => return Some(json!({"op":"quicksettings"})),
         "open internet settings" => return Some(json!({"op":"internet"})),
         "open wifi settings" | "open wi-fi settings" | "open wifi" | "open wi-fi" => return Some(json!({"op":"wifi"})),
         "open bluetooth settings" | "open bluetooth" => return Some(json!({"op":"bluetooth"})),
@@ -735,6 +750,13 @@ fn shortcut(text: &str) -> Option<Value> {
     if let Some(time) = ["set alarm for ","set an alarm for ","wake me up at ","wake me at "].iter().find_map(|p| low.strip_prefix(p)) {
         let (hour,minute) = clock(time)?;
         return Some(json!({"op":"alarm","hour":hour,"minute":minute}));
+    }
+    // Any map takes this. From where and by what is for the map, or for the model where it was said.
+    if let Some(place) = ["directions to ", "get directions to ", "show directions to ", "show me directions to ", "show me the way to "].iter().find_map(|p| low.strip_prefix(p)) {
+        let words: Vec<&str> = place.split_whitespace().collect();
+        if words.is_empty() || words.len() > 8 || place.len() > 80 || matches!(place, "it" | "there" | "home" | "work" | "here" | "my home" | "my work" | "my office")
+            || words.iter().any(|w| matches!(*w, "and" | "then" | "from" | "by" | "via" | "nearest" | "closest" | "that" | "his" | "her" | "their" | "'s")) || place.contains(['?', '"', ',']) { return None; }
+        return Some(json!({"op":"map","place":&text[text.len() - place.len()..]}));
     }
     let (verb, arg) = text.split_once(' ')?;
     match verb.to_ascii_lowercase().as_str() {
@@ -771,6 +793,13 @@ fn exact_intents_only() {
         json!({"op":"drafttext","number":"+1234567","text":"See you soon!"}));
     assert!(shortcut("Send a text to +1234567 saying See you soon").is_none());
     assert_eq!(shortcut("Show quick settings!").unwrap()["op"], "quicksettings");
+    for (words, op) in [("recent apps","recents"),("show my notifications","notifications"),("Go to the home screen.","home"),("quick settings","quicksettings")] {
+        assert_eq!(shortcut(words).unwrap()["op"], op, "{words}");
+    }
+    assert_eq!(shortcut("Directions to the Central Museum.").unwrap(), json!({"op":"map","place":"the Central Museum"}));
+    for s in ["directions to work", "directions to ana from here", "directions to the nearest pharmacy", "directions to the museum and call ana", "directions to", "home", "show notifications from ana"] {
+        assert!(shortcut(s).is_none(), "{s}");
+    }
     for s in ["set a timer for 0 seconds", "set a timer for 25 hours", "set a timer for 3 minutes then call", "set a timer for 4294967295 hours"] {
         assert!(shortcut(s).is_none());
     }
@@ -787,6 +816,7 @@ fn dispatch(request:Value, text:&str, approve:Approve, gate:&dyn Gate, send:impl
         Some("dial") => ("The number is ready, tap call when you want 📞",true),
         Some("share") => ("Choose where to share it 👇",true),
         Some("open") => ("Opening it 👍",false),
+        Some("map") => ("Here is the way 🗺️",false),
         Some("recordscreen") => ("Recording the screen.",false),
         Some(key) if system_key(key).is_some() => ("Opened.",false),
         _ => return Err(BLOCK.into()),

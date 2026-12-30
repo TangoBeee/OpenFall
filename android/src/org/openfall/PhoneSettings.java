@@ -10,6 +10,7 @@ import android.media.AudioManager;
 import android.net.Uri;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import java.util.Locale;
@@ -72,6 +73,12 @@ final class PhoneSettings {
             case "volume": return volume(service, value);
             case "brightness": return brightness(service, value);
             case "torch": return torch(service, value);
+            case "rotate": return rotate(service, value);
+            case "ringer": return ringer(service, value);
+            case "media": return media(service, value, stopped);
+            case "screenshot": return press(service, AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT);
+            case "lock": return press(service, AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN);
+            case "power": return press(service, AccessibilityService.GLOBAL_ACTION_POWER_DIALOG);
             case "quiet": return quiet(service, value);
             case "wifi": return togglePanel(service, Settings.ACTION_WIFI_SETTINGS,
                 new String[]{"use wi-fi", "wi-fi", "wifi"}, "on".equals(value), stopped);
@@ -83,10 +90,69 @@ final class PhoneSettings {
         }
     }
 
+    private static JSONObject press(Hands service, int action) throws Exception {
+        return service.performGlobalAction(action) ? ok(new JSONObject().put("confirmed", true)) : error("unavailable");
+    }
+
+    /** The key of a headset: it reaches whatever plays, or what played last. Nothing is started that did not play. */
+    private static JSONObject media(Hands service, String value, BooleanSupplier stopped) throws Exception {
+        AudioManager am = service.getSystemService(AudioManager.class);
+        if (am == null) return error("unavailable");
+        boolean play = "play".equals(value), pause = "pause".equals(value);
+        if (!play && !am.isMusicActive()) return ok(new JSONObject().put("silent", true));
+        if (play && am.isMusicActive()) return ok(new JSONObject().put("confirmed", true));
+        int key = play ? KeyEvent.KEYCODE_MEDIA_PLAY : pause ? KeyEvent.KEYCODE_MEDIA_PAUSE
+            : "next".equals(value) ? KeyEvent.KEYCODE_MEDIA_NEXT : KeyEvent.KEYCODE_MEDIA_PREVIOUS;
+        am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, key));
+        am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, key));
+        if (!play && !pause) return ok(new JSONObject().put("confirmed", true));
+        long end = SystemClock.uptimeMillis() + 2000;
+        while (am.isMusicActive() != play && SystemClock.uptimeMillis() < end && !stopped.getAsBoolean()) SystemClock.sleep(50);
+        boolean done = am.isMusicActive() == play;
+        return ok(play && !done ? new JSONObject().put("silent", true) : new JSONObject().put("confirmed", done));
+    }
+
+    private static JSONObject rotate(Hands service, String value) throws Exception {
+        if (!Settings.System.canWrite(service)) return ok(new JSONObject().put("need_right", "write_settings"));
+        int want = "on".equals(value) ? 1 : 0;
+        Settings.System.putInt(service.getContentResolver(), Settings.System.ACCELEROMETER_ROTATION, want);
+        return ok(new JSONObject().put("confirmed",
+            Settings.System.getInt(service.getContentResolver(), Settings.System.ACCELEROMETER_ROTATION, -1) == want));
+    }
+
+    private static JSONObject ringer(Hands service, String value) throws Exception {
+        AudioManager am = service.getSystemService(AudioManager.class);
+        NotificationManager nm = service.getSystemService(NotificationManager.class);
+        if (am == null || nm == null) return error("unavailable");
+        int want = "silent".equals(value) ? AudioManager.RINGER_MODE_SILENT
+            : "vibrate".equals(value) ? AudioManager.RINGER_MODE_VIBRATE : AudioManager.RINGER_MODE_NORMAL;
+        // Into silence and out of it needs the same right as Do Not Disturb.
+        if (am.getRingerMode() != want && !nm.isNotificationPolicyAccessGranted()
+                && (want == AudioManager.RINGER_MODE_SILENT || am.getRingerMode() == AudioManager.RINGER_MODE_SILENT))
+            return ok(new JSONObject().put("need_right", "dnd_access"));
+        am.setRingerMode(want);
+        long end = SystemClock.uptimeMillis() + 1000;
+        while (am.getRingerMode() != want && SystemClock.uptimeMillis() < end) SystemClock.sleep(50);
+        return ok(new JSONObject().put("confirmed", am.getRingerMode() == want));
+    }
+
     private static JSONObject volume(Hands service, String value) throws Exception {
         AudioManager am = service.getSystemService(AudioManager.class);
         if (am == null) return error("unavailable");
         int stream = AudioManager.STREAM_MUSIC;
+        if (value.startsWith("up ") || value.startsWith("down ")) {
+            boolean up = value.startsWith("up ");
+            int by, max = am.getStreamMaxVolume(stream);
+            try { by = Integer.parseInt(value.substring(value.indexOf(' ') + 1)); }
+            catch (NumberFormatException bad) { return error("failed"); }
+            if (by < 1 || by > 100 || max <= 0) return error("failed");
+            // Phones have some 15 steps: at least one of them, or nothing would be heard.
+            int steps = Math.max(1, Math.round(max * by / 100f)), now = am.getStreamVolume(stream);
+            int want = Math.max(am.getStreamMinVolume(stream), Math.min(max, up ? now + steps : now - steps));
+            if (up) am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0);
+            am.setStreamVolume(stream, want, AudioManager.FLAG_SHOW_UI);
+            return ok(new JSONObject().put("confirmed", am.getStreamVolume(stream) == want));
+        }
         switch (value) {
             case "up":
                 am.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI);
@@ -117,8 +183,13 @@ final class PhoneSettings {
 
     private static JSONObject brightness(Hands service, String value) throws Exception {
         int pct;
-        try { pct = Integer.parseInt(value); }
-        catch (NumberFormatException bad) { return error("failed"); }
+        if ("up".equals(value) || "down".equals(value)) {
+            int now = Settings.System.getInt(service.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128);
+            pct = Math.max(2, Math.min(100, Math.round(now * 100f / 255f) + ("up".equals(value) ? 20 : -20)));
+        } else {
+            try { pct = Integer.parseInt(value); }
+            catch (NumberFormatException bad) { return error("failed"); }
+        }
         if (pct < 1 || pct > 100) return error("failed");
         if (!Settings.System.canWrite(service)) {
             return ok(new JSONObject().put("need_right", "write_settings"));

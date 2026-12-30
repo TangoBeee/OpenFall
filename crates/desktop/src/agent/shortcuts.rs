@@ -1106,6 +1106,9 @@ mod tests {
 
     #[test]
     fn how_far_it_scrolls() {
+        for (said, down) in [("scroll to the bottom", Some(true)), ("Go to the top of the page.", Some(false)), ("scroll all the way down", Some(true)), ("scroll down", None), ("scroll to the comments", None)] {
+            assert_eq!(super::to_an_end(said), down, "{said}");
+        }
         use Way::*;
         for (said, way) in [("scroll", Down(1)), ("scroll down", Down(1)), ("scroll down a bit", Down(0)), ("scroll a little bit down", Down(0)), ("scroll down just a little more", Down(0)), ("scroll up slightly", Up(0)), ("scroll down half a page", Down(0)), ("scroll down some more", Down(2)), ("scroll down a lot", Down(4)),
             ("scroll down twice", Down(2)), ("scroll down two pages", Down(2)), ("scroll up 3 times", Up(3)), ("scroll down 3", Down(3)), ("scroll it down again", Down(1)), ("page up", Up(1)), ("scroll down one page", Down(1)), ("scroll down 50 pages", Down(10)),
@@ -1249,3 +1252,8 @@ pub(crate) fn volume_setting(said: &str) -> Option<String> {
     })
 }
 pub(crate) fn volume_request(said: &str) -> bool { cfg!(target_os = "macos") && sound(&light(said)).is_some() }
+/// "Scroll to the bottom": true for the bottom, false for the top.
+#[cfg(any(test, target_os = "android"))]
+pub(crate) fn to_an_end(said: &str) -> Option<bool> {
+    match scrolled(&plain(said).to_lowercase())? { Way::Top => Some(false), Way::Bottom => Some(true), _ => None }
+}

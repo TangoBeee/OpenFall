@@ -289,6 +289,14 @@ public final class Check extends BroadcastReceiver {
         tree = reply.getJSONObject("data");
     }
 
+    private void toEdge(boolean down) throws Exception {
+        long start = SystemClock.uptimeMillis();
+        JSONObject got = call(request("edge").put("down", down));
+        need(got.optBoolean("ok") && got.getJSONObject("data").optBoolean("found") && got.getJSONObject("data").optBoolean("end"), "to an end " + down + ": " + got);
+        Log.i(TAG, "edge " + down + " " + (SystemClock.uptimeMillis() - start) + " ms");
+        read();
+    }
+
     private JSONObject findOrNull(String name) throws Exception {
         JSONArray nodes = tree.getJSONArray("nodes");
         for (int i = 0; i < nodes.length(); ++i) {
@@ -375,6 +383,23 @@ public final class Check extends BroadcastReceiver {
             need(v.optBoolean("ok") && v.getJSONObject("data").optBoolean("confirmed"), "volume 50 failed: " + v);
             JSONObject vup = call(new JSONObject().put("op", "setting").put("key", "volume").put("value", "up"));
             need(vup.optBoolean("ok"), "volume up failed: " + vup);
+            for (String way : new String[]{"up 12", "down 12"}) {
+                JSONObject by = call(new JSONObject().put("op", "setting").put("key", "volume").put("value", way));
+                need(by.optBoolean("ok") && by.getJSONObject("data").optBoolean("confirmed"), "volume " + way + " failed: " + by);
+            }
+            for (String way : new String[]{"pause", "next", "play"}) {
+                JSONObject m = call(new JSONObject().put("op", "setting").put("key", "media").put("value", way));
+                need(m.optBoolean("ok") && m.getJSONObject("data").optBoolean("silent"), "media " + way + " in silence: " + m);
+            }
+            JSONObject turn = call(new JSONObject().put("op", "setting").put("key", "rotate").put("value", "on"));
+            need(turn.optBoolean("ok") && (turn.getJSONObject("data").optBoolean("confirmed")
+                || "write_settings".equals(turn.getJSONObject("data").optString("need_right"))), "rotate failed: " + turn);
+            JSONObject ring = call(new JSONObject().put("op", "setting").put("key", "ringer").put("value", "vibrate"));
+            need(ring.optBoolean("ok") && ring.getJSONObject("data").optBoolean("confirmed"), "vibrate failed: " + ring);
+            ring = call(new JSONObject().put("op", "setting").put("key", "ringer").put("value", "normal"));
+            need(ring.optBoolean("ok") && ring.getJSONObject("data").optBoolean("confirmed"), "ringing again failed: " + ring);
+            JSONObject shot = call(new JSONObject().put("op", "setting").put("key", "screenshot").put("value", "screen"));
+            need(shot.optBoolean("ok"), "screenshot failed: " + shot);
             JSONObject b = call(new JSONObject().put("op", "setting").put("key", "brightness").put("value", "60"));
             need(b.optBoolean("ok") && (b.getJSONObject("data").optBoolean("confirmed")
                 || "write_settings".equals(b.getJSONObject("data").optString("need_right"))), "brightness failed: " + b);
@@ -705,11 +730,19 @@ public final class Check extends BroadcastReceiver {
                 }
                 need(reached, "did not reach End after scrolling long list");
                 need(tree.getInt("above") > 0, "the end of a list has something above it");
+                toEdge(false);
+                need(findOrNull("End") == null && tree.getInt("above") == 0, "not at the top of the list");
+                toEdge(true);
+                need(findOrNull("End") != null, "not at the bottom of the list");
                 break;
             }
             case "web": {
                 // The browser builds its tree after the page is drawn.
                 for (int i = 0; i < 30 && (findOrNull("Straw hat 1") == null || !tree.getBoolean("complete") || tree.getInt("below") <= 100); i++) { SystemClock.sleep(200); read(); }
+                toEdge(true);
+                need(findOrNull("Straw hat 1") == null && tree.getInt("above") > 100, "not at the bottom of the page: " + tree.getInt("above") + "/" + tree.getInt("below"));
+                toEdge(false);
+                need(findOrNull("Straw hat 1") != null, "not at the top of the page");
                 need("link".equals(find("Straw hat 1").getString("role")), "a link is not called one: " + find("Straw hat 1"));
                 need(findOrNull("Straw hat 333") == null && tree.getInt("below") > 100 && tree.getInt("above") == 0
                     && tree.getBoolean("complete"), "out of view: " + tree.getInt("above") + "/" + tree.getInt("below") + " complete " + tree.getBoolean("complete"));

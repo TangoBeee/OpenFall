@@ -6,7 +6,7 @@
 
 Openfall is a free, open source computer agent for Mac, Windows and Linux. It lets the AI you already use work on your computer, with a cursor of its own that you can watch. You say or type what you want, and it does the clicking and typing in your real apps and your own browser.
 
-It is a small local program, free and open source. The thinking is done by the AI you choose: Codex or Claude Code with your own sign-in, your own OpenAI, Anthropic, Gemini or OpenRouter key, or a model on your computer through Ollama or LM Studio.
+It is a small local program, free and open source. The thinking is done by the AI you choose: your ChatGPT plan, Codex or Claude Code with your own sign-in, your own OpenAI, Anthropic, Gemini or OpenRouter key, or a model on your computer through Ollama or LM Studio.
 
 **[Download](../../releases/latest)** · [Website](https://openfall.app) · [Guide](docs/guide.md) · [Safety](SECURITY.md)
 

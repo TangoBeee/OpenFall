@@ -1744,6 +1744,11 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             (ending, settled) = (None, settled + 1);
             feedback.push("(not asked: the request itself is the yes to that. Do it now, for every one that is meant, and ask no more.)".into());
         }
+        // In the cart, before the checkout: the button that places the order asks them itself, once.
+        if !halted && settled < 3 && session.mode == Mode::Run && !gate.waiting() && ending.as_ref().is_some_and(|(_, text)| guard::asks_too_early(text, request, &session.rows())) && session.order_button().is_none() {
+            (ending, settled) = (None, settled + 1);
+            feedback.push("(not asked here: go on to the checkout, up to the button that places the order. Pressing it asks the person by itself, with the total.)".into());
+        }
         // The computer wants a press or a password that only they can give: they are told, and it goes on by itself then.
         if !halted && pressed_by_them < 3 && session.mode == Mode::Run && !gate.waiting() && ending.as_ref().is_some_and(|(_, text)| (guard::for_the_computer(text) || guard::for_a_person(text) && !guard::never_submits(request)) && !guard::starts_anew(text)) {
             let text = scrub(ending.as_ref().unwrap().1.clone());

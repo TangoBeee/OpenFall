@@ -1717,6 +1717,23 @@ fn the_checkout_is_a_part_of_ordering() {
     assert!(!asks_leave("Only Approve and Decline are here, no Delete. Should I Decline it instead? Declining notifies her, and I can't remove it outright.", "delete Asha's request"));
 }
 
+/// "Two are in the cart. Shall I place the order?", while the checkout is still to come.
+pub fn asks_too_early(text: &str, request: &str, rows: &[String]) -> bool {
+    asks_to_pay(text, request)
+        && !last_question(text).is_some_and(|q| words(&q.to_lowercase()).any(|w| matches!(w, "card" | "address" | "deliver" | "delivery" | "which" | "or" | "sign" | "login" | "log" | "instead")))
+        && rows.iter().any(|r| matches!(r.split_whitespace().nth(1), Some("button" | "link")) && r.split('"').nth(1).is_some_and(|n| {
+            let n = n.to_lowercase();
+            n.len() < 40 && ["checkout", "check out", "proceed to buy"].iter().any(|k| n.contains(k))
+        }))
+}
+#[test]
+fn the_order_is_asked_about_once() {
+    let cart = vec!["#5 button \"Proceed to buy\"".to_string()];
+    let asks = "Your cart has 2 striped t-shirts at ₹349 each (₹698 total). Should I go ahead and place the order?";
+    assert!(asks_too_early(asks, "order two striped t-shirts", &cart) && !asks_too_early(asks, "order two striped t-shirts", &[]));
+    assert!(!asks_too_early(asks, "add two striped t-shirts to my cart", &cart));
+    assert!(!asks_too_early("It is ₹900 more than you said. Should I order the blue one instead?", "order two striped t-shirts", &cart));
+}
 /// "It is in the cart for ₹349. Shall I place the order?", when it is to be ordered. Auto mode takes the
 /// request for the yes to that, too.
 pub fn asks_to_pay(text: &str, request: &str) -> bool {

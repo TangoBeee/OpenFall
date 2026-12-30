@@ -996,6 +996,18 @@ fn ordinary_right_ends_cost_no_extra_turn() {
     }
 }
 
+/// Two questions about one order are one too many: the button that places it asks.
+#[test]
+fn an_order_is_not_asked_about_in_the_cart() {
+    let (w, out, p) = scripted("buy the raspberry pi 5 board", World { app: "Firefox".into(), page: "cart".into(), cart: vec![("Raspberry Pi 5 8GB board".into(), 8999)], ..Default::default() }, vec![
+        "ask \"It is in the cart for ₹8999. Should I go ahead and place the order?\"",
+        "click \"Proceed to buy\"",
+        "click \"Place order\"",
+        "done \"Your order is placed.\"",
+    ]);
+    assert!(out.ok && w.page == "ordered" && p.len() <= 4 && p[1].contains("asks the person by itself"), "{} {p:?}", out.message);
+}
+
 /// Wrong ends must still be sent back even after relaxing false positives.
 #[test]
 fn wrong_ends_are_still_sent_back() {

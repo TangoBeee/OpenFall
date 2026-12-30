@@ -222,7 +222,6 @@ extension Composer {
       offers = false
       giveBack()
       if yes { setAuto(true) } else { show("Auto mode stays off.") }
-      onAuto()
     }
   }
   func setAuto(_ on: Bool) {
@@ -235,7 +234,6 @@ extension Composer {
     log(word)
     layout()
     show(on ? "Auto mode is on ⚡️ I won’t ask any more" : "Auto mode is off 👍 I ask before risky steps again")
-    onAuto()
   }
   static func write(_ line: String, to pipe: Pipe) { try? pipe.fileHandleForWriting.write(contentsOf: Data((line + "\n").utf8)) }
 }

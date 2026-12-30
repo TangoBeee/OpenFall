@@ -361,7 +361,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     }
   }
   /// The window that asks about auto mode is open, and who wants to know when the switch changes.
-  var offers = false, onAuto: () -> Void = {}
+  var offers = false
   /// The one line of text. The island shows it when it says something, and the open field while it is empty.
   func placeholder(_ text: String, filler: Bool = false, shortcutHint: Bool = false) {
     self.shortcutHint = shortcutHint

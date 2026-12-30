@@ -1719,14 +1719,22 @@ extension Composer {
       let sharp = Film(guide.layer!, on: Guide.size, .black)
       try sharp.keep("build/look/tour-" + name + "-page.png", at: CACurrentMediaTime())
     }
-    let start = CACurrentMediaTime(), demo = Demo(frame: NSRect(x: 0, y: 0, width: Guide.size.width, height: 338))
+    let start = CACurrentMediaTime(), demo = Demo(.job)
     try Film(demo.layer!, on: demo.frame.size, .black, sharp: 1).sheet("demo", from: start, every(0.35, 30), across: 5)
     // From the window up to the island.
     let flown = CACurrentMediaTime(), long = ghost.fly(from: NSPoint(x: 756, y: 720), to: NSPoint(x: 756, y: 920)), stage = ghost.panel.contentView!
     try Film(stage.layer!, on: stage.frame.size, NSColor(srgbRed: 0.86, green: 0.89, blue: 0.93, alpha: 1)).sheet("tour-flight", from: flown, every(long / 14, 16), across: 8)
     ghost.clear()
+    let looks = NSApp.appearance
+    defer { NSApp.appearance = looks }
     know(some(["openai", "codex", "claude"]))
-    try shoot("hello", from: nil, .hello)
+    NSApp.appearance = NSAppearance(named: .darkAqua)
+    try shoot("hello-dark", from: nil, .hello, way: false) { settle(4.5) }
+    try shoot("access-dark", from: .hello, .access, way: false) { renderAccess(none(1)) }
+    try shoot("brain-dark", from: .access, .brain, way: false)
+    try shoot("trial-dark", from: .brain, .trial, way: false)
+    NSApp.appearance = NSAppearance(named: .aqua)
+    try shoot("hello", from: nil, .hello) { settle(4.5) }
     try shoot("access", from: .hello, .access) { renderAccess(none(1)) }
     try shoot("brain", from: .access, .brain)
     try shoot("trial", from: .brain, .trial) { (accessPanel!.contentView as! Guide).page.trials.first?.done() }
@@ -2751,6 +2759,7 @@ extension Composer {
     func rows(_ on: Set<String>) -> [(String, String, Bool)] { accessRows.map { ($0.0, $0.1, on.contains($0.1)) } }
     func ai(_ id: String, _ name: String, _ ready: Bool = true) -> AgentChoice { AgentChoice(id: id, name: name, route: id == "local" ? "local" : "builtin", available: ready, models: [], hint: nil, usual: nil) }
     func label(_ button: NSButton) -> String { button.accessibilityLabel() ?? "" }
+    func low() -> CGFloat { guide.page.subviews.filter { !($0 is Demo) }.map(\.frame.maxY).max()! }
     let local = ai("local", "Direct commands only")
     // An engine for these checks: it says how a request ends, after a moment.
     let runner = checkRunner(), paper = runner.path + ".asked"
@@ -2759,8 +2768,8 @@ extension Composer {
       #!/bin/sh
       while IFS= read -r line; do
         case "$line" in
-          "What is"*) echo "$line" >> '\(paper)'; sleep 0.4; printf '\\001from \\n' >&2; echo 441; exit 0;;
-          "Open Calc"*) echo "$line" >> '\(paper)'; sleep 0.2; echo "That did not work"; exit 1;;
+          "Explain"*) echo "$line" >> '\(paper)'; sleep 0.4; printf '\\001from \\n' >&2; echo 441; exit 0;;
+          "Compare"*) echo "$line" >> '\(paper)'; sleep 0.2; echo "That did not work"; exit 1;;
           "Paint"*) echo "$line" >> '\(paper)'; [ -f '\(paper).ai' ] && { echo "Painted"; exit 0; }; printf '\\001needs-ai again\n' >&2; echo "OpenAI refused your key. Put in a new one, or pick another AI." >&2; exit 1;;
           "Send"*) echo "$line" >> '\(paper)'; printf '\\001needs-ai\n' >&2; echo "OpenAI refused your key. Put in a new one, or pick another AI." >&2; exit 1;;
           "type"*) echo "$line" >> '\(paper)'; echo "Enable Accessibility for desktop control." >&2; exit 77;;
@@ -2771,7 +2780,7 @@ extension Composer {
     Composer.testEngine = nil
     let before = UserDefaults.standard.string(forKey: "openfall.agent")
     defer { Composer.testEngine = { nil }; if let before { UserDefaults.standard.set(before, forKey: "openfall.agent") } else { UserDefaults.standard.removeObject(forKey: "openfall.agent") } }
-    for key in ["openfall.setup.step", "openfall.setup.tour", "openfall.welcome.v2", "openfall.auto"] { setupDefaults.removeObject(forKey: key) }
+    for key in ["openfall.setup.step", "openfall.setup.tour", "openfall.welcome.v3", "openfall.auto"] { setupDefaults.removeObject(forKey: key) }
     Self.lacks = true
     know([ai("openai", "OpenAI API"), ai("codex", "Codex"), ai("chatgpt", "ChatGPT", false), ai("claude", "Claude Code", false), local])
     chooseAuto()
@@ -2797,6 +2806,7 @@ extension Composer {
     renderAccess(rows(["Accessibility", "ScreenCapture"]))
     precondition(label(guide.next) == "Continue" && guide.next.look == .main && guide.page.permits.map(\.allow.isHidden) == [true, true, false, false])
     precondition(guide.page.permits[0].accessibilityLabel() == "Accessibility, allowed")
+    precondition(low() <= Page.floor && guide.page.picture!.scene == .permit("Screen Recording", on: true))
 
     // Which AI: the best one that is ready, or the one that is pressed.
     press(guide.next)
@@ -2817,8 +2827,7 @@ extension Composer {
     let menu = NSMenuItem(); menu.representedObject = "ollama"; chooseAgent(menu)
     present(.brain)
     precondition(guide.page.choices.map(\.id) == ["auto", "codex", "claude", "ollama"] && picked() == ["ollama"], "the one from the menu is there too")
-    let low = guide.page.subviews.map(\.frame.maxY).max()!
-    precondition(low <= guide.page.frame.height, "\(low) of \(guide.page.frame.height)")
+    precondition(low() <= Page.floor, "\(low()) of \(Page.floor)")
     chooseAuto()
     know([ai("codex", "Codex", false), local])
     present(.brain)
@@ -2842,14 +2851,6 @@ extension Composer {
     patient { run == nil }
     settle(0.05)
     precondition(!tries[1].went && opened && bubble.text.contains("did not work"), "no tick for what did not work")
-    // Auto mode is one switch, wherever it is turned.
-    precondition(guide.page.auto!.on == false)
-    setAuto(true)
-    precondition(guide.page.auto!.on)
-    press(guide.page.auto!)
-    precondition(!auto && !guide.page.auto!.on, "off is one click")
-    precondition(notice.isUp && notice.text.hasPrefix("Auto mode is off"))
-
     // A request that needs what is not allowed yet: that page, and then the request is there again.
     sendRequest("type hello", spoken: false)
     patient { run == nil }
@@ -2869,7 +2870,7 @@ extension Composer {
     patient { run == nil }
     settle(0.05)
     precondition(step == .brain && touring && opened && guide.page.subtitle!.stringValue.contains("refused your key") && label(guide.next) == "Try again" && asked("Paint") == 1, label(guide.next))
-    precondition(guide.page.subviews.map(\.frame.maxY).max()! <= guide.page.frame.height)
+    precondition(low() <= Page.floor, "\(low()) of \(Page.floor)")
     // One that is no good says so there, and nothing goes on.
     keyCame(nil, "Gemini refused this key. Copy it again and paste it whole.")
     precondition(step == .brain && guide.page.subtitle!.stringValue.contains("Copy it again") && run == nil && afterBrain != nil)
@@ -2906,7 +2907,7 @@ extension Composer {
     // The red button, and Done, end it. Nothing of it comes again.
     _ = windowShouldClose(accessPanel!)
     settle(0.3)
-    precondition(accessPanel == nil && panel.isVisible && accessTimer == nil && setupDefaults.object(forKey: "openfall.setup.step") == nil && setupDefaults.bool(forKey: "openfall.welcome.v2"))
+    precondition(accessPanel == nil && panel.isVisible && accessTimer == nil && setupDefaults.object(forKey: "openfall.setup.step") == nil && setupDefaults.bool(forKey: "openfall.welcome.v3"))
     Self.lacks = false
     vanish()
     restoreSetup()
@@ -2966,7 +2967,7 @@ extension Composer {
     precondition(gone == nil)
     precondition(film == nil)
     let asked = (try? String(contentsOfFile: paper, encoding: .utf8)) ?? ""
-    precondition(asked == "What is 18% of 2450?\nOpen Calculator\ntype hello\nPaint a door\nPaint a door\nSend the drawing\n", asked)
+    precondition(asked == "Explain how an eclipse works\nCompare this year’s three best films\ntype hello\nPaint a door\nPaint a door\nSend the drawing\n", asked)
   }
   func checkResume() {
     restoreSetup()
@@ -2987,7 +2988,7 @@ extension Composer {
 
   /// Auto mode: only a click in its window switches it on, a word ends it, and the engine hears of both.
   func checkAuto() {
-    var time = 100_000.0, windows: [NSAlert] = [], click = false, changes = 0
+    var time = 100_000.0, windows: [NSAlert] = [], click = false
     Ear.clock = { time }
     Composer.attended = { true }
     Composer.allowed = { true }
@@ -2998,7 +2999,6 @@ extension Composer {
     agents = try! JSONDecoder().decode([AgentChoice].self, from: Data(Self.sampleAgents.utf8))
     agent = "test"
     finishAccess()
-    onAuto = { changes += 1 }
     precondition(!auto && !island.auto, "nobody has it who did not want it")
 
     for said in ["auto mode on", "Turn on auto mode.", "Openfall, turn on auto mode", "switch to auto mode please", "enable automatic mode", "go into auto mode", "automode on", "auto-mode on", "auto mode chalu karo", "Auto mode", "can you turn on auto mode", "I want auto mode"] {
@@ -3028,7 +3028,7 @@ extension Composer {
     precondition(windows.count == 2 && !auto && testVoiceSubmissions.isEmpty && listening, "\(windows.count) \(testVoiceSubmissions)")
     precondition(row().state == .off && row().isEnabled && row().action == #selector(toggleAuto))
     toggleAuto(); toggleAuto(); settle(0.05)
-    precondition(windows.count == 3 && !auto && changes == 3, "one window at a time")
+    precondition(windows.count == 3 && !auto, "one window at a time")
     // A click, and it is on: to be seen, and kept for the next time.
     click = true
     toggleAuto(); settle(0.05)
@@ -3097,7 +3097,6 @@ extension Composer {
     precondition(!late(4000, "Slack"), "where they were then is long gone")
     setAuto(false)
     setupDefaults.removeObject(forKey: "openfall.auto")
-    onAuto = {}
     escape()
     checkBackgroundCards()
     checkBoard()

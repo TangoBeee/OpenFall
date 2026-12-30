@@ -20,7 +20,6 @@ extension Composer {
     }
     dropWarm()
     setupDefaults.set(!automatic, forKey: "openfall.automatic")
-    onAuto()
     resetAutomatic()
   }
 
@@ -30,7 +29,6 @@ extension Composer {
     guard !automatic, warmable.contains(agent) else { return }
     dropWarm()
     setupDefaults.set(true, forKey: "openfall.automatic")
-    onAuto()
     resetAutomatic()
     refreshMenuState()
   }

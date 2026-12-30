@@ -902,7 +902,7 @@ impl Each {
         // Or it pressed "Accept" for one after the other on one page, and there is one more. Where each has
         // a page of its own, one that was left out has such a button as well.
         if !self.several() || self.all.len() > 1 { return None; }
-        let more = self.pressed.iter().filter(|p| p.2.len() > 1).find_map(|(role, name, beside)| {
+        let more = self.pressed.iter().filter(|p| p.2.len() > 1 || self.words.contains(&p.1.to_lowercase().as_str())).find_map(|(role, name, beside)| {
             let kind = common(&self.request, beside);
             // "Every newsletter", and each one that was archived says so: the rent receipt beneath them is none.
             // A row that was already pressed and keeps its button is not left over.

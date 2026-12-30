@@ -1843,7 +1843,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             if !menu_told { (ending, menu_told) = (None, true); feedback.push(ITS_MENU.into()); }
         }
         // Written, and never sent: then nobody can answer it, and it is no "told Ana" either.
-        if !halted && stands_there < 2 && session.mode == Mode::Run && (awaits || ending.as_ref().is_some_and(|(done, text)| *done && !guard::gave_up(text) && !text.contains('?') && guard::wants_sent(request) && !guard::only_drafts(request))) && session.unsent() {
+        if !halted && stands_there < 2 && session.mode == Mode::Run && (awaits || ending.as_ref().is_some_and(|(done, text)| *done && !guard::gave_up(text) && (!text.contains('?') || guard::says_sent(text)) && guard::wants_sent(request) && !guard::only_drafts(request))) && session.unsent() {
             stands_there += 1;
             (awaits, ending) = (false, None);
             feedback.push("(not yet: what you wrote still stands in its field, so it was not sent. Send it now with key enter or its send button, then go on.)".into());
@@ -1968,6 +1968,10 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 feedback.push(format!("(before this counts: the page goes on further down, and more games may stand there. Write scroll down and look; play those that are left. {})", play::played(session)));
             // Some of those that are meant were forgotten.
             } else if let Some(more) = (done && !halted && session.mode == Mode::Run && !gate.waiting()).then(|| each.refuses(session, &text)).flatten() {
+                if unverified > 0 && !audited {
+                    audited = true;
+                    feedback.push("(Some steps failed. Check which ones still need doing.)".into());
+                }
                 feedback.push(more);
             // A question about the world, and it has not even looked: that much code can do itself.
             } else if done && !halted && !tried && !show_only && searched == 0 && question && (guard::next_step(&text) || guard::gave_up(&text)) && guard::of_the_world_too(request) && session.mode == Mode::Run {
@@ -1978,7 +1982,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             } else if done && !halted && !audited && unverified > 0 && turn > 0
                 // A verified step worked after the failure, or it was already found nowhere on the page.
                 // With several parts, the step that worked may have been for another one.
-                && !(ran == 0 && failed + 2 <= turn && worked.0 > failed) && !(guard::parts(request) < 2 && !guard::many(request) && (did && failed < turn || ran == 0 && verified > 0 && worked.0 > failed)) && !(session.nowhere && ran == 0) && !(searched > 0 && nothing) && session.mode == Mode::Run {
+                && !(guard::parts(request) < 2 && !guard::many(request) && (did && failed < turn || ran == 0 && verified > 0 && worked.0 > failed)) && !(session.nowhere && ran == 0 && (nothing || guard::no_button(&text))) && !(searched > 0 && nothing) && session.mode == Mode::Run {
                 // Runs with failed steps are where a wrong "done" comes from: check it once.
                 audited = true;
                 feedback.push(format!("(before this counts: some steps failed. The request was: {request:?}. If the elements below show that all of it is done, call done again with no steps; otherwise do the rest.)"));

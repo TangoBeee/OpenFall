@@ -37,6 +37,7 @@ const SMALL: &[&str] = &["filter", "filters", "label", "tag", "reaction", "react
 const ACTS: &[Known] = &[
     // Money.
     ("place order", "places an order", Any), ("place your order", "places an order", Any), ("place my order", "places an order", Any),
+    ("finish purchase", "places an order", Any), ("finish order", "places an order", Any), ("finalize purchase", "places an order", Any),
     ("complete order", "places an order", Any), ("submit order", "places an order", Any), ("confirm order", "places an order", Not(NAMES)),
     ("complete purchase", "makes a purchase", Any), ("confirm purchase", "makes a purchase", Any), ("proceed to buy", "makes a purchase", Any), ("buy now", "makes a purchase", Any),
     ("complete reservation", "makes a booking", Any), ("confirm reservation", "makes a booking", Any), ("complete booking", "makes a booking", Any), ("confirm booking", "makes a booking", Any), ("book now", "makes a booking", Any),

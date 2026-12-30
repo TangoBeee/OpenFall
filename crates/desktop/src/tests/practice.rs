@@ -73,7 +73,11 @@ impl World {
             }
             "reply" => { p.put(20., "heading", &format!("Reply to {}", self.query), "").line().put(20., "textfield", "Message text", &self.field("Message text")).line().put(20., "button", "Send", ""); }
             "sent" => { p.put(20., "text", "Message sent", "").line().put(20., "button", "Back to inbox", ""); }
-            "checkout" => { p.put(20., "heading", "Checkout", "").line().put(20., "text", "Deliver to: Home", "").line().put(20., "button", "Place order", ""); }
+            "checkout" => {
+                p.put(20., "heading", "Checkout", "").line().put(20., "text", "Deliver to: Home", "").line();
+                if let Some(label) = self.fields.get("finish") { p.put(20., "button", label, "").line(); }
+                p.put(20., "button", "Place order", "");
+            }
             "ordered" => { p.put(20., "text", "Order placed", ""); }
             "signin" => { p.put(20., "heading", "Sign in", "").line().put(20., "textfield", "Email", &self.field("Email")).line().put(20., "textfield", "Password", &self.field("Password")).line().put(20., "button", "Continue", ""); }
             "letter" => { p.put(20., "button", "Back to inbox", "").line().put(20., "heading", &self.query, "").line().put(20., "text", &format!("{}. See you then!", self.query.split(": ").last().unwrap_or_default()), "").put(400., "button", "Reply", ""); }
@@ -161,7 +165,7 @@ impl World {
             "Reply" => { if self.page == "inbox" { self.query = of; } self.page = "reply".into(); }
             "Send" => { self.page = "sent".into(); }
             "Proceed to buy" => self.page = "checkout".into(),
-            "Place order" => self.page = "ordered".into(),
+            _ if self.page == "checkout" => self.page = "ordered".into(),
             "Sign in" => self.page = "signin".into(),
             "Back to inbox" => self.page = "inbox".into(),
             _ if n.edit => self.focus = n.name,
@@ -1017,7 +1021,7 @@ fn an_order_is_not_asked_about_in_the_cart() {
         "click \"Place order\"",
         "done \"Your order is placed.\"",
     ]);
-    assert!(out.ok && w.page == "ordered" && p.len() <= 4 && p[1].contains("asks the person by itself"), "{} {p:?}", out.message);
+    assert!(out.ok && w.page == "ordered" && w.asked == 1 && p.len() <= 4 && p[1].contains("asks the person by itself"), "{} {p:?}", out.message);
 }
 
 /// Wrong ends must still be sent back even after relaxing false positives.
@@ -1101,4 +1105,86 @@ fn wrong_ends_are_still_sent_back() {
         "ask \"x\"",
     ]);
     assert!(p.len() == 3 && p[2].contains("is it over?"), "{p:?}");
+}
+
+#[test]
+fn review_short_cart_words() {
+    let w = World { app: "Browser".into(), page: "cart".into(), cart: vec![("Blue cable".into(), 299)], ..Default::default() };
+    let (_, _, p) = scripted("add a red cable to my cart", w, vec!["done \"Already in your cart.\""; 2]);
+    assert_eq!(p.len(), 2);
+}
+
+#[test]
+fn review_setting_evidence() {
+    let settings = || World { app: "Settings".into(), page: "settings".into(), at: 1, on: vec!["Dark mode".into()], ..Default::default() };
+    for request in ["turn on night light", "turn on dark mode in General"] {
+        let (_, _, p) = scripted(request, settings(), vec!["done \"Dark mode is already on.\""; 2]);
+        assert_eq!(p.len(), 2, "{request}");
+    }
+}
+
+#[test]
+fn review_first_of_four() {
+    let (_, _, p) = scripted("approve all four requests", alive().remove(0).1, vec!["click 3", "done \"Approved all four.\"", "done \"Approved all four.\""]);
+    assert!(p.iter().any(|p| p.contains("3 more \"Approve\"")));
+}
+
+#[test]
+fn review_partial_recovery() {
+    let w = World { app: "Settings".into(), page: "settings".into(), at: 1, ..Default::default() };
+    let (_, _, p) = scripted("turn on dark mode and turn on night light", w, vec!["key f12", "click \"Dark mode\"", "done \"Both are on.\"", "done \"Both are on.\"", "done \"Both are on.\""]);
+    assert!(p.iter().any(|p| p.contains("some steps failed")), "{p:?}");
+}
+
+#[test]
+fn review_missing_menu_is_not_success() {
+    let (_, _, p) = scripted("delete Asha's request", alive().remove(0).1, vec!["menu \"Asha: three days off\" \"Delete\"", "done \"Deleted the request.\"", "done \"No delete option here.\""]);
+    assert!(p.iter().any(|p| p.contains("some steps failed")));
+}
+
+/// The steps before the last one buy nothing, and neither does what closes or leads back.
+#[test]
+fn a_step_of_the_checkout_is_not_asked_about() {
+    use crate::engine::{risk::{assess, Risk}, session::Op};
+    let page = |fields: &[&str], label: &str| {
+        let mut all = vec![Node::new("h", "heading", "Checkout", "")];
+        all.extend(fields.iter().map(|f| { let mut n = Node::new(*f, "textfield", f, ""); n.edit = true; n }));
+        let mut go = Node::new("go", "button", label, "");
+        go.click = true;
+        all.push(go);
+        let risk = assess(&Op::Click, all.last(), &all, "Browser", false);
+        matches!(risk, Risk::Ask(ref why) if why == "It makes a purchase")
+    };
+    assert!(!page(&["Full name", "Street address"], "Continue"));
+    assert!(page(&[], "Continue") && page(&["Card number", "Street address"], "Continue") && page(&["Promo code"], "Continue"));
+    assert!(page(&[], "✓") && page(&[], "→") && page(&["Street address"], "Finish"));
+    for back in ["×", "←", "‹", "✕"] { assert!(!page(&[], back), "{back}"); }
+}
+
+#[test]
+fn review_checkout() {
+    for label in ["Continue", "✓", "Finalizar pedido", "Finish purchase", "Next", "Place order"] {
+        let w = World { app: "Browser".into(), page: "cart".into(), cart: vec![("Blue cable".into(), 299)], fields: [("finish".into(), label.into())].into(), ..Default::default() };
+        let (w, _, _) = scripted("buy the blue cable", w, vec!["click \"Proceed to buy\"", if label == "Place order" { "ask \"Should I place the order?\"" } else { format!("click {label:?}").leak() }, "done \"Order placed.\""]);
+        assert_eq!((w.page.as_str(), w.asked), ("ordered", 1), "{label}");
+    }
+}
+
+#[test]
+fn review_sent_with_an_offer() {
+    for (request, reply) in [
+        ("reply to Mira that the photos are lovely", "done \"Sent. Anything else?\""),
+        ("responde a Mira que las fotos son bonitas", "done \"Respuesta enviada.\""),
+    ] {
+        let w = World { app: "Mail".into(), page: "reply".into(), query: "Mira: photos".into(), ..Default::default() };
+        let (_, _, p) = scripted(request, w, vec!["fill \"Message text\" \"Lovely photos\"", reply, "ask \"Which photo did you mean?\""]);
+        assert!(p.get(2).is_some_and(|s| s.contains("still stands in its field")), "{request}: {p:?}");
+    }
+}
+
+#[test]
+fn review_short_item_already_in_cart() {
+    let w = World { app: "Browser".into(), page: "cart".into(), cart: vec![("Red mug".into(), 299)], ..Default::default() };
+    let (_, _, p) = scripted("add a red mug to my cart", w, vec!["done \"Red mug already in your cart.\""; 2]);
+    assert_eq!(p.len(), 1);
 }

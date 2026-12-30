@@ -114,7 +114,7 @@ final class Screen {
             boolean hidOverlay = Build.VERSION.SDK_INT < 34;
             AccessibilityService.TakeScreenshotCallback callback = new AccessibilityService.TakeScreenshotCallback() {
                 @Override public void onFailure(int code) {
-                    heard.set(true);
+                    if (heard.getAndSet(true)) return;
                     if (hidOverlay) service.hideOverlayForShot(false);
                     if (code == AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
                         answer.complete("secure");
@@ -128,10 +128,11 @@ final class Screen {
                     }
                 }
                 @Override public void onSuccess(AccessibilityService.ScreenshotResult result) {
-                    heard.set(true);
-                    if (hidOverlay) service.hideOverlayForShot(false);
                     try (HardwareBuffer buffer = result.getHardwareBuffer()) {
+                        if (heard.getAndSet(true)) return;
+                        if (hidOverlay) service.hideOverlayForShot(false);
                         if (answer.isDone()) return;
+                        if (!WindowRead.readyForPicture(false, Screen.this::check)) { answer.complete("stale"); return; }
                         if (!model && Build.VERSION.SDK_INT >= 34) { answer.complete("public"); return; }
                         Bitmap hardware = Bitmap.wrapHardwareBuffer(buffer, result.getColorSpace());
                         require(hardware != null);
@@ -146,13 +147,15 @@ final class Screen {
             if (Build.VERSION.SDK_INT >= 34) service.takeScreenshotOfWindow(window, Runnable::run, callback);
             else {
                 service.hideOverlayForShot(true);
-                service.takeScreenshot(Display.DEFAULT_DISPLAY, Runnable::run, callback);
+                try { service.takeScreenshot(Display.DEFAULT_DISPLAY, Runnable::run, callback); }
+                catch (RuntimeException failed) { service.hideOverlayForShot(false); throw failed; }
             }
             // Android sometimes loses its own listener to the garbage collector and never answers.
-            if (retries > 0) new Handler(service.getMainLooper()).postDelayed(() -> {
-                if (!heard.get()) {
+            new Handler(service.getMainLooper()).postDelayed(() -> {
+                if (!heard.getAndSet(true)) {
                     if (hidOverlay) service.hideOverlayForShot(false);
-                    picture(answer, model, retries - 1);
+                    if (retries > 0) picture(answer, model, retries - 1);
+                    else answer.complete("unknown");
                 }
             }, 700);
         } catch (IllegalStateException settling) {

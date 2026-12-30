@@ -758,6 +758,17 @@ mod tests {
     }
 
     #[test]
+    fn review_old_piece_cannot_cancel_the_new_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("later.json");
+        let mut first = Later::at(path.clone());
+        first.job_lease(1000).unwrap();
+        Later::at(path.clone()).job_lease(1000).unwrap();
+        first.job_reschedule(None).unwrap();
+        assert_eq!(Later::at(path).job_next(), Some(1000));
+    }
+
+    #[test]
     fn a_job_stays_until_it_is_over_and_goes_on_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let (mut l, now) = (Later::at(dir.path().join("later.json")), Local::now());

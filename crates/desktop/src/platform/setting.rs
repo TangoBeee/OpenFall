@@ -117,6 +117,7 @@ fn confirm_windows_radio(
 ) -> RadioOutcome {
     let begun = std::time::Instant::now();
     loop {
+        if stop() || begun.elapsed() >= timeout { return RadioOutcome::Failed; }
         match check() {
             Ok(true) => return RadioOutcome::Confirmed,
             Ok(false) => {}
@@ -155,7 +156,9 @@ fn set_windows_radio(target: RadioTarget, on: bool, stop: &dyn Fn() -> bool) -> 
                 let radio = radios.GetAt(i)?;
                 if radio.Kind()? != kind { continue; }
                 found = true;
-                if radio.State()? != want && radio.SetStateAsync(want)?.join()? != RadioAccessStatus::Allowed {
+                let change = radio.State()? != want;
+                if cancel.load(Ordering::Acquire) { return Ok(RadioOutcome::Failed); }
+                if change && radio.SetStateAsync(want)?.join()? != RadioAccessStatus::Allowed {
                     return Ok(RadioOutcome::Denied);
                 }
             }
@@ -418,6 +421,6 @@ fn only_named_settings_and_verified_changes() {
     let mut sleeps = 0;
     assert_eq!(confirm_windows_radio(|| { checks += 1; Ok(checks >= 3) }, || false, Duration::from_secs(2), |_| sleeps += 1), RadioOutcome::Confirmed);
     assert_eq!((checks, sleeps), (3, 2));
-    assert_eq!(confirm_windows_radio(|| Ok(false), || true, Duration::from_secs(2), |_| panic!("should stop")), RadioOutcome::Failed);
+    assert_eq!(confirm_windows_radio(|| panic!("already stopped"), || true, Duration::from_secs(2), |_| panic!("should stop")), RadioOutcome::Failed);
     assert_eq!(confirm_windows_radio(|| Err(()), || false, Duration::from_secs(2), |_| panic!("should fail")), RadioOutcome::Failed);
 }

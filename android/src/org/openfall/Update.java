@@ -72,6 +72,7 @@ final class Update {
                 String tag = release.getString("tag_name");
                 // A release may be without an app for phones.
                 if (tag.length() > 64 || tag.equals(known) || !hasAsset(release.optJSONArray("assets")) || !newer(s,tag)) return;
+                if (!on(s.app)) return;
                 prefs.edit().putString("update_tag",tag).apply();
                 changed = true;
                 tell(s.app,tag);
@@ -145,7 +146,7 @@ final class Update {
     /** Fetches, checks and hands it to Android, which asks the person the first time. */
     static void install(Session s) {
         String tag = ready(s.app);
-        if (busy || tag.isEmpty()) return;
+        if (busy || pending != null || tag.isEmpty()) return;
         busy = true;
         problem = "";
         pending = null;
@@ -213,6 +214,7 @@ final class Update {
         @Override public void onReceive(Context c, Intent intent) {
             Session s = Session.get(c);
             int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS,PackageInstaller.STATUS_FAILURE);
+            if (status != PackageInstaller.STATUS_PENDING_USER_ACTION) pending = null;
             if (status == PackageInstaller.STATUS_SUCCESS) { ended(s,""); return; }
             if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
                 Intent ask = Build.VERSION.SDK_INT >= 33 ? intent.getParcelableExtra(Intent.EXTRA_INTENT,Intent.class) : intent.getParcelableExtra(Intent.EXTRA_INTENT);

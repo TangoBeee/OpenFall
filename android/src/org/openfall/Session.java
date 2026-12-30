@@ -48,7 +48,8 @@ final class Session {
     private final Runnable due = () -> { laterRequested = true; checkLater(); };
     private final Runnable expireAutoOffer = () -> { if (offeringAuto) cancelAutoOffer(); };
     private boolean checkingLater, laterRequested;
-    private int lifetime;
+    private int lifetime, jobStops;
+    private boolean stoppingJob;
     private JSONObject waitingDue;
     private long waitingSince;
     private final java.util.Map<String, JSONObject> miniPending = new java.util.HashMap<>();
@@ -558,7 +559,7 @@ final class Session {
     }
 
     private void checkLater() {
-        if (checkingLater || !active || work == null || locked() || running() || typing) return;
+        if (checkingLater || stoppingJob || !active || work == null || locked() || running() || typing) return;
         laterRequested = false;
         if (waitingDue != null) {
             JSONObject result = waitingDue;
@@ -572,7 +573,7 @@ final class Session {
             return;
         }
         checkingLater = true;
-        int session = lifetime;
+        int session = lifetime, stops = jobStops;
         new Thread(() -> {
             JSONObject result = null;
             try { if (!locked()) result = new JSONObject(setting("later","phone-due")); }
@@ -580,7 +581,7 @@ final class Session {
             JSONObject found = result;
             ui.post(() -> {
                 checkingLater = false;
-                if (found == null) return;
+                if (found == null || stops != jobStops && found.optBoolean("job")) { resumeLater(); return; }
                 if (session != lifetime || !active || locked() || running() || typing) {
                     laterRequested = true;
                     // The engine has already taken it off its list: kept here until it can be done.
@@ -1045,7 +1046,16 @@ final class Session {
 
     void stop() {
         // A job waits then for "go on", including when stopped between pieces.
-        if (job == null || job.ofJob) new Thread(() -> { try { setting("later","rest"); } catch (Exception unavailable) {} }).start();
+        if ((job == null || job.ofJob) && !stoppingJob) {
+            ++jobStops;
+            stoppingJob = true;
+            waitingTriggers.removeIf(task -> task.optBoolean("job"));
+            if (waitingDue != null && waitingDue.optBoolean("job")) waitingDue = waitingTriggers.poll();
+            new Thread(() -> {
+                try { setting("later","rest"); } catch (Exception unavailable) {}
+                ui.post(() -> { stoppingJob = false; laterRequested = true; resumeLater(); });
+            }).start();
+        }
         waiting = null;
         finish("Stopped.");
     }

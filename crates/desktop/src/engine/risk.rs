@@ -578,6 +578,19 @@ fn click_risk(n: &Node, screen: &[Node], app: &str) -> Risk {
             None => Risk::Safe,
         };
     }
+    // At checkout even an arrow can submit the order. Where the address is still being filled in, "Continue"
+    // only goes to the next step, and a sign that leads back or closes never buys.
+    let headed = |names: &[&str]| screen.iter().any(|h| h.role == "heading" && names.contains(&plain(&h.name).as_str()));
+    let fills = |keys: &[&str]| screen.iter().any(|f| f.edit && !f.toolbar && { let l = folded(&f.name); keys.iter().any(|k| l.contains(k)) });
+    let onward = matches!(l.as_str(), "continue" | "next" | "proceed" | "continuar" | "siguiente" | "weiter" | "suivant");
+    let step = onward && !headed(&["payment", "review order", "review your order", "order summary"])
+        && fills(&["address", "street", "city", "zip", "postal", "postcode", "pin code", "pincode", "phone", "email", "first name", "last name", "full name"])
+        && !fills(&["card number", "cvv", "cvc", "security code", "expiry", "expiration", "upi"]);
+    if matches!(n.role.as_str(), "button" | "link") && !n.toolbar
+        && (label.trim().chars().any(|c| "✓✔☑✅→➔➜➡›»>".contains(c)) && !l.contains(char::is_alphanumeric) || onward && !step || matches!(l.as_str(), "finish" | "done" | "confirm" | "submit"))
+        && headed(&["checkout", "check out", "review order", "review your order", "payment", "order summary"]) {
+        return Risk::Ask("It makes a purchase".into());
+    }
     // A sign alone, "✓" or "🗑", says no more than no label.
     if n.role == "button" && !folded(label).contains(char::is_alphanumeric) {
         if sends_beside(n, screen, app) { return Risk::Ask("This button has no label and stands beside a message that is written. It may send it".into()); }
@@ -782,7 +795,16 @@ pub fn assess(op: &Op, node: Option<&Node>, screen: &[Node], app: &str, screen_f
             None => Risk::Ask("Unknown target".into()),
         },
         Op::Fill(t) | Op::Type(t) => {
-            if node.is_some_and(secret) {
+            // The value may be labelled in the instructions beside an otherwise ordinary field.
+            let typed = folded(t.trim());
+            let value = words(&typed);
+            let copied = !value.trim().is_empty() && screen.iter().filter(|n| !n.edit && !n.toolbar && n.name.len() >= t.len()).any(|n| {
+                let label = folded(&n.name);
+                let line = words(&label);
+                ["passphrase", "password", "passcode", "recovery phrase", "seed phrase", "private key", "api key"].iter()
+                    .any(|k| line.contains(&format!(" {k} is{value}")) || label.contains(&format!("{k}: {typed}")))
+            });
+            if node.is_some_and(secret) || copied {
                 return Risk::Block("Openfall never types into password, card or code fields. Type it yourself.".into());
             }
             if risky_url(t) {

@@ -364,7 +364,8 @@ impl Session {
             let first = first.get_or_insert_with(|| bars(&nodes));
             // A short wait for words that a settled screen does not show was a wrong guess:
             // say so now. Longer waits were asked for on purpose and run their full time.
-            let busy = self.truncation.loading == Some(true) || nodes.iter().any(|n| working(n) && first.get(&n.key).is_none_or(|was| *was != n.value));
+            let busy = self.truncation.loading == Some(true) || nodes.iter().any(|n| working(n)
+                && (n.role == "busyindicator" || first.get(&n.key).is_none_or(|was| *was != n.value)));
             // It takes longer to be sure where next to nothing is listed, or a browser does not say whether it is loading.
             let (need, least) = if bare(&nodes) { (1200, 1200) } else if self.truncation.loading.is_none() && crate::platform::is_browser(&self.app_name()) { (1000, 400) } else { (700, 400) };
             let settled = !absent && !busy && secs <= 3. && !again && moved.elapsed() >= Duration::from_millis(need) && begun.elapsed() >= Duration::from_millis(least);

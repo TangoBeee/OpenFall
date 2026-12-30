@@ -158,6 +158,7 @@ public final class Hands extends AccessibilityService {
     void hideOverlayForShot(boolean hide) {
         Overlay o = overlay;
         if (o == null) return;
+        if (android.os.Looper.myLooper() == getMainLooper()) { o.setHiddenForShot(hide); return; }
         java.util.concurrent.CompletableFuture<Boolean> done = new java.util.concurrent.CompletableFuture<>();
         getMainExecutor().execute(() -> {
             o.setHiddenForShot(hide);

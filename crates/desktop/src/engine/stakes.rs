@@ -788,6 +788,11 @@ const LOSES: &str = "it can destroy something, and the request asks for nothing 
 const LATER: &str = "the request may want it at another time than now";
 const HEARD: &str = "the request was heard with a \"not\" and without one: look at both";
 
+/// A plan made from reading a page cannot turn a reading job into a transaction.
+pub(crate) fn beyond_reading(request: &str, piece: &str) -> bool {
+    only_looks(request) && [Delete, Send, Post, Money].iter().any(|&kind| orders(piece, ways(kind)) && !orders(request, ways(kind)))
+}
+
 /// Do they only want to see or to know something: "read the contract", "which classes are there", "find a
 /// dentist"? Then nothing that has consequences is a part of it.
 fn only_looks(request: &str) -> bool {

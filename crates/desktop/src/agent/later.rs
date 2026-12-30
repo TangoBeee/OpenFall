@@ -554,9 +554,16 @@ impl Later {
     pub fn job_reschedule(&mut self, at: Option<i64>) -> Result<(), String> { self.job_arm(at, false, true) }
     fn job_arm(&mut self, at: Option<i64>, leased: bool, only_if_armed: bool) -> Result<(), String> {
         let _lock = crate::engine::acting_lock::transaction("later.lock")?;
+        let id = self.all.iter().find(|t| t.job).map(|t| t.id);
         self.read();
+        // A new job or an explicit restart owns its own timer, even at the same time.
+        if only_if_armed && id != self.all.iter().find(|t| t.job).map(|t| t.id) { return Ok(()); }
         match (at, self.all.iter().position(|t| t.job)) {
-            (Some(at), Some(i)) => { self.all[i].at = at; self.all[i].leased = leased; }
+            (Some(at), Some(i)) => {
+                if leased { self.all[i].id = self.all.iter().map(|t| t.id).max().unwrap_or_default().saturating_add(1); }
+                self.all[i].at = at;
+                self.all[i].leased = leased;
+            }
             (Some(_), None) if only_if_armed => return Ok(()),
             (Some(at), None) => {
                 let id = self.all.iter().map(|t| t.id).max().unwrap_or(0).saturating_add(1).max(Local::now().timestamp_micros() as u64);

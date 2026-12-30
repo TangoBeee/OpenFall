@@ -307,7 +307,7 @@ impl Session {
         self.nodes.iter().filter(|n| !n.toolbar).flat_map(|n| {
             [(n.edit, (n.edit && !super::load::searches(n)).then_some(n.value.as_str())), (false, matches!(n.role.as_str(), "text" | "heading").then_some(n.name.as_str()))]
         }).filter_map(|(edit, t)| t.map(|t| (edit, words(t)))).any(|(edit, text)| {
-            if text.trim().len() < 8 || text.split_whitespace().count() < 2
+            if text.trim().len() < 8 || !edit && text.split_whitespace().count() < 2
                 || text.split_whitespace().all(|w| own.contains(&format!(" {w} "))) {
                 return false;
             }

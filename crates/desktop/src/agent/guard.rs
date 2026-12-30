@@ -480,12 +480,13 @@ fn what_is_still_to_come_is_no_end() {
 
 /// Does this result say that a message went out, or that something was posted?
 pub fn says_sent(text: &str) -> bool {
-    !undone(text) && !text.contains('?') && words(&own(text)).any(|w| matches!(w, "sent" | "messaged" | "replied" | "emailed" | "texted" | "posted" | "published" | "tweeted" | "commented" | "forwarded"))
+    let claim = last_question(text).and_then(|q| text.trim_end().strip_suffix(q)).unwrap_or(text);
+    !undone(text) && !claim.contains(['?', '？']) && words(&own(claim)).any(|w| matches!(w, "enviado" | "enviada" | "envié" | "respondí" | "sent" | "messaged" | "replied" | "emailed" | "texted" | "posted" | "published" | "tweeted" | "commented" | "forwarded"))
 }
 /// Is it to be written only, and sent by the person themselves?
 pub fn only_drafts(request: &str) -> bool {
     let low = request.to_lowercase().replace('’', "'");
-    ["don't send", "do not send", "dont send", "without sending", "not send", "draft", "don't post", "do not post", "i'll send", "i will send", "let me send", "before sending", "before you send"].iter().any(|k| low.contains(k))
+    ["don't send", "do not send", "dont send", "without sending", "not send", "draft", "borrador", "no enví", "sin enviar", "don't post", "do not post", "i'll send", "i will send", "let me send", "before sending", "before you send"].iter().any(|k| low.contains(k))
 }
 /// Does it say that something was ordered? A cart that waits for the order is no such thing.
 pub fn says_ordered(text: &str) -> bool {
@@ -493,7 +494,7 @@ pub fn says_ordered(text: &str) -> bool {
 }
 /// Does the request want a message to go out, or something to be posted?
 pub fn wants_sent(request: &str) -> bool {
-    let sends = |c: &String| matches!(first(c).as_str(), "send" | "message" | "text" | "reply" | "respond" | "email" | "mail" | "dm" | "tell" | "ping" | "forward" | "post" | "tweet" | "publish" | "comment")
+    let sends = |c: &String| matches!(first(c).as_str(), "send" | "message" | "text" | "reply" | "respond" | "email" | "mail" | "dm" | "tell" | "ping" | "forward" | "post" | "tweet" | "publish" | "comment" | "responde" | "envía" | "envia")
         || matches!(first(c).as_str(), "say" | "ask" | "wish" | "greet" | "inform") && !matches!(words(c).nth(1), Some("me" | "us") | None);
     !asks(request) && clauses(request).iter().any(sends)
 }
@@ -1309,7 +1310,10 @@ pub fn already_set(request: &str, text: &str, rows: &[String]) -> bool {
     let off = words(&r).any(|w| matches!(w, "off" | "disable" | "stop" | "mute" | "desactiva" | "apaga" | "बंद"));
     let on = !off && words(&r).any(|w| matches!(w, "on" | "enable" | "allow" | "activa" | "enciende" | "चालू"));
     if !on && !off { return false; }
-    let want: Vec<String> = telling(request).into_iter().chain(telling(text)).map(|w| stem(&w)).collect();
+    let translated = words(&r).any(|w| matches!(w, "activa" | "enciende" | "desactiva" | "apaga" | "चालू" | "बंद"));
+    let want: Vec<String> = words(&r).chain(words(text).filter(|_| translated)).map(stem).collect();
+    if rows.iter().any(|row| row.split_whitespace().nth(1) == Some("tab") && !row.contains("=\"selected\"")
+        && row.split('"').nth(1).is_some_and(|name| !name.is_empty() && r.contains(&name.to_lowercase()))) { return false; }
     let mut matched = false;
     for row in rows {
         let Some(role) = row.split_whitespace().nth(1) else { continue };
@@ -1327,7 +1331,7 @@ pub fn already_set(request: &str, text: &str, rows: &[String]) -> bool {
 
 /// Do the elements already show the requested item in the cart?
 pub fn already_in_cart(request: &str, rows: &[String], items: usize) -> bool {
-    if items > 1 || wants_order(request) { return false; }
+    if items != 1 || wants_order(request) { return false; }
     let has_count = rows.iter().filter_map(|r| count(r)).any(|n| n >= 1);
     let on_cart = rows.iter().any(|r| {
         let l = r.to_lowercase();
@@ -1335,8 +1339,10 @@ pub fn already_in_cart(request: &str, rows: &[String], items: usize) -> bool {
             || Before::says(r).is_some()
     });
     if !has_count && !on_cart { return false; }
-    let want: Vec<String> = telling(request).into_iter().map(|w| stem(&w))
-        .filter(|w| !matches!(w.as_str(), "cart" | "kart" | "basket" | "bag" | "trolley" | "item" | "already" | "shop" | "store" | "add" | "put")).collect();
+    let r = request.to_lowercase();
+    let want: Vec<_> = words(&r).map(stem).filter(|w| !matches!(w.as_str(),
+        "a" | "an" | "the" | "my" | "your" | "to" | "into" | "in" | "on" | "me" | "for" | "one" | "please" | "this" | "that" | "from" | "and"
+        | "cart" | "kart" | "basket" | "bag" | "trolley" | "item" | "already" | "shop" | "store" | "add" | "put")).collect();
     if want.is_empty() { return false; }
     let in_cart_page = rows.iter().any(|r| {
         let l = r.to_lowercase();
@@ -1344,17 +1350,14 @@ pub fn already_in_cart(request: &str, rows: &[String], items: usize) -> bool {
     });
     if !in_cart_page && !rows.iter().any(|r| Before::says(r).is_some()) { return false; }
     // All that was asked for in one line: a red mug is no blue one.
-    let asked: Vec<String> = telling(request).into_iter().map(|w| stem(&w)).filter(|w| want.contains(w)).collect();
-    !asked.is_empty() && rows.iter().any(|r| {
+    rows.iter().any(|r| {
         let Some(role) = r.split_whitespace().nth(1) else { return false };
         if !matches!(role, "text" | "link" | "heading") { return false; }
         let name = r.split('"').nth(1).unwrap_or_default();
         let low = name.to_lowercase();
         if low.starts_with("cart") || low == "your cart" || low.contains("search") { return false; }
-        let there: Vec<String> = telling(name).iter().map(|w| stem(w)).collect();
-        // A size or a number is short, and tells one from the other.
-        let r = request.to_lowercase();
-        asked.iter().all(|w| there.contains(w)) && words(&r).filter(|w| w.chars().any(|c| c.is_ascii_digit())).all(|n| words(&low).any(|w| w == n))
+        let there: Vec<_> = words(&low).map(stem).collect();
+        want.iter().all(|w| there.contains(w))
     })
 }
 

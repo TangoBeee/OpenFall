@@ -267,3 +267,17 @@ fn what_is_waited_for_within_a_step_ends_it() {
     s.run(&Step::Click { id: 2, expect: None }, &Allow).unwrap();
     assert!(typed.borrow()[0].1 == "Some(300.0)" && (250..550).contains(&typed.borrow()[0].0), "pressed once it stands still: {:?}", typed.borrow());
 }
+
+#[test]
+fn review_slow_loading() {
+    let window = Window { app: "Notes", lists: |_, ms| {
+        let mut nodes = form([]);
+        if ms < 1600 { nodes.push(Node::new("p", "busyindicator", "Loading", "busy")); }
+        else { nodes.push(Node::new("result", "text", "Finished", "")); }
+        nodes
+    }, looks: STILL_ONE, loads: None };
+    let mut s = Session::new(Box::new(Real { window, opened: Instant::now(), pressed: Some(Instant::now()), times: 1, log: Default::default() }), true);
+    s.observe(None, &Allow).unwrap();
+    let v = s.run(&Step::Wait { text: "Finished".into(), absent: false, secs: 3. }, &Allow).unwrap();
+    assert_eq!(v["verified"], true, "{v}");
+}

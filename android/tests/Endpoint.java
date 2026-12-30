@@ -104,8 +104,39 @@ final class Endpoint {
         return null;
     }
 
+    static boolean recordingNotification(Context c) {
+        for (android.service.notification.StatusBarNotification n :
+                c.getSystemService(android.app.NotificationManager.class).getActiveNotifications()) {
+            if (n.getId() == CaptureRecording.NOTIFICATION) return true;
+        }
+        return false;
+    }
+
     static boolean run(Context c,String test) throws Exception {
         Session s = Session.get(c);
+        if (test.equals("record")) return s.recordingCommand("record my screen for 20 seconds",false) && s.recording != null;
+        if (test.equals("record-three"))
+            return s.recordingCommand("record my screen for 3 seconds",false) && s.recording != null;
+        if (test.equals("record-started"))
+            return s.recording != null && (s.recording.state.phase == RecordingState.Phase.STARTING || s.recording.running());
+        if (test.equals("record-frames"))
+            return s.recording != null && s.recording.service != null && s.recording.service.drewPublicFrame;
+        if (test.equals("record-consent")) {
+            Island island = Hands.currentIsland();
+            return s.recording != null && s.recording.waiting() && s.recording.promptOpened
+                && island != null && island.recordingConsentHint() && !island.recordingIndicator()
+                && "protected".equals(Hands.handle(new JSONObject().put("op","back"),() -> false).optString("error"));
+        }
+        if (test.equals("record-clean") || test.equals("record-saved")) {
+            Island island = Hands.currentIsland();
+            boolean saved = test.equals("record-saved");
+            if (saved ? s.recordingReply == null || !"Screen recording saved.".equals(s.reply) : s.recordingFile != null)
+                return false;
+            if (s.recording != null || Recording.consentOpen || island == null
+                    || saved && !island.recordingCardShown()
+                    || island.recordingIndicator() || island.recordingConsentHint()) return false;
+            return !recordingNotification(c);
+        }
         // The key itself tells whose it is, whatever was chosen on the page.
         if (test.startsWith("save-")) {
             if (s.screen == null) return false;

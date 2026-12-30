@@ -184,6 +184,18 @@ public class Page extends Activity {
             Button back = button("Back");
             back.setOnClickListener(v -> finish());
         } else {
+            if ("long".equals(screen)) {
+                for (int row = 0; row < 100; row++) {
+                    LinearLayout line = new LinearLayout(this);
+                    column.addView(line,new LinearLayout.LayoutParams(-1,4));
+                    for (int item = 0; item < 30; item++) {
+                        TextView link = new TextView(this);
+                        link.setText("Link " + (row * 30 + item + 1));
+                        link.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+                        line.addView(link,new LinearLayout.LayoutParams(0,-1,1));
+                    }
+                }
+            }
             Button first = button("Hold");
             first.setOnLongClickListener(v -> { first.setText("Held"); return true; });
             for (int i = 1; i <= 40; i++) button("Row " + i);

@@ -29,6 +29,8 @@ final class Session {
     Main screen;
     Work work;
     Job job;
+    Recording recording;
+    android.net.Uri recordingFile, recordingReply;
     String step = "", reply = "", question = "";
     boolean typing;
     boolean active, listening, expanded, computer, offeringAuto;
@@ -55,6 +57,7 @@ final class Session {
         ui.removeCallbacks(hide);
         reply = action = retry = "";
         picture = null;
+        recordingReply = null;
         expanded = false;
     }
 
@@ -126,6 +129,7 @@ final class Session {
 
     void end() {
         voice.abandonEnrollment();
+        stopRecording();
         boolean was = active;
         active = listening = typing = offeringAuto = false;
         lifetime++;
@@ -414,6 +418,7 @@ final class Session {
         String called = Turn.addressed(text);
         String request = called == null ? text.trim() : called;
         if (!Turn.valid(request)) return;
+        if (recordingCommand(request,true)) return;
         if (turn.pending != 0) {
             if (answer(turn.pending,request) || job == null) return;
             if (job.remote) { if (called != null) submit(request,true,false); }
@@ -488,6 +493,7 @@ final class Session {
         if (locked()) return;
         if (Turn.stop(text)) { stop(); return; }
         if (!Turn.valid(text) || !active || work == null) return;
+        if (recordingCommand(text,speech)) return;
         Boolean autoWish = Turn.autoWish(text);
         if (autoWish != null) {
             if (Boolean.TRUE.equals(autoWish)) offerAuto();
@@ -544,7 +550,98 @@ final class Session {
         draw();
     }
 
+    boolean recordingCommand(String text, boolean spoken) {
+        Island island = Hands.currentIsland();
+        RecordingRequest command = RecordingRequest.parse(text,
+            recordingReply != null && island != null && island.recordingCardShown());
+        if (command == null) return false;
+        switch (command.kind()) {
+            case STOP:
+                typing = false;
+                if (recording != null) stopRecording();
+                else android.widget.Toast.makeText(app,"No recording is running.",android.widget.Toast.LENGTH_SHORT).show();
+                voice.listen();
+                draw();
+                return true;
+            case SHARE:
+            case SHOW:
+                if (recordingFile == null || turn.pending != 0 || running() || offeringAuto || Recording.consentOpen) return false;
+                typing = false;
+                Recording.file(this,recordingFile,command.kind() == RecordingRequest.Kind.SHARE);
+                voice.listen();
+                draw();
+                return true;
+            case START:
+                if (offeringAuto || turn.pending != 0) return false;
+                if (running() && !command.task().isEmpty()) {
+                    android.widget.Toast.makeText(app,"Finish the current task first.",android.widget.Toast.LENGTH_SHORT).show();
+                    return true;
+                }
+                if (startRecording(command,spoken,null) == null)
+                    android.widget.Toast.makeText(app,"Recording is already open or unavailable.",android.widget.Toast.LENGTH_SHORT).show();
+                return true;
+        }
+        return false;
+    }
+
+    private Recording startRecording(RecordingRequest command, boolean spoken, Job task) {
+        if (recording != null || Recording.consentOpen || !Hands.connected() || locked()) return null;
+        typing = false;
+        words = "";
+        recordingFile = recordingReply = null;
+        Recording next = new Recording(this,command,spoken,task);
+        recording = next;
+        Hands.watchRecording(true);
+        next.launch();
+        voice.listen();
+        return next;
+    }
+
+    void startRecordedTask(Recording next) {
+        if (next != recording || !next.running()) return;
+        if (running()) {
+            next.stop();
+            return;
+        }
+        Job task = new Job(next.request.task(),next.spoken,false,null);
+        next.task = task;
+        begin(task);
+    }
+
+    void stopRecording() { if (recording != null) recording.stop(); }
+
+    void recordingSaved(android.net.Uri file, String message) {
+        recordingFile = file;
+        if (locked()) return;
+        showRecordingReply(file,message);
+    }
+
+    private void showRecordingReply(android.net.Uri file, String message) {
+        dismiss();
+        recordingReply = file;
+        reply = message;
+        ui.postDelayed(hide,15000);
+    }
+
+    JSONObject modelRecording(Bridge from, java.util.function.BooleanSupplier closed) throws Exception {
+        CompletableFuture<Recording> requested = new CompletableFuture<>();
+        ui.post(() -> {
+            Job owner = job;
+            requested.complete(closed.getAsBoolean() || owner == null || owner.bridge != from || turn.pending != 0
+                ? null : startRecording(new RecordingRequest(RecordingRequest.Kind.START,0,false,""),false,owner));
+        });
+        Recording next = requested.get();
+        while (next != null && !closed.getAsBoolean()) {
+            try {
+                if (next.ready.get(250,TimeUnit.MILLISECONDS)) return new JSONObject().put("ok",true);
+                break;
+            } catch (TimeoutException waiting) { }
+        }
+        return new JSONObject().put("error","protected");
+    }
+
     private void begin(Job next) {
+        recordingFile = null;
         addressedUntil = 0;
         step = "Starting…";
         dismiss();
@@ -691,6 +788,12 @@ final class Session {
     void finish(String message) {
         Job old = job;
         job = null;
+        if (old != null && recording != null && recording.task == old) {
+            if (recording.running()) recording.taskEnded();
+            else if (recording.waiting() || recording.state.phase == RecordingState.Phase.STARTING) recording.stop();
+        }
+        android.net.Uri saved = recordingReply;
+        String savedMessage = reply;
         offeringAuto = false;
         ui.removeCallbacks(expireAutoOffer);
         if (old != null) old.cancel();
@@ -709,6 +812,7 @@ final class Session {
             }
             ui.postDelayed(hide,Math.min(30000,4000+reply.length()*55L));
         }
+        if (saved != null && saved.equals(recordingFile) && !locked()) showRecordingReply(saved,savedMessage);
         voice.listen();
         resumeLater();
         if (old != null && listening && old.refreshShortcuts) refreshSpeech();

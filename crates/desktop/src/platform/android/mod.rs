@@ -272,7 +272,7 @@ pub(crate) fn system_key(key: &str) -> Option<&str> {
     match key {
         "home" | "back" | "recents" | "notifications" | "quicksettings" | "splitscreen"
         | "settings" | "internet" | "volume" | "alarms" | "calendar" | "event"
-        | "dialer" | "messages" | "camera" | "photos" | "files"
+        | "dialer" | "messages" | "camera" | "photos" | "files" | "recordscreen"
         | "bluetooth" | "display" | "battery" | "wifi" | "sound" | "appsettings" | "location" | "storage" => Some(key),
         _ => None,
     }
@@ -394,6 +394,7 @@ fn dispatch(request:Value, text:&str, approve:Approve, gate:&dyn Gate, send:impl
         Some("dial") => ("The number is ready, tap call when you want 📞",true),
         Some("share") => ("Choose where to share it 👇",true),
         Some("open") => ("Opening it 👍",false),
+        Some("recordscreen") => ("Recording the screen.",false),
         Some(key) if system_key(key).is_some() => ("Opened.",false),
         _ => return Err(BLOCK.into()),
     };

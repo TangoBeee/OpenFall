@@ -4,12 +4,15 @@ import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.media.projection.MediaProjectionManager;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -22,8 +25,11 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -50,8 +56,16 @@ public final class Check extends BroadcastReceiver {
 
     @Override public void onReceive(Context context, Intent intent) {
         if (intent.hasExtra("island")) {
-            try { setResultCode(Endpoint.run(context,intent.getStringExtra("island")) ? 71 : 72); }
-            catch (Exception failed) { setResultCode(72); }
+            String test = intent.getStringExtra("island");
+            try {
+                boolean ok = "record-allow".equals(test) ? allowRecording(context) : Endpoint.run(context,test);
+                setResultCode(ok ? 71 : 72);
+                if (!ok && !"record-allow".equals(test) && test.startsWith("record"))
+                    setResultData(recordingStatus(Session.get(context)));
+            } catch (Exception failed) {
+                setResultCode(72);
+                setResultData(failed.getClass().getSimpleName());
+            }
             return;
         }
         PendingResult result = goAsync();
@@ -75,6 +89,82 @@ public final class Check extends BroadcastReceiver {
                 result.setResultCode(72);
             } finally { result.finish(); }
         }).start();
+    }
+
+    private boolean allowRecording(Context context) {
+        Recording recording = Session.get(context).recording;
+        Hands hands = Hands.currentService();
+        ConsentButtons buttons = new ConsentButtons();
+        String error = "";
+        try {
+            if (hands != null && recording != null && recording.waiting() && recording.promptOpened) {
+                ComponentName prompt = context.getSystemService(MediaProjectionManager.class)
+                    .createScreenCaptureIntent().getComponent();
+                if (prompt != null) {
+                    String owner = prompt.getPackageName();
+                    for (AccessibilityWindowInfo window : hands.getWindows())
+                        buttons.read(window.getRoot(),owner,null,false);
+                    buttons.read(hands.getRootInActiveWindow(),owner,null,false);
+                    if (buttons.click()) return true;
+                }
+            }
+        } catch (RuntimeException failed) { error = " " + failed.getClass().getSimpleName(); }
+        String seen = "buttons " + buttons.seen + " " + recordingStatus(Session.get(context)) + error;
+        Log.i(TAG,"record-allow " + seen);
+        setResultData(seen);
+        return false;
+    }
+
+    private static final class ConsentButtons {
+        final Set<String> seen = new LinkedHashSet<>();
+        final Set<AccessibilityNodeInfo> entire = new LinkedHashSet<>(), single = new LinkedHashSet<>(),
+            start = new LinkedHashSet<>();
+
+        void read(AccessibilityNodeInfo node, String owner, AccessibilityNodeInfo parentClick, boolean inSpinner) {
+            if (node == null || !owner.contentEquals(node.getPackageName() == null ? "" : node.getPackageName())) return;
+            inSpinner |= "android.widget.Spinner".equals(String.valueOf(node.getClassName()));
+            boolean enabled = node.isEnabled() && node.isVisibleToUser();
+            boolean clickable = enabled && node.getActionList().contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
+            AccessibilityNodeInfo target = clickable ? node : parentClick;
+            if (enabled && target != null && node.getText() != null) {
+                String label = node.getText().toString().trim().replaceAll("\\s+"," ");
+                String kind = label.toLowerCase(Locale.ROOT);
+                seen.add(label);
+                switch (kind) {
+                    case "entire screen", "share entire screen", "your entire screen", "full screen":
+                        // In the closed picker this label already means whole-screen capture.
+                        if (!inSpinner) entire.add(target);
+                        break;
+                    case "a single app", "single app", "one app", "share one app": single.add(target); break;
+                    case "start", "start recording", "start now", "share screen", "next":
+                        if (clickable) start.add(node);
+                        break;
+                }
+            }
+            for (int i=0; i<node.getChildCount(); i++) read(node.getChild(i),owner,enabled ? target : null,inSpinner);
+        }
+
+        boolean click() {
+            Set<AccessibilityNodeInfo> choices = !entire.isEmpty() ? entire : !single.isEmpty() ? single : start;
+            for (AccessibilityNodeInfo node : choices)
+                if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true;
+            return false;
+        }
+    }
+
+    private static String recordingStatus(Session s) {
+        Recording r = s.recording;
+        Island island = Hands.currentIsland();
+        return "hands=" + Hands.connected() + " phase=" + (r == null ? "none" : r.state.phase)
+            + " consent=" + Recording.consentOpen + " prompt=" + (r != null && r.promptOpened)
+            + " service=" + (r != null && r.service != null)
+            + " frames=" + (r != null && r.service != null && r.service.drewPublicFrame)
+            + " file=" + (s.recordingFile != null) + " saved=" + (s.recordingReply != null)
+            + " savedMessage=" + "Screen recording saved.".equals(s.reply)
+            + " island=" + (island != null) + " card=" + (island != null && island.recordingCardShown())
+            + " indicator=" + (island != null && island.recordingIndicator())
+            + " hint=" + (island != null && island.recordingConsentHint())
+            + " notification=" + Endpoint.recordingNotification(s.app);
     }
 
     private static void need(boolean yes, String reason) {

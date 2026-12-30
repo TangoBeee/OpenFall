@@ -216,8 +216,12 @@ final class Screen {
         return false;
     }
 
-    private static boolean hidden(AccessibilityNodeInfo n) {
-        if (n.isPassword() || (Build.VERSION.SDK_INT >= 34 && n.isAccessibilityDataSensitive())) return true;
+    static boolean hidden(AccessibilityNodeInfo n) {
+        return password(n) || (Build.VERSION.SDK_INT >= 34 && n.isAccessibilityDataSensitive());
+    }
+
+    static boolean password(AccessibilityNodeInfo n) {
+        if (n.isPassword()) return true;
         int input = n.getInputType();
         int kind = input & InputType.TYPE_MASK_CLASS;
         int variant = input & InputType.TYPE_MASK_VARIATION;
@@ -693,8 +697,8 @@ final class Screen {
     private boolean dispatchOnce(GestureDescription built, long duration, BooleanSupplier stopped) throws Exception {
         CompletableFuture<Boolean> done = new CompletableFuture<>();
         check();
-        require(!stopped.getAsBoolean());
         service.markAgentGesture(duration);
+        require(!stopped.getAsBoolean());
         if (!service.dispatchGesture(built, new AccessibilityService.GestureResultCallback() {
             @Override public void onCompleted(GestureDescription g) { done.complete(true); }
             @Override public void onCancelled(GestureDescription g) { done.complete(false); }

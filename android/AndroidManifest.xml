@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
@@ -49,6 +50,9 @@
         </activity>
         <activity android:name=".Launch" android:exported="false" android:taskAffinity="org.openfall.launch"
             android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <activity android:name=".RecordingConsent" android:exported="false" android:taskAffinity="org.openfall.recording"
+            android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <service android:name=".CaptureRecording" android:exported="false" android:foregroundServiceType="mediaProjection|microphone"/>
         <activity android:name=".MiniApp" android:exported="false" android:launchMode="singleTop"/>
         <activity-alias android:name=".Listen" android:exported="false" android:targetActivity=".Launch"/>
         <activity-alias android:name=".Assist" android:exported="true" android:targetActivity=".Launch"

@@ -49,11 +49,60 @@ public final class Hands extends AccessibilityService {
     void noteOutsideTouch(long atMs) {
         if (atMs > ourGestureUntilMs) lastUserTouchMs = atMs;
     }
+    static Hands currentService() { return current; }
     static Island currentIsland() {
         Hands h = current;
         return h == null ? null : h.island;
     }
-    private final Map<Integer, String> activities = new HashMap<>();
+    private final Map<Integer, String> activities = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile long recordingChange;
+    private volatile long passwordFocusAt = -240;
+
+    static long recordingGestureDelay() {
+        Hands h = current;
+        return h == null ? 0 : Math.max(0,h.ourGestureUntilMs - android.os.SystemClock.uptimeMillis());
+    }
+
+    static long recordingChange() {
+        Hands h = current;
+        return h == null ? -1 : h.recordingChange;
+    }
+
+    static String recordingHold(RecordingPrivacy privacy) {
+        Hands h = current;
+        if (h == null || h.locked() || Recording.consentOpen) return RecordingPrivacy.UNKNOWN;
+        try {
+            List<AccessibilityWindowInfo> windows = h.getWindows();
+            AccessibilityWindowInfo front = h.activeWindow(windows);
+            AccessibilityNodeInfo focus = h.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (focus != null && Screen.password(focus)) return "password:" + focus.getWindowId();
+            if (front == null) return RecordingPrivacy.UNKNOWN;
+            String hold = h.windowRecordingHold(front,privacy);
+            if (hold != null && !hold.isEmpty()) return hold;
+            for (AccessibilityWindowInfo w : windows) {
+                if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION || w.getId() == front.getId()) continue;
+                String other = h.windowRecordingHold(w,privacy);
+                if (other != null && !other.isEmpty()) return other;
+                if (other != null) hold = other;
+            }
+            if (focus == null && android.os.SystemClock.uptimeMillis() < h.passwordFocusAt + 240)
+                return RecordingPrivacy.UNKNOWN;
+            return hold;
+        } catch (RuntimeException unknown) { return RecordingPrivacy.UNKNOWN; }
+    }
+
+    private String windowRecordingHold(AccessibilityWindowInfo w, RecordingPrivacy privacy) {
+        int id = w.getId();
+        if (id == secure) return "secure:" + id;
+        String pkg = windowPackage(w);
+        if (pkg == null) return RecordingPrivacy.UNKNOWN;
+        if (!allowed(pkg,activities.get(id),w)) return "window:" + id;
+        return switch (privacy.app(pkg,() -> frontLabel(pkg))) {
+            case ALLOWED -> null;
+            case BLOCKED -> "keep-out:" + pkg;
+            case PENDING -> RecordingPrivacy.UNKNOWN;
+        };
+    }
     private Set<String> blockedPackages;
     private Set<String> blockedActivities;
     private String settingsPackage;
@@ -87,7 +136,7 @@ public final class Hands extends AccessibilityService {
 
     private Island island;
     private Overlay overlay;
-    private int secure = -1;
+    private volatile int secure = -1;
     static void overlay(String json) {
         Hands h = current;
         if (h != null && h.overlay != null && enabled(h)) h.getMainExecutor().execute(() -> h.overlay.handle(json));
@@ -125,6 +174,7 @@ public final class Hands extends AccessibilityService {
             boolean off = Intent.ACTION_SCREEN_OFF.equals(intent.getAction()) || s.locked();
             if (s.running() && s.job.bridge != null) s.job.bridge.changed();
             if (off) {
+                s.stopRecording();
                 s.voice.quiet();
                 s.laterChanged();
                 s.dismiss();
@@ -145,8 +195,15 @@ public final class Hands extends AccessibilityService {
         getMainExecutor().execute(() -> {
             if (current != this) return;
             secure = id;
+            recordingChange++;
             refresh();
         });
+    }
+
+    // The island hides while the system asks about recording; no window event has to follow its end.
+    static void lookAgain() {
+        Hands h = current;
+        if (h != null) h.getMainExecutor().execute(h::refresh);
     }
 
     private void refresh() {
@@ -212,10 +269,15 @@ public final class Hands extends AccessibilityService {
         if (service != null) {
             synchronized (service) {
                 service.front = null;
-                service.watch(false);
+                service.watch(Session.get(service).recording != null);
             }
             if (service.overlay != null) service.getMainExecutor().execute(() -> service.overlay.clear());
         }
+    }
+
+    static void watchRecording(boolean running) {
+        Hands service = current;
+        if (service != null) service.watch(running || Session.get(service).running());
     }
 
     static void show(Session s) {
@@ -239,16 +301,25 @@ public final class Hands extends AccessibilityService {
     }
 
     @Override public void onInterrupt() { front = null; }
-    @Override public void onDestroy() {
+    private void disconnect() {
+        if (current != this) return;
+        current = null;
         if (overlay != null) overlay.clear();
         if (island != null) { unregisterReceiver(locks); island.clear(); }
-        if (current == this) {
-            current = null;
-            Session session = Session.get(this);
-            session.end();
-            if (session.screen == null) session.stopLinks();
-        }
+        Session session = Session.get(this);
+        session.end();
+        if (session.screen == null) session.stopLinks();
         front = null;
+        watching = false;
+    }
+
+    @Override public boolean onUnbind(Intent intent) {
+        disconnect();
+        return super.onUnbind(intent);
+    }
+
+    @Override public void onDestroy() {
+        disconnect();
         super.onDestroy();
     }
 
@@ -256,6 +327,10 @@ public final class Hands extends AccessibilityService {
         int type = event.getEventType();
         if (island != null && island.owns(event.getWindowId())) return;
         if (overlay != null && overlay.owns(event.getWindowId())) return;
+        if (type == AccessibilityEvent.TYPE_VIEW_FOCUSED)
+            passwordFocusAt = event.isPassword() ? android.os.SystemClock.uptimeMillis() : -240;
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || type == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+                || type == AccessibilityEvent.TYPE_VIEW_FOCUSED) recordingChange++;
         if (getPackageName().contentEquals(event.getPackageName() == null ? "" : event.getPackageName())) return;
         if (type == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
             Screen screen = front;
@@ -333,7 +408,10 @@ public final class Hands extends AccessibilityService {
 
     // Active application window from the system window list; keyboard, toasts, bars and our overlay never replace it.
     AccessibilityWindowInfo activeWindow() {
-        List<AccessibilityWindowInfo> list = getWindows();
+        return activeWindow(getWindows());
+    }
+
+    private AccessibilityWindowInfo activeWindow(List<AccessibilityWindowInfo> list) {
         if (list == null) return null;
         AccessibilityWindowInfo focusedApp = null;
         AccessibilityWindowInfo activeApp = null;
@@ -389,7 +467,7 @@ public final class Hands extends AccessibilityService {
     }
 
     boolean allowed(String owner, String activity, AccessibilityWindowInfo w) {
-        if (!Turn.external(getPackageName(), owner)) return false;
+        if (Recording.consentOpen || !Turn.external(getPackageName(), owner)) return false;
         if (getSystemService(KeyguardManager.class).isKeyguardLocked()) return false;
         initRoles();
         if (blockedPackages.contains(owner)) return false;
@@ -399,7 +477,7 @@ public final class Hands extends AccessibilityService {
             if (low.contains("accessibility") || low.contains("deviceadmin")
                 || low.contains("grantpermission") || low.contains("requestpermission")
                 || low.contains("packageinstaller") || low.contains("installpackage")
-                || low.contains("biometric") || low.contains("confirmdevicecredential")
+                || low.contains("biometric") || low.contains("mediaprojection") || low.contains("confirmdevicecredential")
                 || low.contains("chooselock")) return false;
         }
         if (w != null) {
@@ -469,6 +547,11 @@ public final class Hands extends AccessibilityService {
         } catch (Exception failed) { return null; }
     }
 
+    private String frontLabel(String pkg) {
+        ResolveInfo launcher = launchers().get(pkg);
+        return launcher == null ? appLabel(pkg) : launcher.loadLabel(getPackageManager()).toString();
+    }
+
     static JSONObject handle(JSONObject q, BooleanSupplier stopped) throws Exception {
         Hands service = current;
         if (service == null) return new JSONObject().put("error", "service");
@@ -484,7 +567,7 @@ public final class Hands extends AccessibilityService {
     }
 
     private boolean blocked(BooleanSupplier stopped) {
-        return current != this || locked() || stopped.getAsBoolean();
+        return current != this || Recording.consentOpen || locked() || stopped.getAsBoolean();
     }
 
     private JSONObject dispatch(JSONObject q, BooleanSupplier stopped) throws Exception {
@@ -540,8 +623,7 @@ public final class Hands extends AccessibilityService {
             case "front": {
                 Screen f = resolveFront(stopped);
                 if (f == null || !allowed(f.owner, f.activity, null)) return new JSONObject().put("error", "protected");
-                ResolveInfo r = launchers().get(f.owner);
-                String label = r != null ? r.loadLabel(getPackageManager()).toString() : appLabel(f.owner);
+                String label = frontLabel(f.owner);
                 if (label == null) return new JSONObject().put("error", "protected");
                 return ok.put("data", new JSONObject().put("package", f.owner).put("label", label).put("window", f.window));
             }

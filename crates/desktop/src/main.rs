@@ -96,6 +96,11 @@ fn run() -> Result<(), String> {
     match args.first().map(String::as_str) {
         #[cfg(target_os="macos")]
         Some("--tidy-dictation") => voice::tidy::helper(&args)?,
+        #[cfg(target_os = "android")]
+        Some("phone-record-app") => {
+            let rules = keep_out::current();
+            if args[1..].iter().any(|name| rules.app(name).is_err()) { std::process::exit(2); }
+        }
         Some("relay") => link::serve(&args[1..])?,
         Some("link") => link::command(&args[1..])?,
         Some("agents") => cli::agents::command(),

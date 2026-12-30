@@ -49,6 +49,10 @@ final class Bridge implements Closeable {
         if (closed) throw new IOException();
     }
 
+    private synchronized void awaitRecordingConsent() throws InterruptedException {
+        while (!closed && Recording.consentOpen && !session.locked()) wait();
+    }
+
     private boolean authorized(LocalSocket socket, BufferedInputStream in) throws Exception {
         if (closed || socket.getPeerCredentials().getUid() != Process.myUid()) return false;
         socket.setSoTimeout(5000);
@@ -197,7 +201,11 @@ final class Bridge implements Closeable {
                     while (!closed) {
                         JSONObject q = read(in);
                         JSONObject reply;
-                        try { reply = Hands.handle(q,() -> closed); }
+                        try {
+                            if (Recording.consentOpen) awaitRecordingConsent();
+                            reply = "recordscreen".equals(q.optString("op")) ? session.modelRecording(this,() -> closed)
+                                : Hands.handle(q,() -> closed);
+                        }
                         catch (Exception unavailable) { reply = new JSONObject(); }
                         send(out, reply);
                     }

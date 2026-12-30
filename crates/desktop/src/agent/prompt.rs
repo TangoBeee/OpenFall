@@ -91,6 +91,7 @@ fill <id> "replacement"
 type "text"
 key enter | back | home | recents | notifications | quicksettings | splitscreen
 key settings | internet | volume | alarms | calendar | event | dialer | messages | camera | photos | files
+key recordscreen (only when the user explicitly asks to record the screen during this task; wait for their system consent, then continue)
 key ctrl+a | ctrl+c | ctrl+v (select, copy and paste in readable fields during this session)
 key swipeleft | swiperight | swipeup | swipedown | pinchin | pinchout (at the window center)
 scroll down or scroll <id> up

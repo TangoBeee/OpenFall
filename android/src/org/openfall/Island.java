@@ -17,7 +17,7 @@ final class Island {
     private final SharedPreferences prefs;
     private final WindowManager windows;
     private final Panel pill, bubble;
-    private final TextView label;
+    private final TextView label, recording;
     private final EditText input;
     private final ImageView bird, stop, send;
     private final Wave wave;
@@ -228,6 +228,13 @@ final class Island {
         pill.addView(input,middle());
         wave = new Wave();
         pill.addView(wave,dp(24),dp(24));
+        recording = text("");
+        recording.setTextColor(0xffff635d);
+        recording.setMinWidth(dp(48));
+        recording.setGravity(Gravity.CENTER);
+        recording.setOnClickListener(v -> s.stopRecording());
+        recording.setVisibility(View.GONE);
+        pill.addView(recording,WRAP_CONTENT,MATCH_PARENT);
         stop = icon(R.drawable.halt,"Stop",28,s::stop);
         send = icon(R.drawable.send,"Send",24,this::send);
         pill.setOnClickListener(v -> s.toggle());
@@ -325,6 +332,12 @@ final class Island {
         finally { ev.recycle(); }
         return true;
     }
+    boolean recordingCardShown() { return bubble.isShown() && !shown.isEmpty(); }
+
+    boolean recordingIndicator() { return recording.isShown(); }
+
+    boolean recordingConsentHint() { return label.isShown() && "Allow recording".contentEquals(label.getText()); }
+
     boolean owns(int id) { return id >= 0 && (pill.id == id || bubble.id == id); }
     boolean overlaps(Rect r) { return Rect.intersects(r,pill.bounds) || Rect.intersects(r,bubble.bounds); }
     void aside() {
@@ -345,7 +358,7 @@ final class Island {
 
     private void place(int w) {
         int h = dot ? dp(24) : Math.max(dp(editing ? 52 : 36),label.getLineHeight()+dp(12));
-        pill.place(w,h,top,editing,false);
+        pill.place(w,h,top,editing,editing);
         if (bubble.getParent()!=null) bubble.place(bubble.layout.width,bubble.layout.height,top+h+dp(8),false,true);
     }
 
@@ -364,8 +377,11 @@ final class Island {
     void show(Session state) {
         if (aside) return;
         boolean demo = !s.preview.isEmpty();
-        if (s.locked() || !demo && (hidden || s.screen != null ||
-                !s.active && (!prefs.getBoolean("ready",false) || !prefs.getBoolean("dot",true)))) {
+        Recording capture = s.recording;
+        boolean recordingNow = capture != null && capture.running();
+        boolean askingToRecord = capture != null && capture.waiting();
+        if (s.locked() || !demo && !recordingNow && !askingToRecord && (hidden || s.screen != null ||
+                !s.active && s.recordingReply == null && (!prefs.getBoolean("ready",false) || !prefs.getBoolean("dot",true)))) {
             clear();
             return;
         }
@@ -374,15 +390,21 @@ final class Island {
         Insets safe = metrics.getWindowInsets().getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
         height = metrics.getBounds().height()-safe.bottom;
         top = safe.top+dp(8);
-        boolean focus = s.typing && (s.turn.pending == 0 || s.job != null && s.job.remote);
-        dot = demo ? "dot".equals(s.preview) : !s.active;
+        boolean focus = !askingToRecord && !hidden && s.typing && (s.turn.pending == 0 || s.job != null && s.job.remote);
+        dot = demo ? "dot".equals(s.preview) : !s.active && !recordingNow && !askingToRecord && s.recordingReply == null;
         boolean tick = !live && s.listening;
         live = s.listening && !focus && (demo || s.voice.live());
         working = s.running() || "working".equals(s.preview);
         wave.invalidate();
         side = dot ? (width-dp(40))/2 : Math.round(prefs.getFloat("side",0)*width/2);
         int max = width-dp(32)-2*Math.max(safe.left,safe.right);
-        String words = s.words.isEmpty() ? s.step : s.words;
+        String words = askingToRecord ? "Allow recording" : recordingNow ? "" : s.words.isEmpty() ? s.step : s.words;
+        recording.setVisibility(recordingNow ? View.VISIBLE : View.GONE);
+        if (recordingNow) {
+            String elapsed = capture.seconds() + "s";
+            recording.setText("● " + elapsed);
+            recording.setContentDescription("Stop recording, " + elapsed);
+        }
         int p = dot ? 0 : dp(16);
         pill.setPadding(p,0,dot ? 0 : focus || working ? dp(2) : p,0);
         send.setVisibility(focus ? View.VISIBLE : View.GONE);
@@ -396,7 +418,7 @@ final class Island {
         editing = focus;
         pill.setContentDescription(dot ? "Start Openfall" : focus ? "Close keyboard" :
             (live ? "Pause microphone" : "Listen") + (words.isEmpty() ? "" : ", "+words));
-        int need = Math.round(label.getPaint().measureText(words))+dp(working ? 132 : 98);
+        int need = Math.round(label.getPaint().measureText(words))+dp((working ? 132 : 98) + (recordingNow ? 52 : 0));
         resize(dot ? dp(24) : Math.min(max,focus ? dp(380) : Math.max(dp(120),need)));
         if (tick && live) tick();
         if (open) {
@@ -405,7 +427,7 @@ final class Island {
             input.setSelection(input.length());
             input.post(this::keyboard);
         }
-        String bubbleText = focus ? "" : s.offeringAuto
+        String bubbleText = focus || hidden || askingToRecord ? "" : s.offeringAuto
             ? "Turn on auto mode?\n\nOpenfall will not ask you anything any more. When you say “order it”, “pay the bill”, “send it” or “delete it”, it does that at once, and some of it cannot be undone.\n\nIt still does only what you asked for. It never types passwords, card numbers or codes, and never pays twice for one request."
             : s.turn.pending != 0 || "question".equals(s.preview) ? s.question : s.reply;
         showBubble(bubbleText,max);
@@ -455,7 +477,7 @@ final class Island {
         ScrollView scroll = new ScrollView(service);
         scroll.addView(body);
         bubble.addView(scroll,new LinearLayout.LayoutParams(MATCH_PARENT,WRAP_CONTENT,1));
-        if (question || !s.action.isEmpty() && !"none".equals(s.action)) {
+        if (question || s.recordingReply != null || !s.action.isEmpty() && !"none".equals(s.action)) {
             LinearLayout row = new LinearLayout(service);
             row.setPadding(0,dp(16),0,0);
             if (s.offeringAuto) {
@@ -473,6 +495,12 @@ final class Island {
                     if (row.getChildCount()>0) item.leftMargin = dp(8);
                     row.addView(b,item);
                 }
+            } else if (s.recordingReply != null) {
+                android.net.Uri file = s.recordingReply;
+                row.addView(button("Show",() -> Recording.file(s,file,false)),new LinearLayout.LayoutParams(0,WRAP_CONTENT,1));
+                LinearLayout.LayoutParams share = new LinearLayout.LayoutParams(0,WRAP_CONTENT,1);
+                share.leftMargin = dp(8);
+                row.addView(button("Share",() -> Recording.file(s,file,true)),share);
             } else row.addView(button("key".equals(s.action) ? "AI settings" : "Try again",s::recover),MATCH_PARENT,WRAP_CONTENT);
             bubble.addView(row,MATCH_PARENT,WRAP_CONTENT);
         }

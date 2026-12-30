@@ -2,7 +2,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 refuse() { echo "Use a fresh, unlocked ARM64 Android emulator (API 34+) with no accessibility services enabled." >&2; exit 1; }
-[ "$#" = 1 ] || refuse
+[ "$#" -le 2 ] && [ "$#" -ge 1 ] || refuse
+case ${2:-all} in all|record|record-saved) ;; *) refuse ;; esac
 serial=$1
 printf '%s\n' "$serial" | grep -Eq '^emulator-[0-9]+$' || refuse
 device() { adb -s "$serial" "$@"; }
@@ -44,8 +45,134 @@ setting put enabled_accessibility_services org.openfall/org.openfall.Hands
 setting put accessibility_enabled 1
 sleep 1
 device logcat -c
+broadcast_island() { device shell am broadcast -n org.openfall/.Check --es island "$1"; }
+island_ok() { printf '%s\n' "$1" | grep -Eq '^Broadcast completed: result=71([[:space:]]|,|$)'; }
+island() { broadcast_island "$1" | grep -q 'result=71'; }
+record_fail() {
+    printf '%s failed at %s (%s)\n' "$case_name" "$1" "$(printf '%s' "${2:-no output}" | tr '\r\n' '  ')" >&2
+    return 1
+}
+resumed() {
+    activities=$(device shell dumpsys activity activities 2>&1) || { printf '%s\n' "$activities"; return 1; }
+    printf '%s\n' "$activities" | awk '/topResumedActivity|mResumedActivity/'
+}
+capture_service() {
+    services=$(device shell dumpsys activity services org.openfall 2>&1) || { printf '%s\n' "$services"; return 1; }
+    printf '%s\n' "$services" | awk '/ServiceRecord.*CaptureRecording/'
+}
+record() {
+    case_name=record
+    out=$(device shell pm grant org.openfall android.permission.POST_NOTIFICATIONS 2>&1) || { record_fail grant "$out"; return 1; }
+    out=$(device shell am start -W -S -n org.openfall.fixture/.Page --es screen list 2>&1) || { record_fail fixture "$out"; return 1; }
+    out=$(broadcast_island record 2>&1) && island_ok "$out" || { record_fail request "$out"; return 1; }
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        top=$(resumed) || { record_fail activity "$top"; return 1; }
+        out=$(broadcast_island record-consent 2>&1) || { record_fail consent "$out"; return 1; }
+        if printf '%s' "$top" | grep -q MediaProjection && island_ok "$out"; then break; fi
+        [ "$attempt" -lt 15 ] || { record_fail consent "$top $out"; return 1; }
+        sleep 0.5
+    done
+    # Withhold consent using the emulator's Back key. No fake token or capture runs.
+    out=$(device shell input keyevent KEYCODE_BACK 2>&1) || { record_fail decline "$out"; return 1; }
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        out=$(broadcast_island record-clean 2>&1) || { record_fail decline-cleanup "$out"; return 1; }
+        top=$(resumed) || { record_fail activity "$top"; return 1; }
+        running=$(capture_service) || { record_fail service "$running"; return 1; }
+        if island_ok "$out" && [ -z "$running" ] && printf '%s' "$top" | grep -q 'org.openfall.fixture/.Page'; then break; fi
+        [ "$attempt" -lt 15 ] || { record_fail decline-cleanup "$out $top service=${running:-absent}"; return 1; }
+        sleep 0.5
+    done
+    echo "record passed"
+}
+start_projection() {
+    allow=
+    top=
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        started=$(broadcast_island record-started 2>&1) || { record_fail start "$started"; return 1; }
+        if island_ok "$started"; then return 0; fi
+        top=$(resumed) || { record_fail activity "$top"; return 1; }
+        if printf '%s' "$top" | grep -q MediaProjection; then
+            allow=$(broadcast_island record-allow 2>&1) || { record_fail consent-click "$allow"; return 1; }
+        fi
+        sleep 0.25
+    done
+    record_fail consent-start "$started $top ${allow:-no consent click attempted}"
+}
+videos() {
+    rows=$(device shell "content query --uri content://media/external/video/media --projection _id:_size:duration --where \"relative_path='Movies/Openfall/' AND owner_package_name='org.openfall' AND is_pending=0 AND mime_type='video/mp4'\"" 2>&1) || {
+        printf '%s\n' "$rows"; return 1;
+    }
+    parsed=$(printf '%s\n' "$rows" | tr -d '\r' | awk '
+        /^No result found[.]$/ { next }
+        /^Row: [0-9]+ _id=[0-9]+, _size=[^,]+, duration=[^,]+$/ {
+            sub(/^Row: [0-9]+ _id=/,""); sub(/, _size=/," "); sub(/, duration=/," "); print; next
+        }
+        { exit 1 }
+    ') || { printf '%s\n' "$rows"; return 1; }
+    printf '%s' "$parsed"
+}
+record_saved() {
+    page=$1
+    case_name="record-saved $page"
+    out=$(device shell pm grant org.openfall android.permission.POST_NOTIFICATIONS 2>&1) || { record_fail grant "$out"; return 1; }
+    before=$(videos) || { record_fail query-before "$before"; return 1; }
+    out=$(device shell am start -W -S -n org.openfall.fixture/.Page --es screen "$page" 2>&1) || { record_fail fixture "$out"; return 1; }
+    size=$(device shell wm size 2>&1) || { record_fail display-size "$size"; return 1; }
+    swipe=$(printf '%s\n' "$size" | awk '/size: [0-9]+x[0-9]+/ {
+        split($NF,s,"x"); x=int(s[1]/2); start=int(s[2]*.78); end=int(s[2]*.32)
+    } END { if (x>0 && end>0) print x,start,x,end,350 }')
+    [ -n "$swipe" ] || { record_fail display-size "$size"; return 1; }
+    out=$(broadcast_island record-three 2>&1) && island_ok "$out" || { record_fail request "$out"; return 1; }
+    start_projection || return 1
+    # Check for fresh frames before scrolling, including at the top of the large tree.
+    n=0
+    while [ "$n" -lt 24 ]; do
+        frames=$(broadcast_island record-frames 2>&1) || { record_fail frames "$frames"; return 1; }
+        if island_ok "$frames"; then break; fi
+        case $frames in *'phase=none'*) break ;; esac
+        n=$((n+1))
+        sleep 0.15
+    done
+    if island_ok "$frames"; then
+        out=$(device shell "for n in 1 2 3 4; do input swipe $swipe || exit 1; done" 2>&1) || { record_fail swipe "$out"; return 1; }
+    fi
+    n=0
+    while :; do
+        out=$(broadcast_island record-saved 2>&1) || { record_fail saved "$out"; return 1; }
+        running=$(capture_service) || { record_fail service "$running"; return 1; }
+        if island_ok "$out" && [ -z "$running" ]; then break; fi
+        n=$((n+1))
+        if [ "$n" -ge 20 ]; then
+            if ! island_ok "$frames"; then record_fail frames "$frames"; fi
+            record_fail stop-and-save "$out service=${running:-absent}"
+            return 1
+        fi
+        sleep 0.35
+    done
+    after=$(videos) || { record_fail query-after "$after"; return 1; }
+    video=$(printf '%s\n' "$after" | awk -v before="$before" '
+        BEGIN { split(before,rows,"\n"); for (i in rows) { split(rows[i],fields," "); old[fields[1]]=1 } }
+        NF && !($1 in old) { print }
+    ')
+    set -- $video
+    [ "$#" = 3 ] || { record_fail new-video "before=[$before] after=[$after]"; return 1; }
+    id=$1
+    out=$(device shell content delete --uri "content://media/external/video/media/$id" 2>&1) || { record_fail delete "$out"; return 1; }
+    remaining=$(videos) || { record_fail query-after-delete "$remaining"; return 1; }
+    if printf '%s\n' "$remaining" | grep -q "^$id "; then record_fail delete "$out remaining=[$remaining]"; return 1; fi
+    island_ok "$frames" || { record_fail frames "$frames"; return 1; }
+    if ! { [ "$2" -gt 10000 ] && [ "$3" -ge 2000 ] && [ "$3" -le 6000 ]; } 2>/dev/null; then
+        record_fail video-size-or-duration "id=$id bytes=$2 duration_ms=$3"; return 1
+    fi
+    echo "record-saved $page passed"
+}
+if [ "${2:-}" = record ]; then record; exit; fi
+if [ "${2:-}" = record-saved ]; then record_saved list && record_saved long; exit; fi
 failed=0
 failures=
+if ! record; then failed=1; failures="$failures record"; fi
+if ! record_saved list; then failed=1; failures="$failures record-saved"; fi
+if ! record_saved long; then failed=1; failures="$failures record-long"; fi
 for page in list form touch password secure dialog toast clock number doubletap emoji back settings facts fetch mini engine; do
     p0=$(date +%s)
     case $page in settings|facts|fetch|mini) ;; *)
@@ -61,7 +188,6 @@ for page in list form touch password secure dialog toast clock number doubletap 
     esac
 done
 look() { device shell am broadcast -n org.openfall/.Check --es screen "$1" | grep -q 'result=71'; }
-island() { device shell am broadcast -n org.openfall/.Check --es island "$1" | grep -q 'result=71'; }
 keypath() {
     for right in POST_NOTIFICATIONS RECORD_AUDIO; do device shell pm grant org.openfall android.permission.$right; done
     look reminder || { echo "reminder failed" >&2; return 1; }

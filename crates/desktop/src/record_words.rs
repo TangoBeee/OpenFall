@@ -39,7 +39,10 @@ pub fn read(text: &str) -> Option<Command> {
     let lower = text.to_lowercase();
     let words: Vec<_> = lower.split_whitespace().collect();
     let mut rest = words.strip_prefix(&["please"]).unwrap_or(&words);
-    if matches!(rest, ["stop", "recording"] | ["stop", "the", "recording"]) {
+    if matches!(
+        rest,
+        ["stop" | "finish", "recording"] | ["stop" | "finish", "the", "recording"]
+    ) {
         return Some(Command::Stop);
     }
     let mut window = false;
@@ -111,6 +114,8 @@ fn recording_words() {
         assert_eq!(read(s), start(false, 600, false, Some("open Canvas".into())));
     }
     assert_eq!(read("stop recording!"), Some(Stop));
+    assert_eq!(read("finish recording"), Some(Stop));
+    assert_eq!(read("finish the recording."), Some(Stop));
     assert_eq!(read("record this window for 0 seconds"), Some(BadLength));
     for s in [
         "record my screen?",

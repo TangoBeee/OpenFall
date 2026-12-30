@@ -50,6 +50,12 @@ record RecordingRequest(Kind kind, int seconds, boolean mic, String task) {
         return new RecordingRequest(Kind.START,seconds,start.group(3) != null,"");
     }
 
+    static boolean heardImmediate(String text, boolean recordingRunning) {
+        if (!recordingRunning) return false;
+        RecordingRequest command = parse(text, false);
+        return command != null && command.kind == Kind.STOP;
+    }
+
     private static int number(String words) {
         if (Character.isDigit(words.charAt(0))) {
             try { return Math.min(Integer.parseInt(words),RecordingState.MAX_SECONDS); }

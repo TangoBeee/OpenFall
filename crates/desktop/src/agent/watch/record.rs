@@ -127,7 +127,14 @@ impl<'a> Recorder<'a> {
                         }
                         sanitize_url(u)
                     }
-                    _ => None,
+                    _ => {
+                        if self.keep_out.sites()
+                            && (window_kind == WindowKind::Browser || crate::platform::is_browser(&app))
+                        {
+                            return Some(RawEvent::AskMeHere { app: String::new(), reason: "kept-out site".into() });
+                        }
+                        None
+                    }
                 };
                 if app.is_empty() { return None; }
                 Some(RawEvent::SwitchApp { app, window_kind, url: clean_url, private_window: false })

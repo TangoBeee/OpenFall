@@ -253,12 +253,13 @@ pub(crate) struct WatchProbe {
     pointer: Option<x11::PointerWatch>,
     last_focused: Option<Id>,
     last_win: Option<Id>,
+    last_doc: Option<(Id, Id)>,
 }
 
 impl WatchProbe {
     pub(crate) fn new() -> Self {
         let pointer = (!wayland()).then(x11::PointerWatch::open).flatten();
-        Self { bus: connect().ok(), pointer, last_focused: None, last_win: None }
+        Self { bus: connect().ok(), pointer, last_focused: None, last_win: None, last_doc: None }
     }
 
     pub(crate) fn has_x11_pointer(&self) -> bool {
@@ -280,8 +281,15 @@ impl WatchProbe {
         if self.last_win.as_ref() != Some(&found.win) {
             self.last_win = Some(found.win.clone());
             self.last_focused = None;
+            self.last_doc = None;
         }
         Some((app, found.title, found.win))
+    }
+
+    /// Read the active browser page URL via AT-SPI Document/address bar, the same way `Native::document_url` does.
+    pub(crate) fn document_url(&mut self, app: &str, win: &Id) -> Option<String> {
+        let bus = self.bus.as_ref()?;
+        desktop::read_document_url(bus, app, win, &mut self.last_doc)
     }
 
     /// Ask AT-SPI for the single control at screen point `(x, y)` without reading its value.

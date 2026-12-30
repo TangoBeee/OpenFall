@@ -57,6 +57,47 @@ impl Request {
     }
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
+pub(super) struct Reserved {
+    path: Option<PathBuf>,
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+impl Reserved {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+    pub(super) fn keep(mut self) -> PathBuf {
+        self.path.take().expect("reserved path already kept")
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StopTarget {
+    Movie,
+    Watch,
+    None,
+}
+
+pub(super) fn stop_target(movie_running: bool, watch_recording: bool) -> StopTarget {
+    if movie_running {
+        StopTarget::Movie
+    } else if watch_recording {
+        StopTarget::Watch
+    } else {
+        StopTarget::None
+    }
+}
+
 fn reserve(ext: &str) -> Result<(PathBuf, std::fs::File), String> {
     let folder = crate::platform::folder_path("Movies").ok_or("Can't find Videos.")?;
     std::fs::create_dir_all(&folder).map_err(|_| "Can't create Videos.")?;
@@ -164,12 +205,11 @@ impl Bar {
                 });
             }
             None => return false,
-            Some(Words::Stop) => {
-                self.movie.stop();
-                if self.movie.active.is_none() {
-                    self.result = "No screen recording is running.".into();
-                }
-            }
+            Some(Words::Stop) => match stop_target(self.movie.running(), self.watch.is_recording()) {
+                StopTarget::Movie => self.movie.stop(),
+                StopTarget::Watch => self.watch.stop_with_saved_ctx(false, &mut self.result, self.send.clone()),
+                StopTarget::None => self.result = "No recording is running.".into(),
+            },
             Some(Words::BadLength) => self.result = "Choose 1 second to 10 minutes.".into(),
             Some(Words::Start { window, microphone, seconds, task }) => {
                 if self.movie.active.is_some() {
@@ -209,6 +249,7 @@ impl Bar {
                     }
                     Err(e) => self.result = e,
                 }
+                self.sync_height(ctx);
             }
         }
         let Some(a) = self.movie.active.as_mut() else { return };
@@ -230,9 +271,7 @@ impl Bar {
                 Ok(Err(s)) => s,
                 Err(_) => "Recording interrupted.".into(),
             };
-            if !self.expanded {
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
-            }
+            self.sync_height(ctx);
             return;
         }
         if let Some(id) = &a.job {
@@ -264,11 +303,45 @@ impl Bar {
             }
             Ok(Event::Notice(msg)) => {
                 self.result = msg.into();
-                if !self.expanded {
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
-                }
+                self.sync_height(ctx);
             }
             _ => (),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_recording_prefers_screen_recording_then_watch_then_none() {
+        assert_eq!(stop_target(true, false), StopTarget::Movie);
+        assert_eq!(stop_target(false, true), StopTarget::Watch);
+        assert_eq!(stop_target(true, true), StopTarget::Movie);
+        assert_eq!(stop_target(false, false), StopTarget::None);
+    }
+
+    #[test]
+    fn reserved_file_guard_deletes_on_failure_and_keeps_on_finish() {
+        let dir = std::env::temp_dir();
+        let fail_path = dir.join(format!("openfall-reserved-fail-{}.mp4", std::process::id()));
+        std::fs::write(&fail_path, b"").unwrap();
+        let res: Result<PathBuf, &'static str> = (|| {
+            let _guard = Reserved::new(fail_path.clone());
+            Err("encoder init failed")
+        })();
+        assert!(res.is_err());
+        assert!(!fail_path.exists(), "reserved file was left behind on failure");
+
+        let ok_path = dir.join(format!("openfall-reserved-ok-{}.mp4", std::process::id()));
+        std::fs::write(&ok_path, b"mp4data").unwrap();
+        let kept = {
+            let guard = Reserved::new(ok_path.clone());
+            guard.keep()
+        };
+        assert_eq!(kept, ok_path);
+        assert!(ok_path.exists(), "finished file was wrongly removed");
+        let _ = std::fs::remove_file(&ok_path);
     }
 }

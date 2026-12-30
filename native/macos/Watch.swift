@@ -2,6 +2,98 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
+private struct WatchKeepOut {
+  private static let browsers: Set<String> = [
+    "safari", "chrome", "chromium", "edge", "firefox", "brave", "arc",
+    "opera", "vivaldi", "zen", "orion", "waterfox", "librewolf",
+  ]
+  private var apps: [String] = []
+  private var sites: [String] = []
+  private var unreadable = false
+  private var checked: CFAbsoluteTime = 0
+
+  init() {
+    reload()
+  }
+
+  mutating func refresh() {
+    if CFAbsoluteTimeGetCurrent() - checked >= 1.0 {
+      reload()
+    }
+  }
+
+  private mutating func reload() {
+    checked = CFAbsoluteTimeGetCurrent()
+    let root = ProcessInfo.processInfo.environment["OPENFALL_HOME"]
+      ?? NSHomeDirectory() + "/Library/Application Support/Openfall"
+    let path = root + "/keep-out"
+    apps = []
+    sites = []
+    unreadable = false
+    guard FileManager.default.fileExists(atPath: path) else { return }
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+      unreadable = true
+      return
+    }
+    for raw in text.split(whereSeparator: \.isNewline) {
+      let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !line.isEmpty else { continue }
+      let lower = line.lowercased()
+      let name = Self.stripExt(lower)
+      if name.contains(".") || lower.contains("://") {
+        var h = Self.host(lower)
+        if h.hasPrefix("www.") { h = String(h.dropFirst(4)) }
+        if !h.isEmpty { sites.append(h) }
+      }
+      if !name.contains("/") { apps.append(name) }
+    }
+  }
+
+  var active: Bool { unreadable || !apps.isEmpty || !sites.isEmpty }
+  var hasSites: Bool { unreadable || !sites.isEmpty }
+
+  func blocksApp(_ app: String) -> Bool {
+    guard active else { return false }
+    let name = Self.stripExt(app.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    return unreadable || name.isEmpty || apps.contains(name)
+  }
+
+  func blocksDocument(app: String, url: String?) -> Bool {
+    guard hasSites else { return false }
+    if unreadable { return true }
+    if let raw = url, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      if raw.hasPrefix("file:") && !Self.isBrowser(app) { return false }
+      let h = Self.host(raw)
+      return h.isEmpty || h.contains("%") || h.contains("\\")
+        || sites.contains { h == $0 || h.hasSuffix("." + $0) }
+    }
+    return Self.isBrowser(app)
+  }
+
+  static func isBrowser(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    if lower.contains("remote") { return false }
+    return lower.split { !$0.isLetter && !$0.isNumber }.contains { browsers.contains(String($0)) }
+  }
+
+  private static func stripExt(_ s: String) -> String {
+    if s.hasSuffix(".app") || s.hasSuffix(".exe") { return String(s.dropLast(4)) }
+    return s
+  }
+
+  private static func host(_ url: String) -> String {
+    let afterScheme: Substring
+    if let range = url.range(of: "://") { afterScheme = url[range.upperBound...] }
+    else { afterScheme = url[...] }
+    let authority = afterScheme.split(whereSeparator: { $0 == "/" || $0 == "?" || $0 == "#" }).first ?? ""
+    let hostPort = authority.split(separator: "@").last ?? ""
+    let name = hostPort.split(separator: ":").first ?? ""
+    var out = String(name).lowercased()
+    while out.hasSuffix(".") { out.removeLast() }
+    return out
+  }
+}
+
 /// Observes semantic user actions on macOS between an explicit start and stop (at most 15 minutes).
 /// Uses only existing Accessibility + global event monitor permissions; asks for no new permission.
 /// Never captures pixels, video, key logs, password fields, secure input, private windows, or kept-out apps.
@@ -9,10 +101,15 @@ final class WatchRecorder {
   static let maxSeconds: TimeInterval = 15 * 60
 
   private var events: [[String: Any]] = []
+  private var keepOut = WatchKeepOut()
+  private var lastApp: String?
+  private var lastURL: String?
+  private var lastHidden: String?
   private var appObserver: NSObjectProtocol?
   private var eventMonitor: Any?
   private var limitTimer: Timer?
   private var lastFieldApp: String?
+  private var lastFieldPid: pid_t?
   private var lastFieldRole: String?
   private var lastFieldLabel: String?
   private var lastFieldElement: AXUIElement?
@@ -87,21 +184,51 @@ final class WatchRecorder {
     return (name, app.processIdentifier)
   }
 
-  private func recordSwitch(app: String, pid: pid_t) {
+  private func markHidden(_ reason: String) {
+    if lastHidden != reason {
+      events.append(["kind": "ask_me_here", "app": "", "reason": reason])
+      lastHidden = reason
+      lastApp = nil
+      lastURL = nil
+    }
+  }
+
+  private func notePlace(app: String, pid: pid_t) -> (axApp: AXUIElement, windowKind: String)? {
+    keepOut.refresh()
+    if keepOut.blocksApp(app) {
+      markHidden("kept-out app")
+      return nil
+    }
     let axApp = AXUIElementCreateApplication(pid)
     let title = axString(axApp, kAXFocusedWindowAttribute as String, kAXTitleAttribute as String) ?? ""
-    let isPrivate = Self.looksPrivate(app) || Self.looksPrivate(title)
-    var ev: [String: Any] = [
-      "kind": "switch_app",
-      "app": app,
-      "window_kind": "normal",
-      "private_window": isPrivate,
-    ]
-    if !isPrivate, let url = axDocumentURL(axApp) {
-      ev["window_kind"] = "browser"
-      ev["url"] = url
+    if Self.looksPrivate(app) || Self.looksPrivate(title) {
+      markHidden("private window")
+      return nil
     }
-    events.append(ev)
+    let url = axDocumentURL(axApp)
+    if keepOut.blocksDocument(app: app, url: url) {
+      markHidden("kept-out site")
+      return nil
+    }
+    lastHidden = nil
+    let windowKind = (url != nil || WatchKeepOut.isBrowser(app)) ? "browser" : "normal"
+    if app != lastApp || url != lastURL {
+      lastApp = app
+      lastURL = url
+      var ev: [String: Any] = [
+        "kind": "switch_app",
+        "app": app,
+        "window_kind": windowKind,
+        "private_window": false,
+      ]
+      if let url { ev["url"] = url }
+      events.append(ev)
+    }
+    return (axApp, windowKind)
+  }
+
+  private func recordSwitch(app: String, pid: pid_t) {
+    _ = notePlace(app: app, pid: pid)
   }
 
   private func handleClick() {
@@ -110,12 +237,7 @@ final class WatchRecorder {
       events.append(["kind": "ask_me_here", "app": app, "reason": "secure input"])
       return
     }
-    let axApp = AXUIElementCreateApplication(pid)
-    let title = axString(axApp, kAXFocusedWindowAttribute as String, kAXTitleAttribute as String) ?? ""
-    if Self.looksPrivate(app) || Self.looksPrivate(title) {
-      events.append(["kind": "ask_me_here", "app": "", "reason": "private window"])
-      return
-    }
+    guard let (axApp, windowKind) = notePlace(app: app, pid: pid) else { return }
     let loc = NSEvent.mouseLocation
     guard let primary = NSScreen.screens.first else { return }
     let pt = CGPoint(x: loc.x, y: primary.frame.height - loc.y)
@@ -138,6 +260,7 @@ final class WatchRecorder {
     if role == "textfield" || role == "textarea" || role == "combobox" {
       // Remember the ordinary field so we capture its resulting text when focus leaves (no key log).
       lastFieldApp = app
+      lastFieldPid = pid
       lastFieldRole = role
       lastFieldLabel = label
       lastFieldElement = el
@@ -147,7 +270,7 @@ final class WatchRecorder {
     events.append([
       "kind": "click",
       "app": app,
-      "window_kind": "normal",
+      "window_kind": windowKind,
       "control": [
         "role": role,
         "label": label,
@@ -162,11 +285,12 @@ final class WatchRecorder {
     // Never log plain typing keys. Only record explicit modifier shortcuts (Cmd/Ctrl/Opt).
     let mods = ev.modifierFlags.intersection([.command, .control, .option, .shift])
     guard mods.contains(.command) || mods.contains(.control) || mods.contains(.option) else { return }
-    guard let (app, _) = frontApp() else { return }
+    guard let (app, pid) = frontApp() else { return }
     if IsSecureEventInputEnabled() {
       events.append(["kind": "ask_me_here", "app": app, "reason": "secure input"])
       return
     }
+    guard notePlace(app: app, pid: pid) != nil else { return }
     guard let chars = ev.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty else { return }
     var parts: [String] = []
     if mods.contains(.command) { parts.append("cmd") }
@@ -186,8 +310,22 @@ final class WatchRecorder {
     guard let app = lastFieldApp, let role = lastFieldRole, let label = lastFieldLabel, let el = lastFieldElement else {
       return
     }
+    let pid = lastFieldPid
     defer {
-      lastFieldApp = nil; lastFieldRole = nil; lastFieldLabel = nil; lastFieldElement = nil
+      lastFieldApp = nil; lastFieldPid = nil; lastFieldRole = nil; lastFieldLabel = nil; lastFieldElement = nil
+    }
+    keepOut.refresh()
+    if keepOut.blocksApp(app) {
+      markHidden("kept-out app")
+      return
+    }
+    if let pid {
+      let axApp = AXUIElementCreateApplication(pid)
+      let url = axDocumentURL(axApp)
+      if keepOut.blocksDocument(app: app, url: url) {
+        markHidden("kept-out site")
+        return
+      }
     }
     if IsSecureEventInputEnabled() {
       events.append(["kind": "ask_me_here", "app": app, "reason": "secure input"])
@@ -202,7 +340,7 @@ final class WatchRecorder {
     events.append([
       "kind": "field_text",
       "app": app,
-      "window_kind": "normal",
+      "window_kind": WatchKeepOut.isBrowser(app) ? "browser" : "normal",
       "control": [
         "role": role,
         "label": label,

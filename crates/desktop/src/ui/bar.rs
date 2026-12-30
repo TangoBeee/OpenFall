@@ -144,6 +144,7 @@ struct Bar {
     model: String,
     request: Option<serde_json::Value>,
     expanded: bool,
+    last_height: f32,
     keys: keys::Keys,
     started: Instant,
     draft: String,
@@ -381,7 +382,7 @@ impl Bar {
                 Event::WatchReady { json, preview, auto_stopped } => {
                     self.watch.pending = Some(watch::WatchPending { json, preview, name: String::new(), auto_stopped });
                     self.result.clear();
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 220.)));
+                    self.sync_height(ctx);
                 }
                 Event::Detected(names) => self.servers = Some(names),
                 Event::Progress(n) => self.setup = format!("Downloading · {n}%"),
@@ -1531,6 +1532,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 model: String::new(),
                 request,
                 expanded: first,
+                last_height: if first { 260. } else { 46. },
                 practice: first.then_some(0),
                 send, events, updates, auto,
                 offers: false,

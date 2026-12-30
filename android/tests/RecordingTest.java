@@ -28,6 +28,18 @@ public final class RecordingTest {
                 "record my screen for 20 seconds then delete it","send it to Charlie","tell me how to record my screen",
                 "stop","please share it with my team"}) check(RecordingRequest.parse(words,false) == null);
 
+        // Room talk must not bypass the heard-request filter to start a recording;
+        // only stopping an active recording works immediately without addressing Openfall.
+        for (String startWords : new String[]{"record this","record my screen","start a screen recording","record this with my voice"}) {
+            check(!RecordingRequest.heardImmediate(startWords,false));
+            check(!RecordingRequest.heardImmediate(startWords,true));
+        }
+        for (String stopWords : new String[]{"stop recording","stop the recording","finish recording","end my screen recording"}) {
+            check(!RecordingRequest.heardImmediate(stopWords,false));
+            check(RecordingRequest.heardImmediate(stopWords,true));
+        }
+        check(!RecordingRequest.heardImmediate("hello there",true));
+
         RecordingState declined = new RecordingState(0);
         check(!declined.run(0) && declined.stop() && !declined.approve());
         declined.finish();

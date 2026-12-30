@@ -30,70 +30,79 @@ impl Native {
     }
 }
 
-impl Desktop for Native {
-    fn document_url(&self) -> Option<String> {
-        if !crate::platform::is_browser(&self.app) { return None; }
-        let bus = self.bus().ok()?;
-        let win = self.win.as_ref()?.clone();
-        let read_doc = |id: &Id| -> Option<String> {
-            let p = proxy(bus, id, ACCESS).ok()?;
-            if state(&p) & SHOWING == 0 { return None; }
-            let doc = proxy(bus, id, DOCUMENT).ok()?;
-            if let Ok(attrs) = doc.call::<_, _, std::collections::HashMap<String, String>>("GetAttributes", &()) {
-                for key in ["DocURL", "URI", "docurl", "uri"] {
-                    if let Some(url) = attrs.get(key).and_then(|v| crate::platform::clean_page_url(v)) {
-                        return Some(url);
-                    }
-                }
-            }
-            for key in ["DocURL", "URI"] {
-                if let Ok(val) = doc.call::<_, _, String>("GetAttributeValue", &(key,)) {
-                    if let Some(url) = crate::platform::clean_page_url(&val) {
-                        return Some(url);
-                    }
-                }
-            }
-            None
-        };
-        if let Some((cached_win, doc_id)) = self.doc.borrow().as_ref() {
-            if *cached_win == win {
-                if let Some(url) = read_doc(doc_id) { return Some(url); }
-            }
-        }
-        *self.doc.borrow_mut() = None;
-        let mut queue = std::collections::VecDeque::from([(win.clone(), 0u8)]);
-        let mut seen = 0usize;
-        let mut address_bar = None;
-        while let Some((id, depth)) = queue.pop_front() {
-            seen += 1;
-            if seen > 120 { break; }
-            let Ok(p) = proxy(bus, &id, ACCESS) else { continue };
-            let kind = role(&p);
-            if matches!(kind.as_str(), "document web" | "document frame" | "document") {
-                if let Some(url) = read_doc(&id) {
-                    drop(p);
-                    *self.doc.borrow_mut() = Some((win, id));
+pub(super) fn read_document_url(
+    bus: &Connection,
+    app: &str,
+    win: &Id,
+    cached: &mut Option<(Id, Id)>,
+) -> Option<String> {
+    if !crate::platform::is_browser(app) { return None; }
+    let read_doc = |id: &Id| -> Option<String> {
+        let p = proxy(bus, id, ACCESS).ok()?;
+        if state(&p) & SHOWING == 0 { return None; }
+        let doc = proxy(bus, id, DOCUMENT).ok()?;
+        if let Ok(attrs) = doc.call::<_, _, std::collections::HashMap<String, String>>("GetAttributes", &()) {
+            for key in ["DocURL", "URI", "docurl", "uri"] {
+                if let Some(url) = attrs.get(key).and_then(|v| crate::platform::clean_page_url(v)) {
                     return Some(url);
                 }
-                continue;
             }
-            if address_bar.is_none() && matches!(kind.as_str(), "entry" | "text" | "combo box") {
-                let bits = state(&p);
-                if bits & SHOWING != 0 {
-                    let focused = bits & FOCUSED != 0;
-                    if let Ok(t) = proxy(bus, &id, TEXT) {
-                        if let Ok(val) = t.call::<_, _, String>("GetText", &(0i32, 512i32)) {
-                            address_bar = crate::platform::address_bar_url(&val, focused);
-                        }
+        }
+        for key in ["DocURL", "URI"] {
+            if let Ok(val) = doc.call::<_, _, String>("GetAttributeValue", &(key,)) {
+                if let Some(url) = crate::platform::clean_page_url(&val) {
+                    return Some(url);
+                }
+            }
+        }
+        None
+    };
+    if let Some((cached_win, doc_id)) = cached.as_ref() {
+        if cached_win == win {
+            if let Some(url) = read_doc(doc_id) { return Some(url); }
+        }
+    }
+    *cached = None;
+    let mut queue = std::collections::VecDeque::from([(win.clone(), 0u8)]);
+    let mut seen = 0usize;
+    let mut address_bar = None;
+    while let Some((id, depth)) = queue.pop_front() {
+        seen += 1;
+        if seen > 120 { break; }
+        let Ok(p) = proxy(bus, &id, ACCESS) else { continue };
+        let kind = role(&p);
+        if matches!(kind.as_str(), "document web" | "document frame" | "document") {
+            if let Some(url) = read_doc(&id) {
+                drop(p);
+                *cached = Some((win.clone(), id));
+                return Some(url);
+            }
+            continue;
+        }
+        if address_bar.is_none() && matches!(kind.as_str(), "entry" | "text" | "combo box") {
+            let bits = state(&p);
+            if bits & SHOWING != 0 {
+                let focused = bits & FOCUSED != 0;
+                if let Ok(t) = proxy(bus, &id, TEXT) {
+                    if let Ok(val) = t.call::<_, _, String>("GetText", &(0i32, 512i32)) {
+                        address_bar = crate::platform::address_bar_url(&val, focused);
                     }
                 }
             }
-            if depth >= 8 { continue; }
-            for child in children(&p).into_iter().take(40) {
-                queue.push_back((child, depth + 1));
-            }
         }
-        address_bar
+        if depth >= 8 { continue; }
+        for child in children(&p).into_iter().take(40) {
+            queue.push_back((child, depth + 1));
+        }
+    }
+    address_bar
+}
+
+impl Desktop for Native {
+    fn document_url(&self) -> Option<String> {
+        let bus = self.bus().ok()?;
+        let win = self.win.as_ref()?.clone();
+        read_document_url(bus, &self.app, &win, &mut self.doc.borrow_mut())
     }
     fn gecko(&self) -> bool { self.toolkit.eq_ignore_ascii_case("Gecko") }
     fn in_front(&self) -> bool { self.win.as_ref().and_then(|w| proxy(self.bus().ok()?,w,ACCESS).ok()).is_some_and(|p| state(&p) & ACTIVE != 0) }

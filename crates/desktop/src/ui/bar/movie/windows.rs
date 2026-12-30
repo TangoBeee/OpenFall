@@ -148,6 +148,7 @@ pub(super) fn capture(req: Request) -> Result<PathBuf, String> {
         }
         let (path, file) = reserve("mp4")?;
         drop(file);
+        let reserved = Reserved::new(path.clone());
         let mut encoder = VideoEncoder::new(
             VideoSettingsBuilder::new(width, height).frame_rate(24).bitrate(8_000_000).sub_type(VideoSettingsSubType::H264),
             AudioSettingsBuilder::new().sample_rate(48000).channel_count(1).bitrate(96_000).disabled(!req.microphone),
@@ -221,13 +222,12 @@ pub(super) fn capture(req: Request) -> Result<PathBuf, String> {
         }
         encoder.finish().map_err(|e| e.to_string())?;
         if !sent || path.metadata().map_or(true, |m| m.len() == 0 || m.len() > LIMIT) {
-            let _ = std::fs::remove_file(&path);
             return Err(reason.unwrap_or("No video was saved.").into());
         }
         if let Some(reason) = reason {
             req.notice(reason);
         }
-        Ok(path)
+        Ok(reserved.keep())
     })();
     let _ = control.stop();
     result

@@ -469,7 +469,7 @@ extension Composer {
     dropCheck()
     guard selection == nil, captureID == nil, live == nil else { return }
     defer { held = false }
-    if screenRecording != nil || recordingIntent != nil, RecordingCommand.read(Ear.bare(said)) == .stop,
+    if screenRecording != nil || recordingIntent != nil || watchRecorder != nil, RecordingCommand.read(Ear.bare(said)) == .stop,
       !speaker.on, (sure ?? 1) >= Ear.Moment.clear, !moment.aside || Ear.named(said) {
       if held { tell("go") }
       _ = recordingRequest(Ear.bare(said), spoken: false)

@@ -88,10 +88,7 @@ impl eframe::App for Bar {
                     ctx.request_repaint_after(Duration::from_millis(100));
                 }
                 if tasks_changed {
-                    let height = if self.expanded { 260. }
-                        else if self.tasks.asking.is_some() || !self.tasks.running.is_empty() || !self.result.is_empty() { 160. }
-                        else { 46. };
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., height)));
+                    self.sync_height(ctx);
                 }
                 // The tick is there for a moment, and the next task does not wait for it.
                 if !self.procs.is_empty() || self.ticked.is_some_and(|t| t.elapsed() > Duration::from_millis(1600)) { self.ticked = None; }
@@ -114,10 +111,7 @@ impl eframe::App for Bar {
                             self.preview_at = None;
                             self.practice = None;
                         }
-                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(
-                            350.,
-                            if self.expanded { 260. } else { 46. },
-                        )));
+                        self.sync_height(ctx);
                     }
                     match self.extras.run_mode {
                         crate::engine::session::Mode::DryRun => {
@@ -217,17 +211,20 @@ impl eframe::App for Bar {
                 #[cfg(feature = "mic")]
                 if let Some(samples) = &self.voice_enrollment {
                     ui.label(format!("Say short sentence {} of 3.", samples.len() + 1));
-                    if self.expanded && !self.result.is_empty() { ui.label(&self.result); }
                 }
                 #[cfg(feature = "mic")]
                 if let Some((notice, at)) = self.voice_notice.filter(|(_, at)| at.elapsed() < Duration::from_secs(4)) {
                     ui.small(notice);
                     ctx.request_repaint_after(Duration::from_secs(4).saturating_sub(at.elapsed()));
-                    if !self.expanded { ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.))); }
                 }
-                if self.expanded && self.result.ends_with(movie::SAVED) {
-                    ui.horizontal(|ui| { ui.label(&self.result); self.movie.show(ui, &self.result); });
+                if self.expanded && !self.result.is_empty() {
+                    ui.horizontal(|ui| {
+                        let line = self.result.replace('\n', " ");
+                        ui.add(egui::Label::new(drawable(ctx, &line)).truncate());
+                        self.movie.show(ui, &self.result);
+                    });
                 }
+                self.watch.draw_save_prompt(ui, &mut self.result, &self.send, ctx);
                 if self.expanded {
                     if self.dictation.is_some() {
                         ui.horizontal(|ui| {
@@ -475,7 +472,6 @@ impl eframe::App for Bar {
                             }
                         });
                     }
-                    self.watch.draw_save_prompt(ui, &mut self.result, &self.send, ctx);
                     if !self.result.is_empty() {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             ui.label(drawable(ctx, &self.result));
@@ -483,6 +479,7 @@ impl eframe::App for Bar {
                         });
                     }
                 }
+                self.sync_height(ctx);
             }
         });
         self.linked.show(ctx);
@@ -807,5 +804,58 @@ impl Bar {
             self.card_pictures.remove(&id);
             self.cards.dismiss(&id);
         }
+    }
+
+    pub(super) fn desired_height(&self) -> f32 {
+        #[cfg(feature = "mic")]
+        let voice_notice = self.voice_notice.is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4));
+        #[cfg(not(feature = "mic"))]
+        let voice_notice = false;
+        let has_content = self.offers
+            || !self.result.is_empty()
+            || !self.tasks.running.is_empty()
+            || self.tasks.asking.is_some()
+            || self.watch.is_recording()
+            || self.live.is_some()
+            || voice_notice;
+        bar_height(self.expanded, self.watch.pending.is_some(), has_content)
+    }
+
+    pub(super) fn sync_height(&mut self, ctx: &egui::Context) {
+        let height = self.desired_height();
+        if height != self.last_height {
+            self.last_height = height;
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., height)));
+        }
+    }
+}
+
+pub(super) fn bar_height(expanded: bool, watch_pending: bool, has_content: bool) -> f32 {
+    match (expanded, watch_pending, has_content) {
+        (true, true, _) => 360.,
+        (true, false, _) => 260.,
+        (false, true, _) => 220.,
+        (false, false, true) => 160.,
+        (false, false, false) => 46.,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bar_height;
+
+    #[test]
+    fn bar_height_keeps_save_prompt_and_messages_visible() {
+        // Small bar with nothing to show.
+        assert_eq!(bar_height(false, false, false), 46.);
+        // A message arriving while collapsed grows the bar.
+        assert_eq!(bar_height(false, false, true), 160.);
+        // Save learned routine prompt is tall enough whether menu is closed or open.
+        assert_eq!(bar_height(false, true, false), 220.);
+        assert_eq!(bar_height(false, true, true), 220.);
+        assert_eq!(bar_height(true, true, false), 360.);
+        // Open menu without save prompt.
+        assert_eq!(bar_height(true, false, false), 260.);
+        assert_eq!(bar_height(true, false, true), 260.);
     }
 }

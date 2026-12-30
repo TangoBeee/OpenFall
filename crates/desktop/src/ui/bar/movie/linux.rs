@@ -58,10 +58,8 @@ pub(super) fn capture(req: Request) -> Result<PathBuf, String> {
         });
     }
     let (path, mut file) = reserve(ext)?;
-    let mut child = start.spawn().map_err(|_| {
-        let _ = std::fs::remove_file(&path);
-        INSTALL
-    })?;
+    let reserved = Reserved::new(path);
+    let mut child = start.spawn().map_err(|_| INSTALL)?;
     drop(output);
     drop(start);
     let (tx, rx) = mpsc::sync_channel(64);
@@ -138,11 +136,10 @@ pub(super) fn capture(req: Request) -> Result<PathBuf, String> {
     let saved = file.metadata().is_ok_and(|m| m.len() > 0);
     drop(file);
     if !saved {
-        let _ = std::fs::remove_file(&path);
         return Err(problem.unwrap_or(if success { "No video was saved." } else { INSTALL }).into());
     }
     if let Some(msg) = problem {
         req.notice(msg);
     }
-    Ok(path)
+    Ok(reserved.keep())
 }

@@ -583,6 +583,7 @@ extension Composer {
       return true
     }
     guard !spoken || !unsure else { return true }
+    let hadIntent = recordingIntent != nil
     recordingIntent = nil
     unsure = false
     hearings = []
@@ -591,8 +592,10 @@ extension Composer {
     if selection != nil { clearShare() }
     switch command {
     case .stop:
-      if screenRecording == nil { show("No screen recording is running.") }
-      else { stopScreenRecording() }
+      if screenRecording != nil { stopScreenRecording() }
+      else if hadIntent { break }
+      else if watchRecorder != nil { stopWatching() }
+      else { show("No recording is running.") }
     case .badLength:
       show("Choose a recording length from 1 second to 10 minutes.")
     case .start(let start):

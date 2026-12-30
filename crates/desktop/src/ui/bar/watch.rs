@@ -64,6 +64,7 @@ pub(crate) enum WatchInput {
     Shortcut {
         app: String,
         title: String,
+        url: Option<String>,
         keys: String,
     },
 }
@@ -89,11 +90,11 @@ pub(crate) struct Observer {
 
 impl Observer {
     pub(crate) fn handle(&mut self, input: WatchInput, keep_out: &Rules) {
-        let (app_raw, title_raw) = match &input {
-            WatchInput::Focus { app, title, .. }
-            | WatchInput::Click { app, title, .. }
-            | WatchInput::ActivateFocused { app, title, .. }
-            | WatchInput::Shortcut { app, title, .. } => (app.as_str(), title.as_str()),
+        let (app_raw, title_raw, url_ref) = match &input {
+            WatchInput::Focus { app, title, url, .. }
+            | WatchInput::Click { app, title, url, .. }
+            | WatchInput::ActivateFocused { app, title, url, .. }
+            | WatchInput::Shortcut { app, title, url, .. } => (app.as_str(), title.as_str(), url.as_deref()),
         };
         let app = app_raw.trim().to_owned();
         if app.is_empty() || app.eq_ignore_ascii_case("openfall") {
@@ -105,6 +106,10 @@ impl Observer {
         }
         if place::private_words(&app) || place::private_words(title_raw) {
             self.mark_hidden("private window");
+            return;
+        }
+        if keep_out.sites() && keep_out.document(&app, url_ref.map(str::to_owned)).is_err() {
+            self.mark_hidden("kept-out site");
             return;
         }
         self.last_hidden = None;
@@ -281,9 +286,31 @@ fn is_clickable_role(role: &str) -> bool {
     matches!(role, "button" | "menuitem" | "tab" | "link" | "checkbox" | "radio" | "listitem" | "togglebutton")
 }
 
+struct KeepOutCache<F> {
+    rules: Rules,
+    checked: Instant,
+    load: F,
+}
+
+impl<F: FnMut() -> Rules> KeepOutCache<F> {
+    fn new(mut load: F) -> Self {
+        let checked = Instant::now();
+        Self { rules: load(), checked, load }
+    }
+
+    fn refresh_at(&mut self, now: Instant) -> &Rules {
+        if now.duration_since(self.checked) >= Duration::from_secs(1) {
+            self.rules = (self.load)();
+            self.checked = now;
+        }
+        &self.rules
+    }
+}
+
 struct ActiveRecorder {
     stop: Arc<AtomicBool>,
     events: Arc<Mutex<Option<Vec<RawEvent>>>>,
+    ctx: egui::Context,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -293,22 +320,23 @@ impl ActiveRecorder {
         let events = Arc::new(Mutex::new(None));
         let stop_bg = stop.clone();
         let events_bg = events.clone();
+        let ctx_bg = ctx.clone();
         let handle = thread::spawn(move || {
             let started = Instant::now();
             let mut obs = Observer::default();
-            let rules = crate::keep_out::rules();
+            let mut keep_out = KeepOutCache::new(crate::keep_out::current);
             let mut auto_stopped = false;
-            run_watch_loop(&stop_bg, started, rules, &mut obs, &mut auto_stopped);
+            run_watch_loop(&stop_bg, started, &mut keep_out, &mut obs, &mut auto_stopped);
             let collected = obs.finish();
             if let Ok(mut slot) = events_bg.lock() {
                 *slot = Some(collected);
             }
             if auto_stopped {
                 let _ = send.send(Event::WatchAutoStopped);
-                ctx.request_repaint();
+                ctx_bg.request_repaint();
             }
         });
-        Self { stop, events, handle: Some(handle) }
+        Self { stop, events, ctx, handle: Some(handle) }
     }
 
     /// Stop from a background thread and wait for the recorded events.
@@ -339,10 +367,10 @@ fn split_app_title(full: &str) -> (String, String) {
 }
 
 #[cfg(windows)]
-fn run_watch_loop(
+fn run_watch_loop<F: FnMut() -> Rules>(
     stop: &AtomicBool,
     started: Instant,
-    rules: &Rules,
+    keep_out: &mut KeepOutCache<F>,
     obs: &mut Observer,
     auto_stopped: &mut bool,
 ) {
@@ -442,6 +470,7 @@ fn run_watch_loop(
         }
         // Drain every watched key and mouse button in every round, before any continue.
         let round = poll_round(&mut was_down);
+        let rules = keep_out.refresh_at(Instant::now());
 
         let _ = desk.attach(None);
         let (app, title) = split_app_title(&desk.app());
@@ -461,6 +490,17 @@ fn run_watch_loop(
             thread::sleep(Duration::from_millis(50));
             continue;
         }
+        let url = if rules.sites() || crate::platform::is_browser(&app) { desk.document_url() } else { None };
+        if rules.sites() && rules.document(&app, url.clone()).is_err() {
+            let _ = decide_round(&round, false);
+            obs.handle(
+                WatchInput::Focus { app, title, url, focused: None, wayland_focus_activates: false },
+                rules,
+            );
+            last_focused = None;
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
 
         let action = decide_round(&round, true);
         if action.click {
@@ -468,23 +508,21 @@ fn run_watch_loop(
             if unsafe { GetCursorPos(&mut pt) } != 0 {
                 if let Some(el) = ui.as_ref().and_then(|u| u.element_from_point(Point::new(pt.x, pt.y)).ok()) {
                     let control = read_el(&el, false);
-                    let url = desk.document_url();
-                    obs.handle(WatchInput::Click { app: app.clone(), title: title.clone(), url, control }, rules);
+                    obs.handle(WatchInput::Click { app: app.clone(), title: title.clone(), url: url.clone(), control }, rules);
                 }
             }
         }
         if action.activate {
             if let Some(ctrl_snap) = last_focused.as_ref().filter(|c| is_clickable_role(&c.role)) {
-                let url = desk.document_url();
                 obs.handle(
-                    WatchInput::ActivateFocused { app: app.clone(), title: title.clone(), url, control: ctrl_snap.clone() },
+                    WatchInput::ActivateFocused { app: app.clone(), title: title.clone(), url: url.clone(), control: ctrl_snap.clone() },
                     rules,
                 );
             }
         }
         for keys in action.shortcuts {
             obs.handle(
-                WatchInput::Shortcut { app: app.clone(), title: title.clone(), keys },
+                WatchInput::Shortcut { app: app.clone(), title: title.clone(), url: url.clone(), keys },
                 rules,
             );
         }
@@ -496,7 +534,6 @@ fn run_watch_loop(
                 .and_then(|u| u.get_focused_element().ok())
                 .map(|el| read_el(&el, true));
             last_focused = focused.clone();
-            let url = desk.document_url();
             obs.handle(
                 WatchInput::Focus { app, title, url, focused, wayland_focus_activates: false },
                 rules,
@@ -507,10 +544,10 @@ fn run_watch_loop(
 }
 
 #[cfg(target_os = "linux")]
-fn run_watch_loop(
+fn run_watch_loop<F: FnMut() -> Rules>(
     stop: &AtomicBool,
     started: Instant,
-    rules: &Rules,
+    keep_out: &mut KeepOutCache<F>,
     obs: &mut Observer,
     auto_stopped: &mut bool,
 ) {
@@ -524,6 +561,7 @@ fn run_watch_loop(
             *auto_stopped = true;
             break;
         }
+        let rules = keep_out.refresh_at(Instant::now());
         // Poll X11 pointer/keyboard state in every round so events in skipped windows are discarded.
         let x11_ev = x11_buttons.then(|| probe.poll_x11());
         let Some((app, title, win)) = probe.active_window() else {
@@ -544,6 +582,20 @@ fn run_watch_loop(
             thread::sleep(Duration::from_millis(50));
             continue;
         }
+        let url = if rules.sites() || crate::platform::is_browser(&app) {
+            probe.document_url(&app, &win)
+        } else {
+            None
+        };
+        if rules.sites() && rules.document(&app, url.clone()).is_err() {
+            obs.handle(
+                WatchInput::Focus { app, title, url, focused: None, wayland_focus_activates: false },
+                rules,
+            );
+            last_focused = None;
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
 
         if let Some(ev) = x11_ev {
             if let Some((x, y)) = ev.click {
@@ -552,7 +604,7 @@ fn run_watch_loop(
                         WatchInput::Click {
                             app: app.clone(),
                             title: title.clone(),
-                            url: None,
+                            url: url.clone(),
                             control: ControlSnap { role, label, secure, text: None },
                         },
                         rules,
@@ -565,7 +617,7 @@ fn run_watch_loop(
                         WatchInput::ActivateFocused {
                             app: app.clone(),
                             title: title.clone(),
-                            url: None,
+                            url: url.clone(),
                             control: ctrl_snap.clone(),
                         },
                         rules,
@@ -573,7 +625,7 @@ fn run_watch_loop(
                 }
             }
             if let Some(keys) = ev.shortcut {
-                obs.handle(WatchInput::Shortcut { app: app.clone(), title: title.clone(), keys }, rules);
+                obs.handle(WatchInput::Shortcut { app: app.clone(), title: title.clone(), url: url.clone(), keys }, rules);
             }
         }
 
@@ -590,7 +642,7 @@ fn run_watch_loop(
                 WatchInput::Focus {
                     app,
                     title,
-                    url: None,
+                    url,
                     focused,
                     wayland_focus_activates: !x11_buttons,
                 },
@@ -602,14 +654,15 @@ fn run_watch_loop(
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn run_watch_loop(
+fn run_watch_loop<F: FnMut() -> Rules>(
     stop: &AtomicBool,
     started: Instant,
-    _rules: &Rules,
+    keep_out: &mut KeepOutCache<F>,
     _obs: &mut Observer,
     auto_stopped: &mut bool,
 ) {
     while !stop.load(Relaxed) {
+        let _ = keep_out.refresh_at(Instant::now());
         if started.elapsed() >= MAX_RECORD_DURATION {
             *auto_stopped = true;
             break;
@@ -671,8 +724,18 @@ impl WatchUi {
         *result = "● Watching… Do the task, then say “finish recording”.".into();
     }
 
+    pub(super) fn stop_with_saved_ctx(&mut self, auto_stopped: bool, result: &mut String, send: mpsc::Sender<Event>) {
+        let Some(rec) = self.recorder.take() else { return };
+        let ctx = rec.ctx.clone();
+        self.finish_stop(rec, auto_stopped, result, send, ctx);
+    }
+
     pub(super) fn stop(&mut self, auto_stopped: bool, result: &mut String, send: mpsc::Sender<Event>, ctx: egui::Context) {
         let Some(rec) = self.recorder.take() else { return };
+        self.finish_stop(rec, auto_stopped, result, send, ctx);
+    }
+
+    fn finish_stop(&mut self, rec: ActiveRecorder, auto_stopped: bool, result: &mut String, send: mpsc::Sender<Event>, ctx: egui::Context) {
         *result = "Preparing learned routine…".into();
         thread::spawn(move || {
             let raw = rec.stop();
@@ -913,7 +976,7 @@ mod tests {
         );
         // Modifier shortcut DOES record a shortcut.
         obs.handle(
-            WatchInput::Shortcut { app: "Notes".into(), title: "Draft".into(), keys: "ctrl+s".into() },
+            WatchInput::Shortcut { app: "Notes".into(), title: "Draft".into(), url: None, keys: "ctrl+s".into() },
             &rules,
         );
         let raw = obs.finish();
@@ -993,5 +1056,136 @@ mod tests {
         }
         let routine = rec.finish("Order");
         assert!(!routine.steps.is_empty());
+    }
+
+    #[test]
+    fn observer_blocks_kept_out_websites_and_unreadable_browser_urls() {
+        let rules = Rules::parse("bank.example");
+        let mut obs = Observer::default();
+
+        // Allowed page in browser records normally.
+        obs.handle(
+            WatchInput::Click {
+                app: "Firefox".into(),
+                title: "Docs".into(),
+                url: Some("https://docs.example/page".into()),
+                control: ControlSnap { role: "button".into(), label: "OpenDocs".into(), ..Default::default() },
+            },
+            &rules,
+        );
+        // Kept-out website: focus, field text, click, activate, and shortcut are all blocked.
+        obs.handle(
+            WatchInput::Focus {
+                app: "Firefox".into(),
+                title: "Account".into(),
+                url: Some("https://my.bank.example/transfer".into()),
+                focused: Some(ControlSnap {
+                    role: "textfield".into(),
+                    label: "Routing".into(),
+                    text: Some("secret-routing-value".into()),
+                    ..Default::default()
+                }),
+                wayland_focus_activates: false,
+            },
+            &rules,
+        );
+        obs.handle(
+            WatchInput::Click {
+                app: "Firefox".into(),
+                title: "Account".into(),
+                url: Some("https://my.bank.example/transfer".into()),
+                control: ControlSnap { role: "button".into(), label: "WireMoney".into(), ..Default::default() },
+            },
+            &rules,
+        );
+        obs.handle(
+            WatchInput::Shortcut {
+                app: "Firefox".into(),
+                title: "Account".into(),
+                url: Some("https://my.bank.example/transfer".into()),
+                keys: "ctrl+c".into(),
+            },
+            &rules,
+        );
+        // Unreadable browser URL while keep-out holds any website is also treated as kept out.
+        obs.handle(
+            WatchInput::Click {
+                app: "Firefox".into(),
+                title: "Unknown".into(),
+                url: None,
+                control: ControlSnap { role: "button".into(), label: "HiddenButton".into(), ..Default::default() },
+            },
+            &rules,
+        );
+        // Non-browser app with no URL is still allowed when only websites are in keep-out.
+        obs.handle(
+            WatchInput::Click {
+                app: "Notes".into(),
+                title: "Draft".into(),
+                url: None,
+                control: ControlSnap { role: "button".into(), label: "SaveNote".into(), ..Default::default() },
+            },
+            &rules,
+        );
+
+        let raw = obs.finish();
+        let json = serde_json::to_string(&raw).unwrap();
+        assert!(json.contains("OpenDocs"), "allowed site click missing: {json}");
+        assert!(json.contains("SaveNote"), "non-browser click missing: {json}");
+        assert!(!json.contains("secret-routing-value"), "kept-out field leaked: {json}");
+        assert!(!json.contains("WireMoney"), "kept-out click leaked: {json}");
+        assert!(!json.contains("ctrl+c"), "kept-out shortcut leaked: {json}");
+        assert!(!json.contains("HiddenButton"), "unreadable browser page leaked: {json}");
+
+        // Without any website in keep-out, a browser with url: None is allowed.
+        let app_only = Rules::parse("1Password");
+        let mut obs2 = Observer::default();
+        obs2.handle(
+            WatchInput::Click {
+                app: "Firefox".into(),
+                title: "Page".into(),
+                url: None,
+                control: ControlSnap { role: "button".into(), label: "AllowedNoUrl".into(), ..Default::default() },
+            },
+            &app_only,
+        );
+        let json2 = serde_json::to_string(&obs2.finish()).unwrap();
+        assert!(json2.contains("AllowedNoUrl"), "browser without site rules was wrongly blocked: {json2}");
+
+        // Recorder also blocks browser SwitchApp with missing URL when site rules exist.
+        let mut rec = Recorder::start(&rules);
+        rec.push(RawEvent::SwitchApp {
+            app: "Firefox".into(),
+            window_kind: WindowKind::Browser,
+            url: None,
+            private_window: false,
+        });
+        rec.push(RawEvent::Click {
+            app: "Firefox".into(),
+            window_kind: WindowKind::Browser,
+            control: make_control("button", "ShouldNotSave", false),
+            private_window: false,
+        });
+        let rec_json = serde_json::to_string(rec.events()).unwrap();
+        assert!(!rec_json.contains("ShouldNotSave"), "Recorder leaked click after unreadable browser URL: {rec_json}");
+    }
+
+    #[test]
+    fn keep_out_cache_reads_at_start_and_refreshes_at_most_once_per_second() {
+        let loads = std::cell::Cell::new(0usize);
+        let mut cache = KeepOutCache::new(|| {
+            let n = loads.get() + 1;
+            loads.set(n);
+            if n == 1 { Rules::default() } else { Rules::parse("bank.example") }
+        });
+        assert_eq!(loads.get(), 1);
+        assert!(!cache.rules.sites());
+        let t0 = cache.checked;
+        assert!(!cache.refresh_at(t0 + Duration::from_millis(500)).sites());
+        assert_eq!(loads.get(), 1);
+        assert!(cache.refresh_at(t0 + Duration::from_secs(1)).sites());
+        assert_eq!(loads.get(), 2);
+        assert!(cache.refresh_at(t0 + Duration::from_millis(1500)).sites());
+        assert_eq!(loads.get(), 2);
     }
 }

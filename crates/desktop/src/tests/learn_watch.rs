@@ -660,6 +660,43 @@ fn kept_site_covers_following_fields_until_navigation() {
 }
 
 #[test]
+fn unreadable_browser_url_is_kept_out_when_site_rules_exist() {
+    let rules = Rules::parse("vault.example");
+    let mut rec = Recorder::start(&rules);
+    rec.push(RawEvent::SwitchApp {
+        app: "Firefox".into(),
+        window_kind: WindowKind::Browser,
+        url: None,
+        private_window: false,
+    });
+    rec.push(RawEvent::FieldText {
+        app: "Firefox".into(),
+        window_kind: WindowKind::Browser,
+        private_window: false,
+        secure_input: false,
+        control: ControlRef { role: "textfield".into(), label: "Note".into(), ..Default::default() },
+        text: "secret on unreadable page".into(),
+    });
+    rec.push(RawEvent::SwitchApp {
+        app: "Firefox".into(),
+        window_kind: WindowKind::Browser,
+        url: Some("https://public.example/".into()),
+        private_window: false,
+    });
+    rec.push(RawEvent::FieldText {
+        app: "Firefox".into(),
+        window_kind: WindowKind::Browser,
+        private_window: false,
+        secure_input: false,
+        control: ControlRef { role: "textfield".into(), label: "Note".into(), ..Default::default() },
+        text: "public page text".into(),
+    });
+    let data = serde_json::to_string(&rec.finish("Browser")).unwrap();
+    assert!(!data.contains("secret on unreadable page"));
+    assert!(data.contains("public page text"));
+}
+
+#[test]
 fn fallback_cannot_skip_a_later_pause() {
     let mut routine = record_three_app_routine(&Rules::default());
     routine.steps.push(crate::agent::watch::RoutineStep {

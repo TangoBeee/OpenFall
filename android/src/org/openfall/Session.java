@@ -418,7 +418,7 @@ final class Session {
         String called = Turn.addressed(text);
         String request = called == null ? text.trim() : called;
         if (!Turn.valid(request)) return;
-        if (recordingCommand(request,true)) return;
+        if (RecordingRequest.heardImmediate(request, recording != null) && recordingCommand(request,true)) return;
         if (turn.pending != 0) {
             if (answer(turn.pending,request) || job == null) return;
             if (job.remote) { if (called != null) submit(request,true,false); }
@@ -493,7 +493,7 @@ final class Session {
         if (locked()) return;
         if (Turn.stop(text)) { stop(); return; }
         if (!Turn.valid(text) || !active || work == null) return;
-        if (recordingCommand(text,speech)) return;
+        if (!ambient && recordingCommand(text,speech)) return;
         Boolean autoWish = Turn.autoWish(text);
         if (autoWish != null) {
             if (Boolean.TRUE.equals(autoWish)) offerAuto();

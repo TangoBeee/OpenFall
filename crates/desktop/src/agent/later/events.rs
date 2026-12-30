@@ -43,6 +43,8 @@ impl Later {
                 *p = signature(p.app.clone(), &p.window, p.url.as_deref());
                 changed = true;
             }
+            // It was cut off: what is left of the job goes on now.
+            if t.job && t.at > now.timestamp() { t.at = now.timestamp(); changed = true; }
             if let Some(e) = t.every.filter(|_| t.event.is_none() && t.at <= now.timestamp()) {
                 changed = true;
                 t.at = next(t.at, e, now);
@@ -69,7 +71,10 @@ impl Later {
         let t = &mut self.all[i];
         t.recent.retain(|s| *s > at - 3600);
         let mut out = t.clone();
-        if t.recent.len() >= LIMIT {
+        if t.job {
+            // Should the computer go off meanwhile, it is due again after that.
+            t.at = at + super::super::job::LEASE;
+        } else if t.recent.len() >= LIMIT {
             t.paused = true;
             out.remind = true;
             out.text = format!("Paused after {LIMIT} runs in an hour: {}", crate::engine::session::clip(&t.text, 60));
@@ -719,5 +724,24 @@ mod tests {
         assert_eq!((ew.kind.as_str(), ew.words.as_str(), aw.as_str(), rw), ("window", "the driver is near", "the driver is near", true));
         let (ew2, _, rw2) = parse("notify me when my order is ready").unwrap();
         assert_eq!((ew2.kind.as_str(), rw2), ("window", true));
+    }
+
+    #[test]
+    fn a_job_stays_until_it_is_over_and_goes_on_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut l, now) = (Later::at(dir.path().join("later.json")), Local::now());
+        l.job_at(Some(now.timestamp())).unwrap();
+        // Many pieces in an hour are nothing unusual, and it needs no switch.
+        for _ in 0..LIMIT * 2 {
+            l.job_at(Some(now.timestamp())).unwrap();
+            let t = l.take_timer(now).unwrap();
+            assert!(t.job && !t.remind && t.text == crate::agent::job::GO);
+            assert!(l.take_timer(now).is_none(), "not twice at a time");
+        }
+        assert_eq!(l.all().len(), 1);
+        l.resume(now).unwrap();
+        assert!(l.take(now).is_some());
+        l.job_at(None).unwrap();
+        assert!(l.job_next().is_none() && l.take(now + Duration::hours(2)).is_none());
     }
 }

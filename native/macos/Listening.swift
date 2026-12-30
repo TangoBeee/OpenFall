@@ -318,6 +318,8 @@ extension Composer {
   }
 
   func stopCurrent() {
+    // A job waits then for “go on”. When the bar itself ends, or makes room, it goes on later.
+    if let pipe, !leftWatch { Self.write("\u{1}stop", to: pipe) }
     try? pipe?.fileHandleForWriting.close()
     cancelled = true
     if owner === work || owner == nil { settled() }

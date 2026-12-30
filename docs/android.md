@@ -90,6 +90,7 @@ they share what Openfall remembers, and the phone can send a task to a computer.
 - Changes settings. Where Android keeps a switch for you, it opens the right page.
 - Records the screen by voice; Android asks for your leave each time.
 - Reminders, timed tasks, mini apps and research in the background.
+- A job for hours ("your job today is …"), while the phone is unlocked.
 - Starts a task when you open or leave an app, plug in the charger, run low on battery
   or lose the network, and tells you when the window you are in shows what you wait for.
 - Learns a task by watching you do it once: say “watch me”, then “done”, then a name.

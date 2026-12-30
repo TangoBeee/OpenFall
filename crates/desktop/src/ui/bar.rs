@@ -586,6 +586,7 @@ impl Bar {
         if due.event.is_some() && !due.remind {
             self.signals.mark_fired(&due, now_mono);
         }
+        let of_job = due.job;
         let when = due.label(now);
         let late = (now_unix - due.at).max(0);
         match crate::ui::later::begin_action(&due, &when, late, self.auto && self.inside(), self.inside(), file_id) {
@@ -606,8 +607,8 @@ impl Bar {
             crate::ui::later::BeginAction::Run { text, place, file_event } => {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 let short: String = text.chars().take(120).collect();
-                self.result = format!("⏰ {short}");
-                if !self.start_due(text, place, file_event) {
+                if !of_job { self.result = format!("⏰ {short}"); }
+                if !self.start_due(text, place, file_event, of_job) {
                     self.result = "Could not start the scheduled task.".into();
                 }
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
@@ -615,10 +616,12 @@ impl Bar {
         }
         self.refresh_waiting();
     }
-    fn start_due(&mut self, text: String, place: Option<String>, file_event: Option<String>) -> bool {
+    fn start_due(&mut self, text: String, place: Option<String>, file_event: Option<String>, of_job: bool) -> bool {
         if !self.inside() || self.live.is_some() || !self.procs.is_empty() { return false; }
         let Some(id) = self.tasks.start_due(&text) else { return false };
-        self.spawn_task_with(id, text, false, true, place, file_event, None);
+        // The next piece of a job is what the person asked for, not something that starts by itself.
+        if of_job { if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id == id) { w.automatic = false; } }
+        self.spawn_task_with(id, text, false, !of_job, place, file_event, None);
         true
     }
     /// One question before it is on, and none before it is off.
@@ -1252,6 +1255,8 @@ impl Bar {
                         Ok(Tell::Wire(wire)) => { let _ = writeln!(input, "{wire}"); let _ = input.flush(); }
                         Ok(Tell::Takeover(url)) => { let _ = writeln!(input, "\u{1}takeover {}", url.replace(['\r', '\n'], " ")); let _ = input.flush(); }
                         Ok(Tell::Giveback) => { let _ = writeln!(input, "\u{1}giveback"); let _ = input.flush(); }
+                        // A job waits then for “go on”. When the bar itself ends, it goes on later.
+                        Ok(Tell::Stop) => { let _ = writeln!(input, "\u{1}stop"); let _ = input.flush(); stopped = true; break; }
                         _ => { stopped = true; break; }
                     }
                 }

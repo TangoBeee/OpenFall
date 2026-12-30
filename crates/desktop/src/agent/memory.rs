@@ -667,6 +667,8 @@ impl Memory {
             return Ok(Some(self.show()));
         }
         if ["forget everything", "forget everything about me", "forget everything you remember", "clear your memory"].contains(&l) {
+            #[cfg(not(test))]
+            super::job::forget();
             crate::engine::session::Session::claim_ticket(ticket)?;
             self.clear();
             return Ok(Some(if self.shared.is_empty() { "Forgotten. Nothing is remembered now." } else { "Forgotten on this device. Say “forget everything everywhere” for all your devices." }.into()));

@@ -964,6 +964,7 @@ final class Session {
                 from.plan = new Parts(new JSONObject(line.substring(7)));
                 return;
             }
+            else if (line.equals("\001job")) { from.ofJob = true; return; }
             else if (line.equals("\001asks")) { from.asks = true; return; }
             else if (line.equals("\001shortcuts-changed")) { from.refreshShortcuts = true; return; }
             else if (line.equals("\001nothing")) { from.nothing = true; return; }
@@ -1004,7 +1005,12 @@ final class Session {
         } catch (Exception invalid) { stop(); }
     }
 
-    void stop() { waiting = null; finish("Stopped."); }
+    void stop() {
+        // A job waits then for "go on".
+        if (job != null && job.ofJob) new Thread(() -> { try { setting("later","rest"); } catch (Exception unavailable) {} }).start();
+        waiting = null;
+        finish("Stopped.");
+    }
 
     void finish(String said) {
         String message = Turn.words(said);
@@ -1056,7 +1062,7 @@ final class Session {
         final String request;
         final boolean remote;
         final boolean ambient;
-        boolean nothing, refreshShortcuts, noNotifications, copyable, asks;
+        boolean nothing, refreshShortcuts, noNotifications, copyable, asks, ofJob;
         Parts plan;
         final Parts parts;
         final LiveVoice live;
@@ -1081,6 +1087,9 @@ final class Session {
             remote = group == null && dueTask == null && (computer || directed != null);
             request = directed == null ? text : directed;
             if (remote) { write(request); return; }
+            ofJob = dueTask != null && dueTask.optBoolean("job");
+            // The next piece of a job is what the person asked for, not something that starts by itself.
+            if (ofJob) { if (autoMode()) write("\001auto on"); write(text); return; }
             if (dueTask != null) {
                 write("\001fired");
                 if (dueTask.has("place") && !dueTask.isNull("place")) write("\001place "+dueTask.optString("place"));

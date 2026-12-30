@@ -5,7 +5,7 @@ use crate::{agent::memory::Memory, engine::session::Result};
 pub fn later(args: &[String]) -> Result<()> {
     use crate::agent::later::Later;
     let (mut l, now) = (Later::load(), chrono::Local::now());
-    let row = |t: &crate::agent::later::Task| serde_json::json!({ "id": t.id, "at": t.at, "when": t.label(now), "event": t.event, "paused": t.paused, "text": t.text, "remind": t.remind, "late": (now.timestamp() - t.at).max(0), "place": t.place });
+    let row = |t: &crate::agent::later::Task| serde_json::json!({ "id": t.id, "at": t.at, "when": t.label(now), "event": t.event, "paused": t.paused, "text": t.text, "remind": t.remind, "late": if t.job { 0 } else { (now.timestamp() - t.at).max(0) }, "job": t.job, "place": t.place });
     match (args.first().map(String::as_str), args.get(1)) {
         (None | Some("show"), _) => println!("{}", l.show(now)),
         (Some("list"), _) => println!("{}", serde_json::Value::from(l.all().iter().map(row).collect::<Vec<_>>())),
@@ -20,6 +20,7 @@ pub fn later(args: &[String]) -> Result<()> {
         #[cfg(target_os = "android")]
         (Some("phone-remind"), _) => println!("{}", phone_remind(&mut l, now)),
         (Some("take"), _) => if let Some(t) = l.take(now) { println!("{}", row(&t)) },
+        (Some("rest"), _) => crate::agent::job::stopped(),
         (Some("watch"), Some(id)) => watch_task(id, &args[2..])?,
         (Some("cancel"), Some(id)) => println!("{}", if l.cancel(id.parse().map_err(|_| "later cancel <number>")?) { "Cancelled." } else { "Nothing like that is waiting." }),
         _ => return Err("later show | list | take | watch <number> | cancel <number>".into()),
@@ -54,7 +55,7 @@ fn phone_due(later: &mut crate::agent::later::Later, now: chrono::DateTime<chron
     let mut out = match begin_action(&task, &task.label(now), now.timestamp().saturating_sub(task.at).max(0), false, true, None) {
         BeginAction::Remind(message) | BeginAction::Refuse(message) => json!({ "message": message }),
         BeginAction::AskLate { text, question } => json!({ "text": text, "question": question }),
-        BeginAction::Run { text, place, .. } => json!({ "text": text, "place": place }),
+        BeginAction::Run { text, place, .. } => json!({ "text": text, "place": place, "job": task.job }),
     };
     if let Some(r) = later.next_reminder() { out["remind_at"] = json!(r); }
     out

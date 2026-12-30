@@ -304,9 +304,13 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
         }
         (crate::keep_out::wish(&text), fw)
     } else { (None,None) };
+    let job = (shortcut_allowed && shortcut.is_none() && !shortcut_words && !demo && keep_out.is_none() && file_wish.is_none())
+        .then(|| agent::job::wish(&text, chrono::Local::now())
+            // Said in the moment between two pieces, it means the job all the same.
+            .or_else(|| (agent::words::is_stop(text.trim()) && agent::later::Later::load().job_next().is_some()).then_some(agent::job::Wish::Pause))).flatten();
     let mini_text = shortcut.as_ref().map_or(&text, |s| &s.target).clone();
     let mini_request = if shortcut_allowed && !shortcut_words && shortcut.as_ref().is_none_or(|s| s.workflow.is_none()) && !demo && !bg_requested
-        && keep_out.is_none() && file_wish.is_none()
+        && keep_out.is_none() && file_wish.is_none() && job.is_none()
         && std::env::var_os("OPENFALL_RESUME").is_none() {
         mini::request(&mini_text)?
     } else { None };
@@ -317,6 +321,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
     // From here, closing stdin (Stop in the bar) cancels everything.
     let watcher = gate.clone();
     let private = session.private_flag();
+    let of_job = job.is_some();
     let (mini_send, mini_replies) = match mini_request {
         Some(_) => {
             let (send, receive) = std::sync::mpsc::sync_channel(4);
@@ -342,6 +347,8 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
                     }
                     continue;
                 }
+                // The bar tells a stop of the person apart from its own end: then the job waits for them.
+                "\u{1}stop" => { if of_job { agent::job::stopped(); } break }
                 _ => {}
             }
             if let Some(rest) = line.trim_end().strip_prefix("\u{1}takeover") {
@@ -366,7 +373,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
             }
             if let Some(data) = line.trim_end().strip_prefix("\u{1}colour ") { show::colour(data); continue; }
             if switched(&watcher, &line) { continue; }
-            if agent::words::is_stop(line.trim()) { break; }
+            if agent::words::is_stop(line.trim()) { if of_job { agent::job::stopped(); } break; }
             if watcher.deny_in_words(line.trim()) { continue; }
             // The sentence it was started on is still being said.
             if watcher.speech.lock().unwrap().on.is_some() {
@@ -394,7 +401,15 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
             if !more.is_empty() {
                 // "What are you doing?" / "are you stuck?" is answered at once without disturbing the task.
                 let plain = agent::hearing::perhaps(&more).unwrap_or(&more);
-                if agent::words::is_stop(plain) { break; }
+                if agent::words::is_stop(plain) { if of_job { agent::job::stopped(); } break; }
+                if agent::hearing::perhaps(&more).is_none() {
+                    if let Some(wish) = agent::job::wish(plain, chrono::Local::now()).filter(|w| !matches!(w, agent::job::Wish::New { .. } | agent::job::Wish::Go)) {
+                        if let Ok(Some(reply)) = agent::job::told(&wish, chrono::Local::now()) { show::say_now(&reply); }
+                        if of_job && matches!(wish, agent::job::Wish::Pause | agent::job::Wish::End) { break; }
+                        *watcher.hold.lock().unwrap() = None;
+                        continue;
+                    }
+                }
                 if watcher.deny_in_words(plain) { continue; }
                 if agent::hearing::perhaps(&more).is_none() {
                     if let Some(reply) = watcher.pause_in_words(plain) {
@@ -487,8 +502,39 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
             return Ok(());
         }
     }
+    let mut goes_on = false;
+    if let Some(wish) = &job {
+        use session::Gate;
+        gate.hear_out()?;
+        gate.check()?;
+        if direct_request(heard, &gate) {
+            if session.private_place() { return Err("Private work cannot become a job.".into()); }
+            session.claim()?;
+            if let Some(message) = agent::job::told(wish, chrono::Local::now())? {
+                println!("{message}");
+                return Ok(());
+            }
+            goes_on = true;
+        }
+    }
     if !shown {
         session.show = show::Show::start();
+    }
+    if goes_on {
+        #[cfg(target_os = "android")]
+        eprintln!("\u{1}job");
+        if provider == "local" { return Err("Choose an AI in the menu for a job.".into()); }
+        if let Some(agent::job::Wish::New { until, .. }) = &job {
+            show::say_now(&format!("On it{} 💪 Say “stop the job” any time.", until.map(|u| format!(" until {}", agent::later::moment(u).format("%H:%M"))).unwrap_or_default()));
+        }
+        agent::diary::begin(&session, session.memory.off, &format!("job · {provider} {model}"), &text, false);
+        let plan = || providers::brief(&provider, &model, agent::job::SYSTEM, gate.as_ref());
+        let outcome = agent::job::work(&mut session, gate.as_ref(), plan, || joined(warm.take()));
+        agent::diary::end(&outcome, session.private_answer);
+        let outcome = outcome.map_err(|e| agent::telling::plain_error(&e))?;
+        if let Some(note) = providers::limit::notice() { println!("{note}"); }
+        println!("{}", outcome.message);
+        return Ok(());
     }
     if let Ok(name) = std::env::var("OPENFALL_RESUME") {
         if demo || mode != session::Mode::Run || session.starts.fired() { return Err("Resume unavailable.".into()); }
@@ -1296,7 +1342,7 @@ mod tests {
 
 // Local wishes bypass the agent. A pause must never settle which wish it was.
 fn needs_final(text: &str, automatic: bool) -> bool {
-    text.trim_start().get(..8).is_some_and(|w| w.eq_ignore_ascii_case("remember")) || crate::link::words(text).is_some() || agent::memory::shared::wish(text).is_some() || mini::wait_for_words(text) || agent::memory::shortcut_command(text) || agent::workflows::is_command(text) || automatic && agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
+    text.trim_start().get(..8).is_some_and(|w| w.eq_ignore_ascii_case("remember")) || crate::link::words(text).is_some() || agent::memory::shared::wish(text).is_some() || agent::job::perhaps(text) || mini::wait_for_words(text) || agent::memory::shortcut_command(text) || agent::workflows::is_command(text) || automatic && agent::later::event_words(text) || crate::keep_out::wish(text).is_some() || platform::file_step::undo::wish(text).is_some()
 }
 
 #[test]

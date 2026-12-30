@@ -37,6 +37,7 @@ mod named;
 pub mod play;
 mod history;
 pub(crate) mod checkpoint;
+pub(crate) mod job;
 mod prompt;
 pub(crate) mod point;
 pub(crate) mod shortcuts;
@@ -210,10 +211,12 @@ pub fn plan(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut d
 
 fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut dyn Model, recording: &mut crate::agent::workflows::Recording) -> Result<Outcome> {
     let (started, begun) = (Instant::now(), std::time::SystemTime::now());
+    let own = guard_words(session, request);
     if let Some(out) = session.script(gate, model, false)? { return Ok(out); }
     // Another app that came up, once it was told.
     let mut beside: Option<String> = None;
-    session.disclosure = crate::engine::disclosure::Disclosure::new(request);
+    // What a piece of a job says was written by a model: that opens nothing.
+    session.disclosure = crate::engine::disclosure::Disclosure::new(if session.for_job { &own } else { request });
     session.show.status("Looking at the screen");
     // A shortcut before this may have sent something off: the model starts from what comes of it.
     if session.on_the_way() { session.catch_up(true, gate)?; }
@@ -321,7 +324,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if cells { prompt.push_str(CELLS); }
     if session.mode == Mode::Run && session.alone() { prompt.push_str(ALONE); }
     if session.mode == Mode::Run && session.wants_program() { prompt.push_str(INSTALLS); }
-    if session.mode == Mode::Run && guard::fills_form(request) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(guard::wants_resume(request), gate)); }
+    if session.mode == Mode::Run && guard::fills_form(request) && (!session.for_job || guard::fills_form(&own)) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(guard::wants_resume(request), gate)); }
     if session.mode == Mode::Run && session.wants_gone() { prompt.push_str(UNINSTALLS); }
     // Optional external MCP tools: zero cost when off or unrelated; one-line summaries only when fitting.
     if session.mode == Mode::Run && !crate::agent::is_private() && !session.private_task {
@@ -565,7 +568,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             if guard::closes(&more) && session.in_browser() && played_at.as_deref() == Some(session.app().as_str()) { close_tab(session); onward = std::mem::take(&mut session.onward); }
             each.stop();
             crate::ui::show::note_items(0, 0);
-            session.disclosure = crate::engine::disclosure::Disclosure::new(&whole);
+            session.disclosure = crate::engine::disclosure::Disclosure::new(if session.for_job { &session.user_request } else { &whole });
             prompt = format!("The person now says: {more}\n(Heard while you worked. If it is about this task, it changes or adds to the request and the newest words win. If it is clearly talk with someone else, ignore it and go on.){}{}\n\n{prompt}", hearing::note(session.spoken, &others), crafted(session, new));
             if session.mode == Mode::Run && later::mentions(&whole) { prompt.push_str(later::NOTE); }
             if session.mode == Mode::Run {

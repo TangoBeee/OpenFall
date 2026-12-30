@@ -4,7 +4,7 @@ import AppKit
 /// it in one file on this Mac; here it is started when its time has come. Reminders are only shown.
 extension Composer {
   struct Due: Equatable {
-    var id = 0, at = 0.0, when = "", text = "", remind = false, late = 0.0
+    var id = 0, at = 0.0, when = "", text = "", remind = false, late = 0.0, job = false
     /// Where it was asked, as the engine wrote it, for a task that speaks of "this" or "here".
     var place = "", kind = "", name = "", suffix = "", paused = false
     init?(_ v: [String: Any]) {
@@ -12,6 +12,7 @@ extension Composer {
       (self.id, self.at, self.text) = (id, at, Composer.oneLine(text, 700))
       (when, remind, late) = (v["when"] as? String ?? "", v["remind"] as? Bool ?? false, v["late"] as? Double ?? 0)
       paused = v["paused"] as? Bool ?? false
+      job = v["job"] as? Bool ?? false
       if let event = v["event"] as? [String: String] {
         (kind, name, suffix) = (event["kind"] ?? "", event["name"] ?? "", event["suffix"] ?? "")
       }
@@ -274,10 +275,11 @@ extension Composer {
     unsure = false
     hearings = []
     asked = false
-    (laterPlace, laterStarts) = (due.place, true)
+    // The next piece of a job is what the person asked for, not something that starts by itself.
+    (laterPlace, laterStarts) = (due.place, !due.job)
     launch(due.text, nil)
     (laterPlace, laterStarts) = ("", false)
-    if run != nil { show("⏰ " + short + (leftWatch ? "\nI stopped watching the chat for this." : "")) }
+    if run != nil, !due.job { show("⏰ " + short + (leftWatch ? "\nI stopped watching the chat for this." : "")) }
     leftWatch = false
   }
   @objc func cancelLater(_ item: NSMenuItem) {

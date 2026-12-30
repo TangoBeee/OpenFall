@@ -3,5 +3,7 @@
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>org.openfall.shortcut</string>
 <key>CFBundleExecutable</key><string>openfall-shortcut</string>
+<key>CFBundleName</key><string>Openfall</string>
+<key>CFBundlePackageType</key><string>APPL</string>
 <key>LSBackgroundOnly</key><true/>
 </dict></plist>

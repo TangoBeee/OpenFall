@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>org.openfall.shortcut</string>
-<key>BundleProgram</key><string>Contents/MacOS/openfall-shortcut</string>
+<key>BundleProgram</key><string>Contents/Library/OpenfallShortcut.app/Contents/MacOS/openfall-shortcut</string>
 <key>RunAtLoad</key><true/>
 <key>LimitLoadToSessionType</key><string>Aqua</string>
 </dict></plist>

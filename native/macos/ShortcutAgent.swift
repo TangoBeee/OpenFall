@@ -5,10 +5,18 @@ import Carbon
   let keys = SummonShortcut()
   let defaults = UserDefaults(suiteName: ShortcutAgent.domain)!
   /// The app it lies in. macOS starts it by a path that is short by the app's own folder, so its arguments do not tell.
-  let home = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+  let home = Agent.home(of: Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0]))
   var watching: DispatchSourceProcess?
   var location: DispatchSourceFileSystemObject?
   var pid: pid_t?
+
+  /// The outermost app: the helper is a small one of its own inside it. In the same one macOS took the helper for
+  /// Openfall itself, and "opened" that.
+  static func home(of file: URL) -> URL {
+    var (at, found) = (file, file.deletingLastPathComponent())
+    while at.pathComponents.count > 1 { at.deleteLastPathComponent(); if at.pathExtension == "app" { found = at } }
+    return found
+  }
 
   static func main() {
     let agent = Agent()

@@ -54,6 +54,12 @@ cp -R native/macos/turn/smart_turn.mlmodelc "$app/Contents/Resources/"
 cp native/macos/turn/LICENSE "$app/Contents/Resources/smart_turn-LICENSE"
 cp native/macos/meant/meant.bin "$app/Contents/Resources/"
 cp native/macos/meant/NOTICE "$app/Contents/Resources/meant-NOTICE"
+# The helper is a small app of its own, or macOS takes it for Openfall while it runs and opens nothing.
+helper="$app/Contents/Library/OpenfallShortcut.app"
+mkdir -p "$helper/Contents/MacOS"
+cp native/macos/ShortcutInfo.plist "$helper/Contents/Info.plist"
+mv "$exe/openfall-shortcut" "$helper/Contents/MacOS/"
+codesign --force --sign - "$helper"
 # The main program last, with the whole app: it can only be signed when all the others are.
 for bin in "$exe"/*; do
   [ "${bin##*/}" = OpenfallUI ] || codesign --force --sign - "$bin"

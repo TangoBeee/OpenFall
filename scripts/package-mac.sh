@@ -14,7 +14,7 @@ ditto dist/Openfall.app "$app"
 ln -s /Applications "$stage/root/Applications"
 identity=${MAC_SIGN_IDENTITY:-}
 if [ -n "$identity" ]; then
-  for item in "$app"/Contents/MacOS/* "$app"; do
+  for item in "$app"/Contents/MacOS/* "$app"/Contents/Library/OpenfallShortcut.app "$app"; do
     codesign --force --options runtime --timestamp --sign "$identity" "$item"
   done
 fi

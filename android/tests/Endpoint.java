@@ -309,6 +309,22 @@ final class Endpoint {
             return s.reply.contains(expected) && (mode.matches("401|403|404|quota") ? calls == 1 :
                 mode.matches("500|429|cut") ? calls > 1 : !mode.equals("good") || calls > 0);
         }
+        if (test.equals("repair")) {
+            if (!s.action.equals("key") || s.retry.isEmpty()) return false;
+            s.recover();
+            return s.action.isEmpty();
+        }
+        if (test.equals("offered")) return s.action.equals("retry") && s.reply.startsWith("Saved.") && !s.retry.isEmpty() && !s.running();
+        if (test.equals("again")) {
+            if (server != null) server.close();
+            server = new ServerSocket(0,4,InetAddress.getByName("127.0.0.1"));
+            ServerSocket socket = server;
+            mode = "good";
+            calls = 0;
+            new Thread(() -> serve(socket)).start();
+            s.recover();
+            return s.running();
+        }
         if (test.matches("good|401|403|404|quota|429|500|cut|network|offline")) {
             if (!s.active || s.running() || s.work == null || !Check.fixture()) return false;
             if (server != null) server.close();

@@ -224,7 +224,9 @@ keypath() {
     else echo "live voice connection skipped, no network"; fi
     game play-slow circles && game play-fast runner || return 1
     page
-    for test in good 401 403 404 quota 429 500 cut network offline; do one "$test" || return 1; done
+    for test in good 401; do one "$test" || return 1; done
+    repair || return 1
+    for test in 403 404 quota 429 500 cut network offline; do one "$test" || return 1; done
     island end
 }
 # Two games by a pretend model: one with single pictures, one with the screen as it is drawn.
@@ -263,6 +265,14 @@ engine() {
     page
 }
 page() { device shell am start -W -S -n org.openfall.fixture/.Page --es screen engine --ez verify true >/dev/null; }
+# After a refused key: a good one is put in, and what was asked is offered once more.
+repair() {
+    island repair && keep sk-pretend OPENAI && await offered || return 1
+    page
+    island again && await check || return 1
+    device shell am broadcast -n org.openfall/.Check --es screen pressed | grep -q 'result=71' || { echo "asked again, but nothing was pressed" >&2; return 1; }
+    echo "key repaired passed"
+}
 one() {
     test=$1
     n=0

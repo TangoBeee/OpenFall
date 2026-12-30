@@ -99,9 +99,15 @@ public final class Main extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request == 6 && result == RESULT_OK && data != null && data.getData() != null) {
-            if (!ResumeFile.save(this, data.getData()))
-                Toast.makeText(this, "Could not keep access to that file.", Toast.LENGTH_LONG).show();
-            if (page == 5) show(5);
+            android.net.Uri selected = data.getData();
+            new Thread(() -> {
+                boolean saved = ResumeFile.save(getApplicationContext(),selected) != null;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!saved) Toast.makeText(this, "Could not keep access to that file.", Toast.LENGTH_LONG).show();
+                    if (page == 5) show(5);
+                });
+            }).start();
         }
     }
 
@@ -773,7 +779,10 @@ public final class Main extends Activity {
                             Toast.makeText(this,"No file picker is available.",Toast.LENGTH_LONG).show();
                         }
                     })
-                    .setNeutralButton("Remove",(d,w) -> { ResumeFile.clear(this); show(5); })
+                    .setNeutralButton("Remove",(d,w) -> new Thread(() -> {
+                        ResumeFile.clear(getApplicationContext());
+                        runOnUiThread(() -> { if (!isDestroyed() && !isFinishing() && page == 5) show(5); });
+                    }).start())
                     .setNegativeButton("Close",null).show();
             }
         });

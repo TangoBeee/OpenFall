@@ -714,7 +714,8 @@ impl Tasks {
                 .position(|&ord| reply.len() == 1 && reply[0] == ord);
             let pending_texts: Vec<&str> = pending_ids
                 .iter()
-                .filter_map(|id| ordered.iter().find(|(oid, _, _)| oid == id).map(|(_, t, _)| t.as_str()))
+                // Keep the positions the person heard, even after a task ends.
+                .map(|id| ordered.iter().find(|(oid, _, _)| oid == id).map_or("", |(_, t, _)| t.as_str()))
                 .collect();
             let hits = ordinal
                 .map(|o| vec![o])
@@ -811,6 +812,16 @@ impl Tasks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choice_keeps_ids_when_a_task_finishes() {
+        let mut t = Tasks::default();
+        for line in ["read notes", "read books", "read maps"] { t.start_task(line, false); }
+        let ids: Vec<_> = t.running.iter().map(|w| w.id.clone()).collect();
+        t.choice = Some(("stop reading".into(), ids.clone()));
+        t.on_finished(&ids[0]);
+        assert!(matches!(&t.route("maps", false)[..], [TaskCmd::Stop(id)] if id == &ids[2]));
+    }
 
     #[test]
     fn routing_matches_mac_rules() {

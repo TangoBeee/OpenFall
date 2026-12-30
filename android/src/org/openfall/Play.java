@@ -32,14 +32,15 @@ final class Play {
     // Android refuses more than three single pictures a second.
     private static final long APART = 340;
     private enum Kind { DOWN, MOVE, UP }
-    private record Touch(Kind kind, float x, float y, int ms) {}
-    private record Picture(long n, int w, int h, byte[] rgba, long began) {}
+    private record Touch(Kind kind, float x, float y, int ms, long change) {}
+    private record Picture(long n, int w, int h, byte[] rgba, long began, long change, boolean whole) {}
     private static final class Refused extends Exception {
         Refused(String why) { super(why); }
     }
 
     private final Hands service;
     private final Session session;
+    private final Object turn;
     private final BooleanSupplier stopped;
     private final String owner;
     private final int window;
@@ -68,9 +69,10 @@ final class Play {
     private volatile long checkedAt, checkedChange = -1;
     private final Object looking = new Object();
 
-    private Play(Hands service, Session session, JSONObject q, BooleanSupplier stopped) throws Exception {
+    private Play(Hands service, Session session, JSONObject q, Object turn, BooleanSupplier stopped) throws Exception {
         this.service = service;
         this.session = session;
+        this.turn = turn;
         this.stopped = stopped;
         owner = q.getString("package");
         window = q.getInt("window");
@@ -90,7 +92,7 @@ final class Play {
     }
 
     /** Serves one engine until it leaves. */
-    static void serve(Session session, BufferedInputStream in, OutputStream out, BooleanSupplier stopped) throws Exception {
+    static void serve(Session session, BufferedInputStream in, OutputStream out, Object turn, BooleanSupplier stopped) throws Exception {
         Play p = null;
         try {
             while (!stopped.getAsBoolean()) {
@@ -103,8 +105,8 @@ final class Play {
                         Hands service = Hands.currentService();
                         if (service == null) throw new Refused("service");
                         if (!"begin".equals(q.getString("op"))) throw new Refused("stale");
-                        p = new Play(service,session,q,stopped);
-                        p.see(PlayScreen.current);
+                        p = new Play(service,session,q,turn,stopped);
+                        p.see(PlayScreen.forTask(turn));
                         data = new JSONObject().put("place",new JSONArray(new int[]{p.area.left,p.area.top,p.area.width(),p.area.height()}))
                             .put("streams",p.stream != null);
                     } else if ("frame".equals(q.getString("op"))) {
@@ -158,10 +160,10 @@ final class Play {
     }
 
     private void check() throws Refused {
-        if (closed) throw new Refused("protected");
+        if (closed || service.blocked(stopped)) throw new Refused("protected");
         long change = service.windowChanges;
         // Android says itself when a window comes, goes or moves. A slow answer holds nothing up.
-        if (change != checkedChange || SystemClock.uptimeMillis() - checkedAt > 400) examine(change);
+        if (checkedAt == 0 || change != checkedChange || SystemClock.uptimeMillis() - checkedAt > 400) examine(change);
     }
 
     // Still this window, in front, at its place, and one that may be seen.
@@ -176,6 +178,8 @@ final class Play {
         if (w == null || w.getId() != window || !owner.equals(Hands.windowPackage(w)) || !r.equals(bounds)) throw new Refused("stale");
         if (!service.allowed(owner,service.activityOf(window),w)) throw new Refused("protected");
         if (service.secureWindow() == window) throw new Refused("secure");
+        AccessibilityNodeInfo focus = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        if (focus != null && Screen.hidden(focus)) throw new Refused("protected");
         List<Rect> others = new ArrayList<>(), own = new ArrayList<>();
         for (AccessibilityWindowInfo o : all) {
             if (o.getId() == window) break;
@@ -186,6 +190,7 @@ final class Play {
                 && service.getPackageName().equals(Hands.windowPackage(o));
             (mine ? own : others).add(cover);
         }
+        if (change != service.windowChanges || all.stream().noneMatch(o -> o.getId() == window)) throw new Refused("stale");
         above = others;
         ours = own;
         checkedAt = now;
@@ -197,7 +202,9 @@ final class Play {
     private Picture frame(long after, long wait) throws Exception {
         asked = SystemClock.uptimeMillis();
         check();
-        return next(after,wait);
+        Picture picture = next(after,wait);
+        if (picture == null) check();
+        return picture;
     }
     private synchronized Picture next(long after, long wait) throws Exception {
         long now = SystemClock.uptimeMillis(), end = now + Math.min(wait,3000);
@@ -207,12 +214,12 @@ final class Play {
         while (!closed && !stopped.getAsBoolean()) {
             if (refused != null) throw new Refused(refused);
             // What was seen before the last touch says nothing about what came of it.
-            if (last != null && last.n > after && (wait == 0 || !busy && queue.isEmpty() && last.began >= touchedAt)) break;
+            if (last != null && last.change == service.windowChanges && last.n > after && (wait == 0 || !busy && queue.isEmpty() && last.began >= touchedAt)) break;
             long left = end - SystemClock.uptimeMillis();
             if (left <= 0) break;
             wait(left);
         }
-        return last != null && last.n > after ? last : null;
+        return last != null && last.change == service.windowChanges && last.n > after ? last : null;
     }
 
     // Whether it can show what came of the last tap. The screen is drawn anew only when something changes.
@@ -220,16 +227,18 @@ final class Play {
         return !lifting && last != null && (last.began >= tappedAt || stream != null && SystemClock.uptimeMillis() - tappedAt > 60);
     }
 
-    private synchronized void put(int w, int h, byte[] rgba, long began) {
-        last = new Picture(last == null ? 1 : last.n + 1,w,h,rgba,began);
+    private synchronized void put(int w, int h, byte[] rgba, long began, long change, boolean whole) {
+        if (closed || !WindowRead.current(change,checkedChange,service.windowChanges)) return;
+        last = new Picture(last == null ? 1 : last.n + 1,w,h,rgba,began,change,whole);
         misses = 0;
         notifyAll();
     }
 
     // Other windows are no part of the game, whatever stands in them.
     private byte[] masked(Picture p) throws Refused {
-        if (stream == null && Build.VERSION.SDK_INT >= 34) return p.rgba;
         check();
+        if (!WindowRead.current(p.change,checkedChange,service.windowChanges)) throw new Refused("stale");
+        if (!p.whole) return p.rgba;
         byte[] out = p.rgba;
         for (List<Rect> all : List.of(above,ours)) for (Rect r : all) {
             Rect cut = new Rect(r);
@@ -249,6 +258,7 @@ final class Play {
             id = ++shot;
         }
         long began = SystemClock.uptimeMillis();
+        long change = service.windowChanges;
         AccessibilityService.TakeScreenshotCallback answer = new AccessibilityService.TakeScreenshotCallback() {
             @Override public void onSuccess(AccessibilityService.ScreenshotResult result) {
                 try (HardwareBuffer buffer = result.getHardwareBuffer()) {
@@ -257,7 +267,7 @@ final class Play {
                     if (hard == null) { again(id,100,true); return; }
                     Bitmap soft = hard.copy(Bitmap.Config.ARGB_8888,false);
                     hard.recycle();
-                    pixels(soft,began);
+                    pixels(soft,began,change);
                     again(id,Math.max(1,began + APART - SystemClock.uptimeMillis()),false);
                 } catch (RuntimeException | OutOfMemoryError failed) { again(id,150,true); }
             }
@@ -283,7 +293,7 @@ final class Play {
         eyes.postDelayed(this::shoot,in);
     }
 
-    private void pixels(Bitmap all, long began) {
+    private void pixels(Bitmap all, long began, long change) {
         // Of a window on newer phones, of the whole screen on others.
         Rect whole = Build.VERSION.SDK_INT >= 34 ? bounds : screen;
         float kx = (float)all.getWidth() / whole.width(), ky = (float)all.getHeight() / whole.height();
@@ -296,7 +306,7 @@ final class Play {
         try {
             ByteBuffer out = ByteBuffer.allocate(part.getByteCount());
             part.copyPixelsToBuffer(out);
-            put(part.getWidth(),part.getHeight(),out.array(),began);
+            put(part.getWidth(),part.getHeight(),out.array(),began,change,Build.VERSION.SDK_INT < 34);
         } finally {
             if (part != all) part.recycle();
             all.recycle();
@@ -316,6 +326,8 @@ final class Play {
 
     void image(Image i) {
         long now = SystemClock.uptimeMillis();
+        long change = service.windowChanges;
+        if (change != checkedChange || checkedAt == 0 || service.blocked(stopped)) return;
         Image.Plane plane = i.getPlanes()[0];
         ByteBuffer from = plane.getBuffer();
         float kx = (float)i.getWidth() / screen.width(), ky = (float)i.getHeight() / screen.height();
@@ -326,7 +338,7 @@ final class Play {
             from.position((y + row) * plane.getRowStride() + x * 4);
             from.get(out,row * w * 4,w * 4);
         }
-        put(w,h,out,now);
+        put(w,h,out,now,change,true);
     }
 
     // The finger. Android does one stroke at a time: each piece begins when the one before is done.
@@ -337,6 +349,7 @@ final class Play {
         if (op.equals("stream")) return allow();
         // Lifting it is always right.
         if (!op.equals("up")) check();
+        long change = checkedChange;
         switch (op) {
             case "free": free(); break;
             case "down": {
@@ -344,18 +357,18 @@ final class Play {
                 if (!area.contains(x,y)) return done.put("covered",true);
                 synchronized (this) { for (Rect r : above) if (r.contains(x,y)) return done.put("covered",true); }
                 service.avoid(new Rect(x,y,x + 1,y + 1));
-                add(new Touch(Kind.DOWN,x,y,1));
+                add(new Touch(Kind.DOWN,x,y,1,change));
                 break;
             }
-            case "drag": add(new Touch(Kind.MOVE,within(q.getInt("x"),area.left,area.right),within(q.getInt("y"),area.top,area.bottom),12)); break;
-            case "up": add(new Touch(Kind.UP,0,0,1)); break;
+            case "drag": add(new Touch(Kind.MOVE,within(q.getInt("x"),area.left,area.right),within(q.getInt("y"),area.top,area.bottom),12,change)); break;
+            case "up": add(new Touch(Kind.UP,0,0,1,change)); break;
             case "wheel": {
                 int far = Math.round(q.getInt("lines") * 48 * service.getResources().getDisplayMetrics().density);
                 int most = area.height() * 2 / 5, y = area.centerY();
                 far = Math.max(-most,Math.min(most,far));
-                add(new Touch(Kind.DOWN,area.centerX(),y + far / 2f,1));
-                add(new Touch(Kind.MOVE,area.centerX(),y - far / 2f,160));
-                add(new Touch(Kind.UP,0,0,1));
+                add(new Touch(Kind.DOWN,area.centerX(),y + far / 2f,1,change));
+                add(new Touch(Kind.MOVE,area.centerX(),y - far / 2f,160,change));
+                add(new Touch(Kind.UP,0,0,1,change));
                 break;
             }
             case "letter": case "enter": {
@@ -393,12 +406,25 @@ final class Play {
         pump();
     }
 
+    private boolean covered(float x, float y) {
+        for (Rect r : above) if (r.contains((int)x,(int)y)) return true;
+        return false;
+    }
+
     private synchronized void pump() {
         while (!busy && !queue.isEmpty()) {
             Touch t = queue.poll();
+            if (t.kind != Kind.UP && (closed || service.blocked(stopped) || checkedAt == 0
+                    || !WindowRead.current(t.change,checkedChange,service.windowChanges)
+                    || covered(t.x,t.y) || service.touchedByPerson() > since)) {
+                queue.clear();
+                refuse("stale");
+                if (stroke == null) return;
+                t = new Touch(Kind.UP,0,0,1,checkedChange);
+            }
             Path path = new Path();
             if (t.kind == Kind.DOWN) {
-                if (stroke != null) { queue.addFirst(t); t = new Touch(Kind.UP,0,0,1); }
+                if (stroke != null) { queue.addFirst(t); t = new Touch(Kind.UP,0,0,1,checkedChange); }
             } else if (stroke == null || t.kind == Kind.MOVE && t.x == atX && t.y == atY) continue;
             if (t.kind == Kind.DOWN) {
                 path.moveTo(t.x,t.y);
@@ -415,10 +441,12 @@ final class Play {
             touchedAt = SystemClock.uptimeMillis();
             service.markAgentGesture(t.ms);
             int id = ++sent;
-            if (!service.dispatchGesture(built,new AccessibilityService.GestureResultCallback() {
-                @Override public void onCompleted(GestureDescription g) { done(id); }
-                @Override public void onCancelled(GestureDescription g) { cancelled(id); }
-            },finger)) cancelled(id);
+            try {
+                if (!service.dispatchGesture(built,new AccessibilityService.GestureResultCallback() {
+                    @Override public void onCompleted(GestureDescription g) { done(id); }
+                    @Override public void onCancelled(GestureDescription g) { cancelled(id); }
+                },finger)) cancelled(id);
+            } catch (RuntimeException gone) { cancelled(id); refuse("service"); }
         }
     }
     private synchronized void done(int id) {
@@ -444,7 +472,7 @@ final class Play {
 
     private boolean allow() throws Exception {
         if (stream != null) return true;
-        PlayScreen got = PlayScreen.ask(session,stopped);
+        PlayScreen got = PlayScreen.ask(session,turn,stopped);
         // Until the game is in front again, and their finger was on the question, not on the game.
         for (long end = SystemClock.uptimeMillis() + 3000;;) {
             try { check(); break; }
@@ -460,7 +488,7 @@ final class Play {
         synchronized (this) {
             // No finger stays on the glass.
             queue.clear();
-            if (stroke != null) { busy = false; queue.add(new Touch(Kind.UP,0,0,1)); pump(); }
+            if (stroke != null) { busy = false; queue.add(new Touch(Kind.UP,0,0,1,checkedChange)); pump(); }
             closed = true;
             if (stream != null) stream.rest(this);
             stream = null;

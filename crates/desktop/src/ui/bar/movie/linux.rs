@@ -9,17 +9,11 @@ use std::{
 
 use crate::record_pipeline::{pipeline, INSTALL};
 
-fn available(tool: &str, argument: &str) -> bool {
-    Command::new(tool)
-        .arg(argument)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 pub(super) fn capture(req: Request) -> Result<PathBuf, String> {
+    let available = |tool: &str, argument: &str| {
+        crate::platform::command::run(Command::new(tool).arg(argument), Duration::from_secs(5), 0, &|| req.stopped())
+            .is_ok_and(|r| r.code == Some(0))
+    };
     if !available("gst-launch-1.0", "--version") {
         return Err(INSTALL.into());
     }
@@ -132,7 +126,18 @@ pub(super) fn capture(req: Request) -> Result<PathBuf, String> {
             stopping = Some(Instant::now() + Duration::from_secs(5));
         }
     }
-    let success = child.wait().is_ok_and(|s| s.success());
+    // Closing the media socket can precede a stuck plugin shutdown.
+    let end = stopping.unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                if child.kill().is_ok() { let _ = child.wait(); }
+                break false;
+            }
+        }
+    };
     let saved = file.metadata().is_ok_and(|m| m.len() > 0);
     drop(file);
     if !saved {

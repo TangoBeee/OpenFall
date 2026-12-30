@@ -29,22 +29,34 @@ public final class PlayScreen extends Service {
     private static final String CHANNEL = "play-screen";
     static volatile PlayScreen current;
     static volatile CompletableFuture<Boolean> question;
+    static volatile long request;
+    private static Object owner;
+
+    static synchronized PlayScreen forTask(Object turn) {
+        return owner == turn ? current : null;
+    }
     private MediaProjection projection;
     private VirtualDisplay display;
     private ImageReader reader;
     private Play player;
 
     /** Null when the person does not want it, or says nothing for a while. */
-    static PlayScreen ask(Session s, BooleanSupplier stopped) throws Exception {
-        if (current != null) return current;
+    static PlayScreen ask(Session s, Object turn, BooleanSupplier stopped) throws Exception {
+        if (current != null) return forTask(turn);
         if (s.recording != null || Recording.consentOpen || s.locked()) return null;
         CompletableFuture<Boolean> answer = new CompletableFuture<>();
-        question = answer;
         Thread.sleep(Hands.recordingGestureDelay());
-        Recording.consentOpen = true;
+        long id;
+        synchronized (PlayScreen.class) {
+            if (stopped.getAsBoolean() || s.locked() || Recording.consentOpen || current != null) return null;
+            id = ++request;
+            owner = turn;
+            question = answer;
+            Recording.consentOpen = true;
+        }
         boolean yes = false;
         try {
-            s.app.startActivity(new Intent(s.app,PlayConsent.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            s.app.startActivity(new Intent(s.app,PlayConsent.class).putExtra("request",id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             for (int i = 0; i < 100 && !stopped.getAsBoolean() && !s.locked(); i++) {
                 try { yes = answer.get(250,TimeUnit.MILLISECONDS); break; }
                 catch (TimeoutException waiting) { }
@@ -52,16 +64,26 @@ public final class PlayScreen extends Service {
         } catch (RuntimeException denied) { }
         finally {
             answer.complete(false);
-            s.ui.post(PlayConsent::cancel);
+            s.ui.post(() -> PlayConsent.cancel(id));
             Recording.consentOpen = false;
             Hands.lookAgain();
         }
-        return yes ? current : null;
+        return yes ? forTask(turn) : null;
     }
 
-    static void end() {
-        PlayScreen now = current;
-        if (now != null) new Handler(Looper.getMainLooper()).post(now::stop);
+    static void end(Object turn) {
+        PlayScreen now;
+        synchronized (PlayScreen.class) {
+            if (turn != owner) return;
+            owner = null;
+            if (question != null) question.complete(false);
+            now = current;
+            current = null;
+        }
+        if (now != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) now.stop();
+            else new Handler(Looper.getMainLooper()).post(now::stop);
+        }
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
@@ -73,15 +95,20 @@ public final class PlayScreen extends Service {
             startForeground(NOTIFICATION,new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.sound)
                 .setContentTitle("Openfall sees the screen to play").setOngoing(true).build(),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
-            if (intent == null || answer == null || answer.isDone()) { stop(); return START_NOT_STICKY; }
+            if (intent == null || intent.getLongExtra("request",-1) != request || answer == null || answer.isDone()) { stop(); return START_NOT_STICKY; }
             Intent consent = Build.VERSION.SDK_INT >= 33 ? intent.getParcelableExtra("consent",Intent.class)
                 : intent.getParcelableExtra("consent");
             projection = getSystemService(MediaProjectionManager.class).getMediaProjection(Activity.RESULT_OK,consent);
             projection.registerCallback(new MediaProjection.Callback() {
                 @Override public void onStop() { stop(); }
             },new Handler(Looper.getMainLooper()));
-            current = this;
-            if (!answer.complete(true)) stop();
+            synchronized (PlayScreen.class) {
+                if (answer == question && !answer.isDone()) {
+                    current = this;
+                    if (answer.complete(true)) return START_NOT_STICKY;
+                }
+            }
+            stop();
         } catch (RuntimeException unavailable) {
             if (answer != null) answer.complete(false);
             stop();
@@ -91,8 +118,9 @@ public final class PlayScreen extends Service {
 
     synchronized boolean show(Play to, int width, int height, Handler on) {
         if (projection == null) return false;
+        ImageReader next = null;
         try {
-            ImageReader next = ImageReader.newInstance(width,height,PixelFormat.RGBA_8888,3);
+            next = ImageReader.newInstance(width,height,PixelFormat.RGBA_8888,3);
             next.setOnImageAvailableListener(r -> {
                 try (Image i = r.acquireLatestImage()) { if (i != null) to.image(i); }
                 catch (RuntimeException closed) { }
@@ -104,11 +132,13 @@ public final class PlayScreen extends Service {
                 display.resize(width,height,density);
                 display.setSurface(next.getSurface());
             }
+            if (display == null) return false;
             if (reader != null) reader.close();
             reader = next;
             player = to;
-            return display != null;
+            return true;
         } catch (RuntimeException unavailable) { return false; }
+        finally { if (next != null && next != reader) next.close(); }
     }
 
     // Nothing is looked at between two games.

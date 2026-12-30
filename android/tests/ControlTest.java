@@ -79,6 +79,10 @@ public class ControlTest {
     }
 
     public static void main(String[] args) throws Exception {
+        assert WindowRead.current(5,5,5);
+        assert !WindowRead.current(5,5,6);
+        assert !WindowRead.current(5,6,6);
+        assert !WindowRead.current(6,5,6);
         resizeDuringProbe();
         scrollInSameWindow();
         dialogClosed();

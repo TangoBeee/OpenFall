@@ -111,7 +111,7 @@ impl Memory {
                     .facts()
                     .into_values()
                     .map(|v| v.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" or "))
-                    .collect::<Vec<_>>();
+                    .collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
                 return format!("{status}: {}", if facts.is_empty() { "Nothing yet.".into() } else { facts.join("\n") });
             }
             Wish::Share(body) => {
@@ -197,6 +197,22 @@ mod tests {
     use std::{fs, net::TcpListener};
 
     #[test]
+    fn forget_identical_offline_facts() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let temp = tempfile::tempdir_in(root).unwrap();
+        let me = Identity::new("Desk").unwrap();
+        let vault = Vault::new(&me).unwrap();
+        let mut a = Replica::new(me, vault).unwrap();
+        a.add("blue hills").unwrap();
+        a.add("blue hills").unwrap();
+        a.add("green hills").unwrap();
+        let ep = Endpoint::direct(([127, 0, 0, 1], 1).into()).unwrap();
+        let mut local = Local::create(&temp.path().join("linked.db"), a, ep).unwrap();
+        local.forget(Some("blue hills")).unwrap();
+        assert_eq!(local.replica.facts().into_values().flatten().collect::<Vec<_>>(), ["green hills"]);
+    }
+
+    #[test]
     fn link_only_recalls_a_known_newer_value() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
         let temp = tempfile::tempdir_in(root).unwrap();
@@ -218,6 +234,8 @@ mod tests {
         let prompt = memory().context("paint it my colour", &|_| false);
         assert!(!prompt.contains("my colour is"));
         assert!(matches!(memory().wish("remember that I like rivers"), Some(Wish::Share(_))));
+        assert!(local.forget(Some("my colour is blue")).is_err());
+        assert_eq!(local.replica.facts()[&id].len(), 2);
         local.revise(&id, "my colour is yellow", &[]).unwrap();
         drop(local);
         let prompt = memory().context("paint it my colour", &|_| false);

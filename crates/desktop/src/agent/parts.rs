@@ -66,7 +66,7 @@ pub(crate) fn label(text: &str) -> String {
 fn batch(text: &str, room: usize) -> Option<Vec<String>> {
     let (action, list) = text.split_once(':')?;
     let low = action.to_ascii_lowercase();
-    if !["enter these ", "check these ", "compare ", "research these ", "review these ", "translate these "].iter().any(|p| low.starts_with(p)) { return None; }
+    if !["enter these ", "check these ", "research these ", "review these ", "translate these "].iter().any(|p| low.starts_with(p)) { return None; }
     let items: Vec<_> = list.split(',').map(str::trim).collect();
     if !(2..=100).contains(&items.len()) || items.iter().enumerate().any(|(i,s)| s.is_empty() || items[..i].iter().any(|t| t.eq_ignore_ascii_case(s))) { return None; }
     let mut head = action.to_owned();
@@ -142,7 +142,10 @@ impl Division {
         self.allowed = false;
         let text = text.trim_start();
         let text = text.get(..7).filter(|s|s.eq_ignore_ascii_case("please ")).map_or(text, |_| text[7..].trim_start());
-        
+
+        let Some(first) = text.split_whitespace().next() else { return };
+        let first = first.trim_end_matches([',',';','.','!','?']).to_ascii_lowercase();
+        if !verb(&first) && !matches!(first.as_str(),"use"|"with"|"at"|"in"|"meanwhile"|"separately") { return; }
         let low = text.to_ascii_lowercase();
         let core = [", api budget ", " api budget ", ", spend at most ", " spend at most "].iter().filter_map(|p| low.rfind(p)).min()
             .filter(|_| crate::providers::limit::limited(text)).map_or(text, |i| &text[..i]);

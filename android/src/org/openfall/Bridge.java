@@ -29,6 +29,7 @@ final class Bridge implements Closeable {
     private final LocalServerSocket live;
     private final LocalServerSocket play;
     private volatile LocalSocket player;
+    private volatile Object game = new Object();
     private final java.util.Set<Tunnel> tunnels = new java.util.HashSet<>();
 
     Bridge(Session session) throws IOException {
@@ -68,6 +69,7 @@ final class Bridge implements Closeable {
             try { next = play.accept(); }
             catch (IOException stopped) { return; }
             try (LocalSocket socket = next) {
+                Object turn = game;
                 player = socket;
                 BufferedInputStream in = new BufferedInputStream(socket.getInputStream());
                 if (!authorized(socket,in)) continue;
@@ -75,7 +77,7 @@ final class Bridge implements Closeable {
                 socket.setSendBufferSize(1 << 20);
                 OutputStream out = socket.getOutputStream();
                 send(out,new JSONObject().put("ok",true));
-                Play.serve(session,in,out,() -> closed);
+                Play.serve(session,in,out,turn,() -> closed || turn != game);
             } catch (Exception | OutOfMemoryError ended) {
                 // The engine left, or was stopped.
             } finally { player = null; }
@@ -155,7 +157,7 @@ final class Bridge implements Closeable {
     }
 
     private synchronized void awaitRecordingConsent() throws InterruptedException {
-        while (!closed && Recording.consentOpen && !session.locked()) wait();
+        while (!closed && Recording.consentOpen && !session.locked()) wait(250);
     }
 
     private boolean authorized(LocalSocket socket, BufferedInputStream in) throws Exception {
@@ -326,15 +328,24 @@ final class Bridge implements Closeable {
         } finally { close(); }
     }
 
+    void endGame() {
+        Object turn = game;
+        game = new Object();
+        LocalSocket socket = player;
+        if (socket != null) {
+            try { socket.shutdownInput(); } catch (IOException ignored) {}
+            try { socket.shutdownOutput(); } catch (IOException ignored) {}
+        }
+        PlayScreen.end(turn);
+    }
+
     @Override public void close() {
         synchronized (this) { if (closed) return; closed = true; notifyAll(); }
         if (model != null) try { model.close(); } catch (IOException ignored) {}
         try { fetch.close(); } catch (IOException ignored) {}
         if (live != null) try { live.close(); } catch (IOException ignored) {}
         try { play.close(); } catch (IOException ignored) {}
-        LocalSocket game = player;
-        if (game != null) try { game.shutdownInput(); } catch (IOException ignored) {}
-        PlayScreen.end();
+        endGame();
         Tunnel[] talks;
         synchronized (this) { talks = tunnels.toArray(new Tunnel[0]); }
         for (Tunnel talk : talks) talk.close();

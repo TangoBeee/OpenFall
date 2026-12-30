@@ -89,23 +89,24 @@ impl Local {
         self.save()
     }
     pub fn forget(&mut self, text: Option<&str>) -> Result<()> {
-        let id = if let Some(t) = text {
-            let matches: Vec<_> = self
-                .replica
-                .facts()
-                .into_iter()
-                .filter(|(_, v)| v.iter().any(|s| s.eq_ignore_ascii_case(t)))
-                .collect();
-            if matches.len() != 1 {
-                return Err("I couldn't identify one shared fact.");
+        let ids = if let Some(t) = text {
+            let facts = self.replica.facts();
+            let mut ids = Vec::new();
+            for (id, versions) in facts {
+                if !versions.iter().any(|s| s.eq_ignore_ascii_case(t)) { continue; }
+                // Two offline devices can give the same fact different ids. Never
+                // discard a competing edit just because one version matched.
+                if versions.len() != 1 { return Err("I couldn't identify one shared fact."); }
+                ids.push(id);
             }
-            matches[0].0.clone()
+            if ids.is_empty() { return Err("I couldn't identify one shared fact."); }
+            ids
         } else {
-            self.last.clone().ok_or("No recent shared fact here.")?
+            vec![self.last.clone().ok_or("No recent shared fact here.")?]
         };
-        self.replica.delete(&id)?;
-        if self.last.as_ref() == Some(&id) {
-            self.last = None
+        for id in ids {
+            self.replica.delete(&id)?;
+            if self.last.as_ref() == Some(&id) { self.last = None; }
         }
         self.dirty = true;
         self.save()

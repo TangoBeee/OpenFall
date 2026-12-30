@@ -258,7 +258,7 @@ impl Live {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let _ = self.child.kill();
+            if self.child.kill().is_ok() { let _ = self.child.wait(); }
         });
     }
 }

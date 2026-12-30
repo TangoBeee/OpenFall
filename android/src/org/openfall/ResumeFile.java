@@ -40,8 +40,8 @@ final class ResumeFile {
         "application/vnd.oasis.opendocument.text"
     };
 
-    static volatile boolean pickerOpen;
-    private static volatile CompletableFuture<Boolean> pendingPick;
+    private static CompletableFuture<Uri> pendingPick;
+    private static long pickId;
 
     private ResumeFile() {}
 
@@ -83,23 +83,31 @@ final class ResumeFile {
         return false;
     }
 
-    static boolean save(Context c, Uri uri) {
-        if (uri == null) return false;
+    static synchronized File save(Context c, Uri uri) {
+        if (uri == null) return null;
         ContentResolver cr = c.getContentResolver();
+        Uri old = uri(c);
         try {
             cr.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        } catch (SecurityException denied) {
-            return false;
+            String display = safeName(queryName(cr, uri));
+            File file = copy(c, uri, display);
+            if (file == null) return null;
+            c.getSharedPreferences(PREFS, 0).edit()
+                .putString(KEY_URI, uri.toString())
+                .putString(KEY_NAME, display)
+                .apply();
+            return file;
+        } catch (RuntimeException failed) { return null; }
+        finally {
+            Uri saved = uri(c);
+            Uri unused = uri.equals(saved) ? old : uri;
+            if (unused != null && !unused.equals(saved)) try {
+                cr.releasePersistableUriPermission(unused, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (RuntimeException ignored) { }
         }
-        String display = safeName(queryName(cr, uri));
-        c.getSharedPreferences(PREFS, 0).edit()
-            .putString(KEY_URI, uri.toString())
-            .putString(KEY_NAME, display)
-            .apply();
-        return materialize(c) != null;
     }
 
-    static void clear(Context c) {
+    static synchronized void clear(Context c) {
         Uri u = uri(c);
         if (u != null) {
             try {
@@ -114,16 +122,16 @@ final class ResumeFile {
         c.getSharedPreferences(PREFS, 0).edit().remove(KEY_URI).remove(KEY_NAME).apply();
     }
 
-    static File materialize(Context c) {
+    static synchronized File materialize(Context c) {
         Uri u = uri(c);
         if (u == null || !hasPermission(c, u)) return null;
         String display = safeName(c.getSharedPreferences(PREFS, 0).getString(KEY_NAME, "resume.pdf"));
+        return copy(c, u, display);
+    }
+
+    private static File copy(Context c, Uri u, String display) {
         File dir = new File(c.getFilesDir(), "resume");
         if (!dir.isDirectory() && !dir.mkdirs()) return null;
-        File[] existing = dir.listFiles();
-        if (existing != null) {
-            for (File f : existing) if (!f.getName().equals(display)) f.delete();
-        }
         File target = new File(dir, display);
         File tmp = new File(dir, ".tmp_" + display);
         try (InputStream in = c.getContentResolver().openInputStream(u)) {
@@ -145,6 +153,8 @@ final class ResumeFile {
                 tmp.delete();
                 return null;
             }
+            File[] existing = dir.listFiles();
+            if (existing != null) for (File f : existing) if (!f.equals(target)) f.delete();
             return target;
         } catch (IOException | SecurityException failed) {
             tmp.delete();
@@ -152,11 +162,10 @@ final class ResumeFile {
         }
     }
 
-    static void finishPick(boolean ok) {
-        pickerOpen = false;
-        CompletableFuture<Boolean> wait = pendingPick;
-        pendingPick = null;
-        if (wait != null) wait.complete(ok);
+    static void finishPick(long id, Uri uri) {
+        synchronized (ResumePick.class) {
+            if (pendingPick != null && pickId == id) pendingPick.complete(uri);
+        }
     }
 
     static String safeName(String raw) {
@@ -205,28 +214,28 @@ final class ResumeFile {
             return ok.put("data", new JSONObject().put("path", f.getPath()).put("name", f.getName()));
         }
         if ("resume_pick".equals(op)) {
-            if (pickerOpen) return ok.put("data", new JSONObject().put("cancelled", true));
-            CompletableFuture<Boolean> wait = new CompletableFuture<>();
-            pendingPick = wait;
-            pickerOpen = true;
+            CompletableFuture<Uri> wait = new CompletableFuture<>();
+            long id;
+            synchronized (ResumePick.class) {
+                if (pendingPick != null) return ok.put("data", new JSONObject().put("cancelled", true));
+                pendingPick = wait;
+                id = ++pickId;
+            }
+            Uri picked = null;
             try {
-                Intent i = new Intent(h, ResumePick.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                Intent i = new Intent(h, ResumePick.class).putExtra("pick",id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 h.startActivity(i);
+                long deadline = SystemClock.uptimeMillis() + 90_000L;
+                while (!stopped.getAsBoolean() && SystemClock.uptimeMillis() < deadline) {
+                    try { picked = wait.get(250, TimeUnit.MILLISECONDS); break; }
+                    catch (TimeoutException stillOpen) {}
+                }
             } catch (RuntimeException failed) {
-                finishPick(false);
                 return new JSONObject().put("error", "unavailable");
+            } finally {
+                synchronized (ResumePick.class) { pendingPick = null; }
             }
-            long deadline = SystemClock.uptimeMillis() + 90_000L;
-            boolean picked = false;
-            while (!stopped.getAsBoolean() && SystemClock.uptimeMillis() < deadline) {
-                try {
-                    picked = Boolean.TRUE.equals(wait.get(250, TimeUnit.MILLISECONDS));
-                    break;
-                } catch (TimeoutException stillOpen) {}
-            }
-            if (pickerOpen) finishPick(false);
-            if (!picked) return ok.put("data", new JSONObject().put("cancelled", true));
-            File f = materialize(h);
+            File f = stopped.getAsBoolean() ? null : save(h,picked);
             if (f == null) return ok.put("data", new JSONObject().put("cancelled", true));
             return ok.put("data", new JSONObject().put("path", f.getPath()).put("name", f.getName()));
         }

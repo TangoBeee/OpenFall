@@ -21,7 +21,7 @@ final class LiveVoice implements Runnable {
     final OutputStream sink = new OutputStream() {
         @Override public void write(int one) { }
         @Override public void write(byte[] pcm) {
-            lines.offer("{\"audio\":\""+android.util.Base64.encodeToString(pcm,android.util.Base64.NO_WRAP)+"\"}");
+            if (!closed) lines.offer("{\"audio\":\""+android.util.Base64.encodeToString(pcm,android.util.Base64.NO_WRAP)+"\"}");
         }
     };
 
@@ -32,10 +32,15 @@ final class LiveVoice implements Runnable {
         catch (org.json.JSONException impossible) { }
     }
     void line(String line) { if (line != null) send("line",line); }
-    void stopTask() { send("stop",true); }
+    void stopTask() {
+        // A full queue of microphone samples must not swallow Stop.
+        lines.clear();
+        send("stop",true);
+    }
 
     void close() {
         closed = true;
+        lines.clear();
         busy = null;
         Bridge b = bridge;
         if (b != null) b.close();

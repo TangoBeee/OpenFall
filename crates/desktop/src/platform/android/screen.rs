@@ -35,7 +35,9 @@ impl Screen {
         let complete = tree.complete;
         let mut nodes = convert(tree, package, window)?.0;
         for n in nodes.iter_mut().filter(|n| n.edit) {
-            if let Some(seen) = self.nodes.iter().find(|s| s.key == n.key) { n.value.clone_from(&seen.value); }
+            if let Some(seen) = self.nodes.iter().find(|s| s.edit && s.key == n.key && s.name == n.name && s.role == n.role && s.rect == n.rect) {
+                n.value.clone_from(&seen.value);
+            }
         }
         Ok((nodes, complete))
     }
@@ -211,6 +213,13 @@ mod tests {
             assert_eq!((nodes[0].value.as_str(),nodes[1].name.as_str(),surely),("hats","Straw hat",complete));
             assert!(s.bring(&nodes[1],|q| { assert_eq!((&q["id"],&q["name"]),(&json!("0.9"),&json!("Straw hat"))); Ok(json!(true)) }).unwrap());
         }
+    }
+
+    #[test]
+    fn recycled_field_does_not_inherit_the_previous_answer() {
+        let s = Screen::read("ink",7,|q| Ok(if q["op"] == "tree" { tree("Topic",true) } else { json!({"0.0":"hats"}) })).unwrap();
+        let (nodes,_) = s.whole(|_| Ok(tree("City",true))).unwrap();
+        assert!(nodes[0].value.is_empty());
     }
 
     #[test]

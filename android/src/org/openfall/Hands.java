@@ -180,6 +180,7 @@ public final class Hands extends AccessibilityService {
             boolean off = Intent.ACTION_SCREEN_OFF.equals(intent.getAction()) || s.locked();
             if (s.running() && s.job.bridge != null) s.job.bridge.changed();
             if (off) {
+                if (s.running() && s.job.bridge != null) s.job.bridge.endGame();
                 s.stopRecording();
                 s.learnWatch.abort();
                 if (s.dictating) s.stop();

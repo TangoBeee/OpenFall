@@ -551,7 +551,10 @@ final class Session {
                 if (session != lifetime || !active || locked() || running() || typing) {
                     laterRequested = true;
                     // The engine has already taken it off its list: kept here until it can be done.
-                    if (found.has("text") || found.has("message")) { waitingDue = found; waitingSince = SystemClock.elapsedRealtime(); }
+                    if (found.has("text") || found.has("message")) {
+                        if (waitingDue == null) { waitingDue = found; waitingSince = SystemClock.elapsedRealtime(); }
+                        else waitingTriggers.add(found);
+                    }
                     resumeLater();
                     return;
                 }
@@ -1100,6 +1103,7 @@ final class Session {
         }
         void cancel() {
             if (live != null) {
+                if (bridge != null) bridge.endGame();
                 if (live.busy == this) { live.busy = null; live.stopTask(); }
                 return;
             }

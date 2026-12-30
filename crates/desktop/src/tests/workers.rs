@@ -324,3 +324,11 @@ fn public_only() {
         assert!(!public_read(line),"{line}");
     }
 }
+
+#[test]
+fn comparison_needs_the_whole_list() {
+    let mut d = Division::default();
+    d.allowed = true;
+    d.prepare("compare prices: blue, green");
+    assert!(d.ready.is_none() && d.candidates.is_empty());
+}

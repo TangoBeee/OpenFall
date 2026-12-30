@@ -64,7 +64,7 @@ final class WindowWatch {
 
     private final Map<Long, State> states = new HashMap<>();
     private long lastCheckMs;
-    private boolean pendingScheduled;
+    private boolean pendingScheduled, reading;
 
     private final Runnable deferredCheck = () -> {
         pendingScheduled = false;
@@ -134,6 +134,17 @@ final class WindowWatch {
         lastCheckMs = SystemClock.uptimeMillis();
         Session session = Session.get(service);
         if (session.locked()) return;
+        if (reading) { again(); return; }
+        reading = true;
+        long change = service.windowChanges;
+        new Thread(() -> {
+            try { readWindow(session,list,change); }
+            catch (RuntimeException gone) { }
+            finally { handler.post(() -> reading = false); }
+        }).start();
+    }
+
+    private void readWindow(Session session, List<Watch> list, long change) {
         AccessibilityWindowInfo win = service.activeWindow();
         if (win == null) return;
         int id = win.getId();
@@ -146,15 +157,18 @@ final class WindowWatch {
         AccessibilityNodeInfo root = win.getRoot();
         List<String> lines = new ArrayList<>();
         // A window with a password field is never watched.
-        if (root == null || !collectText(root, lines) || lines.isEmpty()) return;
+        if (root == null || !collectText(root, lines, id, pkg) || lines.isEmpty()) return;
         Set<String> now = new HashSet<>();
         for (String line : lines) now.add(norm(line));
-        for (Watch w : here) look(session, w, lines, now);
+        handler.post(() -> {
+            if (list != watches || change != service.windowChanges || session.locked() || id == service.secureWindow()) return;
+            for (Watch w : here) look(session, w, lines, now);
+        });
     }
 
     private void look(Session session, Watch w, List<String> lines, Set<String> now) {
         State s = states.computeIfAbsent(w.id, k -> new State());
-        if (s.asking) return;
+        if (s.asking) { again(); return; }
         if (w.at > 0 && System.currentTimeMillis() / 1000 - w.at > MAX_AGE_S) { end(w, s); return; }
         boolean begun = s.first == null;
         if (begun) s.first = now;
@@ -236,22 +250,30 @@ final class WindowWatch {
         }).start();
     }
 
-    private static boolean collectText(AccessibilityNodeInfo node, List<String> out) {
-        if (node == null || out.size() >= MAX_TEXT_NODES || !node.isVisibleToUser()) return true;
-        if (Screen.password(node)) return false;
-        CharSequence t = node.getText();
-        if (t != null) {
-            String s = t.toString().trim().replaceAll("\\s+", " ");
-            if (!s.isEmpty() && !CLOCK_ONLY.matcher(s).matches()) out.add(s);
-        } else {
-            CharSequence d = node.getContentDescription();
-            if (d != null) {
-                String s = d.toString().trim().replaceAll("\\s+", " ");
-                if (!s.isEmpty() && !CLOCK_ONLY.matcher(s).matches()) out.add(s);
+    private static boolean collectText(AccessibilityNodeInfo root, List<String> out, int id, String pkg) {
+        // Check the rest of the tree for sensitive fields even after the text limit.
+        java.util.ArrayDeque<AccessibilityNodeInfo> todo = new java.util.ArrayDeque<>();
+        todo.push(root);
+        int remaining = 2048;
+        while (!todo.isEmpty()) {
+            AccessibilityNodeInfo node = todo.pop();
+            if (node.getWindowId() != id || !pkg.contentEquals(String.valueOf(node.getPackageName())) || Screen.hidden(node)) return false;
+            if (node.isVisibleToUser() && out.size() < MAX_TEXT_NODES) {
+                CharSequence text = node.getText();
+                if (text == null) text = node.getContentDescription();
+                if (text != null) {
+                    String line = text.toString().trim().replaceAll("\\s+", " ");
+                    if (!line.isEmpty() && !CLOCK_ONLY.matcher(line).matches()) out.add(line);
+                }
             }
-        }
-        for (int i = 0; i < node.getChildCount() && out.size() < MAX_TEXT_NODES; i++) {
-            if (!collectText(node.getChild(i), out)) return false;
+            int children = node.getChildCount();
+            if (children > remaining) return false;
+            remaining -= children;
+            for (int i = children - 1; i >= 0; i--) {
+                AccessibilityNodeInfo child = node.getChild(i);
+                if (child == null) return false;
+                todo.push(child);
+            }
         }
         return true;
     }

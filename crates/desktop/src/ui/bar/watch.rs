@@ -2,7 +2,7 @@
 //! Observes real clicks (mouse down + control under pointer, or Enter/Space on a focused button),
 //! modifier shortcuts, app switches, and ordinary field text on a background thread (at most 15 minutes).
 //! Kept-out apps and private windows are never read or listened to; sensitive fields are never read.
-//! Finishes through the same JSON RawEvent format and `openfall watch finish` command as macOS.
+//! Preview and save use the same recorder as the command line.
 use super::{preference, Event};
 use crate::{
     agent::watch::{
@@ -15,8 +15,6 @@ use crate::{
 };
 use eframe::egui;
 use std::{
-    io::Write,
-    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc, Arc, Mutex,
@@ -909,29 +907,23 @@ impl WatchUi {
 }
 
 fn run_watch_finish(name: &str, save: bool, json: &str) -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(exe);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
-    cmd.args(["watch", "finish", name]);
-    if save { cmd.arg("--save"); }
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    if let Some(mut sin) = child.stdin.take() {
-        let _ = sin.write_all(json.as_bytes());
+    let raw: Vec<RawEvent> = serde_json::from_str(json).map_err(|_| "Invalid recorded events")?;
+    let rules = crate::keep_out::current();
+    let mut recorder = crate::agent::watch::record::Recorder::start(&rules);
+    for event in raw {
+        if !recorder.push(event) { break; }
     }
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    let out = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    if output.status.success() {
-        Ok(out)
-    } else {
-        Err(if err.is_empty() { "Could not finish recording.".into() } else { err })
+    let routine = recorder.finish(name);
+    if save {
+        Store::default_store().and_then(|store| store.save(&routine)).map_err(crate::providers::redact::scrub)?;
     }
+    Ok(routine.plain_summary().trim().to_owned())
+}
+
+#[test]
+fn preview_uses_the_recorder_in_process() {
+    assert!(run_watch_finish("Blue hills",false,"[]").unwrap().contains("Blue hills"));
+    assert!(run_watch_finish("Blue hills",false,"[{}]").is_err());
 }
 
 #[cfg(test)]

@@ -3,6 +3,11 @@ package org.openfall;
 import java.util.function.BooleanSupplier;
 
 final class WindowRead {
+    // Work queued under one window layout cannot be used under another.
+    static boolean current(long queued, long checked, long now) {
+        return queued == checked && checked == now;
+    }
+
     static boolean needsStableTree(boolean afterScroll, boolean firstRead, long sinceWindowChange) {
         return afterScroll || firstRead || sinceWindowChange < 150;
     }

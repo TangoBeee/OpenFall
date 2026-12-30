@@ -659,6 +659,10 @@ pub struct Session {
     pub auto: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set when the bound window moved; the next view says so once.
     rebound: std::cell::Cell<bool>,
+    /// A menu that was looked for last is nowhere on a page that is wholly in view, and the thing itself opens nothing.
+    pub nowhere: bool,
+    /// What was searched for in this task, where the page said that it found nothing.
+    pub emptied: Vec<String>,
     truncation: Truncation,
     badges: Option<(Instant, Vec<(usize, Node)>)>,
     /// The square of a board that was pressed last, when a piece may have been taken up there.
@@ -1168,6 +1172,8 @@ impl Session {
             entry: None,
             stalls: HashSet::new(),
             pens: HashMap::new(),
+            nowhere: false,
+            emptied: vec![],
             give_way_for: Duration::from_secs(20),
             away_for: Duration::from_secs(30 * 60),
             load_for: Duration::from_secs(8),

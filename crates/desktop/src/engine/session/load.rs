@@ -523,6 +523,10 @@ impl Session {
         let Some(left) = left else { return };
         let text = left.search.as_deref().filter(|t| !t.is_empty());
         self.answered = text.map(|t| (t.to_owned(), self.nodes.clone()));
+        if let Some(text) = text {
+            let words: Vec<&str> = text.split_whitespace().collect();
+            if !self.emptied.iter().any(|t| t == text) && self.nodes.iter().any(|n| !n.toolbar && !n.edit && !n.click && nothing_for(&n.name, &words)) { self.emptied.push(text.to_owned()); }
+        }
         let Some(text) = text.filter(|_| left.web) else { return };
         if let Some(at) = address(&self.nodes).map(str::to_owned) { self.memory.searched(&at, text); }
     }

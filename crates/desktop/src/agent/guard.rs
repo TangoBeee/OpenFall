@@ -878,7 +878,7 @@ pub fn another_verdict(request: &str, button: &str) -> bool {
 }
 pub fn only_another(request: &str, text: &str) -> bool { (gave_up(text) || none(text)) && words(&text.to_lowercase()).any(|w| another_verdict(request, w)) }
 /// "Shall I decline it instead?" where it was to be deleted: only they can say that.
-fn another_offered(question: &str, request: &str) -> bool {
+pub fn another_offered(question: &str, request: &str) -> bool {
     let q = question.to_lowercase();
     let q = q.rsplit(['.', '!', '\n', ':']).find(|s| s.contains('?')).unwrap_or_default();
     let offered = words(q).any(|w| another_verdict(request, w));
@@ -1619,8 +1619,24 @@ fn last_question(text: &str) -> Option<&str> {
 pub fn asks_leave(text: &str, request: &str) -> bool {
     // What it offers on top of that is a friendly end.
     let more = |q: &str| words(&q.to_lowercase()).any(|w| matches!(w, "else" | "anything" | "next" | "also" | "too"));
-    last_question(text).is_some_and(|q| leave(q, request) && !more(q))
-        || asks_for_it(text).is_some_and(|q| !more(q) && (leave(q, request) || leave(&format!("{} {q}", text.split(q).next().unwrap_or_default()), request)))
+    !another_offered(text, request) && (goes_to_checkout(text, request) || last_question(text).is_some_and(|q| leave(q, request) && !more(q))
+        || asks_for_it(text).is_some_and(|q| !more(q) && (leave(q, request) || leave(&format!("{} {q}", text.split(q).next().unwrap_or_default()), request))))
+}
+/// "Two are in the cart. Shall I proceed to checkout?", when it is to be ordered. The button that places the
+/// order asks the person itself: one question is enough.
+fn goes_to_checkout(text: &str, request: &str) -> bool {
+    wants_order(request) && last_question(text).is_some_and(|q| {
+        let q = q.to_lowercase();
+        ["to checkout", "to the checkout", "to check out", "with checkout", "with the checkout"].iter().any(|k| q.contains(k))
+            && !words(&q).any(|w| matches!(w, "pay" | "payment" | "place" | "card" | "address" | "deliver" | "delivery" | "which" | "or" | "sign" | "login" | "log"))
+    })
+}
+#[test]
+fn the_checkout_is_a_part_of_ordering() {
+    let asks = "Your cart has two Striped t-shirts at ₹349 each (₹698 total). Shall I proceed to checkout?";
+    assert!(asks_leave(asks, "order two striped t-shirts") && !asks_leave(asks, "add two striped t-shirts to my cart"));
+    for q in ["Shall I go to checkout and pay with the saved card?", "Shall I place the order?", "Proceed to checkout, or keep looking?", "Which address should I take to checkout?"] { assert!(!goes_to_checkout(q, "order two striped t-shirts"), "{q}"); }
+    assert!(!asks_leave("Only Approve and Decline are here, no Delete. Should I Decline it instead? Declining notifies her, and I can't remove it outright.", "delete Asha's request"));
 }
 
 /// "It is in the cart for ₹349. Shall I place the order?", when it is to be ordered. Auto mode takes the

@@ -105,6 +105,8 @@ pub(crate) fn public_text(text: &str) -> &str {
     else { "a private window" }
 }
 
+const ITS_MENU: &str = "(not that one in its place: it is another deed. Look once whether the one that was asked for is in its own menu: menu <id of that very thing> \"what was asked for\". Is it not there, end with done and say so.)";
+
 pub(crate) fn trace(started: Instant, what: &str) {
     if is_private() { return; }
     let started = times::clock(started);
@@ -412,6 +414,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     let mut missed: Vec<String> = vec![];
     // The last turn in which a step failed.
     let (mut audited, mut failed) = (false, 0usize);
+    let (mut menu_told, mut fewer) = (false, false);
+    (session.nowhere, session.emptied) = (false, vec![]);
     // Clicks on plain words that did nothing, while the window itself cannot be looked at.
     let mut dead_words = 0;
     // It asked for a picture of the window, and none can be taken.
@@ -1802,9 +1806,20 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             }
         }
         // "There is no such button here", only without the command for it: that is an end all the same.
-        if let Some(said) = plain_words.take().filter(|said| ending.is_none() && !parsed_any && ran == 0 && turn > 0 && session.mode == Mode::Run && !gate.waiting() && (guard::gave_up(said) || guard::none(said)) && !guard::next_step(said)) {
+        if let Some(said) = plain_words.take().filter(|said| ending.is_none() && !parsed_any && ran == 0 && (turn > 0 || guard::only_another(request, said) || guard::another_offered(said, request)) && session.mode == Mode::Run && !gate.waiting() && (guard::gave_up(said) || guard::none(said)) && !guard::next_step(said)) {
             let said = clip(said.trim(), 400);
             (ending, parsed_any) = (Some((!said.ends_with('?'), said)), true);
+        }
+        // "There is no delete here. Shall I decline it instead?" Another deed is never taken in its place. Its own menu
+        // is looked for once. Is it not there either, on a page that is wholly in view, that is the answer.
+        if let Some(text) = ending.as_ref().map(|(_, text)| text.clone()).filter(|text| !halted && !gate.waiting() && session.mode == Mode::Run && session.deeds == deeds && !each.a_list() && (guard::only_another(request, text) || guard::another_offered(text, request))) {
+            if session.nowhere {
+                trace(started, "it is nowhere here");
+                let text = crate::providers::redact::scrub(text);
+                session.finish(&text);
+                return Ok(Outcome { message: text, ok: true });
+            }
+            if !menu_told { (ending, menu_told) = (None, true); feedback.push(ITS_MENU.into()); }
         }
         // Written, and never sent: then nobody can answer it, and it is no "told Ana" either.
         if !halted && stands_there < 2 && session.mode == Mode::Run && (awaits || ending.as_ref().is_some_and(|(done, text)| *done && !guard::gave_up(text) && !text.contains('?') && guard::wants_sent(request) && !guard::only_drafts(request))) && session.unsent() {
@@ -1878,7 +1893,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 if !other_deed { lacks = Some(name.clone()); }
                 if !done && !other_deed && told_to_look == 0 {
                     // A question has its own rules for when it may be asked.
-                } else if told_to_look == 0 && searched == 0 || told_to_look < 2 && !looked_for {
+                } else if session.emptied.len() < 2 && (told_to_look == 0 && searched == 0 || told_to_look < 2 && !looked_for) {
                     (told_to_look, looked_for, ending, aimed) = (told_to_look + 1, false, None, true);
                     feedback.push(format!("(before this counts: look around once for {}: search this site or app, scroll, or open the page where it would be. Another app opens with open \"App Name\". Is it not there either, end with done and say so in a few words. Press nothing else in its place.)", if other_deed { "a button that does just what was asked".into() } else { format!("{name:?}") }));
                 } else {
@@ -1959,8 +1974,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             } else if done && !halted && left < 2 && session.mode == Mode::Run && guard::came_out_wrong(&text, request) {
                 left += 1;
                 feedback.push("(done ignored: by your own words it came out differently from what was asked. Take the wrong step back first, with its Undo or key cmd+z, then do it right.)".into());
+            // Its search found nothing: that is no part left undone. One more try with fewer words, and then it is the answer.
+            } else if done && !halted && nothing && session.emptied.len() == 1 && !fewer && session.emptied[0].contains(' ') && session.deeds == deeds && session.mode == Mode::Run {
+                fewer = true;
+                feedback.push(format!("(before this counts: {:?} found nothing. Search here once more with one plain word of it. Is there nothing that fits either, end with done and say so.)", clip(&session.emptied[0], 60)));
             // Played it, and "left it there without saving the score": that was all of it.
-            } else if done && !halted && session.mode == Mode::Run && !each.settled() && !(unverified == 0 && guard::enough_of_it(&session.user_request)) && !(session.playing && guard::only_plays(request)) && (left < 2 && (!question && [guard::undone, guard::pending].iter().any(|f| f(&guard::unheld(&guard::spared(&text), request))) || guard::next_step(&text)) || left < 1 && session.deeds == deeds && !drew && guard::untouched(&text, request)) {
+            } else if done && !halted && !(nothing && !session.emptied.is_empty() && session.deeds == deeds) && session.mode == Mode::Run && !each.settled() && !(unverified == 0 && guard::enough_of_it(&session.user_request)) && !(session.playing && guard::only_plays(request)) && (left < 2 && (!question && [guard::undone, guard::pending].iter().any(|f| f(&guard::unheld(&guard::spared(&text), request))) || guard::next_step(&text)) || left < 1 && session.deeds == deeds && !drew && guard::untouched(&text, request)) {
                 left += 1;
                 feedback.push(if question && guard::of_the_computer(request) { "(done ignored: that is no answer yet. Find it out on the computer now, with run. Then call done with the answer.)" }
                 else if question && guard::next_step(&text) {

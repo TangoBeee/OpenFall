@@ -496,6 +496,28 @@ fn a_list_that_is_pushed_down_gets_the_right_press() {
     assert_eq!(w.on, ["approved Ravi: a new chair", "approved Priya: train ticket to Goa"], "{} {p:?}", out.message);
 }
 
+/// Its menu was looked for, the page is wholly in view, and it says so: that is the answer, not a reason to look twice.
+#[test]
+fn what_is_nowhere_on_the_page_is_said_at_once() {
+    let page = || alive().remove(0).1;
+    let (w, out, p) = scripted("delete Asha's request", page(), vec!["menu \"Asha: three days off\" \"Delete\"", "I couldn't find a delete option for Asha's request. The only buttons beside it are Approve and Decline, and I haven't pressed either. Do you want me to decline it instead?"]);
+    assert!(w.on.is_empty() && p.len() == 2 && out.message.contains("couldn't find a delete option"), "{} {p:?}", out.message);
+    // Without having looked for it, its menu is looked for once, however it is said.
+    for first in ["done \"There is no delete option here, only Approve and Decline.\"", "ask \"Asha's request has only Approve and Decline, no Delete. Should I Decline it instead?\"", "There is no delete button beside it. The only actions are Approve and Decline. Do you want me to decline it?"] {
+        let (w, _, p) = scripted("delete Asha's request", page(), vec![first, "menu \"Asha: three days off\" \"Delete\"\ndone \"It is deleted\"", "ask \"I can't find a delete option. The only buttons are Approve and Decline. Should I decline it instead?\""]);
+        assert!(w.on.is_empty() && p.len() == 3 && p[1].contains("its own menu"), "{first} {p:?}");
+    }
+}
+
+/// "0 results" is an answer. One more try with fewer words, and it counts.
+#[test]
+fn a_search_that_finds_nothing_is_an_answer() {
+    let search = |t: &str, then: &str| -> &'static str { format!("fill \"Search products\" \"{t}\"\nclick \"Search\"{then}").leak() };
+    let none = "done \"The search returned 0 results for pineapple pizza, so I couldn't add one to your cart. I didn't add anything else.\"";
+    let (w, out, p) = scripted("add a pineapple pizza to my cart", World { popup: false, ..world(9) }, vec![search("pineapple pizza", ""), none, search("pizza", ""), none]);
+    assert!(w.cart.is_empty() && p.len() == 4 && p[2].contains("one plain word") && out.message.contains("0 results"), "{} {p:?}", out.message);
+}
+
 /// The end of a list is an answer. It was called a failure once, and three of them ended the task.
 #[test]
 fn a_page_that_scrolls_no_further_is_no_failure() {

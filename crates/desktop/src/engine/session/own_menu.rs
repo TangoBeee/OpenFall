@@ -206,9 +206,14 @@ impl Session {
         let mut e = "A menu of its own did not come up, neither by pointing at it nor by a right-click.".to_string();
         if !offered.is_empty() { e.push_str(&format!(" Pointing at it brought only: {}.", offered.join(", "))); }
         // One that stands near it all the time, where nothing proves that it is its own.
-        let near: Vec<String> = (0..self.nodes.len()).filter(|&i| more(&self.nodes[i]) && self.nodes[i].rect.zip(thing.rect).is_some_and(|(b, r)| b[1] + b[3] > r[1] - 90. && b[1] < r[1] + r[3] + 40.))
+        // A button in a line with words of its own belongs to that line.
+        let line = |a: [f64; 4], b: [f64; 4]| (a[1] + a[3] / 2. - b[1] - b[3] / 2.).abs() < a[3].min(b[3]) / 2.;
+        let others = |i: usize| self.nodes[i].rect.is_some_and(|at| !thing.rect.is_some_and(|r| line(at, r)) && self.nodes.iter().any(|n| n.role == "text" && !n.toolbar && !n.name.trim().is_empty() && n.rect.is_some_and(|r| line(at, r))));
+        let near: Vec<String> = (0..self.nodes.len()).filter(|&i| more(&self.nodes[i]) && !others(i) && self.nodes[i].rect.zip(thing.rect).is_some_and(|(b, r)| b[1] + b[3] > r[1] - 90. && b[1] < r[1] + r[3] + 40.))
             .take(3).map(|i| format!("#{} {:?}", self.node_ids[i], clip(&flat(&self.nodes[i].name), 40))).collect();
         if !near.is_empty() { e.push_str(&format!(" Near it is {}: with the id of the one that belongs to it, menu <id> {want:?} opens that one.", near.join(", "))); }
+        // Neither can it be opened, nor is there more of the page: what is wanted is nowhere here.
+        self.nowhere = !thing.click && offered.is_empty() && near.is_empty() && !self.truncation.truncated && self.truncation.above + self.truncation.below == 0;
         Err(e)
     }
 

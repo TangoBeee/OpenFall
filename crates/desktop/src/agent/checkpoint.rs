@@ -180,10 +180,8 @@ impl Book {
         urls.into_iter().find(|url| id(url) == next)
     }
     pub(super) fn failures(&self) -> String { self.state.list.report() }
-    pub(crate) fn incomplete(&self) -> bool {
-        self.uncertain() || self.state.list.0.iter().any(|i| i.status != Status::Done)
-    }
-    pub(crate) fn uncertain(&self) -> bool { self.state.pending.is_some() || self.state.list.0.iter().any(|i| i.status == Status::Started) }
+    /// Is something on its list still open? A task that ended well has nothing else to go on with.
+    pub(crate) fn incomplete(&self) -> bool { self.state.list.0.iter().any(|i| i.status != Status::Done) }
     fn wait(&mut self) -> Result<(), String> {
         if let Some(job) = self.writing.take() { job.join().map_err(|_| ERROR)?.map_err(|_| ERROR)?; }
         Ok(())
@@ -220,7 +218,8 @@ impl Book {
     }
     fn before(&mut self, action: Action) -> Result<(), String> {
         if self.hidden { return Ok(()); }
-        if self.state.pending.is_some() { return Err("Blocked: the previous action may have happened. Please check it before continuing.".into()); }
+        // What is still noted here was carried out by this very task: its effect was not seen, and it has been told so.
+        // Only after a crash nobody knows, and then nothing goes on by itself: see `reconcile`.
         self.state.pending = Some(action);
         self.flush()
     }
@@ -408,6 +407,19 @@ mod tests {
         assert_eq!(state.done, [Action::Edit]);
         s.book.as_mut().unwrap().private();
     }
+    /// A chess piece taken up shows nothing yet: a long game goes on all the same.
+    #[test]
+    fn a_step_without_a_visible_effect_does_not_end_a_long_task() {
+        let p = path("unseen");
+        let mut b = Book::new(p.0.clone(), "play chess");
+        b.before(Action::Click).unwrap();
+        b.before(Action::Click).unwrap();
+        b.proven(Action::Click, "board", true).unwrap();
+        b.before(Action::Edit).unwrap();
+        b.before(Action::Key).unwrap();
+        assert_eq!(load(&p.0, now()).unwrap().pending, Some(Action::Key));
+        b.private();
+    }
     #[test]
     fn restart_offers_once_and_never_dispatches_a_pending_send() {
         let p = path("offer");
@@ -492,7 +504,7 @@ mod tests {
         let saved = load(&p.0, now()).unwrap();
         assert_eq!(saved.pending, Some(Action::Click));
         assert!(saved.done.is_empty());
-        assert!(book.before(Action::Click).is_err());
+        assert!(load(&p.0, now()).unwrap().reconcile(None).is_err());
         book.proven(Action::Click, "outbox", true).unwrap();
         let saved = load(&p.0, now()).unwrap();
         assert_eq!(saved.pending, None);

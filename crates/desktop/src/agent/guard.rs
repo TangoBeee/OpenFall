@@ -656,7 +656,38 @@ pub(super) fn clauses(request: &str) -> Vec<String> {
         let mut c = c.trim();
         for lead in ["please ", "can you ", "could you ", "will you ", "i want you to ", "i want to ", "i need to ", "now ", "just ", "also ", "hey ", "ok ", "so "] { c = c.strip_prefix(lead).unwrap_or(c); }
         c.to_string()
-    }).filter(|c| !c.is_empty()).collect()
+    }).filter(|c| !c.is_empty()).fold((vec![], false), taken_back).0
+}
+/// "Write plan, no wait, write ideas": the second takes the place of the first. "No wait, call it ideas" takes only the name back.
+fn taken_back((mut all, mut again): (Vec<String>, bool), clause: String) -> (Vec<String>, bool) {
+    const BACK: &[&str] = &["no wait", "wait no", "oh wait", "no actually", "actually no", "scratch that", "or rather", "i mean", "no", "wait", "sorry", "actually"];
+    let mut c = clause.trim_matches(|c: char| !c.is_alphanumeric());
+    let mut turned = false;
+    while let Some(rest) = BACK.iter().find_map(|b| c.strip_prefix(b).filter(|r| !r.starts_with(char::is_alphanumeric))) {
+        c = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
+        turned = true;
+    }
+    if c.is_empty() { return (all, turned || again); }
+    if !turned && !again { all.push(clause); return (all, false); }
+    if let Some(before) = all.last_mut() {
+        if ["call it ", "name it ", "make it "].iter().any(|k| c.starts_with(k)) {
+            if let Some(at) = [" called ", " named ", " titled "].iter().find_map(|k| before.find(k)) { before.truncate(at); }
+        } else if first(before) == first(c) && DO.contains(&first(c).as_str()) { all.pop(); }
+    }
+    again = false;
+    all.push(if turned { c.to_string() } else { clause });
+    (all, again)
+}
+#[test]
+fn what_was_taken_back_is_no_part() {
+    let is = |r: &str, c: &[&str]| assert_eq!(clauses(r), c, "{r}");
+    is("open a new document and write plan, no wait, write ideas in it", &["open a new document", "write ideas in it"]);
+    is("make a folder called plan ... no wait, call it ideas", &["make a folder", "call it ideas"]);
+    is("send hi to Ana, actually no, send hi to Ben", &["send hi to ben"]);
+    // Something else is done besides; and "not now" or "note" is no such word.
+    is("open the shop, wait, close this tab first", &["open the shop", "close this tab first"]);
+    is("write a note, write a song", &["write a note", "write a song"]);
+    is("press no thanks, notify Ana", &["press no thanks", "notify ana"]);
 }
 fn words(s: &str) -> impl Iterator<Item = &str> { s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) }
 fn first(s: &str) -> String { words(s).next().unwrap_or_default().to_string() }

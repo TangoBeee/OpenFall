@@ -25,7 +25,7 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 default = ["realtime", "mic"]
 realtime = ["dep:tungstenite", "dep:rustls"]
 # Microphone capture for live voice on Windows and Linux (Linux needs libasound2-dev to build).
-mic = ["realtime", "dep:cpal"]
+mic = ["realtime", "dep:cpal", "dep:rten", "dep:rten-tensor"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -43,6 +43,8 @@ windows = { version = "0.62", features = ["Data_Pdf", "Media_Ocr", "Graphics_Ima
 
 [target.'cfg(any(target_os="linux",windows))'.dependencies]
 cpal = { version = "0.16", optional = true }
+rten = { version = "=0.28.0", features = ["contrib"], optional = true }
+rten-tensor = { version = "=0.28.0", optional = true }
 eframe = {version="0.31.1", default-features=false,features=["glow","default_fonts","x11","wayland"]}
 rquickjs = { version = "0.15", default-features = false }
 
@@ -55,6 +57,10 @@ futures-lite = "2"
 
 [dev-dependencies]
 rquickjs = { version = "0.15", default-features = false }
+
+[target.'cfg(target_os="macos")'.dev-dependencies]
+rten = { version = "=0.28.0", features = ["contrib"] }
+rten-tensor = "=0.28.0"
 
 [build-dependencies]
 cc = "1"

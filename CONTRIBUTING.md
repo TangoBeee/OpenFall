@@ -25,7 +25,7 @@ For offline checks, use the same populated `CARGO_HOME` for tests and cross-chec
 
 `sh scripts/check-mac-bar.sh` checks the Mac bar, its listening and its welcome window, unseen and without a microphone. `sh scripts/check-mac-bar.sh look film tour` draws them into `build/look`, the animations moment by moment.
 
-The workspace pins Rust 1.88. On Linux install `libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev libasound2-dev pkg-config`.
+The workspace pins Rust 1.94. On Linux install `libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev libasound2-dev pkg-config`.
 
 ## What a change needs
 

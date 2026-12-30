@@ -92,7 +92,7 @@ impl Writer {
         if let Some((prefix, last)) = &mut self.blind {
             if !desk.in_front() { return Err("Focus changed".into()); }
             let idle = desk.user_idle();
-            if last.is_some_and(|(_, at)| idle.is_some_and(|idle| idle < at.elapsed())) {
+            if last.is_some_and(|(_, at)| idle.is_some_and(|idle| idle <= at.elapsed())) {
                 *last = None;
                 prefix.clear();
             }

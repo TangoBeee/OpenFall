@@ -15,3 +15,13 @@ opt-level=1
 strip=true
 opt-level="s"
 lto="thin"
+
+# The small speech model runs four times faster this way.
+[profile.release.package.rten]
+opt-level=3
+[profile.release.package.rten-gemm]
+opt-level=3
+[profile.release.package.rten-simd]
+opt-level=3
+[profile.release.package.rten-vecmath]
+opt-level=3

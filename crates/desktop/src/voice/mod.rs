@@ -15,3 +15,5 @@ pub(crate) mod print;
 pub(crate) mod typing;
 #[cfg(not(target_os="android"))]
 pub(crate) mod tidy;
+#[cfg(any(all(feature = "mic", any(windows, target_os = "linux")), all(test, target_os = "macos")))]
+pub(crate) mod turn;

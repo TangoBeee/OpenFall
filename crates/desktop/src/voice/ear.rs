@@ -527,12 +527,130 @@ fn one_line(s: &str, most: usize) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect()
 }
 
+/// Silence frames (20 ms each) before ending an utterance.
+/// Matches Mac `Ear.patience` (`meant::patience`), falling back to `Gate::END_FRAMES` (600 ms)
+/// when no turn score is available or when uncertain with no partial words yet.
+#[cfg(any(test, all(feature = "mic", any(windows, target_os = "linux"))))]
+pub(crate) fn turn_end_frames(partial: &str, finished_prob: Option<f64>) -> usize {
+    let Some(p) = finished_prob else {
+        return super::vad::Gate::END_FRAMES;
+    };
+    let secs = if partial.is_empty() && (0.2..0.8).contains(&p) {
+        super::vad::Gate::END_FRAMES as f64 * 0.02
+    } else {
+        meant::patience(partial, Some(p))
+    };
+    (secs / 0.02).round().max(1.0) as usize
+}
+
+/// Coordinates `Gate` with an asynchronous end-of-turn judge and partial transcripts.
+/// Ignores stale judge results if speech resumed or a new utterance started.
+#[cfg(any(test, all(feature = "mic", any(windows, target_os = "linux"))))]
+#[derive(Default)]
+pub(crate) struct TurnGate {
+    gate: super::vad::Gate,
+    utterance_id: u64,
+    partial: String,
+    judged: Option<(u64, f64)>,
+}
+
+#[cfg(any(test, all(feature = "mic", any(windows, target_os = "linux"))))]
+impl TurnGate {
+    pub(crate) fn level(&self) -> f32 {
+        self.gate.level
+    }
+
+    pub(crate) fn utterance_id(&self) -> u64 {
+        self.utterance_id
+    }
+
+    fn end_frames(&self, use_turn: bool) -> usize {
+        if !use_turn {
+            return super::vad::Gate::END_FRAMES;
+        }
+        let prob = self
+            .judged
+            .filter(|(id, _)| *id == self.gate.pause_id())
+            .map(|(_, p)| p);
+        turn_end_frames(&self.partial, prob)
+    }
+
+    fn reset_utterance(&mut self) {
+        self.partial.clear();
+        self.judged = None;
+    }
+
+    pub(crate) fn on_partial(&mut self, utterance_id: u64, text: String) {
+        if utterance_id == self.utterance_id && self.gate.is_speaking() {
+            self.partial = text;
+        }
+    }
+
+    pub(crate) fn on_turn_result(
+        &mut self,
+        pause_id: u64,
+        prob: Option<f64>,
+        use_turn: bool,
+    ) -> Option<super::vad::GateEvent> {
+        if !use_turn || !self.gate.is_speaking() || pause_id != self.gate.pause_id() {
+            return None;
+        }
+        let p = prob?;
+        self.judged = Some((pause_id, p));
+        let end = self.end_frames(use_turn);
+        let ev = self.gate.finish_if_ready(end);
+        if ev.is_some() {
+            self.reset_utterance();
+        }
+        ev
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        chunk: &[i16],
+        use_turn: bool,
+        mut ask_turn: impl FnMut(u64, Vec<i16>),
+    ) -> Vec<super::vad::GateEvent> {
+        let mut out = Vec::new();
+        for step in chunk.chunks(super::vad::Gate::FRAME_SAMPLES) {
+            let end = self.end_frames(use_turn);
+            let evs = self.gate.push_with(step, end);
+            if use_turn {
+                if let Some((id, audio)) = self.gate.take_turn_audio() {
+                    ask_turn(id, audio);
+                }
+            }
+            for ev in evs {
+                match &ev {
+                    super::vad::GateEvent::SpeechStarted => {
+                        self.utterance_id += 1;
+                        self.reset_utterance();
+                    }
+                    super::vad::GateEvent::Utterance(_) => self.reset_utterance(),
+                    super::vad::GateEvent::Pause(_) => {}
+                }
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn finish(&mut self) -> Vec<super::vad::GateEvent> {
+        let evs = self
+            .gate
+            .push_with(&[0; 16_000], super::vad::Gate::END_FRAMES);
+        self.reset_utterance();
+        evs
+    }
+}
+
 /// Background audio + energy gate + whisper.cpp (+ Silero VAD) pipeline for Windows and Linux.
 /// Nothing runs while silent except the cheap energy check in `vad::Gate`.
 #[cfg(all(feature = "mic", not(any(target_os = "macos", target_os = "android"))))]
 pub struct Worker {
     pub events: std::sync::mpsc::Receiver<EarEvent>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    dictating: std::sync::Arc<std::sync::atomic::AtomicBool>,
     finish: std::sync::mpsc::Sender<Vec<i16>>,
     _mic: super::mic::ContinuousMic,
 }
@@ -540,6 +658,10 @@ pub struct Worker {
 #[cfg(all(feature = "mic", not(any(target_os = "macos", target_os = "android"))))]
 impl Worker {
     pub fn finish(&self) { let _ = self.finish.send(Vec::new()); }
+
+    pub fn set_dictating(&self, on: bool) {
+        self.dictating.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
 
     pub fn start(
         cli: std::path::PathBuf,
@@ -549,17 +671,28 @@ impl Worker {
         enrolling: bool,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        use super::vad::{Gate, GateEvent};
+        use super::vad::GateEvent;
         use std::sync::{
             atomic::{AtomicBool, Ordering},
             mpsc, Arc,
         };
 
+        struct Job {
+            checked: Option<u64>,
+            utterance_id: u64,
+            is_final: bool,
+            samples: Vec<i16>,
+        }
+
         let stop = Arc::new(AtomicBool::new(false));
+        let dictating = Arc::new(AtomicBool::new(false));
         let (ev_tx, ev_rx) = mpsc::channel::<EarEvent>();
         let (audio_tx, audio_rx) = mpsc::channel::<Vec<i16>>();
         let finish = audio_tx.clone();
-        let (job_tx, job_rx) = mpsc::channel::<(Option<u64>, bool, Vec<i16>)>();
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (partial_tx, partial_rx) = mpsc::channel::<(u64, String)>();
+        let (turn_req_tx, turn_req_rx) = mpsc::channel::<(u64, Vec<i16>)>();
+        let (turn_res_tx, turn_res_rx) = mpsc::channel::<(u64, Option<f64>)>();
         let wake = Arc::new(wake);
 
         // Self-healing microphone thread (recovers automatically on unplug / stall).
@@ -573,67 +706,127 @@ impl Worker {
             },
         );
 
+        // End-of-turn model thread: loads once in the background; until ready, silence decides.
+        let turn_stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let Ok(turn) = super::turn::Turn::load() else { return };
+            while !turn_stop.load(Ordering::Relaxed) {
+                match turn_req_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    Ok((mut id, mut samples)) => {
+                        while let Ok(next) = turn_req_rx.try_recv() {
+                            (id, samples) = next;
+                        }
+                        if turn_stop.load(Ordering::Relaxed) { break; }
+                        let prob = turn.finished_i16(&samples);
+                        if turn_res_tx.send((id, prob)).is_err() { break; }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+
         // Energy gate thread: while silent, ONLY runs the energy check.
         let gate_stop = Arc::clone(&stop);
+        let gate_dictating = Arc::clone(&dictating);
         let gate_ev = ev_tx.clone();
         let gate_wake = Arc::clone(&wake);
         std::thread::spawn(move || {
-            let mut gate = Gate::default();
+            let mut gate = TurnGate::default();
             let mut last_level = 0.0f32;
             let mut utterance = 0;
-            while !gate_stop.load(Ordering::Relaxed) {
-                match audio_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                    Ok(chunk) => {
-                        let finishing = chunk.is_empty();
-                        let events = if finishing { gate.push(&[0; 16000]) } else { gate.push(&chunk) };
-                        if (gate.level - last_level).abs() > 0.08 || (gate.level == 0.0 && last_level > 0.0) {
-                            last_level = gate.level;
-                            let _ = gate_ev.send(EarEvent::Level(gate.level));
-                        }
-                        for ev in events {
-                            match ev {
-                                GateEvent::SpeechStarted if !enrolling => {
-                                    let event = if profile.is_some() {
-                                        utterance += 1;
-                                        EarEvent::UnverifiedSpeech(utterance)
-                                    } else { EarEvent::SpeechStarted };
-                                    let _ = gate_ev.send(event);
-                                    gate_wake();
-                                }
-                                GateEvent::SpeechStarted => {}
-                                GateEvent::Pause(_) if enrolling || profile.is_some() => {}
-                                GateEvent::Pause(samples) => {
-                                    let _ = job_tx.send((None, false, samples));
-                                }
-                                GateEvent::Utterance(samples) => {
-                                    if enrolling || profile.is_some() {
-                                        let (sample, frames) = super::print::features(&samples);
-                                        if enrolling {
-                                            let _ = gate_ev.send(EarEvent::VoiceSample(sample, frames));
-                                            gate_wake();
-                                            continue;
-                                        }
-                                        if let Some(profile) = &profile {
-                                            match super::print::compare(profile, &sample, frames) {
-                                                -1 => {
-                                                    let _ = gate_ev.send(EarEvent::VoiceNotice(super::print::DIFFERENT));
-                                                    gate_wake();
-                                                    continue;
-                                                }
-                                                0 => {
-                                                    let _ = gate_ev.send(EarEvent::VoiceNotice(super::print::UNCERTAIN));
-                                                    gate_wake();
-                                                }
-                                                _ => {}
-                                            }
-                                        }
+            let emit = |ev: GateEvent,
+                        utterance: &mut u64,
+                        utt_id: u64| {
+                match ev {
+                    GateEvent::SpeechStarted if !enrolling => {
+                        let event = if profile.is_some() {
+                            *utterance += 1;
+                            EarEvent::UnverifiedSpeech(*utterance)
+                        } else {
+                            EarEvent::SpeechStarted
+                        };
+                        let _ = gate_ev.send(event);
+                        gate_wake();
+                    }
+                    GateEvent::SpeechStarted => {}
+                    GateEvent::Pause(_) if enrolling || profile.is_some() => {}
+                    GateEvent::Pause(samples) => {
+                        let _ = job_tx.send(Job {
+                            checked: None,
+                            utterance_id: utt_id,
+                            is_final: false,
+                            samples,
+                        });
+                    }
+                    GateEvent::Utterance(samples) => {
+                        if enrolling || profile.is_some() {
+                            let (sample, frames) = super::print::features(&samples);
+                            if enrolling {
+                                let _ = gate_ev.send(EarEvent::VoiceSample(sample, frames));
+                                gate_wake();
+                                return;
+                            }
+                            if let Some(profile) = &profile {
+                                match super::print::compare(profile, &sample, frames) {
+                                    -1 => {
+                                        let _ = gate_ev.send(EarEvent::VoiceNotice(super::print::DIFFERENT));
+                                        gate_wake();
+                                        return;
                                     }
-                                    let _ = job_tx.send((profile.map(|_| utterance), true, samples));
+                                    0 => {
+                                        let _ = gate_ev.send(EarEvent::VoiceNotice(super::print::UNCERTAIN));
+                                        gate_wake();
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
+                        let _ = job_tx.send(Job {
+                            checked: profile.map(|_| *utterance),
+                            utterance_id: utt_id,
+                            is_final: true,
+                            samples,
+                        });
+                    }
+                }
+            };
+            while !gate_stop.load(Ordering::Relaxed) {
+                let use_turn = !enrolling && !gate_dictating.load(Ordering::Relaxed);
+                while let Ok((uid, text)) = partial_rx.try_recv() {
+                    gate.on_partial(uid, text);
+                }
+                while let Ok((id, prob)) = turn_res_rx.try_recv() {
+                    if let Some(ev) = gate.on_turn_result(id, prob, use_turn) {
+                        emit(ev, &mut utterance, gate.utterance_id());
+                    }
+                }
+                match audio_rx.recv_timeout(std::time::Duration::from_millis(40)) {
+                    Ok(chunk) => {
+                        let finishing = chunk.is_empty();
+                        let events = if finishing {
+                            gate.finish()
+                        } else {
+                            gate.push(&chunk, use_turn, |id, audio| {
+                                let _ = turn_req_tx.send((id, audio));
+                            })
+                        };
+                        let level = gate.level();
+                        if (level - last_level).abs() > 0.08 || (level == 0.0 && last_level > 0.0) {
+                            last_level = level;
+                            let _ = gate_ev.send(EarEvent::Level(level));
+                        }
+                        let utt_id = gate.utterance_id();
+                        for ev in events {
+                            emit(ev, &mut utterance, utt_id);
+                        }
                         if finishing {
-                            let _ = job_tx.send((None, true, Vec::new()));
+                            let _ = job_tx.send(Job {
+                                checked: None,
+                                utterance_id: 0,
+                                is_final: true,
+                                samples: Vec::new(),
+                            });
                             break;
                         }
                     }
@@ -654,13 +847,13 @@ impl Worker {
             let mut failed = Instant::now();
             while !tx_stop.load(Ordering::Relaxed) {
                 match job_rx.recv_timeout(std::time::Duration::from_millis(150)) {
-                    Ok((mut number, mut is_final, mut samples)) => {
+                    Ok(mut job) => {
                         // Only a partial can be superseded. Every finished sentence matters.
-                        while !is_final {
+                        while !job.is_final {
                             let Ok(next) = job_rx.try_recv() else { break };
-                            (number, is_final, samples) = next;
+                            job = next;
                         }
-                        if samples.is_empty() {
+                        if job.samples.is_empty() {
                             let _ = tx_ev.send(EarEvent::Drained);
                             tx_wake();
                             break;
@@ -672,16 +865,19 @@ impl Worker {
                             server = start();
                             failed = Instant::now();
                         }
-                        let heard = server.as_mut().and_then(|s| s.hear(&samples,&tx_stop));
+                        let heard = server.as_mut().and_then(|s| s.hear(&job.samples,&tx_stop));
                         if tx_stop.load(Ordering::Relaxed) { break; }
                         match heard.map(Ok).unwrap_or_else(|| {
                             if server.take().is_some() { failed = Instant::now(); }
-                            super::whisper::transcribe_samples(&cli,&model,silero.as_deref(),&samples,"Openfall")
+                            super::whisper::transcribe_samples(&cli,&model,silero.as_deref(),&job.samples,"Openfall")
                         }) {
                             Ok(text) if !text.is_empty() => {
-                                let ev = if let Some(number) = number {
+                                if !job.is_final {
+                                    let _ = partial_tx.send((job.utterance_id, text.clone()));
+                                }
+                                let ev = if let Some(number) = job.checked {
                                     EarEvent::CheckedSpeech(number, text)
-                                } else if is_final {
+                                } else if job.is_final {
                                     EarEvent::Final(text)
                                 } else {
                                     EarEvent::Partial(text)
@@ -689,7 +885,7 @@ impl Worker {
                                 let _ = tx_ev.send(ev);
                                 tx_wake();
                             }
-                            Ok(_) if is_final => {
+                            Ok(_) if job.is_final => {
                                 let _ = tx_ev.send(EarEvent::Final(String::new()));
                                 tx_wake();
                             }
@@ -702,7 +898,7 @@ impl Worker {
             }
         });
 
-        Self { events: ev_rx, stop, finish, _mic: mic }
+        Self { events: ev_rx, stop, dictating, finish, _mic: mic }
     }
 }
 
@@ -899,5 +1095,92 @@ mod tests {
         let sleep = ear.on_event(EarEvent::Final("stop listening".into()), 405.0, &idle);
         assert!(!ear.active);
         assert!(sleep.contains(&BarVoiceAction::Sleep));
+    }
+
+    fn tone(frames: usize, level: i16) -> Vec<i16> {
+        (0..frames * crate::voice::vad::Gate::FRAME_SAMPLES)
+            .map(|i| if i % 40 < 20 { level } else { -level })
+            .collect()
+    }
+
+    fn ended(evs: &[crate::voice::vad::GateEvent]) -> bool {
+        evs.iter().any(|e| matches!(e, crate::voice::vad::GateEvent::Utterance(_)))
+    }
+
+    #[test]
+    fn turn_gate_ends_early_on_high_probability() {
+        let mut gate = TurnGate::default();
+        let mut asked = Vec::new();
+        // Speak for 0.6 s (30 frames), then pause 0.2 s (10 frames).
+        assert!(!ended(&gate.push(&tone(30, 4000), true, |id, a| asked.push((id, a.len())))));
+        assert!(!ended(&gate.push(&tone(10, 0), true, |id, a| asked.push((id, a.len())))));
+        assert_eq!(asked.len(), 1);
+        let pause_id = asked[0].0;
+        // High probability (0.95) -> 0.35 s = 18 frames total (only 8 more frames needed).
+        assert!(gate.on_turn_result(pause_id, Some(0.95), true).is_none());
+        assert!(!ended(&gate.push(&tone(7, 0), true, |_, _| {})));
+        assert!(ended(&gate.push(&tone(1, 0), true, |_, _| {})));
+    }
+
+    #[test]
+    fn turn_gate_waits_on_low_probability_and_unfinished_words() {
+        let mut gate = TurnGate::default();
+        let mut asked = Vec::new();
+        gate.push(&tone(30, 4000), true, |id, _| asked.push(id));
+        gate.push(&tone(10, 0), true, |id, _| asked.push(id));
+        let pause_id = asked[0];
+        // Low probability (0.05) -> waits 1.2 s (60 frames), does NOT end at 600 ms (30 frames).
+        assert!(gate.on_turn_result(pause_id, Some(0.05), true).is_none());
+        assert!(!ended(&gate.push(&tone(25, 0), true, |_, _| {}))); // 35 frames = 700 ms
+        assert!(!ended(&gate.push(&tone(24, 0), true, |_, _| {}))); // 59 frames = 1180 ms
+        assert!(ended(&gate.push(&tone(1, 0), true, |_, _| {})));   // 60 frames = 1200 ms
+
+        // Unfinished words ("open my") wait 2.5 s (125 frames) even when probability is 0.95.
+        let mut gate2 = TurnGate::default();
+        let mut asked2 = Vec::new();
+        gate2.push(&tone(30, 4000), true, |id, _| asked2.push(id));
+        gate2.on_partial(gate2.utterance_id(), "open my".into());
+        gate2.push(&tone(10, 0), true, |id, _| asked2.push(id));
+        assert!(gate2.on_turn_result(asked2[0], Some(0.95), true).is_none());
+        assert!(!ended(&gate2.push(&tone(50, 0), true, |_, _| {}))); // 60 frames = 1200 ms
+        assert!(!ended(&gate2.push(&tone(64, 0), true, |_, _| {}))); // 124 frames
+        assert!(ended(&gate2.push(&tone(1, 0), true, |_, _| {})));   // 125 frames = 2500 ms
+    }
+
+    #[test]
+    fn turn_gate_falls_back_when_no_judge_and_discards_late_results() {
+        // Without a judge result, silence alone ends at 600 ms (30 frames) as before.
+        let mut fallback = TurnGate::default();
+        fallback.push(&tone(30, 4000), true, |_, _| {});
+        assert!(!ended(&fallback.push(&tone(29, 0), true, |_, _| {})));
+        assert!(ended(&fallback.push(&tone(1, 0), true, |_, _| {})));
+
+        // Late result from an earlier pause is thrown away once speech resumes.
+        let mut gate = TurnGate::default();
+        let mut asked = Vec::new();
+        gate.push(&tone(30, 4000), true, |id, _| asked.push(id));
+        gate.push(&tone(10, 0), true, |id, _| asked.push(id));
+        let stale_id = asked[0];
+        // Speaker resumes before the judge answers, then pauses again.
+        gate.push(&tone(10, 4000), true, |id, _| asked.push(id));
+        gate.push(&tone(10, 0), true, |id, _| asked.push(id));
+        assert_eq!(asked.len(), 2);
+        assert_ne!(asked[1], stale_id);
+        // Late 0.95 from the first pause must be ignored; second pause falls back to 30 frames
+        // (1 extra frame for the pre-emphasis tail on the abrupt step to zero).
+        assert!(gate.on_turn_result(stale_id, Some(0.95), true).is_none());
+        assert!(!ended(&gate.push(&tone(15, 0), true, |_, _| {}))); // 24 silent frames: would have ended at 18
+        assert!(!ended(&gate.push(&tone(5, 0), true, |_, _| {})));  // 29 silent frames
+        assert!(ended(&gate.push(&tone(1, 0), true, |_, _| {})));   // 30 silent frames
+    }
+
+    #[test]
+    fn turn_gate_keeps_silence_rules_when_turn_disabled_for_dictation() {
+        let mut gate = TurnGate::default();
+        let mut asked = 0;
+        gate.push(&tone(30, 4000), false, |_, _| asked += 1);
+        assert!(!ended(&gate.push(&tone(29, 0), false, |_, _| asked += 1)));
+        assert_eq!(asked, 0);
+        assert!(ended(&gate.push(&tone(1, 0), false, |_, _| asked += 1)));
     }
 }

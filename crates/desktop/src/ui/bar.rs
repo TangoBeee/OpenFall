@@ -838,10 +838,12 @@ impl Bar {
                 };
                 let silero = crate::voice::whisper::find_silero_model();
                 let wake_ctx = ctx.clone();
-                self.ear_worker = Some(crate::voice::ear::Worker::start(cli, model, silero,
+                let worker = crate::voice::ear::Worker::start(cli, model, silero,
                     self.voice_print, self.voice_enrollment.is_some(), move || {
                     wake_ctx.request_repaint();
-                }));
+                });
+                if self.dictation.is_some() { worker.set_dictating(true); }
+                self.ear_worker = Some(worker);
                 let actions = self.ear.turn_on(self.started.elapsed().as_secs_f64());
                 if self.voice_enrollment.is_none() && self.dictation.is_none() { self.apply_voice_actions(actions, ctx); }
             }

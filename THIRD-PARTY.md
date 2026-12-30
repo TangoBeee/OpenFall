@@ -1,8 +1,8 @@
 # Third-party notices
 
-## macOS models
+## Bundled models
 
-Openfall uses Smart Turn to detect the end of speech. The following license
+Openfall uses Smart Turn to detect the end of speech on macOS, Windows, and Linux. The following license
 covers the bundled model.
 
 BSD 2-Clause License
@@ -168,6 +168,8 @@ Which packages ship depends on the platform and build configuration.
 - [cpal 0.16.0](https://docs.rs/crate/cpal/0.16.0/source/)
 - [cpufeatures 0.2.17](https://docs.rs/crate/cpufeatures/0.2.17/source/)
 - [crc32fast 1.5.6](https://docs.rs/crate/crc32fast/1.5.6/source/)
+- [crossbeam-deque 0.8.8](https://docs.rs/crate/crossbeam-deque/0.8.8/source/)
+- [crossbeam-epoch 0.9.21](https://docs.rs/crate/crossbeam-epoch/0.9.21/source/)
 - [crossbeam-utils 0.8.23](https://docs.rs/crate/crossbeam-utils/0.8.23/source/)
 - [crunchy 0.2.4](https://docs.rs/crate/crunchy/0.2.4/source/)
 - [crypto-common 0.1.7](https://docs.rs/crate/crypto-common/0.1.7/source/)
@@ -188,6 +190,7 @@ Which packages ship depends on the platform and build configuration.
 - [egui-wgpu 0.31.1](https://docs.rs/crate/egui-wgpu/0.31.1/source/)
 - [egui-winit 0.31.1](https://docs.rs/crate/egui-winit/0.31.1/source/)
 - [egui_glow 0.31.1](https://docs.rs/crate/egui_glow/0.31.1/source/)
+- [either 1.19.0](https://docs.rs/crate/either/1.19.0/source/)
 - [emath 0.31.1](https://docs.rs/crate/emath/0.31.1/source/)
 - [endi 1.1.1](https://docs.rs/crate/endi/1.1.1/source/)
 - [enumflags2 0.7.12](https://docs.rs/crate/enumflags2/0.7.12/source/)
@@ -292,6 +295,7 @@ Which packages ship depends on the platform and build configuration.
 - [nohash-hasher 0.2.0](https://docs.rs/crate/nohash-hasher/0.2.0/source/)
 - [num-derive 0.4.2](https://docs.rs/crate/num-derive/0.4.2/source/)
 - [num-traits 0.2.19](https://docs.rs/crate/num-traits/0.2.19/source/)
+- [num_cpus 1.17.0](https://docs.rs/crate/num_cpus/1.17.0/source/)
 - [num_enum 0.7.6](https://docs.rs/crate/num_enum/0.7.6/source/)
 - [num_enum_derive 0.7.6](https://docs.rs/crate/num_enum_derive/0.7.6/source/)
 - [objc 0.2.7](https://docs.rs/crate/objc/0.2.7/source/)
@@ -358,11 +362,22 @@ Which packages ship depends on the platform and build configuration.
 - [rand_core 0.6.4](https://docs.rs/crate/rand_core/0.6.4/source/)
 - [rand_core 0.9.5](https://docs.rs/crate/rand_core/0.9.5/source/)
 - [raw-window-handle 0.6.2](https://docs.rs/crate/raw-window-handle/0.6.2/source/)
+- [rayon 1.12.0](https://docs.rs/crate/rayon/1.12.0/source/)
+- [rayon-core 1.13.0](https://docs.rs/crate/rayon-core/1.13.0/source/)
 - [redox_syscall 0.4.1](https://docs.rs/crate/redox_syscall/0.4.1/source/)
 - [redox_syscall 0.5.18](https://docs.rs/crate/redox_syscall/0.5.18/source/)
 - [redox_syscall 0.9.5](https://docs.rs/crate/redox_syscall/0.9.5/source/)
 - [renderdoc-sys 1.1.0](https://docs.rs/crate/renderdoc-sys/1.1.0/source/)
 - [ring 0.17.14](https://docs.rs/crate/ring/0.17.14/source/)
+- [rten 0.28.0](https://docs.rs/crate/rten/0.28.0/source/)
+- [rten-base 0.28.0](https://docs.rs/crate/rten-base/0.28.0/source/)
+- [rten-gemm 0.28.0](https://docs.rs/crate/rten-gemm/0.28.0/source/)
+- [rten-onnx 0.28.0](https://docs.rs/crate/rten-onnx/0.28.0/source/)
+- [rten-parallel 0.28.0](https://docs.rs/crate/rten-parallel/0.28.0/source/)
+- [rten-shape-inference 0.28.0](https://docs.rs/crate/rten-shape-inference/0.28.0/source/)
+- [rten-simd 0.28.0](https://docs.rs/crate/rten-simd/0.28.0/source/)
+- [rten-tensor 0.28.0](https://docs.rs/crate/rten-tensor/0.28.0/source/)
+- [rten-vecmath 0.28.0](https://docs.rs/crate/rten-vecmath/0.28.0/source/)
 - [rustc-hash 1.1.0](https://docs.rs/crate/rustc-hash/1.1.0/source/)
 - [rustc-hash 2.1.5](https://docs.rs/crate/rustc-hash/2.1.5/source/)
 - [rustc_version 0.4.1](https://docs.rs/crate/rustc_version/0.4.1/source/)
@@ -425,6 +440,7 @@ Which packages ship depends on the platform and build configuration.
 - [ttf-parser 0.25.1](https://docs.rs/crate/ttf-parser/0.25.1/source/)
 - [tungstenite 0.26.2](https://docs.rs/crate/tungstenite/0.26.2/source/)
 - [type-map 0.5.1](https://docs.rs/crate/type-map/0.5.1/source/)
+- [typeid 1.0.3](https://docs.rs/crate/typeid/1.0.3/source/)
 - [typenum 1.20.1](https://docs.rs/crate/typenum/1.20.1/source/)
 - [uds_windows 1.2.1](https://docs.rs/crate/uds_windows/1.2.1/source/)
 - [uiautomation 0.24.4](https://docs.rs/crate/uiautomation/0.24.4/source/)

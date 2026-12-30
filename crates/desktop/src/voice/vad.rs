@@ -75,6 +75,8 @@ pub struct Gate {
     voiced_total: usize,
     silent_run: usize,
     pause_sent_at: usize,
+    pause_id: u64,
+    turn_asked: bool,
 }
 
 impl Default for Gate {
@@ -92,15 +94,27 @@ impl Default for Gate {
             voiced_total: 0,
             silent_run: 0,
             pause_sent_at: 0,
+            pause_id: 0,
+            turn_asked: false,
         }
     }
 }
 
 impl Gate {
+    pub(crate) const FRAME_SAMPLES: usize = FRAME; // 20 ms at 16 kHz
     const PREROLL_SAMPLES: usize = 15 * FRAME; // 300 ms
+    pub(crate) const TURN_FRAMES: usize = 8;   // 160 ms
     const PAUSE_FRAMES: usize = 12;            // 240 ms
-    const END_FRAMES: usize = 30;              // 600 ms
+    pub(crate) const END_FRAMES: usize = 30;   // 600 ms
     const MAX_UTT_SAMPLES: usize = 1250 * FRAME; // 25 s
+
+    pub(crate) fn is_speaking(&self) -> bool {
+        self.speaking
+    }
+
+    pub(crate) fn pause_id(&self) -> u64 {
+        self.pause_id
+    }
 
     #[cfg(test)]
     pub fn speaking(&self) -> bool {
@@ -108,7 +122,13 @@ impl Gate {
     }
 
     /// Feed 16 kHz mono PCM samples. Returns events (empty while silent).
+    #[cfg(test)]
     pub fn push(&mut self, chunk: &[i16]) -> Vec<GateEvent> {
+        self.push_with(chunk, Self::END_FRAMES)
+    }
+
+    /// Like `push`, ending the utterance after `end_frames` (20 ms each) of silence.
+    pub(crate) fn push_with(&mut self, chunk: &[i16], end_frames: usize) -> Vec<GateEvent> {
         self.pending.extend_from_slice(chunk);
         let mut events = Vec::new();
         let mut off = 0;
@@ -148,6 +168,8 @@ impl Gate {
                         self.voiced_total = self.voiced_run;
                         self.silent_run = 0;
                         self.pause_sent_at = 0;
+                        self.pause_id += 1;
+                        self.turn_asked = false;
                         self.utterance.clear();
                         self.utterance.extend_from_slice(&self.preroll);
                         events.push(GateEvent::SpeechStarted);
@@ -158,6 +180,10 @@ impl Gate {
             } else {
                 self.utterance.extend_from_slice(frame);
                 if loud {
+                    if self.silent_run > 0 {
+                        self.pause_id += 1;
+                        self.turn_asked = false;
+                    }
                     self.voiced_total += 1;
                     self.silent_run = 0;
                 } else {
@@ -170,22 +196,8 @@ impl Gate {
                         events.push(GateEvent::Pause(self.utterance.clone()));
                     }
                 }
-                if self.silent_run >= Self::END_FRAMES || self.utterance.len() >= Self::MAX_UTT_SAMPLES {
-                    let mut out = std::mem::take(&mut self.utterance);
-                    // Keep at most 200 ms of trailing silence.
-                    if self.silent_run > 10 {
-                        let trim = (self.silent_run - 10) * FRAME;
-                        if out.len() > trim {
-                            out.truncate(out.len() - trim);
-                        }
-                    }
-                    self.speaking = false;
-                    self.voiced_run = 0;
-                    self.voiced_total = 0;
-                    self.silent_run = 0;
-                    self.pause_sent_at = 0;
-                    self.preroll.clear();
-                    events.push(GateEvent::Utterance(out));
+                if let Some(ev) = self.finish_if_ready(end_frames) {
+                    events.push(ev);
                 }
             }
         }
@@ -193,6 +205,40 @@ impl Gate {
             self.pending.drain(..off);
         }
         events
+    }
+
+    /// Return the last 8 s of the current utterance once per pause to check end-of-turn.
+    pub(crate) fn take_turn_audio(&mut self) -> Option<(u64, Vec<i16>)> {
+        if !self.speaking || self.turn_asked || self.silent_run < Self::TURN_FRAMES || self.utterance.len() < 8_000 {
+            return None;
+        }
+        self.turn_asked = true;
+        let tail = &self.utterance[self.utterance.len().saturating_sub(128_000)..];
+        Some((self.pause_id, tail.to_vec()))
+    }
+
+    /// End the current utterance immediately if silence has already reached `end_frames`.
+    pub(crate) fn finish_if_ready(&mut self, end_frames: usize) -> Option<GateEvent> {
+        if !self.speaking || (self.silent_run < end_frames && self.utterance.len() < Self::MAX_UTT_SAMPLES) {
+            return None;
+        }
+        let mut out = std::mem::take(&mut self.utterance);
+        // Keep at most 200 ms of trailing silence.
+        if self.silent_run > 10 {
+            let trim = (self.silent_run - 10) * FRAME;
+            if out.len() > trim {
+                out.truncate(out.len() - trim);
+            }
+        }
+        self.speaking = false;
+        self.voiced_run = 0;
+        self.voiced_total = 0;
+        self.silent_run = 0;
+        self.pause_sent_at = 0;
+        self.pause_id += 1;
+        self.turn_asked = false;
+        self.preroll.clear();
+        Some(GateEvent::Utterance(out))
     }
 }
 

@@ -100,6 +100,8 @@ impl Bar {
         self.drop_check();
         self.dictation = Some(Dictation::start(ctx.clone(),self.key(),resume,down,launch));
         if resume {
+            #[cfg(feature = "mic")]
+            if let Some(worker) = &self.ear_worker { worker.set_dictating(true); }
             let actions = self.ear.turn_off();
             self.apply_voice_actions(actions,ctx);
             self.ear.turn_on(self.started.elapsed().as_secs_f64());

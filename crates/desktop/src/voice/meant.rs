@@ -722,7 +722,6 @@ pub fn surely_mine(text: &str, words_only: &str, moment: &Moment) -> bool {
 }
 
 /// Does the last word ask for another one?
-#[allow(dead_code)]
 pub fn unfinished(text: &str, finished_prob: Option<f64>) -> bool {
     const HANGING: &[&str] = &[
         "and", "then", "also", "or", "but", "to", "the", "a", "an", "for", "with", "of", "from",
@@ -736,7 +735,6 @@ pub fn unfinished(text: &str, finished_prob: Option<f64>) -> bool {
 }
 
 /// Only "open something": people often pause here to watch it open, then go on.
-#[allow(dead_code)]
 pub fn bare_open(said: &str) -> bool {
     let text = bare(said).trim_end_matches(|c: char| ".?! ".contains(c));
     let lower = text.to_lowercase();
@@ -762,7 +760,6 @@ pub fn bare_open(said: &str) -> bool {
 }
 
 /// Seconds of silence before a sentence counts as finished.
-#[allow(dead_code)]
 pub fn patience(text: &str, finished_prob: Option<f64>) -> f64 {
     if unfinished(text, finished_prob) || bare_open(text) {
         return 2.5;

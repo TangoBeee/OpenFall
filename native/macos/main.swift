@@ -49,6 +49,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var mentionedAt: Double { get { work.mentionedAt } set { work.mentionedAt = newValue } }
   var asked: Bool { get { work.asked } set { work.asked = newValue } }
   var source: String { get { work.source } set { work.source = newValue } }
+  var picture: String { get { work.picture } set { work.picture = newValue } }
   var work = Work()
   var checkpointOffer: (id: String, until: Double)?
   var recovering: String?
@@ -582,6 +583,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
             return
           }
           if status.hasPrefix("\u{1}bg ") { self.bgCards.handleWire(status, worker: self.work.group == nil ? nil : self.work); return }
+          if status.hasPrefix("\u{1}explain ") { self.picture = String(status.dropFirst(9)); return }
           if status.hasPrefix("\u{1}from ") { self.source = String(status.dropFirst(6)); return }
           if status.hasPrefix("\u{1}confirm ") { self.work.confirmation = String(status.dropFirst(9)); self.nextQuestion(); return }
           if status.hasPrefix("\u{1}settled ") { self.work.confirmation = nil; if self.owner === self.work { self.settled(Int(status.dropFirst(9)) ?? 0) }; return }
@@ -748,7 +750,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     }
     if status == 0, !cancelled { tried?.done() }
     tried = nil
-    let seen = plain && !asked && status == 0, site = source
+    let seen = plain && !asked && status == 0, site = source, drawn = status == 0 ? Drawing(picture) : nil
     forget()
     if !nothing { question = String(message.prefix(300)) }
     if running.isEmpty { rest() }
@@ -793,7 +795,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       else if !nothing && seen { island.done(); if !away { Bubble.announce(words) } }
       else if !nothing {
         let prefix = running.isEmpty && finished.group == nil ? "" : finished.label + ". "
-        reply(prefix + (words.isEmpty ? "No response from agent." : words), from: site, asked: asked)
+        reply(prefix + (words.isEmpty ? "No response from agent." : words), from: site, drawn: drawn, asked: asked)
         if status != 0 { island.failed() } else if !asked { island.succeeded() }
       }
     }
@@ -1171,7 +1173,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   /// What the engine is told before words of which nobody knows whether they are for it, and how long ago
   /// the last thing was asked, as long as they may go on from there.
   static func inDoubt(_ since: Double) -> String { "\u{1}heard" + (since < Ear.Moment.session ? " \(Int(since))" : "") }
-  private func forget() { (asks, plain, overheard, source, stands, watches) = (false, false, false, "", false, false) }
+  private func forget() { (asks, plain, overheard, source, picture, stands, watches) = (false, false, false, "", "", false, false) }
   /// The task waits for a message of somebody else now, or goes on since one came. They have just talked with
   /// Openfall when it begins to; after that the room is not taken to be talking with it.
   func watch(_ on: Bool) {

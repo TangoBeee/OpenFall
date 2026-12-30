@@ -44,7 +44,7 @@ final class Work {
   var run: Process?, pipe: Pipe?
   var started = 0.0, startedAt = -100.0, lastExchange = -1000.0
   var cancelled = false, spokenRun = false, asked = false, doubted = false
-  var asks = false, plain = false, overheard = false, source = ""
+  var asks = false, plain = false, overheard = false, source = "", picture = ""
   var stands = false, watches = false, sentEarly = false, writeFailed = false
   var task = "", question = "", lastText = "", progress = "Thinking…"
   var added: [(line: String, unsure: Bool)] = []
@@ -270,6 +270,8 @@ extension Composer {
     }
     if !unsure && checkpointReply(text) { return }
     checkpointOffer = nil
+    // "Next" while pictures explain something: the next picture. At the last one it means what it always means.
+    if running.isEmpty, let step = ["next": 1, "next one": 1, "next picture": 1, "back": -1, "go back": -1, "previous": -1, "previous one": -1, "previous picture": -1][Ear.words(Ear.bare(text)).joined(separator: " ")], bubble.turn(by: step) { return }
     if (!running.isEmpty || watchRecorder != nil) && Ear.isStop(Ear.bare(text)) { stopRun(); return }
     if running.isEmpty && unanswered.isEmpty && choice == nil && !text.lowercased().contains("keep ") {
       launch(text, nil, spoken: spoken)

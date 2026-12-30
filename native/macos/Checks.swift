@@ -1645,6 +1645,22 @@ extension Composer {
       try shot(name, every(0.03, 10)) { bubble.say(text, for: 60) { _ in .zero } }
       try shot(name + "-goes", every(0.03, 5)) { bubble.close() }
     }
+    // What the engine drew, as it is seen: build/look/scenes.json, one scene on each line.
+    if let scenes = try? String(contentsOfFile: "build/look/scenes.json", encoding: .utf8) {
+      for (i, line) in scenes.components(separatedBy: "\n").filter({ !$0.isEmpty }).enumerated() {
+        guard let drawing = Drawing(line) else { preconditionFailure("scene \(i)") }
+        for p in drawing.pages.indices {
+          let bubble = Bubble(small: false)
+          bubble.say(i == 0 ? "Nobody invented gravity: Newton explained it in 1687, and Einstein went deeper in 1915. 🍎" : "This is what it looks like. 🙂", from: "example.org", drawn: drawing, for: 60) { _ in .zero }
+          for _ in 0..<p { bubble.turn(by: 1) }
+          settle(1.6)
+          bubble.window!.displayIfNeeded()
+          let size = NSSize(width: bubble.frame.width + 30, height: bubble.frame.height + 30)
+          try Film(bubble.layer!, at: NSPoint(x: 15, y: 15), on: size, light).keep("build/look/picture-\(i)-\(p).png", at: CACurrentMediaTime())
+          bubble.close()
+        }
+      }
+    }
     // The wing by itself, and larger.
     for way in [Bird.Way.calm, .fast] {
       let bird = Bird(100), start = CACurrentMediaTime()
@@ -2197,6 +2213,17 @@ extension Composer {
     precondition(bubble.frame.height == alone.height + 20 && bubble.text == "Done! 🎉")
     bubble.say("Done! 🎉", for: 9) { _ in .zero }
     precondition(below.isHidden && bubble.frame.size == alone)
+    // An answer with pictures: they stand above the words, inside the bubble, and one turns the pages.
+    let shapes = ##"{"w":380,"pages":[{"h":120,"alt":"First","items":[["t",0,0,380,17,13,0,true,"#fffdf2ff","A title"],["c",50,60,20,"#4da3ff40","#4da3ffff"],["a",80,60,200,60,2,"#ffb53dff"]]},{"h":60,"alt":"Second","items":[["r",0,0,380,60,8,"#fffdf214",""]]}]}"##
+    let two = Drawing(shapes)!
+    precondition(Drawing("") == nil && Drawing("{}") == nil && Drawing(#"{"w":380,"pages":[]}"#) == nil && two.pages.count == 2)
+    bubble.say("It pulls. 🍎", from: "example.org", drawn: two, for: 9) { _ in NSPoint(x: 300, y: 400) }
+    let picture = bubble.subviews.first { $0 is DrawingView } as! DrawingView, first = bubble.panel.frame
+    precondition(bubble.bounds.contains(picture.frame) && picture.frame.minY >= bubble.subviews[0].frame.maxY && picture.page?.alt == "First" && first.width == 418)
+    precondition(!bubble.turn(by: -1) && bubble.turn(by: 1) && picture.page?.alt == "Second" && bubble.page == 1 && !bubble.turn(by: 1))
+    precondition(bubble.panel.frame.height == first.height - 60 && bubble.panel.frame.maxY == first.maxY && bubble.text == "It pulls. 🍎")
+    bubble.say("Done! 🎉", for: 9) { _ in .zero }
+    precondition(bubble.subviews.allSatisfy { $0 is NSTextField } && bubble.frame.size == alone && !bubble.turn(by: 1))
 
     // Beside the window, where there is more room; at the edge when the window leaves none.
     let screen = NSRect(x: 0, y: 61, width: 1512, height: 888), size = NSSize(width: 300, height: 90)

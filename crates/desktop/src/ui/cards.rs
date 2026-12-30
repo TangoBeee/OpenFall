@@ -14,6 +14,10 @@ pub enum CardState {
     Stopped,
     Blocked,
 }
+impl CardState {
+    /// Nothing goes on there any more: it is a window like any other then, and steps aside while a task works.
+    pub fn over(self) -> bool { matches!(self, Self::Done | Self::Stopped | Self::Blocked) }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveCard {
@@ -109,12 +113,31 @@ pub fn parse_wire(line: &str) -> Option<CardEvent> {
             Some(CardEvent::Done {
                 id,
                 ok: v["ok"].as_bool().unwrap_or(false),
-                answer: v["answer"].as_str().unwrap_or_default().to_owned(),
+                answer: without_counts(v["answer"].as_str().unwrap_or_default()).to_owned(),
                 sources,
             })
         }
         _ => None,
     }
+}
+
+/// "… · 1 verified, 1 not · 7.5s": how it went is for the log, not for the person. The Mac's bar does the same.
+pub(crate) fn without_counts(text: &str) -> &str {
+    let mut text = text.trim();
+    while let Some((rest, last)) = text.rsplit_once('·') {
+        let last = last.trim();
+        let time = last.strip_suffix('s').is_some_and(|n| n.parse::<f64>().is_ok());
+        let count = last.contains("verified") && last.starts_with(|c: char| c.is_ascii_digit()) && last.split([' ', ',']).all(|w| matches!(w, "" | "step" | "steps" | "verified" | "not") || w.parse::<u32>().is_ok());
+        if !time && !count { break; }
+        text = rest.trim_end();
+    }
+    text
+}
+#[test]
+fn a_card_shows_no_counts() {
+    assert_eq!(without_counts("The article is open · 1 verified, 1 not · 7.5s"), "The article is open");
+    assert_eq!(without_counts("Done · 3 steps verified · 12.0s"), "Done");
+    assert_eq!(without_counts("Rice · 2 kg · 90 rupees"), "Rice · 2 kg · 90 rupees");
 }
 
 fn decode_b64(data: &str) -> Option<Vec<u8>> {

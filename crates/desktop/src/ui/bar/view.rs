@@ -680,8 +680,10 @@ impl Bar {
         let mut dismiss_ids = Vec::new();
         let mut take_over: Vec<(String, String)> = Vec::new();
         let mut give_back = Vec::new();
+        let aside = self.tasks.running.iter().any(|w| w.acted_seq > 0);
         for (id, [x, y, w, h]) in rects {
             let Some(card) = self.cards.get(&id).cloned() else { continue };
+            if aside && card.state.over() { continue; }
             if let Some(jpeg) = card.frame_jpeg.as_ref().filter(|_| self.card_pictures.get(&id).is_none_or(|(h, _)| *h != card.frame_hash)) {
                 if let Some(picture) = picture(jpeg) {
                     self.card_pictures.insert(id.clone(), (card.frame_hash, ctx.load_texture(format!("card {id}"), picture, Default::default())));
@@ -697,7 +699,8 @@ impl Bar {
                 .with_title(&card.title)
                 .with_decorations(false)
                 .with_active(false)
-                .with_always_on_top()
+                .with_window_level(if card.state.over() { egui::WindowLevel::Normal } else { egui::WindowLevel::AlwaysOnTop })
+                .with_mouse_passthrough(aside)
                 .with_position([x, y])
                 .with_inner_size([w, h]);
             ctx.show_viewport_immediate(vp_id, builder, |vctx, _| {

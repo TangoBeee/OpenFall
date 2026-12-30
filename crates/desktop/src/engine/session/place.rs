@@ -164,6 +164,44 @@ impl Session {
         Ok(())
     }
 
+    // On conflict never replay an input against a different window. Separate at open,
+    // before the worker sees its first set of control ids.
+    pub(super) fn own_window(&mut self, gate: &dyn Gate) -> Result<()> {
+        use crate::engine::acting_lock::{self, BUSY};
+        if !acting_lock::shared() || self.instance.is_none() || self.demo { return Ok(()); }
+        match self.input_target(None) {
+            Err(e) if e == BUSY && !self.placed() && !self.private_task && self.mode==Mode::Run
+                && self.approve == Approve::Risky && !self.consent_per_app && !self.unconfirmed => (),
+            other => return other,
+        }
+        let previous = self.instance.clone().ok_or(BUSY)?;
+        let name = self.app_name();
+        let command = self.desk.commands(true).and_then(|all| all.into_iter().find(|c|
+            c.enabled && !c.own && !c.opens && c.path.len()==2 && c.path[0].eq_ignore_ascii_case("File")
+            && c.path[1].eq_ignore_ascii_case("New Window"))).ok_or(BUSY)?;
+        if !self.safe_menu(&command.path.join(" > ")) { return Err(BUSY.into()); }
+        gate.settle()?;
+        gate.check()?;
+        if gate.waiting() { return Err(BUSY.into()); }
+        let _opening = acting_lock::transaction(&format!("new-window-{}.lock",previous.pid()))?;
+        self.check_instance()?;
+        self.guard_window("New Window")?;
+        self.claim()?;
+        if !self.desk.command(&command.path)? { return Err(BUSY.into()); }
+        for _ in 0..20 {
+            gate.sleep(Duration::from_millis(40))?;
+            self.desk.attach(Some(&name))?;
+            let now = self.desk.instance()?.ok_or(BUSY)?;
+            if !previous.same_process(&now) { return Err(BUSY.into()); }
+            if previous.place_id() == now.place_id() { continue; }
+            self.on_attached(gate)?;
+            if self.instance.as_ref()!=Some(&now) { return Err(BUSY.into()); }
+            self.observe(None,gate)?;
+            return self.input_target(None);
+        }
+        Err(BUSY.into())
+    }
+
     pub(super) fn deliver(&mut self, index: Option<usize>, op: &Op) -> Result<()> {
         self.input_target(index)?;
         let switch = self.input_tab.and_then(|_| match op {
@@ -704,6 +742,19 @@ mod window_place {
             assert!(desk.borrow().sent.is_empty());
             drop(first);
             other.deliver(None, &enter).unwrap();
+        });
+    }
+
+    #[test]
+    fn workers_take_separate_windows() {
+        crate::engine::acting_lock::with_shared(true, || {
+            let (mut first, _) = setup();
+            let (mut other, desk) = setup();
+            first.own_window(&Allow).unwrap();
+            other.own_window(&Allow).unwrap();
+            assert!(first.instance != other.instance);
+            assert_ne!(first.acting.as_ref().unwrap().0,other.acting.as_ref().unwrap().0);
+            assert!(desk.borrow().sent.is_empty());
         });
     }
 

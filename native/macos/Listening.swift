@@ -326,11 +326,12 @@ extension Composer {
     // It ends within a second or two. If not, it is ended here: else the bar would say this, and
     // take no request, for as long as the task hangs.
     guard let stopped = run else { return }
+    Launches.shared.stop(stopped, pendingOnly: true)
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.stopping) { [weak self] in
       guard let self, let job = self.running.first(where: { $0.run === stopped && $0.cancelled }) else { return }
       self.work = job
       self.log("the task did not stop by itself")
-      if stopped.isRunning { stopped.terminate() }
+      Launches.shared.stop(stopped)
       self.ended("Stopped.", 1)
     }
   }
@@ -347,8 +348,17 @@ extension Composer {
   /// A message to the running task. Agents that read only one request get nothing; what was
   /// added becomes the next request.
   func tell(_ message: String) {
+    if message == "hold" { holder = work }
+    if message == "go", let first = holder, first !== work {
+      let now = work
+      work = first
+      defer { work = now }
+      holder = nil
+      return tell(message)
+    }
     #if CHECK_UI
     testTold.append(message)
+    testRecipient = work.id
     #else
     guard run != nil, warmable.contains(agent) else { return }
     try? pipe?.fileHandleForWriting.write(contentsOf: Data(("\u{1}" + message + "\n").utf8))

@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "macos", allow(dead_code))]
 //! Multi-task routing, confirmation answers, and task-list state shared by the Windows and Linux bar.
 use std::collections::HashSet;
+mod group;
 
 pub const MAX_RUNNING: usize = 3;
 
@@ -119,6 +120,7 @@ impl Destination {
                     "play" | "playing" | "games" | "game" => "game".into(),
                     "chatting" | "chat" | "chats" => "chat".into(),
                     "scrolling" => "scroll".into(),
+                    _ if w.len()>4 && w.ends_with('s') && !w.ends_with("ss") => w[..w.len()-1].into(),
                     _ => w,
                 })
                 .filter(|w| !SKIP.contains(&w.as_str()))
@@ -152,14 +154,13 @@ impl Destination {
             return Self::Start;
         }
         if jobs.len() == 1 && first != "stop" {
-            if is_background_text(jobs[0]) && Self::matches(line, jobs).is_empty() {
+            if first != "also" && !matches!(first,"find"|"check"|"research"|"compare"|"calculate")
+                && is_background_text(jobs[0]) && Self::matches(line, jobs).is_empty() {
                 return Self::Start;
             }
             return Self::More(0);
         }
-        if first == "also" {
-            return Self::Start;
-        }
+        if first == "also" { return Self::Start; }
         let address = if first == "in" {
             w.iter()
                 .take_while(|x| !matches!(x.as_str(), "say" | "send" | "type" | "write" | "reply"))
@@ -421,6 +422,13 @@ pub struct Asking {
 
 #[derive(Clone, Debug)]
 pub struct Work {
+    slot: Option<group::Slot>,
+    pub plan: Option<crate::agent::parts::Plan>,
+    pub success: bool,
+    pub asks: bool,
+    pub question: Option<String>,
+    reply: Option<String>,
+    pub colour: usize,
     pub id: String,
     pub last_text: String,
     pub progress: String,
@@ -437,7 +445,7 @@ impl Work {
     pub fn new(id: String, text: String, spoken: bool) -> Self {
         Self {
             id,
-            last_text: text,
+            last_text: text, slot:None, plan:None, success:false, colour:0, asks:false, question:None, reply:None,
             progress: "Working…".into(),
             spoken,
             cancelled: false,
@@ -450,6 +458,7 @@ impl Work {
     }
 
     pub fn label(&self) -> String {
+        if let Some(name) = self.part_label() { return name; }
         label(&self.id, &self.last_text)
     }
 }
@@ -486,7 +495,7 @@ impl Tasks {
 
     pub fn display_question(&self) -> Option<(&Asking, String)> {
         let q = self.asking.as_ref()?;
-        let text = if self.running.len() > 1 {
+        let text = if self.running.len() > 1 || self.running.iter().any(|w| w.id==q.owner && w.grouped()) {
             self.running
                 .iter()
                 .find(|w| w.id == q.owner)
@@ -556,8 +565,7 @@ impl Tasks {
 
     pub fn stop_one(&mut self, id: &str) -> Vec<TaskCmd> {
         if let Some(pos) = self.backlog.iter().position(|w| w.id == id) {
-            self.backlog.remove(pos);
-            return vec![];
+            return self.drop_waiting(pos);
         }
         let mut out = Vec::new();
         if let Some(w) = self.running.iter_mut().find(|w| w.id == id) {
@@ -579,19 +587,25 @@ impl Tasks {
         if self.asking.as_ref().is_some_and(|a| a.owner == id) {
             self.asking = None;
         }
+        self.resume()
+    }
+
+    fn resume(&mut self) -> Vec<TaskCmd> {
         let mut out = Vec::new();
         while self.running.len() < MAX_RUNNING && !self.backlog.is_empty() && (self.running.is_empty() || self.running.iter().any(|w| !w.cancelled)) {
-            let mut next = self.backlog.remove(0);
+            let Some(pos) = self.backlog.iter().position(|w| (w.question.is_none() || w.reply.is_some()) && w.slot.as_ref().is_none_or(group::Slot::ready)) else { break };
+            let mut next = self.backlog.remove(pos);
+            next.colour = self.free_colour();
             for other in &mut self.running {
                 if !other.shared {
                     other.shared = true;
                     out.push(TaskCmd::Share(other.id.clone()));
                 }
             }
-            next.shared = !self.running.is_empty();
+            next.shared = next.grouped() || !self.running.is_empty();
             let cmd = TaskCmd::Start {
                 id: next.id.clone(),
-                line: next.last_text.clone(),
+                line: next.reply.take().unwrap_or_else(|| next.last_text.clone()),
                 spoken: next.spoken,
                 shared: next.shared,
             };
@@ -623,7 +637,7 @@ impl Tasks {
         if let Some(asking) = self.asking.clone() {
             if Destination::route(bare(trimmed), &[]) == Destination::All { return self.stop_all(); }
             let first = Destination::words(bare(trimmed)).into_iter().next().unwrap_or_default();
-            if !matches!(first.as_str(), "meanwhile" | "separately") {
+            if !matches!(first.as_str(), "meanwhile" | "separately" | "stop" | "also") {
                 if let Some(ans) = Answer::of(trimmed, &asking.confirm.question, false) {
                     return match ans {
                         Answer::Unclear => vec![TaskCmd::Say("Please answer yes or no.".into())],
@@ -647,24 +661,10 @@ impl Tasks {
         }
 
         // Ordered newest-acted first, then backlog.
-        let mut ordered: Vec<(String, String, bool)> = self
-            .running
-            .iter()
-            .filter(|w| !w.cancelled)
-            .map(|w| (w.id.clone(), w.last_text.clone(), true, w.acted_seq))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|x| x)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|(id, t, r, _)| (id, t, r))
-            .collect();
+        let mut ordered = Vec::new();
         // Sort running portion by acted_seq descending.
         let mut active: Vec<&Work> = self.running.iter().filter(|w| !w.cancelled).collect();
         active.sort_by(|a, b| b.acted_seq.cmp(&a.acted_seq));
-        ordered.clear();
         for w in active {
             ordered.push((w.id.clone(), w.last_text.clone(), true));
         }
@@ -675,6 +675,21 @@ impl Tasks {
         let job_texts: Vec<&str> = ordered.iter().map(|(_, t, _)| t.as_str()).collect();
         let mut line = trimmed.to_owned();
         let mut target = Destination::route(&line, &job_texts);
+        if target == Destination::Which {
+            let pending:Vec<_> = self.backlog.iter().filter(|w| w.question.is_some() && w.reply.is_none()).collect();
+            if let [w] = pending[..] {
+                if !trimmed.to_lowercase().starts_with("stop") && Destination::matches(trimmed,&job_texts).is_empty() {
+                    target = Destination::More(ordered.iter().position(|(id,..)| id==&w.id).unwrap());
+                }
+            }
+            let terms = Destination::words(&line);
+            let hits:Vec<_> = ordered.iter().enumerate().filter(|(_, (id,..))| self.running.iter().chain(&self.backlog)
+                .find(|w| w.id==*id).and_then(Work::part_label).is_some_and(|l| Destination::words(&l).iter().all(|v| terms.contains(v))))
+                .map(|(n,_)|n).collect();
+            if let [n] = hits[..] {
+                target = if terms.iter().any(|w| w=="stop") { Destination::Stop(n) } else { Destination::More(n) };
+            }
+        }
 
         if target == Destination::All {
             return self.stop_all();
@@ -742,6 +757,10 @@ impl Tasks {
                     vec![TaskCmd::More { id, line }]
                 } else {
                     if let Some(w) = self.backlog.iter_mut().find(|w| w.id == id) {
+                        if w.question.is_some() {
+                            w.reply = Some(line);
+                            return self.resume();
+                        }
                         w.last_text.push_str(". ");
                         w.last_text.push_str(&line);
                     }
@@ -762,6 +781,10 @@ impl Tasks {
         Some(id)
     }
 
+    fn free_colour(&self) -> usize {
+        (0..MAX_RUNNING).find(|&c| self.running.iter().all(|w| w.colour!=c)).unwrap_or(0)
+    }
+
     pub fn start_task(&mut self, line: &str, spoken: bool) -> Vec<TaskCmd> {
         let id = self.make_id();
         let mut job = Work::new(id.clone(), line.to_owned(), spoken);
@@ -776,6 +799,7 @@ impl Tasks {
                 out.push(TaskCmd::Share(other.id.clone()));
             }
         }
+        job.colour = self.free_colour();
         job.shared = !self.running.is_empty();
         let shared = job.shared;
         self.running.push(job);

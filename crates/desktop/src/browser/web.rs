@@ -262,11 +262,11 @@ impl Web {
         // Otherwise a windowless browser with a profile of its own. Sharing one would make the
         // next ordinary task open its pages in a browser that nobody can see.
         let dir = profile(&format!("{name} background"))?;
+        // Only the first worker starts the profile. Release it before waiting for any page.
+        let opening = crate::engine::acting_lock::transaction("background-start.lock")?;
         for (dir, unseen) in [(profile(name)?, false), (dir.clone(), true)] {
-            if let Some(mut w) = endpoint(&dir)
-                .and_then(|(p, path)| socket(p, &path))
-                .and_then(|ws| Self::start_background(ws, name, url, request).ok())
-            {
+            if let Some(ws) = endpoint(&dir).and_then(|(p, path)| socket(p, &path)) {
+                let Ok(mut w) = Self::start_background(ws, name, url, request) else { continue };
                 w.unseen = unseen;
                 return Ok(w);
             }
@@ -288,6 +288,7 @@ impl Web {
         while start.elapsed() < Duration::from_secs(15) {
             thread::sleep(Duration::from_millis(50));
             if let Some(ws) = endpoint(&dir).and_then(|(p, path)| socket(p, &path)) {
+                drop(opening);
                 let mut w = Self::start_background(ws, name, url, request)?;
                 w.pid = w.pid.or(Some(pid));
                 w.unseen = true;
@@ -627,7 +628,16 @@ impl Web {
 
     // ---- input ----
 
+    fn card_cursor(&self, x:f64, y:f64) {
+        let Some(clip) = &self.frame_clip else { return };
+        let (Some(w),Some(h)) = (clip["width"].as_f64(),clip["height"].as_f64()) else { return };
+        if let Ok(id) = std::env::var("OPENFALL_TASK") {
+            eprintln!("\u{1}bg cursor {}",json!({"id":id,"x":(x/w).clamp(0.,1.),"y":(y/h).clamp(0.,1.)}));
+        }
+    }
+
     fn click_point(&mut self, x: f64, y: f64) -> Result<()> {
+        self.card_cursor(x,y);
         self.call("Input.dispatchMouseEvent", json!({"type":"mouseMoved","x":x,"y":y}))?;
         self.call("Input.dispatchMouseEvent", json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1}))?;
         self.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}))?;
@@ -915,6 +925,7 @@ impl Web {
                         (p["x"].as_f64(), p["y"].as_f64())
                     } { x = px; y = py; }
                 }
+                self.card_cursor(x,y);
                 self.call("Input.dispatchMouseEvent", json!({"type":"mouseWheel","x":x,"y":y,"deltaX":0,"deltaY":crate::engine::session::pages(*pages) * h * 0.8}))?;
             }
         }

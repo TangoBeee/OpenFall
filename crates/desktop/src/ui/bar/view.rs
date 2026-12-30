@@ -444,7 +444,12 @@ impl eframe::App for Bar {
                             ui.horizontal(|ui| {
                                 let mark = if w.watches { "◷" } else { "•" };
                                 let title = self.linked.name(&w.id).map(|name| format!("{name} is working")).unwrap_or_else(|| w.label());
-                                ui.label(drawable(ctx, &format!("{mark} {title} · {}", w.progress)));
+                                if self.tasks.running.len()>1 {
+                                    let [r,g,b] = w.tint();
+                                    let text = format!("{mark} {}",w.short_label());
+                                    ui.label(egui::RichText::new(drawable(ctx,&text)).background_color(Color32::from_gray(24)).color(Color32::from_rgb(r,g,b)));
+                                    ui.label(drawable(ctx,&w.progress));
+                                } else { ui.label(drawable(ctx, &format!("{mark} {title} · {}", w.progress))); }
                                 if !w.cancelled && ui.button("Stop").clicked() {
                                     stop_id = Some(w.id.clone());
                                 }
@@ -726,6 +731,10 @@ impl Bar {
                 }
             }
             let picture = self.card_pictures.get(&id).map(|(_, t)| t.clone());
+            let worker = self.tasks.running.iter().find(|w|w.id==id && w.grouped()).map(|w|{
+                let [r,g,b] = w.tint();
+                (w.short_label(),egui::Color32::from_rgb(r,g,b))
+            });
             let vp_id = egui::ViewportId::from_hash_of(("bg-card", &card.id));
             let builder = egui::ViewportBuilder::default()
                 .with_title(&card.title)
@@ -737,7 +746,9 @@ impl Bar {
             ctx.show_viewport_immediate(vp_id, builder, |vctx, _| {
                 egui::CentralPanel::default().show(vctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.strong(drawable(vctx, &card.title));
+                        if let Some((label,tint)) = &worker {
+                            ui.label(egui::RichText::new(drawable(vctx,label)).strong().color(egui::Color32::BLACK).background_color(*tint));
+                        } else { ui.strong(drawable(vctx, &card.title)); }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             match card.state {
                                 crate::ui::cards::CardState::Running
@@ -773,7 +784,11 @@ impl Bar {
                         }
                     } else {
                         if let Some(t) = &picture {
-                            ui.add(egui::Image::new(t).max_size(egui::vec2(ui.available_width(), 74.0)));
+                            let rect = ui.add(egui::Image::new(t).max_size(egui::vec2(ui.available_width(), 74.0))).rect;
+                            if let (Some((_,tint)),Some([x,y])) = (&worker,card.cursor) {
+                                let pos = rect.min + rect.size()*egui::vec2(x as f32/1000.,y as f32/1000.);
+                                ui.painter().circle(pos,4.,*tint,egui::Stroke::new(1.5,egui::Color32::BLACK));
+                            }
                         }
                         if !card.url.is_empty() && ui.button("Open page").clicked() {
                             take_over.push((card.id.clone(), card.url.clone()));

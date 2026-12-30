@@ -107,14 +107,16 @@ fn lock(file: &File) -> io::Result<()> {
     }
 }
 
-fn open_lock(name: &str) -> io::Result<File> {
+fn open_lock(name: &str) -> io::Result<File> { open_file(name,true) }
+
+fn open_file(name:&str,create:bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 3);
     let file = options
         .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
         .open(directory()?.join(name))?;
     Ok(file)
@@ -131,8 +133,10 @@ pub(crate) fn mini_apps() -> Result<File, String> {
 }
 
 // A reservation names just one destination. It never holds the keyboard.
+pub(crate) const BUSY: &str = "I can't take over this window or tab. Another task may be using it.";
+
 pub(crate) fn reserve(destination: u64) -> Result<File, String> {
-    acquire_named(&format!("place-{destination:x}.lock")).map_err(|_| "I can't take over this window or tab. Another task may be using it.".into())
+    acquire_named(&format!("place-{destination:x}.lock")).map_err(|_| BUSY.into())
 }
 
 use std::time::{Duration, Instant, SystemTime};
@@ -208,6 +212,54 @@ fn wait_for(file: &File, limit: Duration, stopped: impl Fn() -> bool) -> io::Res
         if start.elapsed() >= limit { return Err(io::ErrorKind::TimedOut.into()); }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+// A late reader must fail closed, never recreate an ended group's balance.
+pub(crate) fn balance_file(name:&str,create:bool) -> io::Result<File> {
+    let file = open_file(name,create)?;
+    wait_for(&file,Duration::from_secs(5),||false)?;
+    if !directory()?.join(name).try_exists()? { return Err(io::ErrorKind::NotFound.into()); }
+    Ok(file)
+}
+
+pub(crate) fn remove_balance(id:&str,stale:bool) {
+    if id.is_empty() || id.len()>50 || !id.bytes().all(|b|b.is_ascii_digit()) { return; }
+    let Ok(dir) = directory() else { return };
+    let name = format!("parts-{id}.lock");
+    let Ok(file) = open_file(&name,false) else { return };
+    // A program that is just being started may hold it for a moment.
+    if wait_for(&file,Duration::from_millis(100),||false).is_err() { return; }
+    if stale && !file.metadata().and_then(|m|m.modified()).ok().and_then(|t|t.elapsed().ok()).is_some_and(|age|age.as_secs()>86400) { return; }
+    #[cfg(windows)]
+    drop(file); // Concurrent readers deny deletion on Windows.
+    let _ = std::fs::remove_file(dir.join(name));
+}
+
+pub(crate) fn sweep_balances() {
+    let Ok(entries) = directory().and_then(std::fs::read_dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(|n|n.strip_prefix("parts-")?.strip_suffix(".lock")) {
+            remove_balance(id,true);
+        }
+    }
+}
+
+#[test]
+fn balance_cleanup_respects_reader() {
+    let name="parts-4242.lock";
+    let file=balance_file(name,true).unwrap();
+    file.set_modified(SystemTime::now()-Duration::from_secs(86401)).unwrap();
+    sweep_balances();
+    assert!(directory().unwrap().join(name).exists());
+    drop(file);
+    sweep_balances();
+    assert!(balance_file(name,false).is_err());
+    drop(balance_file(name,true).unwrap());
+    sweep_balances();
+    assert!(balance_file(name,false).is_ok());
+    remove_balance("4242",false);
+    assert!(balance_file(name,false).is_err());
 }
 
 pub(crate) fn transaction(name: &str) -> Result<File, String> {

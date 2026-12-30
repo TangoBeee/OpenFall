@@ -404,7 +404,7 @@ final class Island {
         wave.invalidate();
         side = dot ? (width-dp(40))/2 : Math.round(prefs.getFloat("side",0)*width/2);
         int max = width-dp(32)-2*Math.max(safe.left,safe.right);
-        String words = askingToRecord ? "Allow recording" : recordingNow ? "" : s.words.isEmpty() ? s.step : s.words;
+        String words = askingToRecord ? "Allow recording" : recordingNow ? "" : s.words.isEmpty() ? s.taskList() : s.words;
         recording.setVisibility(recordingNow ? View.VISIBLE : View.GONE);
         if (recordingNow) {
             String elapsed = capture.seconds() + "s";

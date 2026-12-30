@@ -19,6 +19,7 @@ const NO_ACCESS: &str = "Enable Accessibility for desktop control.";
 pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: session::Mode) -> Result<(), String> {
     use session::Gate;
     let gate = Arc::new(mcp::Control::default());
+    if !demo { thread::spawn(crate::engine::acting_lock::sweep_balances); }
     // The bar that started this asks the person itself, and hears what they say to it.
     gate.in_words.store(std::env::var("OPENFALL_ASKS").is_ok_and(|v| v == "voice"), SeqCst);
     let mut session = Session::new(desktop(demo), demo);
@@ -67,6 +68,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
     let mut also: Option<Vec<String>> = None;
     let mut bg_requested = matches!(std::env::var("OPENFALL_BACKGROUND").as_deref(), Ok("1" | "on" | "true"));
     let mut loaded = false;
+    let mut pool = String::new();
     let mut previous = String::new();
     let mut early_live = mode == session::Mode::Run && !session.needs_access;
     let mut shown = false;
@@ -83,6 +85,15 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
         }
         // Said to one that only waits as well: that is no use of it.
         if switched(&gate, &line) { continue; }
+        if let Some(data) = line.trim_end().strip_prefix("\u{1}part ") {
+            if !platform::from_the_bar() { return Err("Invalid task.".into()); }
+            (pool, session.division.data, session.division.scope) = serde_json::from_str(data).map_err(|_| "Invalid part")?;
+            session.division.worker = true;
+            early_live = false;
+            early_hear.stop();
+            continue;
+        }
+        if line.trim_end() == "\u{1}divide" && platform::from_the_bar() { session.division.allowed = true; continue; }
         if let Some(data) = line.trim_end().strip_prefix("\u{1}fired ") {
             if !platform::from_the_bar() || demo || mode != session::Mode::Run { return Err("Only the bar can deliver a file event.".into()); }
             arrival = Some(serde_json::from_str::<[String; 3]>(data).map_err(|_| "Invalid file event")?);
@@ -121,6 +132,9 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
         if let Some(there) = line.strip_prefix("\u{1}place ") { place = serde_json::from_str(there).ok(); continue; }
         if let Some(other) = line.strip_prefix("\u{1}also ") { also = Some(agent::hearing::others(other)); continue; }
         if !line.starts_with('\u{1}') { received(); }
+        if !demo && (!remembered || !line.starts_with('\u{1}')) && &crate::keep_out::current() != crate::keep_out::rules() {
+            return Err("The keep-out list changed. Please try again.".into());
+        }
         if early.is_empty() && !session.needs_access { session.join(gate.as_ref()); }
         if !remembered {
             if !session.private_task && !session.private_place() { crate::link::sync_soon(); }
@@ -245,7 +259,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
     }
     let link_settings = crate::link::words(&text);
     let linked = link_settings.is_some() || session.memory.wish(&text).is_some();
-    let shortcut_allowed = mode == session::Mode::Run && !heard && !session.starts.fired() && open_question.is_none() && place.is_none() && early.is_empty();
+    let shortcut_allowed = !session.division.worker && mode == session::Mode::Run && !heard && !session.starts.fired() && open_question.is_none() && place.is_none() && early.is_empty();
     let workflow_cmd = !heard && !session.starts.fired() && open_question.is_none() && place.is_none() && early.is_empty() && agent::workflows::is_command(&text);
     let shortcut = (shortcut_allowed && !linked && !workflow_cmd).then(|| session.memory.match_shortcut(&text).cloned()).flatten();
     let shortcut_words = linked || workflow_cmd || shortcut_allowed && agent::memory::shortcut_command(&text);
@@ -347,6 +361,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
                 if !typed.is_empty() { watcher.said.lock().unwrap().push(typed.to_owned()); }
                 continue;
             }
+            if let Some(data) = line.trim_end().strip_prefix("\u{1}colour ") { show::colour(data); continue; }
             if switched(&watcher, &line) { continue; }
             if agent::words::is_stop(line.trim()) { break; }
             if watcher.deny_in_words(line.trim()) { continue; }
@@ -483,6 +498,11 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
     if !bg_requested && crate::browser::background::is_background_request(shortcut.as_ref().map_or(text.as_str(), |s| &s.target)) {
         bg_requested = true;
     }
+    if session.division.worker {
+        session.division.public = agent::parts::public_read(&text) && open_question.is_none()
+            && session.division.data.is_empty() && session.division.scope.is_empty() && !platform::names_browser(&text);
+        bg_requested &= session.division.public;
+    }
     if bg_requested && !demo && mode == session::Mode::Run {
         session.enable_background(&text);
         if std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
@@ -515,6 +535,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
         if there.is_some() { session.claim()?; }
         let request = shortcut.as_ref().map_or(text.as_str(), |s| s.target.as_str());
         let mut outcome = agent::with_history(&mut session, request, |s| {
+            providers::limit::join_pool(pool.clone())?;
             if !s.private_task && !s.private_place() {
                 if shortcut_words {
                     gate.settle()?;
@@ -559,6 +580,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
                 return agent::later::arrival(s, gate.as_ref(), file, &text);
             }
             let mut request = request;
+            let original = request;
             if !early_hear.placed().is_empty() && early.is_empty() && open_question.is_none() && shortcut.is_none() && !showing {
                 let open = s.open_apps();
                 let front = (!s.app_name().is_empty()).then(|| s.app_name());
@@ -569,6 +591,30 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
                 }
             }
             if let Some(place) = there { s.user_request = text.clone(); agent::later::go_back(s, gate.as_ref(), place)?; }
+            if !demo && !showing && !heard && mode == session::Mode::Run && !s.starts.fired() && !s.private_task && !s.private_place()
+                && !s.background && (early_hear.placed().is_empty() || original!=request) && open_question.is_none() && shortcut.is_none()
+                && !shortcut_words && !s.needs_access && (s.deeds == 0 && s.steps == 0 || !early.is_empty() || !early_hear.placed().is_empty()) && !gate.talking() && !gate.waiting() {
+                if !s.hearings.iter().any(|h| crate::engine::stakes::asks_first(h))
+                    && !s.history.still_meant(request).is_some_and(crate::engine::stakes::asks_first) {
+                    s.division.prepare(request);
+                    if !early.is_empty() || !early_hear.placed().is_empty() {
+                        agent::parts::keep_first(s,&early,!early_hear.placed().is_empty());
+                    }
+                }
+                if s.division.ready.is_some() {
+                    let result = agent::parts::dispatch(s,gate.as_ref())?;
+                    let Some(first) = s.division.first.take() else { return Ok(result) };
+                    if first.is_empty() { return Ok(result); }
+                    return route(s,gate.as_ref(),&first,warm.take(),&provider,&[],None,false);
+                }
+                if s.division.continuing && provider!="local" {
+                    let mut model = joined(warm.take())?;
+                    let prompt = if early.is_empty() { request.to_owned() } else {
+                        agent::early::remaining(&agent::early::Split { done:early.clone(), rest:request.into() })
+                    };
+                    return agent::plan(s,gate.as_ref(),&prompt,model.as_mut(),&mut Default::default());
+                }
+            }
             route(s, gate.as_ref(), request, warm.take(), &provider, &early, open_question.as_ref(), heard)
         }).or_else(|e| declined(&mut session, e));
         if let Err(e) = gate.hear_out() { if outcome.is_ok() { outcome = Err(e); } }
@@ -617,7 +663,7 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
             if session.overheard { show::nothing(); }
             if let Some(note) = providers::limit::notice() { println!("{note}"); }
             println!("{}", o.message);
-            if o.ok { beside::finish(&mut session, gate, provider, model, &o.message); }
+            if o.ok && !session.division.worker { beside::finish(&mut session, gate, provider, model, &o.message); }
             if !o.ok {
                 std::process::exit(2)
             }
@@ -721,6 +767,10 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
     session.unconfirmed = session.doubted;
     let showing = session.show_only() || session.coaching();
     if session.needs_access && (showing || agent::point::possible_place(session)) { return Err(NO_ACCESS.into()); }
+    if (!session.division.scope.is_empty() || !session.division.data.is_empty()) && open.is_none() {
+        let mut model = joined(warm)?;
+        return agent::plan(session, gate, text, model.as_mut(), &mut Default::default());
+    }
     let mut ready = None;
     if showing || session.spoken && !session.needs_access {
         if let Some(done) = agent::point::try_show(session, gate, showing, |prompt, shot| {

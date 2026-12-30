@@ -404,11 +404,24 @@ final class Island: NSView {
 
   /// Shows this, with the middle of its upper edge at `top`. Under the pointer it only gets wider:
   /// the stop button must not run away from a click.
-  func take(_ next: Form, _ text: String, top at: NSPoint, pointer: NSPoint) {
+  func take(_ next: Form, _ text: String, top at: NSPoint, pointer: NSPoint, jobs: [Work] = []) {
     guard let window else { return }
     let was = form, said = line.stringValue
     form = next
-    if next == .line { line.stringValue = text }
+    if next == .line {
+      line.stringValue = text
+      if jobs.count > 1 {
+        let styled = NSMutableAttributedString(string: text, attributes: [.foregroundColor: NSColor.ivory, .font: NSFont.systemFont(ofSize: 13, weight: .medium)])
+        var start = 0
+        for job in jobs {
+          let length = (job.shortLabel as NSString).length + 2
+          guard start + length <= styled.length else { break }
+          styled.addAttribute(.foregroundColor, value: job.tint, range: NSRange(location:start,length:length))
+          start += length + 2
+        }
+        line.attributedStringValue = styled
+      }
+    }
     let gap = modeGap
     var wide = Self.width(next, text: line.intrinsicContentSize.width) + recordingRoom + (next == .open ? 0 : gap)
     if was != .open, next != .open, window.isVisible, window.frame.contains(pointer) { wide = max(wide, width) }
@@ -565,7 +578,7 @@ extension Composer {
     island.wear(auto: autoWorks && live == nil)
     island.wear(mode: runMode)
     island.take(typing || heardAt > 0 && !works ? .open : line.isEmpty ? .small : .line, line,
-                top: NSPoint(x: screen.visibleFrame.midX.rounded(), y: top), pointer: Self.pointer())
+                top: NSPoint(x: screen.visibleFrame.midX.rounded(), y: top), pointer: Self.pointer(), jobs: running)
     if works { island.mark.untick() }
     island.be(!works || !panel.isVisible ? .rests : waits ? .waits : watches ? .watches : .works)
   }

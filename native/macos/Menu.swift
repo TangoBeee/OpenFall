@@ -97,9 +97,12 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     linkedNetwork?.cancel()
     try? (linkedListener?.standardInput as? Pipe)?.fileHandleForWriting.close()
     CursorOverlay.shared.shutdown()
+    for job in running { if let p = job.run { Launches.shared.stop(p) } }
+    if let checking { Launches.shared.stop(checking.process) }
     shortcut.remove()
     stopLive()
     dropWarm()
+    Launches.shared.drain()
     endSpeech()
     try? pipe?.fileHandleForWriting.close()
     run = nil

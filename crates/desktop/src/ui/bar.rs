@@ -13,6 +13,7 @@ use std::{
 mod menu;
 mod typing;
 mod watch;
+mod parts;
 pub(super) use typing::typing_target;
 const SHORTCUTS: [&str; 4] = ["Alt-Space", "Ctrl-Alt-Space", "Shift-Alt-Space", "Off"];
 
@@ -78,6 +79,10 @@ fn preference(name: &str, set: bool) -> io::Result<()> {
 enum Tell { Stop, Auto(bool), More(String), Perhaps(String), Hold, Go, Wire(String), Takeover(String), Giveback }
 
 enum TaskEvent {
+    Plan(crate::agent::parts::Plan),
+    Continuing(crate::agent::parts::Plan),
+    Success,
+    Asks,
     Status(String),
     Acted,
     Confirm(Confirm),
@@ -1105,6 +1110,7 @@ impl Bar {
                 }
             }
         }
+        self.colours();
     }
     fn spawn_task_with(
         &mut self,
@@ -1128,7 +1134,9 @@ impl Bar {
                 Ok(d) => d,
                 Err(e) => {
                     self.result = format!("Could not separate tasks: {e}");
-                    let _ = self.tasks.on_finished(&id);
+                    if let Some(Some(answer)) = self.tasks.complete(&id,"") { self.result = answer; }
+                    let next = self.tasks.on_finished(&id);
+                    self.apply_cmds(next);
                     return;
                 }
             },
@@ -1140,6 +1148,8 @@ impl Bar {
         let starts = self.automatic && inside && !fired;
         let learn_watch = self.watch.enabled && !shared && !fired;
         self.procs.insert(id.clone(), TaskProc { tx: cancel, rx, dir: dir.clone() });
+        let wire = self.tasks.running.iter().find(|w| w.id==id).and_then(|w| w.part_wire())
+            .or_else(|| (inside && !fired && doubtful.is_none() && self.linked.name(&id).is_none()).then(|| "\u{1}divide".into()));
         let run_id = id.clone();
         std::thread::spawn(move || {
             let exec = || -> io::Result<Option<(End, Option<String>)>> {
@@ -1147,6 +1157,7 @@ impl Bar {
                     Some(pair) => pair,
                     None => spawn(&key.0, &key.1, auto, checks, starts, &run_id, &dir)?,
                 };
+                if let Some(wire) = wire { writeln!(input,"{wire}")?; }
                 if fired {
                     if let Some(ev) = file_event {
                         writeln!(input, "\u{1}fired {ev}")?;
@@ -1182,12 +1193,18 @@ impl Bar {
                             let words = |mark: &str| line.strip_prefix(mark).and_then(|v| serde_json::from_str::<String>(v).ok());
                             if let Some(data) = line.strip_prefix("\u{1}edit ") {
                                 proof = Some(data.to_owned());
+                            } else if let Some(plan) = line.strip_prefix("\u{1}continuing ").and_then(|s| serde_json::from_str(s).ok()) {
+                                let _ = updates.send(TaskEvent::Continuing(plan));
+                            } else if let Some(plan) = line.strip_prefix("\u{1}parts ").and_then(|s| serde_json::from_str(s).ok()) {
+                                let _ = updates.send(TaskEvent::Plan(plan));
                             } else if let Some(ev) = crate::ui::cards::parse_wire(&line) {
                                 let _ = updates.send(TaskEvent::Bg(ev));
                             } else if line.starts_with("\u{1}mini ") {
                                 let _ = updates.send(TaskEvent::Mini(line));
                             } else if let Some(msg) = line.strip_prefix("\u{1}status ") {
                                 let _ = updates.send(TaskEvent::Status(msg.to_owned()));
+                            } else if line == "\u{1}asks" {
+                                let _ = updates.send(TaskEvent::Asks);
                             } else if line == "\u{1}acted" {
                                 let _ = updates.send(TaskEvent::Acted);
                             } else if line == "\u{1}awaits" {
@@ -1243,6 +1260,7 @@ impl Bar {
                 let output = waiter.join().map_err(|_| io::Error::other("Runner closed"))??;
                 let (shown, err, proof) = events.join().map_err(|_| io::Error::other("Runner closed"))?;
                 if shown { return Ok(None); }
+                if output.status.success() && !stopped { let _ = tx.send(TaskEvent::Success); }
                 let proof = proof.filter(|_| output.status.success() && !stopped);
                 Ok(Some((end(output.status.success(), stopped, &String::from_utf8_lossy(&output.stdout), &err), proof)))
             };
@@ -1273,6 +1291,13 @@ impl Bar {
                 changed = true;
                 if self.linked.progress(&id,&ev) { continue; }
                 match ev {
+                    TaskEvent::Continuing(plan) => {
+                        let cmds = self.tasks.continuing(&id,plan);
+                        self.apply_cmds(cmds);
+                    }
+                    TaskEvent::Plan(plan) => if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id==id) { w.plan = Some(plan); },
+                    TaskEvent::Asks => if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id==id) { w.asks = true; },
+                    TaskEvent::Success => if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id==id) { w.success = true; },
                     TaskEvent::Status(s) => {
                         if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id == id) {
                             w.progress = s;
@@ -1329,10 +1354,16 @@ impl Bar {
                     self.checking = Some((p.rx, p.tx));
                 }
             }
+            let group = self.tasks.complete(&id,match &done { End::Words(s)=>s, End::Tick=>"Done", End::Nothing=>"" });
             let resume = self.tasks.on_finished(&id);
             self.apply_cmds(resume);
             if self.ear.active {
                 self.ear.note_exchange(self.started.elapsed().as_secs_f64());
+            }
+            if let Some(answer) = group {
+                if let Some(text) = answer { self.result = text; }
+                changed = true;
+                continue;
             }
             self.ticked = (done == End::Tick && self.procs.is_empty()).then(Instant::now);
             if let End::Words(text) = done {

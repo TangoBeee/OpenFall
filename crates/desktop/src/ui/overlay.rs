@@ -31,6 +31,7 @@ struct Overlay {
     status: String,
     steps: Vec<Step>,
     caption: String,
+    worker: Option<(String,Color32)>,
     target: Option<Rect>,
     sketches: Vec<Value>,
     locating: bool,
@@ -122,6 +123,7 @@ impl Overlay {
             status: String::new(),
             steps: vec![],
             caption: String::new(),
+            worker: None,
             target: None,
             sketches: vec![],
             locating: false,
@@ -147,6 +149,7 @@ impl Overlay {
         }
     }
     fn accent(&self) -> Color32 {
+        if let Some((_,c)) = &self.worker { return *c; }
         let [r, g, b] = self.look.color.rgb();
         Color32::from_rgb(r, g, b)
     }
@@ -157,6 +160,12 @@ impl Overlay {
     fn apply(&mut self, ctx: &egui::Context, v: Value) {
         self.last = Instant::now();
         let ev = v["ev"].as_str().unwrap_or_default();
+        if ev == "colour" {
+            let task = v["task"].as_str().unwrap_or_default();
+            self.worker = serde_json::from_value::<[u8;3]>(v["rgb"].clone()).ok().filter(|_| !task.is_empty())
+                .map(|[r,g,b]| (task.to_owned(),Color32::from_rgb(r,g,b)));
+            return;
+        }
         let mark = &v["shapes"][0];
         let locate = ev == "draw" && mark["locate"] == true;
         if ev == "end" && self.locating { return; }
@@ -469,7 +478,7 @@ impl eframe::App for Overlay {
             painter.rect_filled(rect.expand(4.), 6., fade(accent, 0.08));
             let tip = self.cursor();
             painter.extend(arrow(tip, fade(accent, 1.), 1.));
-            if !self.caption.is_empty() {
+            if self.worker.is_none() && !self.caption.is_empty() {
                 let font = FontId::proportional(word_size);
                 let galley = painter.layout_no_wrap(self.caption.chars().take(80).collect(), font, fade(INK, 1.));
                 let size = galley.size() + vec2(18., 10.);
@@ -485,6 +494,15 @@ impl eframe::App for Overlay {
             painter.extend(arrow(self.cursor(), fade(color, 1.), size));
         }
 
+        if let Some((name,c)) = self.worker.as_ref().filter(|_| marks > 0. && (self.target.is_some() || self.live.is_some())) {
+            let text = painter.layout_no_wrap(name.clone(),FontId::proportional(14.),fade(*c,1.));
+            let size = text.size() + vec2(16.,8.);
+            let tip = self.cursor();
+            let edge = painter.clip_rect().max-size;
+            let at = pos2((tip.x+19.).min(edge.x).max(0.),(tip.y+19.).min(edge.y).max(0.));
+            painter.rect_filled(Rect::from_min_size(at,size),7.,fade(Color32::from_gray(24),0.96));
+            painter.galley(at+vec2(8.,4.),text,fade(*c,1.));
+        }
         // The step card, top right.
         let screen = ctx.screen_rect();
         let w = 300.;

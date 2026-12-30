@@ -31,6 +31,9 @@ final class Session {
     Job job;
     Recording recording;
     android.net.Uri recordingFile, recordingReply;
+    private Parts waiting;
+    private String waitingQuestion;
+    String taskList() { return job != null && job.parts != null ? job.parts.list(false) : step; }
     String step = "", reply = "", question = "";
     boolean typing;
     boolean dictating;
@@ -535,6 +538,16 @@ final class Session {
             offeringAuto = false;
             ui.removeCallbacks(expireAutoOffer);
         }
+        if (!ambient && job != null && job.parts != null && text.toLowerCase(java.util.Locale.ROOT).startsWith("stop ")) {
+            Parts group = job.parts;
+            int hit = group.named(text);
+            if (hit >= 0) {
+                group.record(hit,"stopped",false);
+                if (hit == group.at) { job.cancel(); advance(group); }
+                draw();
+            }
+            return;
+        }
         if (job != null && job.remote && Turn.picture(text)) {
             job.write("picture");
             typing = false;
@@ -570,6 +583,10 @@ final class Session {
         if (running()) {
             job.write(Turn.more(text,ambient));
             voice.listen();
+        } else if (waiting != null && !ambient) {
+            Parts group = waiting;
+            waiting = null;
+            begin(new Job(text.trim(),speech,false,null,group,waitingQuestion));
         } else begin(new Job(text.trim(),speech,ambient,null));
         draw();
     }
@@ -662,6 +679,15 @@ final class Session {
             } catch (TimeoutException waiting) { }
         }
         return new JSONObject().put("error","protected");
+    }
+
+    private void advance(Parts parts) {
+        turn.pending = 0;
+        question = "";
+        voice.quiet();
+        if (!parts.next()) { finish(parts.list(true)); return; }
+        begin(new Job(parts.tasks[parts.at],false,false,null,parts,null));
+        draw();
     }
 
     private void begin(Job next) {
@@ -778,6 +804,11 @@ final class Session {
                 }
                 return;
             }
+            else if (line.startsWith("\001parts ") && !from.remote && from.parts == null) {
+                from.plan = new Parts(new JSONObject(line.substring(7)));
+                return;
+            }
+            else if (line.equals("\001asks")) { from.asks = true; return; }
             else if (line.equals("\001shortcuts-changed")) { from.refreshShortcuts = true; return; }
             else if (line.equals("\001nothing")) { from.nothing = true; return; }
             else if (line.startsWith("\001problem ")) {
@@ -789,7 +820,7 @@ final class Session {
                 JSONObject q = new JSONObject(line.substring(9));
                 typing = false;
                 turn.ask(q.getInt("n"));
-                question = q.getString("question") + "\n" + q.getString("about");
+                question = (from.parts == null ? "" : from.parts.labels[from.parts.at] + ". ") + q.getString("question") + "\n" + q.getString("about");
                 step = "Allow this step?";
                 ask();
                 return;
@@ -817,7 +848,7 @@ final class Session {
         } catch (Exception invalid) { stop(); }
     }
 
-    void stop() { finish("Stopped."); }
+    void stop() { waiting = null; finish("Stopped."); }
 
     void finish(String message) {
         Job old = job;
@@ -867,12 +898,18 @@ final class Session {
         final String request;
         final boolean remote;
         final boolean ambient;
-        boolean nothing, refreshShortcuts, noNotifications, copyable;
+        boolean nothing, refreshShortcuts, noNotifications, copyable, asks;
+        Parts plan;
+        final Parts parts;
 
         Job(String text,boolean spoken,boolean ambient,JSONObject dueTask) {
+            this(text,spoken,ambient,dueTask,null,null);
+        }
+        Job(String text,boolean spoken,boolean ambient,JSONObject dueTask,Parts group,String previous) {
+            parts = group;
             this.ambient = ambient;
-            String directed = dueTask == null ? Turn.computer(text) : null;
-            remote = dueTask == null && (computer || directed != null);
+            String directed = group == null && dueTask == null ? Turn.computer(text) : null;
+            remote = group == null && dueTask == null && (computer || directed != null);
             request = directed == null ? text : directed;
             if (remote) { write(request); return; }
             if (dueTask != null) {
@@ -880,7 +917,11 @@ final class Session {
                 if (dueTask.has("place") && !dueTask.isNull("place")) write("\001place "+dueTask.optString("place"));
                 if (dueTask.has("question")) write("\001phone-late "+dueTask.optString("question"));
             }
-            if (dueTask == null && !lastEdit.isEmpty()) write("\001edit " + lastEdit);
+            if (dueTask == null && group == null && !lastEdit.isEmpty()) write("\001edit " + lastEdit);
+            if (group != null) {
+                write(group.input());
+                if (previous != null) write("\001asked {\"task\":" + JSONObject.quote(group.tasks[group.at]) + ",\"question\":" + JSONObject.quote(previous) + "}");
+            } else if (dueTask == null && !ambient) write("\001divide");
             if (dueTask == null && autoMode()) write("\001auto on");
             if (ambient) write("\001heard");
             if (spoken) write("\001also ");
@@ -983,6 +1024,19 @@ final class Session {
                 ui.post(() -> {
                     if (job != this) return;
                     String answer = output.toString().trim();
+                    if (active && !locked() && success && plan != null) { advance(plan); return; }
+                    if (active && !locked() && parts != null) {
+                        if (success && asks) {
+                            waiting = parts;
+                            waitingQuestion = answer;
+                            finish(parts.labels[parts.at] + ". " + answer);
+                            return;
+                        }
+                        boolean done = success && !nothing && problem.isEmpty() && !answer.isEmpty();
+                        parts.record(parts.at,done ? answer : "failed",done);
+                        advance(parts);
+                        return;
+                    }
                     if (noNotifications && !answer.isEmpty())
                         answer += "\nNotifications are off for Openfall. Allow them in Settings so reminders can show.";
                     finish(nothing ? "" : !problem.isEmpty() ? problem :

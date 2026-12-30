@@ -12,6 +12,8 @@ struct BgCard: Equatable {
   var step: String
   var url: String = ""
   var frameJPEG: Data? = nil
+  var tint: NSColor?
+  var cursor: CGPoint?
   var frameHash: UInt64 = 0
   var lastFrameMs: UInt64 = 0
   var state: BgCardState
@@ -20,6 +22,7 @@ struct BgCard: Equatable {
 }
 
 enum BgCardEvent: Equatable {
+  case cursor(id: String, point: CGPoint)
   case start(id: String, title: String, step: String)
   case update(id: String, step: String, url: String, frameJPEG: Data?)
   case paused(id: String, url: String)
@@ -51,6 +54,9 @@ struct BgCardDeck {
           let v = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let id = v["id"] as? String else { return nil }
     switch kind {
+    case "cursor":
+      guard let x = v["x"] as? Double, let y = v["y"] as? Double else { return nil }
+      return .cursor(id: id, point: CGPoint(x: x, y: y))
     case "start":
       return .start(id: id, title: (v["title"] as? String) ?? "Background task", step: (v["step"] as? String) ?? "Starting…")
     case "update":
@@ -91,6 +97,10 @@ struct BgCardDeck {
   @discardableResult
   mutating func apply(_ event: BgCardEvent, nowMs: UInt64) -> Bool {
     switch event {
+    case let .cursor(id, point):
+      guard let i = cards.firstIndex(where: { $0.id == id }) else { return false }
+      cards[i].cursor = point
+      return true
     case let .start(id, title, step):
       if let i = cards.firstIndex(where: { $0.id == id }) {
         cards[i].title = title
@@ -184,6 +194,7 @@ final class BgCardPanel: NSPanel {
   override var canBecomeKey: Bool { false }
   override var canBecomeMain: Bool { false }
 
+  private let cursor = NSView(frame: NSRect(x: 0,y: 0,width: 10,height: 10))
   private let titleLabel = NSTextField(labelWithString: "")
   private let stepLabel = NSTextField(labelWithString: "")
   private let previewImage = NSImageView()
@@ -242,6 +253,12 @@ final class BgCardPanel: NSPanel {
     previewImage.layer?.cornerRadius = 6
     previewImage.layer?.masksToBounds = true
     previewImage.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.15).cgColor
+    previewImage.addSubview(cursor)
+    cursor.wantsLayer = true
+    cursor.layer?.cornerRadius = 5
+    cursor.layer?.borderWidth = 1.5
+    cursor.layer?.borderColor = NSColor.black.cgColor
+    cursor.isHidden = true
     previewImage.frame = NSRect(x: 10, y: 36, width: 260, height: 90)
 
     answerLabel.font = .systemFont(ofSize: 11)
@@ -265,9 +282,21 @@ final class BgCardPanel: NSPanel {
     currentUrl = card.url
     currentState = card.state
     titleLabel.stringValue = card.title
+    titleLabel.drawsBackground = card.tint != nil
+    titleLabel.backgroundColor = card.tint
+    titleLabel.textColor = card.tint == nil ? .labelColor : .black
+    cursor.isHidden = true
     stepLabel.stringValue = card.step
     if let data = card.frameJPEG, let img = NSImage(data: data) {
       previewImage.image = img
+      if let p = card.cursor, let tint = card.tint, img.size.width > 0, img.size.height > 0 {
+        let box = previewImage.bounds
+        let scale = min(box.width/img.size.width, box.height/img.size.height)
+        cursor.setFrameOrigin(CGPoint(x: box.midX + (p.x-0.5)*scale*img.size.width-5,
+                                      y: box.midY + (previewImage.isFlipped ? p.y-0.5 : 0.5-p.y)*scale*img.size.height-5))
+        cursor.layer?.backgroundColor = tint.cgColor
+        cursor.isHidden = false
+      }
     }
     if let ans = card.answer {
       let srcLine = card.sources.isEmpty ? "" : "\n" + card.sources.joined(separator: "\n")
@@ -338,9 +367,13 @@ final class BgCardController {
   }
 
   @discardableResult
-  func handleWire(_ line: String) -> Bool {
+  func handleWire(_ line: String, worker: Work? = nil) -> Bool {
     guard let ev = BgCardDeck.parseWire(line) else { return false }
     let changed = deck.apply(ev, nowMs: clockMs())
+    if let worker, let i = deck.cards.firstIndex(where: { $0.id == worker.id }) {
+      deck.cards[i].title = worker.shortLabel
+      deck.cards[i].tint = worker.tint
+    }
     if changed { syncPanels() }
     return changed
   }

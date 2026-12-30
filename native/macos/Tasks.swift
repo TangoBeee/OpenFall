@@ -13,6 +13,19 @@ struct TaskPower {
 }
 
 final class Work {
+  var plan: PartsPlan?
+  var group: PartsRun?
+  var part = 0
+  var colour = 0
+  var tint: NSColor {
+    let rgb = [0x64D9FF, 0xFFB45F, 0xCBABFF][colour]
+    return NSColor(srgbRed: CGFloat(rgb >> 16)/255, green: CGFloat((rgb >> 8) & 255)/255, blue: CGFloat(rgb & 255)/255, alpha: 1)
+  }
+  var shortLabel: String {
+    if group != nil || label == "Private task" { return label }
+    let words = label.split(separator:" ").drop(while: { ["check","find","search","open","make","the","a","an","my"].contains($0.lowercased()) })
+    return words.isEmpty ? "Task \(colour + 1)" : words.prefix(2).joined(separator:" ")
+  }
   var phoneID: String?
   var phoneQuestion: Int?
   let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -50,6 +63,7 @@ final class Work {
     #endif
   }
   var label: String {
+    if let group { return group.plan.parts[part].label }
     let lower = lastText.lowercased()
     if ["incognito","private","inprivate"].contains(where: lower.contains) { return "Private task" }
     let words = lastText.split(whereSeparator: \.isWhitespace).drop(while: { ["also","meanwhile"].contains($0.lowercased()) })
@@ -78,7 +92,7 @@ enum Destination: Equatable {
         case "play", "playing", "games", "game": return "game"
         case "chatting", "chat", "chats": return "chat"
         case "scrolling": return "scroll"
-        default: return $0
+        default: return $0.count > 4 && $0.hasSuffix("s") && !$0.hasSuffix("ss") ? String($0.dropLast()) : $0
         }
       }).subtracting(skip)
     }
@@ -106,7 +120,8 @@ enum Destination: Equatable {
     guard let first = w.first, !jobs.isEmpty else { return .start }
     if ["meanwhile","separately"].contains(first) || isBackgroundText(line) { return .start }
     if jobs.count == 1 && first != "stop" {
-      if isBackgroundText(jobs[0]) && matches(line, jobs).isEmpty { return .start }
+      if !["also","find","check","research","compare","calculate"].contains(first),
+        isBackgroundText(jobs[0]), matches(line, jobs).isEmpty { return .start }
       return .more(0)
     }
     if first == "also" { return .start }
@@ -133,7 +148,7 @@ enum Destination: Equatable {
 extension Composer {
   var taskLine: String? {
     guard running.count > 1 else { return nil }
-    return running.map { ($0.watches ? "◷ " : "• ") + $0.label }.joined(separator: "  ") + (backlog.isEmpty ? "" : " +\(backlog.count)")
+    return running.map { ($0.watches ? "◷ " : "• ") + $0.shortLabel }.joined(separator: "  ") + (backlog.isEmpty ? "" : " +\(backlog.count)")
   }
 
   func answerOwner(_ message: String) {
@@ -148,7 +163,8 @@ extension Composer {
 
   func resumeTasks() {
     while running.count < 3 && !backlog.isEmpty && (running.isEmpty || running.contains(where: { !$0.cancelled })) {
-      let next = backlog.removeFirst()
+      guard let index = backlog.firstIndex(where: { $0.ready }) else { break }
+      let next = backlog.remove(at: index)
       work = next
       startTask(next, next.lastText, next.spokenRun)
     }
@@ -175,6 +191,7 @@ extension Composer {
       island.watching = automatic && signals != nil
     }
     dropWarm()
+    for job in running + backlog + unanswered { job.group?.stopped = true }
     for job in backlog { bgCards.ended(job.id) }
     backlog.removeAll()
     unanswered.removeAll()
@@ -187,7 +204,7 @@ extension Composer {
     backlog.removeAll { $0 === job }
     unanswered.removeAll { $0 === job }
     finishRecordingTask(job.id)
-    guard job.run != nil else { return }
+    guard job.run != nil else { job.cancelled = true; partEnded(job, "", ok: false); return }
     let before = work
     work = job
     stopCurrent()
@@ -269,10 +286,16 @@ extension Composer {
       for part in parts.dropFirst() { startTask(Work(), part, spoken) }
       return
     }
+    for job in unanswered where Date().timeIntervalSince(job.pendingSince) > 600 { partEnded(job, "", ok: false) }
     unanswered.removeAll { Date().timeIntervalSince($0.pendingSince) > 600 }
     let jobs = running.filter { !$0.cancelled }.sorted { $0.acted > $1.acted } + backlog + unanswered
     var line = text
     var target = Destination.route(text, jobs.map(\.lastText))
+    let terms = Set(Destination.words(text))
+    let byLabel = jobs.indices.filter { jobs[$0].group != nil && Set(Destination.words(jobs[$0].label)).isSubset(of: terms) }
+    if byLabel.count == 1 && target == .which {
+      target = terms.contains("stop") ? .stop(byLabel[0]) : .more(byLabel[0])
+    }
     if target == .all { stopRun(); return }
     if jobs.isEmpty && choice == nil && running.isEmpty {
       launch(line, nil, spoken: spoken)
@@ -339,10 +362,11 @@ extension Composer {
       return
     }
     do { for other in running { try other.share() } }
-    catch { show("Couldn’t separate the tasks."); return }
+    catch { partEnded(job, "", ok: false); show("Couldn’t separate the tasks."); return }
     dropWarm()
     work = job
     launch(line, nil, spoken: spoken)
+    if job.run == nil { partEnded(job, "", ok: false) }
     if run == nil, let current = running.first { work = current }
   }
 
@@ -359,5 +383,89 @@ extension Composer {
   func giveBackBackground(_ id: String) {
     guard let job = running.first(where: { $0.id == id && !$0.cancelled }), let input = job.pipe else { return }
     Self.write("\u{1}giveback", to: input)
+  }
+}
+
+// A plan is delivered on the engine's private status pipe. Only the bar owns its queue.
+struct PartsPlan: Decodable {
+  struct Part: Decodable { let text, label: String; let needs: Int; let scope: [String] }
+  let parts: [Part]
+  let pool: String
+}
+
+final class PartsRun {
+  let plan: PartsPlan
+  var results: [String?]
+  var failed = 0
+  var stopped = false
+
+  init(_ plan: PartsPlan) {
+    self.plan = plan
+    results = Array(repeating: nil, count: plan.parts.count)
+  }
+
+  deinit {
+    #if !CHECK_UI
+    let id = plan.pool
+    guard !id.isEmpty, id.utf8.count <= 50, id.utf8.allSatisfy({ (48...57).contains($0) }) else { return }
+    let path = "/tmp/openfall-\(geteuid())/parts-\(id).lock"
+    let fd = Darwin.open(path, O_RDWR | O_NOFOLLOW)
+    guard fd >= 0 else { return }
+    defer { Darwin.close(fd) }
+    if flock(fd, LOCK_EX | LOCK_NB) == 0 { unlink(path) }
+    #endif
+  }
+
+  func needs(_ i: Int) -> [Int] {
+    results.indices.filter { plan.parts[i].needs & (1 << $0) != 0 }
+  }
+
+  func finish(_ i: Int, _ message: String, ok: Bool) -> String? {
+    guard results[i] == nil else { return nil }
+    results[i] = String(message.prefix(300))
+    if !ok { failed |= 1 << i }
+    for n in results.indices where plan.parts[n].needs & failed != 0 {
+      failed |= 1 << n
+      results[n] = "skipped"
+    }
+    guard !stopped, !results.contains(nil) else { return nil }
+    return results.indices.map { plan.parts[$0].label + " — " + String((results[$0] ?? "").prefix(120)) }.joined(separator: "\n")
+  }
+}
+
+extension Work {
+  var ready: Bool {
+    guard let group else { return true }
+    return group.needs(part).allSatisfy { group.results[$0] != nil }
+  }
+  func divisionWire() throws -> Data {
+    guard let group else { return Data("\u{1}divide\n".utf8) }
+    let lines = group.needs(part).map { group.plan.parts[$0].label + " — " + (group.results[$0] ?? "") }
+    let data = try JSONSerialization.data(withJSONObject: [group.plan.pool, lines.joined(separator: "\n"), group.plan.parts[part].scope])
+    return Data("\u{1}part ".utf8) + data + Data([10])
+  }
+}
+
+extension Composer {
+  func divide(_ job: Work, _ plan: PartsPlan, continuing: Bool = false) {
+    let group = PartsRun(plan)
+    for (i,part) in plan.parts.enumerated() {
+      let next = continuing && i == 0 ? job : Work()
+      next.group = group
+      next.part = i
+      next.lastText = part.text
+      next.spokenRun = job.spokenRun
+      if next !== job { backlog.append(next) }
+    }
+  }
+
+  func partEnded(_ job: Work, _ message: String, ok: Bool) {
+    guard let group = job.group else { return }
+    let answer = group.finish(job.part, ok ? message : job.cancelled ? "stopped" : "failed", ok: ok)
+    backlog.removeAll { $0.group === group && group.results[$0.part] != nil }
+    job.group = nil
+    if let answer {
+      if owner == nil { reply(answer) } else { mention(answer) }
+    }
   }
 }

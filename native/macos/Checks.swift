@@ -699,7 +699,51 @@ func checkListening() {
 
 extension Composer {
   /// The bar: who switches listening off, and what does not.
+  private func checkWorkers() {
+    for line in ["also add milk","also send it to me","find a cheaper one","check the second result","compare the first two","find the red version","research another","calculate total"] {
+      precondition(Destination.route(line, ["shop for groceries"]) == .more(0), line)
+    }
+    for _ in 0..<30 {
+      let p = Process()
+      p.executableURL = URL(fileURLWithPath: "/bin/sleep")
+      p.arguments = ["5"]
+      _ = Launches.shared.start(p)
+      Launches.shared.stop(p)
+      Launches.shared.drain()
+      precondition(p.processIdentifier > 0)
+      p.waitUntilExit()
+      precondition(!p.isRunning && p.terminationReason == .uncaughtSignal)
+
+      let cursor = CursorOverlay(), output = Pipe()
+      cursor.testTool = URL(fileURLWithPath: "/bin/cat")
+      cursor.testOutput = output.fileHandleForWriting
+      cursor.start(home: nil) {}
+      let child = cursor.child!
+      cursor.send("first")
+      cursor.send("second")
+      let expected = Data("first\nsecond\n".utf8)
+      let read = output.fileHandleForReading
+      let ready = DispatchSemaphore(value: 0)
+      DispatchQueue.global().async {
+        let data = read.readData(ofLength: expected.count)
+        precondition(data == expected)
+        ready.signal()
+      }
+      precondition(ready.wait(timeout: .now()+3) == .success)
+      cursor.shutdown()
+      child.waitUntilExit()
+      precondition(!child.isRunning)
+      cursor.start(home: nil) {}
+      let stopped = cursor.child!
+      cursor.shutdown()
+      Launches.shared.drain()
+      stopped.waitUntilExit()
+      precondition(!stopped.isRunning)
+    }
+  }
+
   func checkVoice() {
+    checkWorkers()
     var time = 100_000.0, there = true, use = SoundUse()
     Ear.clock = { time }
     Composer.attended = { there }
@@ -1368,6 +1412,56 @@ extension Composer {
     ask(); ended("Okay, I left that out 👍", 0); precondition(asking == nil && bubble.text == "Okay, I left that out 👍"); show("")
     ask(); wonder("nonsense"); precondition(asking?.n == n); ended("", 1)
     ask(spoken: false); dismiss(); precondition(asking == nil && !speaker.on && !bubble.isUp); ended("Stopped.", 1); comeBack()
+    let saved = work
+    let plan = PartsPlan(parts: ["Flights","Weather"].map { PartsPlan.Part(text: $0,label: $0,needs: 0,scope: []) },pool:"")
+    for question in ["Pay 20 coins?","Send this message?","Delete this file?"] {
+      time += 20
+      held = false
+      let first = Work(), other = Work()
+      work = first
+      run = Process()
+      divide(first,plan,continuing:true)
+      precondition(backlog.count == 1 && first.group === backlog[0].group)
+      other.group = backlog.removeFirst().group
+      other.part = 1
+      work = other
+      run = Process()
+      first.confirmation = #"{"n":1,"question":"\#(question)"}"#
+      nextQuestion()
+      other.confirmation = first.confirmation ?? #"{"n":1,"question":"Send this message?"}"#
+      precondition(owner === first && speaker.on && speaker.lastSpoken == "Flights. " + question)
+      speaker.done()
+      time += 2
+      testTold = []
+      heard("yes", sure: 0.99)
+      precondition(testRecipient == first.id && testTold.filter { $0 == "yes 1" }.count == 1, question)
+      precondition(other.confirmation != nil && asking == nil)
+      work = first
+      tell("hold")
+      work = other
+      tell("go")
+      precondition(testRecipient == first.id && work === other, "go is for who was told to hold")
+      run = nil
+      work = first
+      run = nil
+    }
+    for code:Int32 in [78,101] {
+      work = Work()
+      run = Process()
+      divide(work,plan,continuing:true)
+      let first = work, sibling = backlog.removeFirst()
+      work = sibling
+      run = Process()
+      work = first
+      repeatRequest = { _ in preconditionFailure("a crashed part must not retry") }
+      ended("",code,untouched:true)
+      precondition(running.count == 1 && running[0] === sibling && sibling.group?.results[0] == "failed")
+      work = sibling
+      ended("Clear",0)
+      precondition(bubble.text.contains("Flights — failed") && bubble.text.contains("Clear"))
+      show("")
+    }
+    work = saved
     // The way there: lines of the engine.
     let lines = StderrLines()
     lines.draw = { _ in false }
@@ -2910,6 +3004,7 @@ extension Composer {
       warm = nil
       Self.write("hello", to: input)
       try? input.fileHandleForWriting.close()
+      Launches.shared.drain()
       p.waitUntilExit()
       guard p.terminationStatus == 0, let heard = try? String(contentsOfFile: paper, encoding: .utf8) else { fatalError("Auto check runner did not record its input") }
       return heard

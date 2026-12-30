@@ -961,6 +961,36 @@ final class Overlay: NSObject, NSApplicationDelegate {
   var sketchWindow: [Double]?
   var sketchWatch: Timer?
   var stage: Stage!
+  private var workers = [String:Stage]()
+
+  private func roster(_ jobs: [[String:Any]]) {
+    let active = Set(jobs.compactMap { $0["id"] as? String })
+    for id in Array(workers.keys) where !active.contains(id) {
+      let old = workers.removeValue(forKey: id)
+      old?.link?.invalidate()
+      old?.removeFromSuperview()
+    }
+    stage.pointer.root.isHidden = !active.isEmpty
+    for (i,job) in jobs.enumerated() {
+      guard let id = job["id"] as? String, workers[id] == nil, let rgb = job["rgb"] as? [Double], rgb.count == 3 else { continue }
+      let view = Stage(frame: stage.bounds)
+      stage.addSubview(view)
+      view.fit(desktopFrame())
+      let p = view.pointer
+      let color = NSColor(srgbRed: rgb[0], green: rgb[1], blue: rgb[2], alpha: 1).cgColor
+      p.fill.colors = [color,color]
+      p.glow.fillColor = color
+      p.glow.shadowColor = color
+      p.taskName.foregroundColor = color
+      p.taskName.backgroundColor = NSColor(white: 0.08, alpha: 0.96).cgColor
+      p.taskName.string = job["label"] as? String
+      p.taskName.isHidden = false
+      let origin = stage.startPoint()
+      view.place(CGPoint(x: origin.x - 60, y: origin.y - CGFloat(i)*36))
+      view.show()
+      workers[id] = view
+    }
+  }
   var lastEscape = Date.distantPast
   var ended = false        // "end" received (and nothing since)
   var inputClosed = false  // stdin closed
@@ -1073,6 +1103,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
     panel.setFrame(frame, display: false)
     stage.frame = NSRect(origin: .zero, size: frame.size)
     stage.fit(frame)
+    for view in workers.values { view.frame = stage.bounds; view.fit(frame) }
   }
 
   func applicationDidChangeScreenParameters(_ notification: Notification) {
@@ -1081,6 +1112,8 @@ final class Overlay: NSObject, NSApplicationDelegate {
 
   func handle(_ e: [String: Any]) {
     let ev = e["ev"] as? String ?? ""
+    if ev == "workers" { roster(e["jobs"] as? [[String:Any]] ?? []); return }
+    let stage: Stage = (e["worker"] as? String).flatMap { workers[$0] } ?? self.stage
     if let w = screenRect(e["window"]) { stage.windowRect = w }
     let state = (e["state"] as? String).flatMap(Mood.init(rawValue:))
     let starts = ["status", "step", "aim", "click", "at"].contains(ev)

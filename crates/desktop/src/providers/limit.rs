@@ -237,6 +237,7 @@ pub(crate) struct Budget {
     until: Option<Instant>,
     remaining: Option<f64>,
     unknown: bool,
+    pool: String,
 }
 
 impl Budget {
@@ -250,10 +251,14 @@ impl Budget {
         Self {
             until: seconds.and_then(|s| now.checked_add(Duration::from_secs(s))),
             remaining: price.and_then(dollars),
-            unknown: false,
+            unknown: false, pool:String::new(),
         }
     }
     pub(super) fn charge(&mut self, cost: Option<f64>) {
+        if !self.pool.is_empty() {
+            let n = cost.filter(|n| n.is_finite() && *n >= 0.).unwrap_or(f64::NAN);
+            if balance(&self.pool,None,n).is_err() { self.unknown = true; }
+        }
         if let Some(left) = &mut self.remaining {
             if let Some(n) = cost.filter(|n| n.is_finite() && *n >= 0.) {
                 *left -= n;
@@ -264,6 +269,7 @@ impl Budget {
         }
     }
     fn check(&self, now: Instant) -> Result<()> {
+        if !self.pool.is_empty() { balance(&self.pool,None,0.)?; }
         if self.until.is_some_and(|t| now >= t) { return Err("Task time limit reached.".into()); }
         if self.unknown { return Err("Stopped because the provider did not report a cost for this task.".into()); }
         if self.remaining.is_some_and(|n| n <= 0.) { return Err("Task API spending limit reached.".into()); }
@@ -300,4 +306,61 @@ fn long_task_zero_budget() {
     for request in ["Sort rows, API budget $0.00", "Sort rows, spend at most 0 dollars on API calls"] {
         assert!(Budget::new(request, now).check(now).is_err());
     }
+}
+
+pub(crate) fn limited(text: &str) -> bool { Budget::new(text,Instant::now()).remaining.is_some() }
+
+// A fixed-size balance. Reopen under the lock on every check and every charge.
+fn balance(id: &str, initial: Option<f64>, cost: f64) -> Result<f64> {
+    use std::io::{Read, Write, Seek};
+    let fail = "Could not check the shared API budget.";
+    if id.is_empty() || id.len()>50 || !id.bytes().all(|b| b.is_ascii_digit()) { return Err(fail.into()); }
+    let mut file = crate::engine::acting_lock::balance_file(&format!("parts-{id}.lock"),initial.is_some()).map_err(|_|fail)?;
+    let mut bytes = [0;8];
+    let left = match initial {
+        Some(n) if file.metadata().map_err(|_| fail)?.len()==0 => n,
+        Some(_) => return Err(fail.into()),
+        None => { file.read_exact(&mut bytes).map_err(|_| fail)?; f64::from_le_bytes(bytes) }
+    };
+    let next = left-cost;
+    if initial.is_some() || cost != 0. {
+        file.rewind().and_then(|_| file.write_all(&next.to_le_bytes())).map_err(|_| fail)?;
+    }
+    if !next.is_finite() || next <= cost*1e-10 { return Err("Task API spending limit reached.".into()); }
+    Ok(next)
+}
+
+pub(crate) fn pool() -> Result<String> {
+    let state = crate::agent::private_flag();
+    let budget = state.budget.lock().unwrap();
+    budget.check(Instant::now())?;
+    let Some(n) = budget.remaining else { return Ok(String::new()) };
+    let id = format!("{}{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    balance(&id,Some(n),0.)?;
+    Ok(id)
+}
+
+pub(crate) fn join_pool(id: String) -> Result<()> {
+    if !id.is_empty() {
+        balance(&id,None,0.)?;
+        crate::agent::private_flag().budget.lock().unwrap().pool = id;
+    }
+    Ok(())
+}
+
+#[test]
+fn workers_same_budget() {
+    use crate::providers::limit::*;
+    let _task = task("Find fares and check weather, API budget $1");
+    let pool = pool().unwrap();
+    let charge = |amount| {
+        let state = std::sync::Arc::new(crate::agent::TaskState::default());
+        let _scope = crate::agent::Privacy::enter(&state,false);
+        let _child = task("check weather");
+        join_pool(pool.clone()).unwrap();
+        state.budget.lock().unwrap().charge(Some(amount));
+    };
+    charge(0.4);
+    charge(0.6);
+    assert!(join_pool(pool).is_err());
 }

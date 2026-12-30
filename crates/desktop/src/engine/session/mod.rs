@@ -757,6 +757,7 @@ pub struct Session {
     pub yield_to_user: bool,
     pub demo: bool,
     /// What the person typed or said; a site named in it opens without asking.
+    pub(crate) division: crate::agent::parts::Division,
     pub user_request: String,
     pub(crate) ticket: Option<std::path::PathBuf>,
     pub(crate) needs_access: bool,
@@ -1099,7 +1100,7 @@ impl Session {
             consent_per_app: false,
             yield_to_user: false,
             demo,
-            user_request: String::new(), ticket: None, needs_access: false,
+            division: Default::default(), user_request: String::new(), ticket: None, needs_access: false,
             games: vec![],
             onward: vec![],
             closing: false,

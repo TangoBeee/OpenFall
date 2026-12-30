@@ -63,6 +63,17 @@ struct Line {
 /// The one that is open now, for whoever moves the pointer without a `Show` at hand.
 static LINE: Mutex<Option<Line>> = Mutex::new(None);
 
+static COLOUR: Mutex<Option<Value>> = Mutex::new(None);
+
+pub(crate) fn colour(data:&str) {
+    let Ok((task,rgb)) = serde_json::from_str::<(String,[u8;3])>(data) else { return };
+    let event = json!({"ev":"colour","task":task,"rgb":rgb});
+    let mut current = COLOUR.lock().unwrap();
+    if current.as_ref()==Some(&event) { return; }
+    *current=Some(event.clone());
+    if let Some(line) = LINE.lock().unwrap().as_ref() { line.send(event); }
+}
+
 impl Line {
     fn held(&self) -> std::sync::MutexGuard<'_, Option<ChildStdin>> { self.input.lock().unwrap_or_else(|e| e.into_inner()) }
     /// Somebody looks.
@@ -196,6 +207,7 @@ impl Show {
     }
     fn open(child: Option<Child>, line: Line, pace: Option<Duration>) -> Self {
         *LINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(line.clone());
+        if let Some(event) = COLOUR.lock().unwrap().clone() { line.send(event); }
         Self::on(child, line, pace)
     }
     fn send(&mut self, v: Value) {

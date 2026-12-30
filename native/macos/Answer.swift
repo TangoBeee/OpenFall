@@ -125,7 +125,13 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
   /// It speaks just now, and the microphone hears it.
   var on: Bool { then != nil }
 
+  #if CHECK_UI
+  var lastSpoken = ""
+  #endif
   func say(_ text: String, then: @escaping () -> Void) {
+    #if CHECK_UI
+    lastSpoken = text
+    #endif
     stop()
     self.then = then
     turn += 1
@@ -184,7 +190,7 @@ extension Composer {
   /// A step needs the person's word: the question is shown, and spoken when they talk with Openfall.
   func wonder(_ json: String) {
     guard let v = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any], let n = v["n"] as? Int, let raw = v["question"] as? String else { return }
-    let question = running.count > 1 ? owner.map { $0.label + ". " + raw } ?? raw : raw
+    let question = running.count > 1 || owner?.group != nil ? owner.map { $0.label + ". " + raw } ?? raw : raw
     let until = offered ? max(heardAt + ListeningCues.lifetime, now + 2) : now - lastOfferEnd <= 2 ? now + 2 : -Double.infinity
     leaveOffer()
     asking = Asking(n: n, question: raw, offerUntil: until)
@@ -249,6 +255,7 @@ extension Composer {
     if speaker.on { return true }
     guard let q = asking, now >= q.since else { return false }
     if ([said] + others).contains(where: { isVoiceShortcut(Ear.bare($0)) }) { return true }
+    if Destination.words(Ear.bare(said)).first == "stop" && running.count + backlog.count > 1 { return false }
     if Answer.leaveRunning(said, running.count) { return true }
     if ["meanwhile","separately"].contains(Destination.words(Ear.bare(said)).first ?? "") { return false }
     let age = now - q.since, named = ([said] + others).contains(where: Ear.named), busy = moment.busy
@@ -297,6 +304,7 @@ extension Composer {
     guard let q = asking, !text.isEmpty else { return }
     field.stringValue = ""
     guard !isVoiceShortcut(Ear.bare(text)) else { return }
+    if Destination.words(Ear.bare(text)).first == "stop" { route(Ear.bare(text), spoken: false); return }
     switch Answer.of(text, q.question) {
     case .unclear?: break
     case let answer?: decide(answer, typed: true)

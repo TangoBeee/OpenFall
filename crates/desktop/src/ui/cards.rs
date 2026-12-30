@@ -22,6 +22,7 @@ pub struct LiveCard {
     pub step: String,
     pub url: String,
     pub frame_jpeg: Option<Vec<u8>>,
+    pub cursor: Option<[u16;2]>,
     pub frame_hash: u64,
     pub last_frame_ms: u64,
     pub state: CardState,
@@ -37,6 +38,7 @@ impl LiveCard {
             step,
             url: String::new(),
             frame_jpeg: None,
+            cursor: None,
             frame_hash: 0,
             last_frame_ms: 0,
             state,
@@ -48,6 +50,7 @@ impl LiveCard {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CardEvent {
+    Cursor { id:String, point:[u16;2] },
     Start { id: String, title: String, step: String },
     Update { id: String, step: String, url: String, frame_jpeg: Option<Vec<u8>> },
     Paused { id: String, url: String },
@@ -78,6 +81,7 @@ pub fn parse_wire(line: &str) -> Option<CardEvent> {
             title: v["title"].as_str().unwrap_or("Background task").to_owned(),
             step: v["step"].as_str().unwrap_or("Starting…").to_owned(),
         }),
+        "cursor" => Some(CardEvent::Cursor { id, point:[(v["x"].as_f64()?*1000.) as u16,(v["y"].as_f64()?*1000.) as u16] }),
         "update" => {
             let frame_jpeg = v["frame"]
                 .as_str()
@@ -168,6 +172,11 @@ impl CardDeck {
     /// Apply an engine event. Returns `true` when visible card state or frame changed.
     pub fn apply(&mut self, event: CardEvent, now_ms: u64) -> bool {
         match event {
+            CardEvent::Cursor { id, point } => {
+                let Some(card) = self.cards.iter_mut().find(|c| c.id==id) else { return false };
+                card.cursor = Some(point);
+                true
+            }
             CardEvent::Start { id, title, step } => {
                 if let Some(c) = self.cards.iter_mut().find(|c| c.id == id) {
                     c.title = title;

@@ -23,6 +23,8 @@ pub mod cart;
 pub mod craft;
 pub(crate) mod diary;
 pub(crate) mod each;
+pub(crate) mod parts;
+mod items;
 pub mod early;
 pub mod early_arrange;
 pub mod opening;
@@ -269,6 +271,11 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         chrono::Local::now().format("%A %-d %B %Y, %H:%M"),
         warning(&view)
     );
+    if (session.steps,session.deeds) != session.division.begun || session.ahead.is_some() {
+        session.division.candidates.clear();
+        session.division.items = None;
+    }
+    session.division.prompt(&mut prompt, &all_rows);
     if let Some(line) = cleared.take() { let at = prompt.find("\n\nNow: ").unwrap_or(prompt.len()); prompt.insert_str(at, &format!("\n{line}")); }
     if !session.recent_apps.is_empty() {
         prompt = format!("Apps used just before, oldest first (context only): {}\n{prompt}", session.recent_apps);
@@ -702,6 +709,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         // The last step took what was written out of its field, on a page the model had seen.
         let mut off = false;
         let mut handle = |line: &str, session: &mut Session, feedback: &mut Vec<String>, live: Option<&mut dyn Model>| -> Result<()> {
+            if session.division.ready.is_some() || session.division.proposed(line) { return Ok(()); }
             if let Some(plan) = if session.mode == Mode::Run && !session.unconfirmed && !show_only && !session.coaching() { later::written(line, request, chrono::Local::now()) } else { None } {
                 parsed_any = true;
                 if halted || finish.is_some() { return Ok(()); }
@@ -1535,6 +1543,15 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     if stream.accept(&line)? { for part in each::parts(&line) { handle(part, session, &mut feedback, None)?; } }
                 }
             }
+            if session.division.ready.is_some() {
+                let result = parts::dispatch(session, gate)?;
+                if let Some(first) = session.division.first.take().filter(|x| !x.is_empty()) {
+                    return plan_inner(session, gate, &first, model, recording);
+                }
+                return Ok(result);
+            }
+            session.division.candidates.clear();
+            session.division.items = None;
             if !broke { stream.complete()?; }
         }
         parsed_any |= broke;

@@ -98,6 +98,7 @@ impl Session {
         self.desk.open(name)?;
         self.taken_over(Some(name), gate)?;
         self.first_look(None, gate)?;
+        self.own_window(gate)?;
         let mut v = self.view();
         v["verified"] = json!(true);
         self.last_act = Some(Instant::now());
@@ -349,8 +350,13 @@ impl Session {
         }
         // Know the browser by name even when it is the default one: the person may be in
         // another app by the time its window comes.
+        #[cfg(feature = "realtime")]
+        if self.division.public && app.is_none() && !named && !self.browser_named && !self.background && !self.private_task && !self.placed()
+            && browser.as_deref().map_or_else(|| crate::browser::web::default_browser().is_some(), |b| crate::browser::web::executable(b).is_some()) {
+            self.enable_background(&self.user_request.clone());
+        }
         let window = browser.clone().or_else(|| self.desk.default_browser().and_then(|b| self.desk.resolve(&b).ok()));
-        if let Some(b) = window.as_deref() {
+        if let Some(b) = window.as_deref().filter(|_| !self.background) {
             crate::keep_out::rules().app(b)?;
             if let Some(v) = self.stay(b, &site, gate)? { return Ok(v); }
             // A tab that was only read in is led on to the next site: no row of left-over tabs.

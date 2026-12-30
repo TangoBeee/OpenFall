@@ -10,6 +10,7 @@ on:
       - 'scripts/check-site.py'
       - '.github/workflows/site.yml'
   pull_request:
+    branches: [main]
     paths: *site
   workflow_dispatch:
 
@@ -23,6 +24,8 @@ concurrency:
 jobs:
   check:
     name: Check
+    # Nothing runs for another branch, also when somebody starts it by hand.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

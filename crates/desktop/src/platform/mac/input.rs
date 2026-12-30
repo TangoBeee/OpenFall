@@ -367,6 +367,20 @@ impl Native {
             }
         }
     }
+    /// Does this stand in the last column of a file window, the one about the chosen file? The names to choose from lie in lists.
+    fn previewed(&self, i: usize) -> bool {
+        let up = |e: &Element| e.get("AXParent").and_then(Element::from);
+        let mut at = self.handles.get(i).and_then(|(e, _)| up(e));
+        for _ in 0..4 {
+            let Some(e) = at else { return false };
+            match e.string("AXRole").as_deref() {
+                Some("AXBrowser") => return true,
+                Some("AXScrollArea" | "AXGroup") if !truth(&e.get("AXSelected")) => at = up(&e),
+                _ => return false,
+            }
+        }
+        false
+    }
     fn tell_path(&mut self, path: &str, had: Option<&std::collections::HashSet<String>>, gate: &dyn Gate) -> Result<()> {
         load_layout();
         // Presses that go this way count like a keyboard's: any beyond our own are the person's.
@@ -402,8 +416,15 @@ impl Native {
             let _turn = self.guard(Input::Keyboard)?;
             press(self, char_code('g').ok_or("No key for g")?, 0x100000 | 0x20000, &[])?;
         }
-        let key = picker_wait(self, gate, |nodes| nodes.iter().find(|n| n.focused && n.edit && n.enabled && !n.toolbar && !old.contains(&n.key)
-            && !crate::engine::risk::secret(n)).map(|n| n.key.clone()))?;
+        // The system names that field itself, in every language. In a browser it does not look like part of the page.
+        let began = Instant::now();
+        let key = loop {
+            let (i, key) = picker_wait(self, gate, |nodes| nodes.iter().enumerate().find(|(_, n)| n.focused && n.edit && n.enabled && !old.contains(&n.key)
+                && !crate::engine::risk::secret(n)).map(|(i, n)| (i, n.key.clone())))?;
+            if self.file_field(i, true) { break key; }
+            if began.elapsed() > Duration::from_secs(3) { return Err("The field for the folder did not come up.".into()); }
+            gate.sleep(Duration::from_millis(35))?;
+        };
         let mut chars = path.chars().peekable();
         let mut first = true;
         while first || chars.peek().is_some() {
@@ -433,10 +454,22 @@ impl Native {
             return self.rebind_window();
         };
         let file = std::path::Path::new(path).file_name().and_then(|f| f.to_str()).ok_or("Missing filename")?;
-        picker_wait(self, gate, |nodes| picker_selected(nodes, &key, file, had).then_some(()))?;
+        let began = Instant::now();
+        loop {
+            // In columns, the last one shows the file that is chosen and nothing else.
+            let there = picker_wait(self, gate, |nodes| if picker_selected(nodes, &key, file, had) { Some(None) } else {
+                nodes.iter().position(|n| n.role == "text" && n.name == file && !had.contains(&n.key)).filter(|_| !nodes.iter().any(|n| n.key == key)).map(Some)
+            })?;
+            if there.is_none_or(|i| self.previewed(i)) { break; }
+            if began.elapsed() > Duration::from_secs(3) { return Err("Could not verify the file selection.".into()); }
+            gate.sleep(Duration::from_millis(35))?;
+        }
         let _turn = self.keys_follow()?;
-        if crate::engine::acting_lock::shared() && !picker_selected(&self.read()?, &key, file, had) {
-            return Err("File selection changed.".into());
+        if crate::engine::acting_lock::shared() {
+            let nodes = self.read()?;
+            if !picker_selected(&nodes, &key, file, had) && !nodes.iter().enumerate().any(|(i, n)| n.role == "text" && n.name == file && self.previewed(i)) {
+                return Err("File selection changed.".into());
+            }
         }
         press(self, 36, 0, &[])
     }

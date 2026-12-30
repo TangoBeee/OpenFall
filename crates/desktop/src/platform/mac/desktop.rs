@@ -94,7 +94,9 @@ impl Desktop for Native {
     fn let_in(&mut self, app: &str) -> bool { install::let_in(app) }
     fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { let all = resume::find(stop); all.into_iter().enumerate().map(|(i, p)| { let t = if i == 0 { resume::text(&p, stop) } else { String::new() }; (p, t) }).collect() }
     fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.give_path(path, had, gate) }
-    fn names_saved_file(&self, index: usize) -> bool { self.handles.get(index).is_some_and(|(e, _)| e.string("AXIdentifier").as_deref() == Some("saveAsNameTextField")) }
+    fn file_field(&self, index: usize, path: bool) -> bool {
+        self.handles.get(index).is_some_and(|(e, _)| e.string("AXIdentifier").as_deref() == Some(if path { "PathTextField" } else { "saveAsNameTextField" }))
+    }
     fn save_folder(&mut self, folder: &str, gate: &dyn Gate) -> Result<bool> { self.go_to_folder(folder, gate).map(|_| true) }
     fn install(&mut self, file: &std::path::Path, stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { install::install(file, std::path::Path::new("/Applications"), stop) }
     fn command_line(&mut self, job: &crate::engine::shell::Job, stop: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> {

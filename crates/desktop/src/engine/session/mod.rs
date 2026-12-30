@@ -410,8 +410,8 @@ pub trait Desktop {
     fn pick_in_system_picker(&mut self, _path: &std::path::Path, _gate: &dyn Gate) -> Result<Option<bool>> { Ok(None) }
     /// The system's window to choose a file is open: tell it where the file is, and take it.
     fn path_for_window(&mut self, path: &str, had: &HashSet<String>, gate: &dyn Gate) -> Result<()> { upload::choose(self, path, had, gate) }
-    /// Is this the field for the name in the system's window to save a file?
-    fn names_saved_file(&self, _index: usize) -> bool { false }
+    /// Is this the field for the name in the system's window to save a file, or (`path`) the one for a path in its file windows?
+    fn file_field(&self, _index: usize, _path: bool) -> bool { false }
     /// The system's window to save a file is open: go to this folder in it. False where its name field takes a whole path.
     fn save_folder(&mut self, _folder: &str, _gate: &dyn Gate) -> Result<bool> { Ok(false) }
     /// The system asks whether this app, new here, may be opened: say yes. False while it does not ask.

@@ -154,7 +154,7 @@ impl Desktop for Hybrid {
     fn ensure_resume(&mut self, gate: &dyn Gate) -> Result<()> { self.native.ensure_resume(gate) }
     fn pick_in_system_picker(&mut self, path: &std::path::Path, gate: &dyn Gate) -> Result<Option<bool>> { self.native.pick_in_system_picker(path, gate) }
     fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.native.path_for_window(path, had, gate) }
-    fn names_saved_file(&self, index: usize) -> bool { !self.in_browser() && !self.background && self.native.names_saved_file(index) }
+    fn file_field(&self, index: usize, path: bool) -> bool { !self.in_browser() && !self.background && self.native.file_field(index, path) }
     fn save_folder(&mut self, folder: &str, gate: &dyn Gate) -> Result<bool> { self.native.save_folder(folder, gate) }
     fn install(&mut self, file: &std::path::Path, stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { self.native.install(file, stop) }
     fn show(&mut self, what: &str) -> Result<()> {

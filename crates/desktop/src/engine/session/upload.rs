@@ -52,16 +52,20 @@ pub(crate) fn picker_selected(nodes: &[Node], key: &str, file: &str, had: &HashS
     nodes.iter().any(|btn| {
         if had.contains(&btn.key) || !btn.enabled || btn.role != "button"
             || !matches!(btn.name.trim(), "Open" | "Choose" | "Upload" | "Select") { return false; }
-        let dialog: Vec<&Node> = nodes.iter().filter(|n| !had.contains(&n.key) && !n.toolbar && n.layer == btn.layer).collect();
+        let dialog: Vec<&Node> = nodes.iter().filter(|n| !had.contains(&n.key) && (!n.toolbar || n.layer.is_some()) && n.layer == btn.layer).collect();
         let item = |n: &&Node| matches!(n.role.as_str(), "row" | "cell" | "listitem" | "item" | "text");
-        if dialog.iter().any(|n| item(n) && (n.focused || n.selected) && has_text(n, &exact)) { return true; }
+        // In a list the row is chosen, and the name is a text that lies inside it.
+        let in_chosen = |n: &Node| n.role == "text" && n.rect.is_some_and(|[x, y, w, h]| dialog.iter().any(|r| r.selected && matches!(r.role.as_str(), "row" | "cell")
+            && r.rect.is_some_and(|[a, b, c, d]| (a..=a + c).contains(&(x + w / 2.0)) && (b..=b + d).contains(&(y + h / 2.0)))));
+        let chosen = |n: &&Node| item(n) && (n.focused || n.selected || in_chosen(n));
+        if dialog.iter().any(|n| chosen(n) && has_text(n, &exact)) { return true; }
         let Some(st) = stem else { return false };
         let prefix = format!("{st}.");
         // Stem-only matches only apply when extensions are hidden and no sibling shares that stem.
         let stem_matches = |s: &str| s == st;
         if dialog.iter().any(|n| has_text(n, &|s| s.starts_with(&prefix))) { return false; }
         let conflicting = dialog.iter().filter(|n| has_text(n, &stem_matches)).count();
-        conflicting == 1 && dialog.iter().any(|n| item(n) && (n.focused || n.selected) && has_text(n, &stem_matches))
+        conflicting == 1 && dialog.iter().any(|n| chosen(n) && has_text(n, &stem_matches))
     })
 }
 
@@ -113,7 +117,7 @@ pub(super) fn choose<D: Desktop + ?Sized>(desk: &mut D, path: &str, had: &HashSe
 impl Session {
     /// The name field of the system's window to save a file, while one is open.
     fn save_field(&self) -> Option<usize> {
-        self.nodes.iter().enumerate().filter(|(_, n)| n.edit && n.enabled && !n.toolbar && n.role == "textfield").take(20).map(|(i, _)| i).find(|&i| self.desk.names_saved_file(i))
+        self.nodes.iter().enumerate().filter(|(_, n)| n.edit && n.enabled && !n.toolbar && n.role == "textfield").take(20).map(|(i, _)| i).find(|&i| self.desk.file_field(i, false))
     }
     pub fn saving(&self) -> bool { self.save_field().is_some() }
     /// `fill <the name in a save window> "~/Documents/plan/list.pdf"`: its folder first, then the name.
@@ -186,7 +190,7 @@ impl Session {
         let path = path.strip_prefix(r"\\?\").unwrap_or(path);
         let dismiss = |s: &mut Self| {
             for _ in 0..2 {
-                if gate.waiting() || !s.desk.in_front() || s.again_now(gate).is_err() || !up(s) { break; }
+                if gate.waiting() || !s.desk.in_front() || s.again_now(gate).is_err() || !(up(s) || s.nodes.iter().enumerate().any(|(i, n)| n.edit && s.desk.file_field(i, true))) { break; }
                 if s.deliver(None, &Op::Key("escape".into())).is_err() { break; }
             }
             if s.desk.in_front() { let _ = s.again_now(gate); }
@@ -197,9 +201,9 @@ impl Session {
             return Err(err);
         }
         if let Some(plan) = self.editor.as_mut() { plan.imported(chosen); }
-        self.again_now(gate)?;
+        self.again_after_picker(gate)?;
         let begun = Instant::now();
-        while up(self) && begun.elapsed() < Duration::from_secs(3) { gate.sleep(Duration::from_millis(150))?; self.again_now(gate)?; }
+        while up(self) && begun.elapsed() < Duration::from_secs(3) { gate.sleep(Duration::from_millis(150))?; self.again_after_picker(gate)?; }
         if up(self) {
             dismiss(self);
             return Ok(self.outcome(&before, false, Some("The window to choose a file did not take it, check the dialog.".into())));
@@ -208,7 +212,7 @@ impl Session {
         let stem = name.rsplit_once('.').map_or(name.as_str(), |s| s.0).chars().take(12).collect::<String>().to_lowercase();
         let shows = |s: &Self| s.nodes.iter().any(|x| !x.toolbar && (x.name.to_lowercase().contains(&stem) || x.value.to_lowercase().contains(&stem)));
         let begun = Instant::now();
-        while !shows(self) && begun.elapsed() < Duration::from_secs(5) { gate.sleep(Duration::from_millis(200))?; self.again_now(gate)?; }
+        while !shows(self) && begun.elapsed() < Duration::from_secs(5) { gate.sleep(Duration::from_millis(200))?; self.again_after_picker(gate)?; }
         let ok = shows(self);
         Ok(self.outcome(&before, ok, (!ok).then(|| "The file was given; the page does not show its name yet. Look at it before you go on.".into())))
     }
@@ -279,6 +283,21 @@ mod tests {
         let mut sib = Node::new("r4", "row", "Snow.jpg", "");
         sib.layer = Some("dialog");
         assert!(picker_selected(&[open.clone(), exact, sib], "k", "Snow.png", &had));
+
+        // A browser's file window: outside the page, a chosen row without a name of its own, the name in a text on it.
+        let at = |k: &str, role: &str, name: &str, y: f64, w: f64| {
+            let mut n = Node::new(k, role, name, "");
+            (n.layer, n.toolbar, n.rect) = (Some("dialog"), true, Some([10.0, y, w, 20.0]));
+            n
+        };
+        let mut picked = at("p1", "row", "", 100.0, 400.0);
+        picked.selected = true;
+        let (mut sure, other_row) = (open.clone(), at("p2", "row", "", 120.0, 400.0));
+        sure.toolbar = true;
+        let (this, next) = (at("t1", "text", "Snow.png", 100.0, 60.0), at("t2", "text", "Rain.png", 120.0, 60.0));
+        let window = [sure, picked, other_row, this, next];
+        assert!(picker_selected(&window, "k", "Snow.png", &had));
+        assert!(!picker_selected(&window, "k", "Rain.png", &had));
 
         let mut go_field = Node::new("k", "textfield", "Go", "/home/Snow.png");
         go_field.focused = true;

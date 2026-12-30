@@ -365,6 +365,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if show_only { prompt.push_str("\nOnly point or draw on visible targets. Do not act. If missing, say so in done."); }
     session.explaining = session.mode == Mode::Run && !show_only && session.show.can_draw() && picture::on_screen(&guard_words(session, request));
     if session.explaining { prompt.push_str(picture::SHOWING); }
+    if session.mode == Mode::Run && crate::ui::tasks::opens_behind(&guard_words(session, request)) { prompt.push_str("\n(goto opens the page in their own browser without bringing it to the front. One goto and done, no look.)"); }
     if session.mode == Mode::Run && !show_only && !guard::asks(request) { prompt.push_str("\n\nNothing has been done yet. What you write now is done as you write it: begin with the first command."); }
     else if session.mode == Mode::Run && !show_only && guard::of_the_computer(&guard_words(session, request)) { prompt.push_str("\n\n(This is about the computer or the files on it, not about the app in front. Find it out with run, now; then answer with done.)"); }
     // A request that goes on, such as "keep replying": what it waits for, whether something came for it yet, and

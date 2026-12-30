@@ -262,6 +262,24 @@ impl Session {
         Ok(())
     }
 
+    /// A file window that closes gives way to the window it belonged to: the same app, taken hold of anew.
+    pub(super) fn again_after_picker(&mut self, gate: &dyn Gate) -> Result<()> {
+        let began = std::time::Instant::now();
+        loop {
+            match self.again_now(gate) {
+                Err(_) if !gate.waiting() && self.desk.in_front() && began.elapsed() < std::time::Duration::from_secs(2) => {
+                    gate.check()?;
+                    self.desk.rebind()?;
+                    let live = self.desk.instance()?;
+                    self.check_place(live.as_ref())?;
+                    if self.instance.as_ref().zip(live.as_ref()).is_some_and(|(a, b)| a.window_moved(b)) { self.instance = live; }
+                    gate.sleep(std::time::Duration::from_millis(40))?;
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// A named switch must report its state. A plain button with the same name makes it ambiguous.
     pub fn named_switch(&self, name: &str) -> Option<usize> {
         if self.truncation.truncated || name.is_empty() { return None; }

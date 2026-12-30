@@ -18,7 +18,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 // A newer Openfall: looked for once a day, fetched and put in after one press. The engine checks that it
@@ -31,6 +34,7 @@ final class Update {
     static volatile boolean busy;
     private static volatile boolean looking;
     private static volatile String where;
+    private static volatile Intent pending;
 
     private static SharedPreferences prefs(Context c) { return c.getSharedPreferences("setup",0); }
 
@@ -46,17 +50,20 @@ final class Update {
     static String ready(Context c) { return prefs(c).getString("update_tag",""); }
 
     static void look(Session s, boolean now) {
-        if (looking || busy || !on(s.app) || !now && Endpoint.preview()) return;
+        if (looking || busy || !now && Endpoint.preview() || !on(s.app) && where != null && ready(s.app).isEmpty()) return;
         looking = true;
         new Thread(() -> {
+            boolean changed = false;
             try {
+                boolean fresh = where == null;
                 String from = where(s);
+                if (fresh && !from.isEmpty()) changed = true;
                 SharedPreferences prefs = prefs(s.app);
                 String known = prefs.getString("update_tag","");
                 // After it was put in, it is not newer any more.
-                if (!known.isEmpty() && !newer(s,known)) { prefs.edit().remove("update_tag").apply(); known = ""; }
+                if (!known.isEmpty() && !newer(s,known)) { prefs.edit().remove("update_tag").apply(); known = ""; problem = ""; changed = true; }
                 long age = System.currentTimeMillis() - prefs.getLong("update_asked",0);
-                if (from.isEmpty() || !now && age >= 0 && age < DAY) return;
+                if (!on(s.app) || from.isEmpty() || !now && age >= 0 && age < DAY) return;
                 // Written down before asking, so that a failure is not repeated all day either.
                 prefs.edit().putLong("update_asked",System.currentTimeMillis()).apply();
                 ByteArrayOutputStream page = new ByteArrayOutputStream();
@@ -64,12 +71,21 @@ final class Update {
                 JSONObject release = new JSONObject(new String(page.toByteArray(),StandardCharsets.UTF_8));
                 String tag = release.getString("tag_name");
                 // A release may be without an app for phones.
-                if (tag.equals(known) || !release.getJSONArray("assets").toString().contains("\"" + FILE + "\"") || !newer(s,tag)) return;
+                if (tag.length() > 64 || tag.equals(known) || !hasAsset(release.optJSONArray("assets")) || !newer(s,tag)) return;
                 prefs.edit().putString("update_tag",tag).apply();
+                changed = true;
                 tell(s.app,tag);
             } catch (Exception offline) { }
-            finally { looking = false; s.ui.post(() -> redraw(s)); }
+            finally { looking = false; if (changed) s.ui.post(() -> redraw(s)); }
         }).start();
+    }
+    private static boolean hasAsset(JSONArray assets) {
+        if (assets == null) return false;
+        for (int i = 0; i < assets.length(); i++) {
+            JSONObject a = assets.optJSONObject(i);
+            if (a != null && FILE.equals(a.optString("name"))) return true;
+        }
+        return false;
     }
     private static boolean newer(Session s, String tag) throws Exception { return s.setting("update","newer",tag).equals("true"); }
 
@@ -89,20 +105,41 @@ final class Update {
     static String name(String tag) { return tag.startsWith("v") ? tag.substring(1) : tag; }
 
     private static void load(String url, OutputStream out, long most) throws IOException {
-        HttpURLConnection c = Endpoint.open(url);
-        try {
-            c.setConnectTimeout(15000);
-            c.setReadTimeout(30000);
-            c.setRequestProperty("User-Agent","Openfall");
-            if (c.getResponseCode() != 200) throw new IOException("status");
-            try (InputStream in = c.getInputStream()) {
-                byte[] part = new byte[65536];
-                for (int n; (n = in.read(part)) != -1;) {
-                    if ((most -= n) < 0) throw new IOException("size");
-                    out.write(part,0,n);
+        for (int hop = 0; hop < 6; hop++) {
+            HttpURLConnection c = Endpoint.open(url);
+            try {
+                c.setInstanceFollowRedirects(false);
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(30000);
+                c.setRequestProperty("User-Agent","Openfall");
+                int code = c.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String next = c.getHeaderField("Location");
+                    if (next == null || next.isEmpty()) throw new IOException("redirect");
+                    URI resolved;
+                    try { resolved = new URI(url).resolve(next); }
+                    catch (IllegalArgumentException | URISyntaxException bad) { throw new IOException("redirect"); }
+                    if (!"https".equalsIgnoreCase(resolved.getScheme())) throw new IOException("scheme");
+                    url = resolved.toString();
+                    continue;
                 }
-            }
-        } finally { c.disconnect(); }
+                if (code != 200) throw new IOException("status");
+                long expected = c.getContentLengthLong();
+                if (expected > most) throw new IOException("size");
+                long got = 0;
+                try (InputStream in = c.getInputStream()) {
+                    byte[] part = new byte[65536];
+                    for (int n; (n = in.read(part)) != -1;) {
+                        got += n;
+                        if (got > most) throw new IOException("size");
+                        out.write(part,0,n);
+                    }
+                }
+                if (expected >= 0 && got != expected) throw new IOException("short");
+                return;
+            } finally { c.disconnect(); }
+        }
+        throw new IOException("redirects");
     }
 
     /** Fetches, checks and hands it to Android, which asks the person the first time. */
@@ -111,16 +148,20 @@ final class Update {
         if (busy || tag.isEmpty()) return;
         busy = true;
         problem = "";
+        pending = null;
         redraw(s);
         new Thread(() -> {
             File dir = new File(s.app.getCacheDir(),"update");
             String failed = "The update could not be downloaded. Check the internet and try again.";
             try {
+                if (!newer(s,tag)) { prefs(s.app).edit().remove("update_tag").apply(); ended(s,""); return; }
                 String from = "https://github.com/" + where(s) + "/releases/download/" + tag + "/";
                 clear(dir);
                 if (!dir.mkdirs()) throw new IOException("room");
                 for (String name : new String[]{"Openfall-update.txt","Openfall-update.sig",FILE})
-                    try (OutputStream out = new FileOutputStream(new File(dir,name))) { load(from + name,out,200L << 20); }
+                    try (OutputStream out = new FileOutputStream(new File(dir,name))) {
+                        load(from + name,out,name.equals(FILE) ? 200L << 20 : 65536);
+                    }
                 failed = DAMAGED;
                 if (!s.setting("update","check",tag,dir.getPath()).equals("good")) throw new IOException("seal");
                 failed = "Android did not take the update.";
@@ -130,6 +171,13 @@ final class Update {
             finally { clear(dir); }
             if (!failed.isEmpty()) ended(s,failed);
         }).start();
+    }
+    static void resume(Main screen) {
+        Intent ask = pending;
+        if (ask == null || screen.isFinishing() || screen.isDestroyed()) return;
+        pending = null;
+        try { screen.startActivity(ask); }
+        catch (RuntimeException blocked) { ended(Session.get(screen),"Android did not take the update."); }
     }
     private static void clear(File dir) {
         File[] all = dir.listFiles();
@@ -168,8 +216,17 @@ final class Update {
             if (status == PackageInstaller.STATUS_SUCCESS) { ended(s,""); return; }
             if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
                 Intent ask = Build.VERSION.SDK_INT >= 33 ? intent.getParcelableExtra(Intent.EXTRA_INTENT,Intent.class) : intent.getParcelableExtra(Intent.EXTRA_INTENT);
-                try { c.startActivity(ask.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); ended(s,""); return; }
-                catch (RuntimeException blocked) { }
+                if (ask != null) {
+                    Main screen = s.screen;
+                    if (screen != null && !screen.isFinishing() && !screen.isDestroyed()) {
+                        try { screen.startActivity(ask); ended(s,""); return; }
+                        catch (RuntimeException blocked) { }
+                    } else {
+                        pending = ask;
+                        ended(s,"");
+                        return;
+                    }
+                }
             }
             ended(s,status == PackageInstaller.STATUS_FAILURE_ABORTED ? "" : status == PackageInstaller.STATUS_FAILURE_STORAGE ? "There is no room for the update."
                 : "Android did not take the update.");

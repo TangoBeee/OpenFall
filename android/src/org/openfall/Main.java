@@ -52,6 +52,7 @@ public final class Main extends Activity {
         if (state != null) {
             page = state.getInt("page",page);
             maker = Ai.values()[state.getInt("maker",0)];
+            updating = state.getBoolean("updating",false);
         }
         route(getIntent());
     }
@@ -93,6 +94,7 @@ public final class Main extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         out.putInt("page",page);
         out.putInt("maker",maker.ordinal());
+        out.putBoolean("updating",updating);
         super.onSaveInstanceState(out);
     }
 
@@ -119,8 +121,10 @@ public final class Main extends Activity {
         away = false;
         session.draw();
         session.linkedReady();
-        if (updating && getPackageManager().canRequestPackageInstalls()) Update.install(session);
+        boolean resumeUpdate = updating;
         updating = false;
+        if (resumeUpdate && getPackageManager().canRequestPackageInstalls()) update();
+        Update.resume(this);
         Update.look(session,false);
         if (new File(getFilesDir(),"linked.db").isFile()) loadLinks();
         if (page >= 8 && page != 12) loadEnginePage(null);
@@ -398,9 +402,13 @@ public final class Main extends Activity {
         // It ends what is going on here.
         if (session.running()) { Toast.makeText(this,"Finish the current task first.",Toast.LENGTH_SHORT).show(); return; }
         if (!getPackageManager().canRequestPackageInstalls()) {
-            updating = away = true;
-            Toast.makeText(this,"Allow Openfall to install its update.",Toast.LENGTH_LONG).show();
-            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,android.net.Uri.parse("package:"+getPackageName())));
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,android.net.Uri.parse("package:"+getPackageName())));
+                updating = away = true;
+                Toast.makeText(this,"Allow Openfall to install its update.",Toast.LENGTH_LONG).show();
+            } catch (ActivityNotFoundException | SecurityException unavailable) {
+                Toast.makeText(this,"Open this switch in Android settings.",Toast.LENGTH_LONG).show();
+            }
             return;
         }
         Update.install(session);

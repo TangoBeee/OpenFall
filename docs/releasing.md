@@ -5,7 +5,7 @@ Everything goes online from `main`, by itself. What happens depends on what a pu
 | Changed | What runs | Result |
 |---|---|---|
 | `site/` | [Website](../.github/workflows/site.yml) | Checked, then put online at openfall.app. The app is not built. |
-| `crates/`, `native/`, `packaging/`, `scripts/`, Cargo files | [App](../.github/workflows/app.yml) | Tested on Mac, Windows and Linux, built there, and published as the next version. |
+| `android/`, `crates/`, `native/`, `packaging/`, `scripts/`, Cargo files | [App](../.github/workflows/app.yml) | Tested on Mac, Windows and Linux, built there, and published as the next version. |
 | Both | Both | Both |
 | Only texts such as the README or `docs/` | Nothing | |
 

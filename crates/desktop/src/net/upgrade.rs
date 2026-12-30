@@ -48,6 +48,9 @@ fn get(dir: &Path, tag: &str, key: &str, fetch: &dyn Fn(&str, &str, &Path) -> Re
     let (list, seal, file) = (dir.join(LIST), dir.join("Openfall-update.sig"), dir.join(FILE));
     fetch(tag, LIST, &list)?;
     fetch(tag, "Openfall-update.sig", &seal)?;
+    if fs::metadata(&list).map_or(true, |m| m.len() > 65536) || fs::metadata(&seal).map_or(true, |m| m.len() > 1024) {
+        return Err(DAMAGED.into());
+    }
     let want = fs::read(&list).ok().zip(fs::read_to_string(&seal).ok()).and_then(|(l, s)| promised(&l, &s, key, tag, FILE)).ok_or(DAMAGED)?;
     fetch(tag, FILE, &file)?;
     if sum(&file).map_err(|_| DAMAGED)? != want { let _ = fs::remove_file(file); return Err(DAMAGED.into()); }
@@ -195,10 +198,17 @@ mod tests {
         assert_eq!(run("v0.4.0", &key, &list, &good), (Ok(good.clone()), 3, true));
         // Another file under the same name is thrown away.
         assert_eq!(run("v0.4.0", &key, &list, b"something else"), (Err(DAMAGED.into()), 3, false));
-        // A changed list, another key, none at all, and an old list for a newer tag: not even downloaded.
-        for (tag, key, list) in [("v0.4.0", key.as_str(), list.replace("00", "11")), ("v0.4.0", &"ab".repeat(32), list.clone()), ("v0.4.0", "", list.clone()), ("v0.5.0", &key, list.clone())] {
+        // A changed list, another key, none at all, an old list for a newer tag, and an oversized list: not even downloaded.
+        for (tag, key, list) in [("v0.4.0", key.as_str(), list.replace("00", "11")), ("v0.4.0", &"ab".repeat(32), list.clone()), ("v0.4.0", "", list.clone()), ("v0.5.0", &key, list.clone()), ("v0.4.0", &key, "a".repeat(65537))] {
             assert_eq!(run(tag, key, &list, &good), (Err(DAMAGED.into()), 2, false));
         }
+        // An oversized signature file is also refused before downloading the app.
+        let dir = tempfile::tempdir().unwrap();
+        let big = "0".repeat(1025);
+        let got = get(dir.path(), "v0.4.0", &key, &|_, name, to| {
+            fs::write(to, if name == LIST { list.as_bytes() } else { big.as_bytes() }).map_err(|e| e.to_string())
+        });
+        assert_eq!(got, Err(DAMAGED.into()));
     }
 
     #[test]

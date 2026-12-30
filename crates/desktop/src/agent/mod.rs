@@ -1893,7 +1893,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 if !other_deed { lacks = Some(name.clone()); }
                 if !done && !other_deed && told_to_look == 0 && !guard::own_call(&text, request) {
                     // A question has its own rules for when it may be asked.
-                } else if session.emptied.len() < 2 && (told_to_look == 0 && searched == 0 || told_to_look < 2 && !looked_for) {
+                } else if !session.nowhere && session.emptied.len() < 2 && (told_to_look == 0 && searched == 0 || told_to_look < 2 && !looked_for) {
                     (told_to_look, looked_for, ending, aimed) = (told_to_look + 1, false, None, true);
                     feedback.push(format!("(before this counts: look around once for {}: search this site or app, scroll, or open the page where it would be. Another app opens with open \"App Name\". Is it not there either, end with done and say so in a few words. Press nothing else in its place.)", if other_deed { "a button that does just what was asked".into() } else { format!("{name:?}") }));
                 } else {
@@ -1955,8 +1955,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 next = Some((format!("web {:?}", guard::question(request)), "So it was looked up on the web. Answer from what that says."));
             // One that says there is no such thing, after it was told to look further, is no wrong "done".
             } else if done && !halted && !audited && unverified > 0 && turn > 0
-                // It has seen a whole turn go well since then, and then said so without another step.
-                && !(ran == 0 && failed + 2 <= turn) && !(searched > 0 && nothing) && session.mode == Mode::Run {
+                // A verified step worked after the failure, or it was already found nowhere on the page.
+                // With several parts, the step that worked may have been for another one.
+                && !(ran == 0 && failed + 2 <= turn && worked.0 > failed) && !(guard::parts(request) < 2 && !guard::many(request) && (did && failed < turn || ran == 0 && verified > 0 && worked.0 > failed)) && !(session.nowhere && ran == 0) && !(searched > 0 && nothing) && session.mode == Mode::Run {
                 // Runs with failed steps are where a wrong "done" comes from: check it once.
                 audited = true;
                 feedback.push(format!("(before this counts: some steps failed. The request was: {request:?}. If the elements below show that all of it is done, call done again with no steps; otherwise do the rest.)"));
@@ -1968,7 +1969,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             } else if done && !halted && unwon < 40 && guard::keeps_on(request) && !guard::won(&text) && !guard::enough_of_it(&session.user_request) && session.mode == Mode::Run && !gate.waiting() {
                 unwon += 1;
                 feedback.push("(done ignored: they want you to keep playing until you win, and nothing here says that you have. Go on playing, or start the next round.)".into());
-            } else if done && !halted && !sure && long && !(guard::several_games(request) && !session.games.is_empty()) && (guard::plays(request) || !nothing) && !(guard::ended(&text) && (session.rows().iter().any(|r| guard::ended(r)) || !session.endings().is_empty())) {
+            } else if done && !halted && !sure && long && !(guard::several_games(request) && !session.games.is_empty()) && (guard::plays(request) || !nothing)
+                && !(!guard::not_over(&text) && (session.rows().iter().any(|r| guard::shows_the_end(r)) || !session.endings().is_empty()) || guard::ended(&text) && session.rows().iter().any(|r| guard::ended(r))) {
                 sure = true;
                 feedback.push("(before this counts: is it over? Only a won, lost or drawn game, or what the request waits for, is the end. If the screen says so, call done again with no steps and quote it; otherwise go on.)".into());
             } else if done && !halted && left < 2 && session.mode == Mode::Run && guard::came_out_wrong(&text, request) {
@@ -1994,7 +1996,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             } else if done && !halted && !ordered && guard::wants_order(request) && session.deeds == deeds && guard::says_ordered(&text) && session.mode == Mode::Run {
                 ordered = true;
                 feedback.push("(done ignored: none of your steps placed an order. Open the cart and go on to checkout, and press the button that places the order: BY_ITSELF. If the elements show that the order is placed, call done again and quote that.)".replace("BY_ITSELF", if session.alone() { "it goes through at once" } else { "the person is asked by itself" }));
-            } else if done && !halted && !ordered && guard::wants_order(request) && (!guard::speaks_of_order(&guard::unheld(&text, request)) || guard::orders_later(&text)) && session.mode == Mode::Run {
+            } else if done && !halted && !ordered && guard::wants_order(request) && session.deeds == deeds && (!guard::speaks_of_order(&guard::unheld(&text, request)) || guard::orders_later(&text)) && session.mode == Mode::Run {
                 ordered = true;
                 feedback.push("(done ignored: the request is to buy it, not only to put it in the cart. Open the cart and go on to checkout, up to the button that places the order; then THEN.)".replace("THEN", if session.alone() { "press it" } else { "ask with the item and the total" }));
             } else if let Some(day) = guard::weekday(&text, chrono::Local::now().date_naive()).filter(|_| done && !halted && settled < 3 && guard::lacks_date(&text) && session.mode == Mode::Run) {
@@ -2014,7 +2016,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             } else if done && !halted && !show_only && !guard::wants_draw(request) && !guard::wants_preview(request) && marked && !did && !only_pointed && session.mode == Mode::Run && !guard::asks(request) {
                 only_pointed = true;
                 feedback.push(format!("(done ignored: pointing does not do the request ({request:?}). Perform the action now, or say why it cannot be done.)"));
-            } else if let Some(lead) = Some(session.leads_on()).filter(|lead| done && !halted && !show_only && session.mode == Mode::Run && !each.settled() && (lead.is_some() || !each.one_by_one())
+            } else if let Some(lead) = Some(session.leads_on()).filter(|lead| done && !halted && !show_only && session.mode == Mode::Run && !each.settled() && (lead.is_some() || !each.one_by_one() && !session.nowhere)
                 && (searched == 0 && guard::gave_up(&text) || searched < 3 && lead.is_some() && looked != Some(useful) && (guard::gave_up(&text) || guard::none(&text)))) {
                 (searched, looked, looked_for) = (searched + 1, Some(useful), false);
                 feedback.push(match lead {
@@ -2022,12 +2024,16 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     None if guard::of_the_computer(request) => "(not accepted: that says it was not found. Look on the computer first, with run: find or mdfind by name, ls, du. Only if that fails too, call done again.)".into(),
                     None => "(not accepted: that says it was not found. Look further first: search this site or app, scroll, open another page, or look it up with web \"what to look for\". Another app opens with open \"App Name\". Only if that fails too, call done again.)".into(),
                 });
-            } else if done && !halted && !idle && !tried && !show_only && session.mode == Mode::Run && (guard::parts(request) > 0 || request.split_whitespace().count() > 3) && !guard::asks(request) {
+            } else if done && !halted && !idle && !tried && !show_only && session.mode == Mode::Run && (guard::parts(request) > 0 || request.split_whitespace().count() > 3) && !guard::asks(request)
+                && !guard::already_set(request, &text, &session.rows()) && !guard::already_in_cart(request, &session.rows(), items) {
                 idle = true;
                 feedback.push(format!("(done ignored: nothing has been done yet. The request was: {request:?}. Do it now; only if the elements show that all of it is already so, call done again.)"));
-            } else if done && !halted && !carted && tried && !added && items > 0 && !guard::wants_order(request) && !nothing && session.mode == Mode::Run {
+            } else if done && !halted && !carted && tried && items > 0 && !guard::wants_order(request) && !nothing
+                && (!added && !guard::already_in_cart(request, &session.rows(), items) || items > 1 && guard::cart_short(&session.rows(), items))
+                && session.mode == Mode::Run {
                 carted = true;
-                feedback.push("(done ignored: nothing has been put in the cart yet. Find it and press its own Add button now. If the elements show it in the cart already, call done again.)".into());
+                feedback.push(if added { "(done ignored: the cart does not hold all of the requested items yet. Add the remaining ones now. If the elements show all of them in the cart already, call done again.)".into() }
+                    else { "(done ignored: nothing has been put in the cart yet. Find it and press its own Add button now. If the elements show it in the cart already, call done again.)".into() });
             // Words in a search field are no search yet: a list of suggestions looks much like results.
             } else if let Some(field) = (done && !halted && !unsearched && tried && session.mode == Mode::Run).then(|| guard::typed_only(request, &did_so(&log, &feedback))).flatten() {
                 unsearched = true;

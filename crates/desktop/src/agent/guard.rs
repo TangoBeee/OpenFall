@@ -465,7 +465,8 @@ pub fn pending(text: &str) -> bool {
         // "One stroke remains after the second was undone" is how it was wanted.
         || !words(&t).any(|w| matches!(w, "undid" | "undone" | "removed" | "deleted" | "erased" | "cleared")) && [" remain.", " remains.", " remain ", " remains; "].iter().any(|k| t.contains(k))
         || t.trim_end().trim_end_matches('.').ends_with(" so far") || t.contains(" so far;") || t.contains(" so far, ")
-        || [" remains in ", " no changes made", " remains to ", " is still visible", " are still visible", " is still open", " still to do", " still to be "].iter().any(|k| t.contains(k))
+        || [" remains in ", " remains to ", " is still visible", " are still visible", " is still open", " still to do", " still to be "].iter().any(|k| t.contains(k))
+        || !t.contains("already") && t.contains(" no changes made")
 }
 #[test]
 fn what_is_still_to_come_is_no_end() {
@@ -532,10 +533,18 @@ fn a_verdict_is_known() {
 /// The same without what it says was left alone since it was not meant: that is no part undone.
 pub fn spared(text: &str) -> String {
     let (mut t, mut kept) = (text.to_lowercase().replace('’', "'"), vec![]);
+    let already = t.contains("already");
     for cut in [" and ", " but ", ";", ",", ". ", "! ", "—", "(", ")", "\n"] { t = t.replace(cut, "\n"); }
     let alone = |part: &str| {
         let has = |k: &[&str]| words(part).any(|w| k.contains(&w));
-        has(&["untouched"]) || has(&["touch", "touched"]) && (part.contains("n't ") || has(&["not", "never"])) || has(&["left", "leave", "leaving"]) && has(&["alone", "unchanged", "out"])
+        let neg = part.contains("n't ") || has(&["not", "never", "no"]);
+        has(&["untouched"])
+            || has(&["touch", "touched"]) && neg
+            || has(&["left", "leave", "leaving"]) && has(&["alone", "unchanged", "out"])
+            || has(&["optional"]) && (neg || has(&["left", "blank", "empty", "skipped"]))
+            // "The first is already on, but I could not change the second" leaves something undone.
+            || already && neg && !has(&["could", "couldn't", "can", "can't", "cannot", "unable", "able", "failed"])
+                && (has(&["need", "another"]) || part.contains("have to") || has(&["change", "changed", "toggle", "toggled", "click", "press"]) && has(&["it", "anything", "them"]))
     };
     for part in t.lines() { if !alone(part) { kept.push(part); } }
     if kept.len() == t.lines().count() { text.to_string() } else { kept.join(", ") }
@@ -1281,11 +1290,76 @@ pub fn again(request: &str) -> bool {
     goes_on(request) || copies(request).is_some() || words(&r).any(|w| matches!(w, "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten" | "dozen" | "twice" | "both" | "couple" | "again" | "another" | "more" | "2" | "3" | "4" | "5" | "6" | "2x" | "3x" | "x2" | "x3"))
 }
 
+/// Do the elements already show the setting in the state the request asks for?
+pub fn already_set(request: &str, text: &str, rows: &[String]) -> bool {
+    if parts(request) > 1 || wants_text(request) || wants_cart(request) || wants_order(request) || wants_sent(request) { return false; }
+    let r = request.to_lowercase();
+    let off = words(&r).any(|w| matches!(w, "off" | "disable" | "stop" | "mute" | "desactiva" | "apaga" | "बंद"));
+    let on = !off && words(&r).any(|w| matches!(w, "on" | "enable" | "allow" | "activa" | "enciende" | "चालू"));
+    if !on && !off { return false; }
+    let want: Vec<String> = telling(request).into_iter().chain(telling(text)).map(|w| stem(&w)).collect();
+    let mut matched = false;
+    for row in rows {
+        let Some(role) = row.split_whitespace().nth(1) else { continue };
+        if !matches!(role, "switch" | "checkbox" | "radio") { continue; }
+        let Some(name) = row.split('"').nth(1) else { continue };
+        let named: Vec<String> = telling(name).into_iter().map(|w| stem(&w)).collect();
+        if named.is_empty() || !named.iter().all(|w| want.contains(w)) { continue; }
+        let is_on = row.contains("=\"on\"") || row.contains("=\"true\"") || row.contains("=\"checked\"") || row.contains("=\"selected\"");
+        let is_off = row.contains("=\"off\"") || row.contains("=\"false\"") || row.contains("=\"unchecked\"");
+        if on && !is_on || off && !is_off { return false; }
+        matched = true;
+    }
+    matched
+}
+
+/// Do the elements already show the requested item in the cart?
+pub fn already_in_cart(request: &str, rows: &[String], items: usize) -> bool {
+    if items > 1 || wants_order(request) { return false; }
+    let has_count = rows.iter().filter_map(|r| count(r)).any(|n| n >= 1);
+    let on_cart = rows.iter().any(|r| {
+        let l = r.to_lowercase();
+        l.contains("heading \"your cart\"") || l.contains("heading \"shopping cart\"") || l.contains("heading \"cart\"")
+            || Before::says(r).is_some()
+    });
+    if !has_count && !on_cart { return false; }
+    let want: Vec<String> = telling(request).into_iter().map(|w| stem(&w))
+        .filter(|w| !matches!(w.as_str(), "cart" | "kart" | "basket" | "bag" | "trolley" | "item" | "already" | "shop" | "store" | "add" | "put")).collect();
+    if want.is_empty() { return false; }
+    let in_cart_page = rows.iter().any(|r| {
+        let l = r.to_lowercase();
+        matches!(l.split_whitespace().nth(1), Some("button" | "link")) && (l.contains("\"remove\"") || l.contains("\"proceed to buy\"") || l.contains("\"checkout\""))
+    });
+    if !in_cart_page && !rows.iter().any(|r| Before::says(r).is_some()) { return false; }
+    // All that was asked for in one line: a red mug is no blue one.
+    let asked: Vec<String> = telling(request).into_iter().map(|w| stem(&w)).filter(|w| want.contains(w)).collect();
+    !asked.is_empty() && rows.iter().any(|r| {
+        let Some(role) = r.split_whitespace().nth(1) else { return false };
+        if !matches!(role, "text" | "link" | "heading") { return false; }
+        let name = r.split('"').nth(1).unwrap_or_default();
+        let low = name.to_lowercase();
+        if low.starts_with("cart") || low == "your cart" || low.contains("search") { return false; }
+        let there: Vec<String> = telling(name).iter().map(|w| stem(w)).collect();
+        // A size or a number is short, and tells one from the other.
+        let r = request.to_lowercase();
+        asked.iter().all(|w| there.contains(w)) && words(&r).filter(|w| w.chars().any(|c| c.is_ascii_digit())).all(|n| words(&low).any(|w| w == n))
+    })
+}
+
+/// Does the page show a cart count lower than the number of items requested?
+pub fn cart_short(rows: &[String], items: usize) -> bool {
+    items > 1 && rows.iter().filter_map(|r| count(r)).max().is_some_and(|n| n < items)
+}
+
 /// Is this a question about the screen, which is answered without doing anything?
 pub fn asks(request: &str) -> bool {
     let r = request.trim().to_lowercase();
-    r.ends_with('?') || ["what", "which", "who", "when", "where", "why", "how", "is", "are", "does", "do", "did", "tell", "read", "summarize", "summarise", "explain", "describe", "list", "show"]
-        .contains(&first(&r).as_str()) && !(first(&r) == "tell" && contacts(&r))
+    let hi_q = ["क्या", "कौन", "कब", "कहाँ", "क्यों", "कैसे", "कितना", "कितने", "कितनी"].iter().any(|k| r.contains(k))
+        && !["करो", "दो", "खोलो", "डालो", "भेजो", "हटाओ"].iter().any(|k| r.ends_with(k));
+    r.ends_with('?') || r.starts_with('¿') || hi_q
+        || ["what", "which", "who", "when", "where", "why", "how", "is", "are", "does", "do", "did", "tell", "read", "summarize", "summarise", "explain", "describe", "list", "show",
+            "qué", "cuál", "cuáles", "cuánto", "cuánta", "cuántos", "cuántas", "quién", "quiénes", "cuándo", "dónde", "cómo"]
+            .contains(&first(&r).as_str()) && !(first(&r) == "tell" && contacts(&r))
 }
 
 #[test]
@@ -1622,7 +1696,7 @@ fn last_question(text: &str) -> Option<&str> {
 /// "Reviewed it, looks fine. Should I approve it?" is no end where that is what was asked for.
 pub fn asks_leave(text: &str, request: &str) -> bool {
     // What it offers on top of that is a friendly end.
-    let more = |q: &str| words(&q.to_lowercase()).any(|w| matches!(w, "else" | "anything" | "next" | "also" | "too"));
+    let more = |q: &str| words(&q.to_lowercase()).any(|w| matches!(w, "else" | "anything" | "next" | "also" | "too") || !many(request) && !again(request) && matches!(w, "another" | "other" | "others"));
     !another_offered(text, request) && (goes_to_checkout(text, request) || last_question(text).is_some_and(|q| leave(q, request) && !more(q))
         || asks_for_it(text).is_some_and(|q| !more(q) && (leave(q, request) || leave(&format!("{} {q}", text.split(q).next().unwrap_or_default()), request))))
 }
@@ -2530,4 +2604,11 @@ pub fn asks_to_write_in_chat(request: &str) -> bool {
     let low = request.to_lowercase().replace('’', "'");
     let asked = words(&low).any(|w| matches!(w, "type" | "write" | "send" | "reply" | "respond" | "answer" | "message" | "text" | "chat" | "tell" | "say" | "ask" | "draft" | "comment" | "post" | "dm" | "ping" | "prompt" | "thank" | "greet" | "wish" | "inform" | "congratulate"));
     asked
+}
+#[test]
+fn already_so_does_not_hide_what_failed() {
+    let kept = |t: &str| spared(t).contains("second") || spared(t).contains("bluetooth") || spared(t).contains("Bluetooth");
+    assert!(kept("The first is already on, but I could not change the second."));
+    assert!(kept("Wi-Fi is already on, but I didn't change Bluetooth."));
+    assert!(!spared("Dark mode is already on, so I didn't need to toggle it.").contains("need"));
 }

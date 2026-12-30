@@ -66,6 +66,9 @@ pub struct Each {
     deeds: usize,
     /// The same button, pressed for one thing after the other: its kind, its name, and what it stood beside.
     pressed: Vec<(String, String, Vec<String>)>,
+    pressing: Option<(String, String, String)>,
+    /// How many such buttons stood beside the same words when the first of them was pressed.
+    twins: Vec<(String, String, usize)>,
     /// What does not fit on the one in front.
     snag: Option<String>,
     /// How many were left when the end was refused, and what was told last.
@@ -557,12 +560,17 @@ impl Each {
             if self.enough(i) && matches!(step, Step::Open { .. } | Step::Goto { .. }) { self.whole = true; }
             else { self.mark = session.moves(step, &self.all[i].to); self.odd = self.mark.is_none(); }
         }
+        self.pressing = None;
         if let (Step::Click { id, .. }, None) = (step, self.going) {
             if let Some((role, name)) = session.kind_and_name(*id).filter(|(role, name)| role == "button" && !name.trim().is_empty()) {
                 let low = name.to_lowercase();
                 self.names = !session.covered() && low.split(|c: char| !c.is_alphanumeric()).any(|w| AT_ONCE.contains(&w) && self.words.contains(&w));
                 let beside = session.told_beside(*id).unwrap_or_default();
-                match self.pressed.iter_mut().find(|p| (&p.0, &p.1) == (&role, &name)) { Some(p) => p.2.push(beside), None => self.pressed.push((role, name, vec![beside])) }
+                if !self.twins.iter().any(|t| t.0 == name && t.1 == beside) {
+                    let n = session.more_like(&name, &role).iter().filter(|b| b.as_deref() == Some(beside.as_str())).count();
+                    self.twins.push((name.clone(), beside.clone(), n));
+                }
+                self.pressing = Some((role, name, beside));
             }
         }
     }
@@ -613,6 +621,9 @@ impl Each {
             let fits = by_code && self.done.and_then(|n| self.way.get(n.checked_sub(1)?)).is_some_and(|(_, seen)| ok || sent.is_some() && !seen);
             if by_code && !fits && self.done.is_some() { self.missed += 1; if let Some(i) = self.at { self.all[i].unfit = true; } }
             if !fits { self.done = None; }
+        }
+        if let Some((role, name, beside)) = self.pressing.take().filter(|_| ok) {
+            match self.pressed.iter_mut().find(|p| (&p.0, &p.1) == (&role, &name)) { Some(p) => p.2.push(beside), None => self.pressed.push((role, name, vec![beside])) }
         }
         if ok && (session.deeds > self.deeds || self.names && !session.covered()) { if let Some(i) = self.at { (self.all[i].deeds, self.all[i].by_code) = (self.all[i].deeds + 1, by_code); if self.first == Some(i) && !self.whole { self.upto = self.way.len(); } } }
         if let Some(i) = self.at.filter(|_| to.is_some() && self.opens()) { self.all[i].by_code = by_code; }
@@ -894,7 +905,14 @@ impl Each {
         let more = self.pressed.iter().filter(|p| p.2.len() > 1).find_map(|(role, name, beside)| {
             let kind = common(&self.request, beside);
             // "Every newsletter", and each one that was archived says so: the rent receipt beneath them is none.
-            let left = session.more_like(name, role).iter().filter(|b| kind.is_empty() || b.as_ref().is_none_or(|b| kind.iter().any(|k| stems(b).contains(k)))).count();
+            // A row that was already pressed and keeps its button is not left over.
+            // Two rows with the same words: only when all of them were pressed and all still stand there.
+            let now = session.more_like(name, role);
+            let done_row = |b: &Option<String>| b.as_deref().is_some_and(|b| {
+                let (stand, pressed) = (now.iter().filter(|o| o.as_deref() == Some(b)).count(), self.pressed.iter().map(|p| p.2.iter().filter(|d| *d == b).count()).sum::<usize>());
+                !b.is_empty() && pressed >= stand && self.twins.iter().any(|t| t.1 == b && stand >= t.2)
+            });
+            let left = now.iter().filter(|b| !done_row(b) && (kind.is_empty() || b.as_ref().is_none_or(|b| kind.iter().any(|k| stems(b).contains(k))))).count();
             (left > 0).then(|| (name.clone(), left))
         })?;
         self.pressed.clear();

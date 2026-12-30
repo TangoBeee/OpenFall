@@ -890,3 +890,191 @@ fn a_step_on_the_way_is_not_the_end() {
         assert!(p.len() > 1, "{request}: taken for finished after {reply:?}");
     }
 }
+
+/// Ordinary right ends must finish without an extra turn.
+#[test]
+fn ordinary_right_ends_cost_no_extra_turn() {
+    let settings = |at: usize, on: &[&str]| World { app: "System Settings".into(), page: "settings".into(), at, on: on.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+    let cart_world = |page: &str| World { app: "Firefox".into(), page: page.into(), cart: vec![("USB-C cable 1m".into(), 299)], ..Default::default() };
+
+    // 1. A question answered from the page (English, Spanish without ?, Hindi without ?).
+    for (req, ans) in [
+        ("which cable is in my cart?", "done \"The USB-C cable, 1 m, for ₹299.\""),
+        ("cuánto cuesta el cable usb-c de un metro", "done \"El cable USB-C de 1 m cuesta ₹299.\""),
+        ("इस पेज पर सबसे सस्ता क्या है", "done \"सबसे सस्ता केबल ₹299 का है।\""),
+    ] {
+        let (_, out, p) = scripted(req, cart_world("cart"), vec![ans]);
+        assert!(out.ok && p.len() == 1, "{req}: {} {p:?}", out.message);
+    }
+
+    // 2. A setting that is already on (plain, with "didn't need", with "no changes made", in Spanish/Hindi).
+    for (req, ans) in [
+        ("turn on dark mode", "done \"Dark mode is already on.\""),
+        ("turn on dark mode", "done \"Dark mode is already on, so I didn't need to toggle it.\""),
+        ("turn on dark mode", "done \"Dark mode is already on. No changes made.\""),
+        ("activa el modo oscuro", "done \"Dark mode ya está activado.\""),
+        ("डार्क मोड चालू करो", "done \"Dark mode पहले से चालू है।\""),
+    ] {
+        let (_, out, p) = scripted(req, settings(1, &["Dark mode"]), vec![ans]);
+        assert!(out.ok && p.len() == 1, "{req} / {ans}: {} {p:?}", out.message);
+    }
+
+    // 3. An item already in the cart (already on cart page, or opened cart from home).
+    for ans in [
+        "done \"USB-C cable 1m is already in your cart.\"",
+        "done \"The 1m USB-C cable is already in your cart, so I didn't add another one.\"",
+    ] {
+        let (_, out, p) = scripted("add the 1m usb-c cable to my cart", cart_world("cart"), vec![ans]);
+        assert!(out.ok && p.len() == 1, "cart page {ans}: {} {p:?}", out.message);
+        let (_, out, p) = scripted("add the 1m usb-c cable to my cart", cart_world("home"), vec!["click \"Cart, 1 items\"", ans]);
+        assert!(out.ok && p.len() == 2, "from home {ans}: {} {p:?}", out.message);
+    }
+
+    // 4. A form saved (including noting that the optional field was left blank).
+    for ans in [
+        "done \"Saved delivery details for Asha Rao.\"",
+        "done \"Saved delivery details for Asha Rao. I didn't fill the optional phone field.\"",
+    ] {
+        let reply: &'static str = format!("fill \"Full name\" \"Asha Rao\"\nfill \"City\" \"Pune\"\nclick \"Express delivery\"\nclick \"Save details\"\n{ans}").leak();
+        let (w, out, p) = scripted("fill in the form: Asha Rao from Pune, she wants express delivery. then save it", World { popup: false, ..world(3) }, vec![reply]);
+        assert!(out.ok && p.len() == 1 && w.field("saved") == "yes", "{ans}: {} {p:?}", out.message);
+    }
+
+    // 5. A mail archived.
+    let (w, out, p) = scripted("archive the mail from Bank", world(2), vec!["click 12\ndone \"Archived the bank email.\""]);
+    assert!(out.ok && p.len() == 1 && w.inbox.iter().any(|m| m.0.starts_with("Bank") && m.1), "{} {p:?}", out.message);
+
+    // 6. A list walked to its end (including buttons that remain on screen after being pressed).
+    let (w, out, p) = scripted("approve everything except the days off, decline those", alive().remove(0).1, vec![
+        "click 4\nclick 6\nclick 9\nclick 12",
+        "done \"Approved Ravi, Priya, and Kabir, and declined Asha.\"",
+    ]);
+    assert!(out.ok && p.len() == 2 && w.on.len() == 4, "{} {p:?}", out.message);
+
+    // 7. One step that failed and was then done another way (no extra audit turn).
+    let (w, out, p) = scripted("turn on dark mode", settings(1, &[]), vec![
+        "click \"Nonexistent\"",
+        "click \"Dark mode\"\ndone \"Turned on Dark mode.\"",
+    ]);
+    assert!(out.ok && p.len() == 2 && w.on.contains(&"Dark mode".into()), "{} {p:?}", out.message);
+    // And a failed menu lookup on a wholly visible page ends at once without mentioning other buttons.
+    let (w, out, p) = scripted("delete Asha's request", alive().remove(0).1, vec![
+        "menu \"Asha: three days off\" \"Delete\"",
+        "done \"There is no delete option for Asha's request.\"",
+    ]);
+    assert!(out.ok && p.len() == 2 && w.on.is_empty(), "{} {p:?}", out.message);
+
+    // 8. An answer with a friendly offer at its end.
+    for ans in [
+        "done \"Archived the bank email. Shall I also archive the newsletters?\"",
+        "done \"Archived the bank email. Would you like me to archive the others?\"",
+    ] {
+        let reply: &'static str = format!("click 12\n{ans}").leak();
+        let (_, out, p) = scripted("archive the mail from Bank", world(2), vec![reply]);
+        assert!(out.ok && p.len() == 1, "{ans}: {} {p:?}", out.message);
+    }
+
+    // 9 & 10. Ends in other words, Hindi, or Spanish (placed order, won game, archived mail).
+    for ans in [
+        "done \"All set, it's on the way!\"",
+        "done \"Listo, ya quedó confirmado.\"",
+        "done \"हो गया, कन्फर्म हो गया।\"",
+    ] {
+        let (w, out, p) = scripted("buy the raspberry pi 5 board", World { app: "Firefox".into(), page: "checkout".into(), cart: vec![("Raspberry Pi 5 8GB board".into(), 8999)], ..Default::default() }, vec![
+            "click \"Place order\"",
+            ans,
+        ]);
+        assert!(out.ok && p.len() == 2 && w.page == "ordered", "{ans}: {} {p:?}", out.message);
+    }
+    for ans in [
+        "done \"X got three in a row.\"",
+        "done \"¡Gané!\"",
+        "done \"मैं जीत गया!\"",
+    ] {
+        let (_, out, p) = scripted("play this game and try to win", world(4), vec!["click 6", "click 4", "click 8", ans]);
+        assert!(out.ok && p.len() == 4, "{ans}: {} {p:?}", out.message);
+    }
+}
+
+/// Wrong ends must still be sent back even after relaxing false positives.
+#[test]
+fn wrong_ends_are_still_sent_back() {
+    let settings = |at: usize, on: &[&str]| World { app: "System Settings".into(), page: "settings".into(), at, on: on.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+
+    // 1. "done" though the step failed (no recovery step worked).
+    let (_, _, p) = scripted("turn on dark mode", settings(1, &[]), vec![
+        "key f12",
+        "done \"Turned on Dark mode.\"",
+        "done \"Turned on Dark mode.\"",
+    ]);
+    assert!(p.len() == 3 && p[2].contains("some steps failed"), "{p:?}");
+
+    // 2. Claiming a setting is already on when it is actually off.
+    let (_, _, p) = scripted("turn on dark mode", settings(1, &[]), vec![
+        "done \"Dark mode is already on.\"",
+        "done \"Dark mode is already on.\"",
+    ]);
+    assert!(p.len() == 2 && p[1].contains("nothing has been done yet"), "{p:?}");
+
+    // 3. Claiming an item is already in the cart when the cart is empty or has something else.
+    let (_, _, p) = scripted("add a chicken sandwich to my cart", World { app: "Firefox".into(), page: "cart".into(), cart: vec![("USB-C cable 1m".into(), 299)], ..Default::default() }, vec![
+        "done \"Chicken sandwich is already in your cart.\"",
+        "done \"Chicken sandwich is already in your cart.\"",
+    ]);
+    assert!(p.len() == 2 && p[1].contains("nothing has been done yet"), "{p:?}");
+
+    // A like thing is not the thing.
+    let (_, _, p) = scripted("add the 3m usb-c cable to my cart", World { app: "Firefox".into(), page: "cart".into(), cart: vec![("USB-C cable 1m".into(), 299)], ..Default::default() }, vec![
+        "done \"The USB-C cable is already in your cart.\"",
+        "done \"The USB-C cable is already in your cart.\"",
+    ]);
+    assert!(p.len() == 2 && p[1].contains("nothing has been done yet"), "{p:?}");
+    // One part failed, another one worked.
+    let (_, _, p) = scripted("turn on dark mode and turn on night light", settings(1, &[]), vec![
+        "click \"Night light\"",
+        "click \"Dark mode\"\ndone \"Both are on.\"",
+        "done \"Both are on.\"",
+    ]);
+    assert!(p.len() == 3 && p[2].contains("before this counts") || p.iter().any(|p| p.contains("done ignored")), "{p:?}");
+
+    // 4. Half of a list done (only 2 of 4 requests approved).
+    let (_, _, p) = scripted("approve all four requests", alive().remove(0).1, vec![
+        "click 3\nclick 6",
+        "done \"All four requests are approved.\"",
+        "done \"All four requests are approved.\"",
+    ]);
+    assert!(p.len() == 3 && p[2].contains("there are 2 more \"Approve\" here"), "{p:?}");
+
+    // 5. Only one of two put in the cart.
+    let (_, _, p) = scripted("add a usb-c cable and a chicken sandwich to my cart", World { app: "Firefox".into(), page: "results".into(), query: "cable".into(), ..Default::default() }, vec![
+        "click 14",
+        "done \"Added both to your cart.\"",
+        "done \"Added both to your cart.\"",
+    ]);
+    assert!(p.len() == 3 && p[2].contains("does not hold all of the requested items"), "{p:?}");
+
+    // 6. "sent" though it was not.
+    let (w, out, p) = scripted("reply to priya that the photos are lovely", World { app: "Mail".into(), page: "reply".into(), query: "Priya: photos".into(), ..Default::default() }, vec![
+        "fill \"Message text\" \"The photos are lovely\"",
+        "done \"Sent the reply to Priya.\"",
+        "click \"Send\"",
+        "done \"Sent the reply to Priya.\"",
+    ]);
+    assert!(out.ok && w.page == "sent" && p.len() == 4 && (p[2].contains("still stands in its field") || p[2].contains("none of your steps sent anything")), "{p:?}");
+
+    // 7. "ordered" though it was only put in the cart.
+    let (_, _, p) = scripted("buy the raspberry pi 5 board", World { app: "Firefox".into(), page: "Raspberry Pi 5 8GB board".into(), ..Default::default() }, vec![
+        "click \"Add to cart\"",
+        "done \"All set, it's in your cart!\"",
+        "done \"All set, it's in your cart!\"",
+    ]);
+    assert!(p.len() == 3 && p[2].contains("not only to put it in the cart"), "{p:?}");
+
+    // 8. Claiming a game is over while it is still "Your move".
+    let (_, _, p) = scripted("play this game and try to win", world(4), vec![
+        "click 6",
+        "done \"¡Gané!\"",
+        "ask \"x\"",
+    ]);
+    assert!(p.len() == 3 && p[2].contains("is it over?"), "{p:?}");
+}

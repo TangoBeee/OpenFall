@@ -27,6 +27,8 @@ final class Bridge implements Closeable {
     private final java.util.Set<Completion> calls = new java.util.HashSet<>();
     private final java.util.Set<Fetch> fetches = new java.util.HashSet<>();
     private final LocalServerSocket live;
+    private final LocalServerSocket play;
+    private volatile LocalSocket player;
     private final java.util.Set<Tunnel> tunnels = new java.util.HashSet<>();
 
     Bridge(Session session) throws IOException {
@@ -48,6 +50,35 @@ final class Bridge implements Closeable {
             fetch.close();
             server.close();
             throw failed;
+        }
+        try { play = new LocalServerSocket(name + ".play"); }
+        catch (IOException failed) {
+            if (model != null) try { model.close(); } catch (IOException ignored) {}
+            if (live != null) try { live.close(); } catch (IOException ignored) {}
+            fetch.close();
+            server.close();
+            throw failed;
+        }
+    }
+
+    // One game at a time, on a connection of its own: pictures and touches wait for nothing else.
+    private void plays() {
+        while (!closed) {
+            LocalSocket next;
+            try { next = play.accept(); }
+            catch (IOException stopped) { return; }
+            try (LocalSocket socket = next) {
+                player = socket;
+                BufferedInputStream in = new BufferedInputStream(socket.getInputStream());
+                if (!authorized(socket,in)) continue;
+                socket.setSoTimeout(0);
+                socket.setSendBufferSize(1 << 20);
+                OutputStream out = socket.getOutputStream();
+                send(out,new JSONObject().put("ok",true));
+                Play.serve(session,in,out,() -> closed);
+            } catch (Exception | OutOfMemoryError ended) {
+                // The engine left, or was stopped.
+            } finally { player = null; }
         }
     }
 
@@ -190,7 +221,7 @@ final class Bridge implements Closeable {
         }
     }
 
-    private static JSONObject read(BufferedInputStream in) throws Exception {
+    static JSONObject read(BufferedInputStream in) throws Exception {
         ByteArrayOutputStream line = new ByteArrayOutputStream();
         while (line.size() <= 65535) {
             int c = in.read();
@@ -201,7 +232,7 @@ final class Bridge implements Closeable {
         throw new IOException();
     }
 
-    private static void send(OutputStream out, JSONObject reply) throws IOException {
+    static void send(OutputStream out, JSONObject reply) throws IOException {
         out.write((reply.toString() + "\n").getBytes(StandardCharsets.UTF_8));
         out.flush();
     }
@@ -260,6 +291,7 @@ final class Bridge implements Closeable {
         if (ai != null) new Thread(this::completions).start();
         new Thread(this::fetchLoop).start();
         if (live != null) new Thread(this::talks).start();
+        new Thread(this::plays).start();
         try {
             while (!closed) {
                 LocalSocket next = server.accept();
@@ -299,6 +331,10 @@ final class Bridge implements Closeable {
         if (model != null) try { model.close(); } catch (IOException ignored) {}
         try { fetch.close(); } catch (IOException ignored) {}
         if (live != null) try { live.close(); } catch (IOException ignored) {}
+        try { play.close(); } catch (IOException ignored) {}
+        LocalSocket game = player;
+        if (game != null) try { game.shutdownInput(); } catch (IOException ignored) {}
+        PlayScreen.end();
         Tunnel[] talks;
         synchronized (this) { talks = tunnels.toArray(new Tunnel[0]); }
         for (Tunnel talk : talks) talk.close();

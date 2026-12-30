@@ -34,6 +34,8 @@ pub struct Body {
     /// How far the view has been turned in all, in points of the mouse, and when lately.
     pub turned: (f64, f64),
     turns: VecDeque<(Instant, (f64, f64))>,
+    /// The last thing was an answer, so enter hands it in.
+    wrote: bool,
     /// What the person sees of the mouse.
     pub pointer: Pointer,
 }
@@ -56,7 +58,7 @@ pub fn named(key: &str, browser: bool) -> Result<String> {
 
 impl Body {
     pub fn new(hands: Box<dyn Hands>, fences: Vec<[f64; 4]>, browser: bool) -> Self {
-        Self { place: hands.place(), hands, size: (1., 1.), held: vec![], button: None, at: (0., 0.), fences, browser, writes: false, acts: Default::default(), sent: None, gain: 1., turned: (0., 0.), turns: VecDeque::new(), pointer: Pointer::new() }
+        Self { place: hands.place(), hands, size: (1., 1.), held: vec![], button: None, at: (0., 0.), fences, browser, writes: false, acts: Default::default(), sent: None, gain: 1., turned: (0., 0.), turns: VecDeque::new(), wrote: false, pointer: Pointer::new() }
     }
     fn global(&self, (x, y): (f64, f64)) -> (f64, f64) {
         let along = |v: f64, size: f64, start: f64, long: f64| start + ((v + 0.5) / size * long).clamp(1., (long - 1.).max(1.));
@@ -69,6 +71,14 @@ impl Body {
         self.sent = Some(Instant::now());
         if self.acts.len() < 40 || self.acts.contains_key(&what) { *self.acts.entry(what).or_default() += 1; }
     }
+    /// The picture is not from before a tap: a program that sees that one again would tap again. A phone
+    /// gives its pictures late, a computer does not.
+    pub fn settled(&self) -> bool {
+        let lifts = |b: &(bool, Option<Instant>)| b.1.is_some_and(|t| t.saturating_duration_since(Instant::now()) < Duration::from_millis(100));
+        !self.hands.touch() || !self.button.as_ref().is_some_and(lifts) && self.hands.fresh()
+    }
+    /// No button is down.
+    pub fn lifted(&self) -> bool { self.button.is_none() }
     pub fn holding(&self) -> Vec<String> {
         self.held.iter().map(|h| h.0.clone()).chain(self.button.map(|b| if b.0 { "right mouse" } else { "mouse" }.to_string())).collect()
     }
@@ -78,10 +88,41 @@ impl Body {
         let with = |k: &str| self.held.iter().any(|h| h.0 == k);
         if with("ctrl") && matches!(key.as_str(), "q" | "escape") || with("alt") && matches!(key.as_str(), "f4" | "tab" | "space") { return Err("not that key together with ctrl or alt".into()); }
         let until = secs.map(|s| Instant::now() + Duration::from_secs_f64(s.clamp(0.02, 60.)));
-        if key.ends_with("mouse") { return self.down(None, key.starts_with("right"), until); }
+        let touch = self.hands.touch();
+        if key.ends_with("mouse") {
+            let at = (touch && self.at == (0., 0.)).then(|| self.middle());
+            return self.down(at, key.starts_with("right"), until);
+        }
         if let Some(h) = self.held.iter_mut().find(|h| h.0 == key) { h.1 = until; return Ok(()); }
+        if touch && !(key == "enter" && self.wrote) { return self.finger(key, until); }
         self.hands.key(&key, true)?;
         self.did(format!("{} {key}", if secs.is_some_and(|s| s <= TAP) { "tap" } else { "hold" }));
+        self.held.push((key, until));
+        Ok(())
+    }
+    fn middle(&self) -> (f64, f64) { ((self.size.0 / 2.).floor(), (self.size.1 / 2.).floor()) }
+    /// What a key does in a game is done on a phone by a tap or a swipe.
+    fn finger(&mut self, key: String, until: Option<Instant>) -> Result<()> {
+        let mid = self.middle();
+        let (dx, dy) = match key.as_str() {
+            "space" | "enter" => {
+                // Said again as long as it is held.
+                if let Some(b) = self.button.as_mut().filter(|_| self.at == mid) { b.1 = until; return Ok(()); }
+                return self.down(Some(mid), false, until);
+            }
+            "up" | "w" => (0., -1.), "down" | "s" => (0., 1.), "left" | "a" => (-1., 0.), "right" | "d" => (1., 0.),
+            _ => return Err(format!("a phone has no key {key:?}: there are click, drag, space (a tap in the middle) and the arrows (a swipe)")),
+        };
+        let far = self.size.0.min(self.size.1) * 0.25;
+        self.down(Some(mid), false, None)?;
+        for i in 1..=4 {
+            std::thread::sleep(Duration::from_millis(12));
+            let k = far * i as f64 / 4.;
+            self.go((mid.0 + dx * k, mid.1 + dy * k))?;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+        self.up()?;
+        // One swipe, however long it is held.
         self.held.push((key, until));
         Ok(())
     }
@@ -104,7 +145,10 @@ impl Body {
         let name = named(key, self.browser)?;
         if name.ends_with("mouse") { return self.click(None, name.starts_with("right")); }
         // Still down from the last time: that press has to end first.
-        if self.held.iter().any(|h| h.0 == name) { return Ok(()); }
+        if self.held.iter().any(|h| h.0 == name) {
+            if !self.hands.touch() { return Ok(()); }
+            self.held.retain(|h| h.0 != name);
+        }
         self.press(&name, Some(TAP))
     }
     /// Words, letter by letter, where the cursor is: an answer that a game asks for.
@@ -120,15 +164,17 @@ impl Body {
             self.sleep(begun + LETTER)?;
         }
         self.did("write".into());
+        self.wrote = true;
         if sent { self.tap("enter")?; }
         Ok(())
     }
     pub fn release(&mut self, key: Option<&str>) -> Result<()> {
         let key = key.map(|k| named(k, self.browser)).transpose()?;
-        if key.as_deref().is_none_or(|k| k.ends_with("mouse")) { self.up()?; }
+        let touch = self.hands.touch();
+        if key.as_deref().is_none_or(|k| k.ends_with("mouse") || touch && matches!(k, "space" | "enter")) { self.up()?; }
         while let Some(i) = self.held.iter().position(|h| key.as_deref().is_none_or(|k| k == h.0)) {
             let (k, _) = self.held.remove(i);
-            self.hands.key(&k, false)?;
+            if !touch { self.hands.key(&k, false)?; }
         }
         Ok(())
     }
@@ -161,6 +207,7 @@ impl Body {
         if let Some(at) = at { self.go(at)?; }
         if self.fenced() { return Err(format!("the click at {:.0},{:.0} was left out: a control of the page is there that is not part of this", self.at.0, self.at.1)); }
         self.hands.mouse(Mouse::Down, right, self.global(self.at))?;
+        self.wrote = false;
         self.pointer.at(self.global(self.at), true);
         self.button = Some((right, until));
         self.did(if right { "right click" } else { "click" }.into());

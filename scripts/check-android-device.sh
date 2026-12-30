@@ -217,9 +217,19 @@ keypath() {
         island live-off || return 1
         echo "live voice connection passed"
     else echo "live voice connection skipped, no network"; fi
+    game play-slow circles && game play-fast runner || return 1
     page
     for test in good 401 403 404 quota 429 500 cut network offline; do one "$test" || return 1; done
     island end
+}
+# Two games by a pretend model: one with single pictures, one with the screen as it is drawn.
+game() {
+    device shell am start -W -S -n org.openfall.fixture/.Page --es screen "$2" >/dev/null
+    await "$1" && await play-asks || return 1
+    if [ "$1" = play-fast ]; then await play-allow || return 1
+    else sleep 1; device shell input keyevent KEYCODE_BACK; fi
+    await play-check || return 1
+    echo "$1 passed"
 }
 await() {
     n=0

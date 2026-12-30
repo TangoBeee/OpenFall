@@ -259,7 +259,8 @@ impl Wired<'_> {
                 (r.ran, r.acts) = (ran, acts);
                 r.frames += 1;
             });
-            if Instant::now() >= until { self.rested = true; return Ok(()); }
+            let now = Instant::now();
+            if now >= until && (self.body.settled() || now >= until + Duration::from_millis(700)) { self.rested = true; return Ok(()); }
         }
     }
     pub fn look(&mut self) -> Result<(), String> {
@@ -402,6 +403,8 @@ impl Host for Wired<'_> {
                     // Only for a moment: said again with every picture as long as it holds.
                     Do::Hold(k) => may!(self.body.press(&k, Some(0.2))),
                     Do::Release(k) => self.body.release(Some(&k))?,
+                    // What follows the mouse follows a finger only while that is on the glass.
+                    Do::Mouse(x, y) if self.body.hands.touch() && self.body.lifted() => may!(self.body.down(Some((x, y)), false, None)),
                     Do::Mouse(x, y) => self.body.go((x, y))?,
                     Do::Click => may!(self.body.click(Some((dims.0 / 2., dims.1 / 2.)), false)),
                 } }

@@ -400,3 +400,51 @@ fn finished_report_survives_a_slow_frame() {
     assert!(live.report().tells.is_empty());
     resume.send(()).unwrap();
 }
+
+/// The same stage behind glass: a finger is all there is, and a press lets the runner jump.
+struct Glass(Stage);
+impl Hands for Glass {
+    fn place(&self) -> [f64; 4] { PLACE }
+    fn touch(&self) -> bool { true }
+    fn frame(&mut self, most: usize) -> Result<Rgb> { self.0.frame(most) }
+    fn key(&mut self, key: &str, down: bool) -> Result<()> { if down { Err(format!("no key {key}")) } else { Ok(()) } }
+    fn mouse(&mut self, what: Mouse, right: bool, at: Point) -> Result<()> {
+        self.0.mouse(what, right, at)?;
+        let mut w = self.0.0.lock().unwrap();
+        if what == Mouse::Down && w.jumped.is_none_or(|j| j.elapsed().as_secs_f64() > 0.55) { w.jumped = Some(Instant::now()); }
+        Ok(())
+    }
+    fn turn(&mut self, _: i32, _: i32) -> Result<()> { Err("no".into()) }
+    fn wheel(&mut self, _: i32) -> Result<()> { Ok(()) }
+    fn free(&mut self) -> Result<()> { Ok(()) }
+}
+
+#[test]
+fn on_glass_keys_are_taps_and_swipes() {
+    let s = stage(Kind::Still);
+    let live = Live::start(Box::new(Glass(s.clone())), vec![], false);
+    until(&live, 2., |r| r.picture.is_some());
+    for act in [Act::Tap("space".into()), Act::Tap("left".into()), Act::Tap("left".into()), Act::Hold("up".into(), Some(0.3)), Act::Tap("x".into())] { live.act(act, None); }
+    let r = until(&live, 4., |r| r.left == 0. && r.held.is_empty() && !r.tells.is_empty());
+    assert!(r.gone.is_none() && r.tells[0].contains("no key \"x\""), "{r:?}");
+    drop(live);
+    let log = s.log();
+    let place = |l: &String| { let (x, y) = l.rsplit_once(' ').unwrap().1.split_once(',').unwrap(); (x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap()) };
+    let touches: Vec<Vec<&String>> = log.split(|l| l.starts_with("Down")).skip(1).map(|t| t.iter().filter(|l| l.starts_with("Up")).collect()).collect();
+    let downs: Vec<_> = log.iter().filter(|l| l.starts_with("Down")).map(place).collect();
+    let ups: Vec<_> = touches.iter().map(|t| { assert_eq!(t.len(), 1, "{log:?}"); place(t[0]) }).collect();
+    let mid = (PLACE[0] + PLACE[2] / 2., PLACE[1] + PLACE[3] / 2.);
+    assert!(downs.len() == 4 && downs.iter().all(|d| (d.0 - mid.0).abs() < 3. && (d.1 - mid.1).abs() < 3.), "{log:?}");
+    assert!(ups[0] == downs[0] && ups[1].0 < mid.0 - 50. && ups[2].0 < mid.0 - 50. && ups[3].1 < mid.1 - 50. && (ups[3].0 - mid.0).abs() < 3., "{log:?}");
+}
+
+#[test]
+fn on_glass_a_program_jumps_on_time() {
+    let s = stage(Kind::Runner);
+    let live = Live::start(Box::new(Glass(s.clone())), vec![], false);
+    live.program("jump", "function frame(t) { if (eta(90, 215, 380, 30, \"left\") < 0.16) tap(\"space\") }");
+    nap(3.);
+    let r = live.report();
+    drop(live);
+    assert!(!s.0.lock().unwrap().crashed && r.running && s.log().iter().filter(|l| l.starts_with("Down")).count() >= 2, "{r:?} {:?}", s.log());
+}

@@ -138,6 +138,9 @@ public class Page extends Activity {
             web.loadDataWithBaseURL(null, hats.toString(), "text/html", "utf-8", null);
             setContentView(web);
             return;
+        } else if ("runner".equals(screen) || "circles".equals(screen)) {
+            setContentView(new Game(this,"runner".equals(screen)));
+            return;
         } else if ("clock".equals(screen)) {
             TextView clock = label("Tick 0");
             Button ping = button("Ping");
@@ -223,6 +226,55 @@ public class Page extends Activity {
     @Override protected void onDestroy() {
         if (handler != null && ticker != null) handler.removeCallbacks(ticker);
         super.onDestroy();
+    }
+
+    /** Two small games: jump over what comes, or touch the circle, which is somewhere else then. */
+    private static final class Game extends View {
+        private final boolean runner;
+        private final android.graphics.Paint paint = new android.graphics.Paint();
+        private final long begun = android.os.SystemClock.uptimeMillis();
+        private long jumped = -10000, counted = -1, first = -1;
+        private int good, bad, at;
+        private boolean hit;
+        Game(android.content.Context c, boolean runner) { super(c); this.runner = runner; tell(); }
+        private void tell() { setContentDescription("Score " + good + " bad " + bad); }
+        private float[] circle() { return new float[]{getWidth() * (0.2f + 0.3f * (at % 3)), getHeight() * (0.25f + 0.2f * (at * 2 % 3)), getWidth() * 0.09f}; }
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            if (e.getActionMasked() != MotionEvent.ACTION_DOWN) return true;
+            long now = android.os.SystemClock.uptimeMillis();
+            if (runner) { if (now - jumped > 600) jumped = now; if (first < 0) first = (now - begun) / 1300; }
+            else {
+                float[] c = circle();
+                if (Math.hypot(e.getX() - c[0],e.getY() - c[1]) < c[2]) { good++; at++; } else bad++;
+                tell();
+            }
+            invalidate();
+            return true;
+        }
+        @Override protected void onDraw(android.graphics.Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            canvas.drawColor(0xffffffff);
+            if (!runner) {
+                float[] c = circle();
+                paint.setColor(0xff1e50dc);
+                canvas.drawCircle(c[0],c[1],c[2],paint);
+                return;
+            }
+            long now = android.os.SystemClock.uptimeMillis();
+            float s = (now - jumped) / 600f, up = s < 1 ? 4 * s * (1 - s) * w * 0.35f : 0, floor = h * 0.6f, size = w * 0.07f;
+            paint.setColor(0xff505050);
+            canvas.drawRect(0,floor,w,floor + 6,paint);
+            paint.setColor(0xffe68a1e);
+            canvas.drawRect(w * 0.2f,floor - up - size,w * 0.2f + size,floor - up,paint);
+            // One every 1.3 seconds; across the screen in 1.1.
+            long t = now - begun, n = t / 1300;
+            float x = w * (1 - (t % 1300) / 1100f);
+            paint.setColor(0xffdc2828);
+            canvas.drawRect(x,floor - size,x + w * 0.04f,floor,paint);
+            if (x < w * 0.27f && x + w * 0.04f > w * 0.2f && up < size) hit = true;
+            if (x + w * 0.04f < w * 0.2f && counted != n) { counted = n; if (first >= 0 && n < first + 6) { if (hit) bad++; else good++; tell(); } hit = false; }
+            invalidate();
+        }
     }
 
     public static final class Locked extends Page {

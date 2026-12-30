@@ -376,6 +376,7 @@ impl Loop {
     fn step(&mut self) -> Result<()> {
         let Some(mut p) = self.program.take() else { return Ok(()) };
         if self.shared.version.load(SeqCst) != p.version { return self.body.release(None); }
+        if !self.body.settled() { self.program = Some(p); return Ok(()); }
         let mut tells = vec![];
         let t = p.since.elapsed().as_secs_f64();
         let mut wired = self.wired(&mut tells, p.version, p.since);

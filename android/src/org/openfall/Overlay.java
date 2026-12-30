@@ -75,11 +75,14 @@ final class Overlay extends View {
 
     private void attach() {
         if (!Hands.enabled(service) || getParent() != null) return;
+        setVisibility(unseen ? View.INVISIBLE : View.VISIBLE);
         try { windows.addView(this, layout); }
         catch (RuntimeException ignored) {}
     }
 
+    private boolean unseen;
     void setHiddenForShot(boolean hidden) {
+        unseen = hidden;
         if (getParent() != null) setVisibility(hidden ? View.INVISIBLE : View.VISIBLE);
     }
 

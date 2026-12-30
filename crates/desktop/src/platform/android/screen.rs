@@ -46,6 +46,10 @@ impl Screen {
         Ok(call(q)?.as_bool() == Some(true))
     }
 
+    /// Nothing in it that may not be in a picture.
+    #[cfg(target_os = "android")]
+    pub fn clean(&self) -> bool { self.clean }
+
     pub fn nodes(&self) -> Vec<Node> { self.nodes.clone() }
 
     pub fn action(&self, index:Option<usize>, op:&Op) -> Result<Value> {

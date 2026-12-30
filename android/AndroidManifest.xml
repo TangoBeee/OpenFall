@@ -66,6 +66,9 @@
             android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
         <activity android:name=".ResumePick" android:exported="false" android:taskAffinity="org.openfall.resume"
             android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <activity android:name=".PlayConsent" android:exported="false" android:taskAffinity="org.openfall.play"
+            android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <service android:name=".PlayScreen" android:exported="false" android:foregroundServiceType="mediaProjection"/>
         <service android:name=".CaptureRecording" android:exported="false" android:foregroundServiceType="mediaProjection|microphone"/>
         <activity android:name=".MiniApp" android:exported="false" android:launchMode="singleTop"/>
         <activity-alias android:name=".Listen" android:exported="false" android:targetActivity=".Launch"/>

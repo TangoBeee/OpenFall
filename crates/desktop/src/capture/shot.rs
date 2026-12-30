@@ -203,6 +203,15 @@ impl Rgb {
         let px = line.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
         Some(Rgb { w, h, px })
     }
+    /// The same with its longer side at most `most`.
+    #[cfg(any(test, target_os = "android"))]
+    pub fn smaller(&self, most: usize) -> Rgb {
+        let k = self.w.max(self.h) as f64 / most.max(1) as f64;
+        if k <= 1. { return self.clone(); }
+        let (w, h) = (((self.w as f64 / k) as usize).max(1), ((self.h as f64 / k) as usize).max(1));
+        let px = (0..w * h).flat_map(|i| { let at = (i / w * self.h / h * self.w + i % w * self.w / w) * 3; [self.px[at], self.px[at + 1], self.px[at + 2]] }).collect();
+        Rgb { w, h, px }
+    }
     #[cfg(any(test, target_os = "android"))]
     pub fn from_jpeg(data: &[u8]) -> Option<Rgb> {
         let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(data));

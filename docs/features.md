@@ -80,7 +80,7 @@ The same words work everywhere. Where a system cannot do something, it says so.
 | Files and shell lines, with undo | yes | yes | sandbox needs bubblewrap | Android does not allow it |
 | Quit other apps | yes | yes | yes | Android does not allow it |
 | Work without your mouse pointer | yes | yes | X11 only | no pointer there |
-| Draw, and play live games | yes | yes | X11 only | turn-based games only |
+| Draw, and play live games | yes | yes | X11 only | yes, with one finger; no 3D games |
 | Read buttons that are only drawn | yes | yes | needs tesseract | by the AI, from the picture |
 | Listening on the device, room talk left out, only my voice | yes | yes | yes | only my voice: Android 13 or later |
 | Live voice session (OpenAI Realtime, Gemini Live) | yes | yes | yes | yes, off until you switch it on |

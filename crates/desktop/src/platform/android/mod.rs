@@ -27,6 +27,7 @@ fn exchange(io: &mut std::io::BufReader<impl std::io::Read + Write>, request: Va
         Some("unavailable") => "No app can open that Android action. Try opening the app yourself.",
         Some("split") => "Android did not start split screen. Open Recent apps and use the app’s menu.",
         Some("clipboard") => "Select text in a readable field and copy it first.",
+        Some("taken") => "You took over, so I let go of the controls",
         Some("service") => "Enable Openfall in Accessibility settings.",
         _ => "Android could not do that.",
     }.into()); }
@@ -89,6 +90,8 @@ fn split_words(s: &str) -> String {
 }
 
 mod screen;
+#[cfg(any(test, target_os = "android"))]
+mod hands;
 #[cfg(target_os = "android")]
 pub(crate) fn pastes(key: &str) -> bool { screen::clipboard_key(key) == Some('v') }
 

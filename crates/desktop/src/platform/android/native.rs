@@ -250,6 +250,12 @@ impl Desktop for Native {
         format_fact(fact, &call(json!({"op":"fact","kind":kind})).ok()?)
     }
     fn own_mouse(&self) -> Option<bool> { Some(true) }
+    fn hands(&mut self) -> Result<Box<dyn crate::engine::session::Hands>> {
+        if !self.screen.as_ref().ok_or(BLOCK)?.clean() { return Err(BLOCK.into()); }
+        let bound = self.bound.as_ref().ok_or(BLOCK)?;
+        let window:i32 = bound.window.parse().map_err(|_| BLOCK)?;
+        Ok(Box::new(super::hands::Quick::new(connect(".play")?,bound.executable.to_str().ok_or(BLOCK)?,window)?))
+    }
     fn click_at(&mut self,x:f64,y:f64,_:bool) -> Result<()> {
         call(self.screen.take().ok_or(BLOCK)?.gesture(None,(x,y),None)?).map(drop)
     }

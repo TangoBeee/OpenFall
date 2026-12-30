@@ -99,7 +99,15 @@ they share what Openfall remembers, and the phone can send a task to a computer.
   service, and with the real one only up to the check of the key.
 
 It cannot close other apps, install apps without your tap, or enter passwords and card codes.
-Live games are not there yet. [All functions by system](features.md#on-which-system).
+## Games
+
+"Play this game" works for games by turns and for games that move by themselves. The agent writes a small program, and that program plays with one finger: it taps, swipes and drags on the glass without asking the agent for every move.
+
+For fast games Android asks once per task whether Openfall may see the screen. If you say no, Openfall still plays, but sees only about three pictures a second. The program looks at these pictures on the phone; some of them go to your AI provider, so that it can plan. They are not saved. Other windows above the game are covered in grey first. Touch the game yourself and Openfall lets go.
+
+What it cannot do: two fingers at once, turning the view in 3D games, and reading words from the picture inside such a program. It has been tested with two small games of our own on an Android 15 emulator, not yet on a real phone or with a real model.
+
+[All functions by system](features.md#on-which-system).
 
 ## Emulator check
 

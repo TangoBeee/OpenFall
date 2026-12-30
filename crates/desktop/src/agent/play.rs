@@ -109,6 +109,8 @@ sketch 240 90 430 330 "rect 30 45 40 45 orange; triangle 24 45 50 18 76 45 red; 
 wait 8
 After that it is drawn: leave it as it is, and wait 8 again. The mouse is only for buttons, for the word you choose and for your own drawing: while others draw or choose, touch nothing, only guess and wait.)
 "##;
+/// Said on a phone.
+const PHONE: &str = "(This is a phone. click, down, move, up and drag are one finger on the glass; space and enter are a tap in the middle, up, down, left and right a swipe from there, and hold is one swipe as well. Other keys, the right button, turn and aim do nothing. Words cannot be read from the picture by a program here: text, words, spot and click \"Next\" find nothing, so give places.)\n";
 /// Said when it is to go on until it is won.
 const KEEPS: &str = "(They want you to keep playing until you win. One guess, one move or one round is no end: go on by yourself, round after round. Is a game over and not won, start the next one. done only when the screen says that you have won.)\n";
 /// Said when several are asked for: how one ends and the next begins, in one reply.
@@ -348,7 +350,14 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
     // Where every square has a name, nobody has to look, or to hit a place.
     if session.board().is_some() { return super::named::play(session, gate, whole, model, started); }
     let own = |s: &Session, whole: &str| if s.user_request.trim().is_empty() { whole.to_string() } else { s.user_request.clone() };
-    let hands = session.hands(super::guard::live(&own(session, whole)), gate)?;
+    let mut hands = session.hands(super::guard::live(&own(session, whole)), gate)?;
+    let touch = hands.touch();
+    if touch && !super::guard::by_turns(&own(session, whole)) && !super::guard::by_turns(&session.app()) {
+        session.show.status("Allow the screen, so I can play fast");
+        // Without it the game is seen three times a second: enough for many.
+        hands.closely()?;
+        gate.check()?;
+    }
     session.playing = true;
     let mut keeps = super::guard::keeps_on(&own(session, whole));
     let mut live = Live::start(hands, session.fences(), session.in_browser());
@@ -367,7 +376,7 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
     let mut best: Option<Tried> = session.memory.reflex(&place, size);
     // A world to walk in, or something flat? The answer decides what the model is told.
     // A page with words and links all over it is none.
-    let mut world = best.is_none() && !page && in_a_world(&live, gate)?;
+    let mut world = best.is_none() && !page && !touch && in_a_world(&live, gate)?;
     let several = super::guard::several_games(&own(session, whole));
     // How often that was looked at, and what the guide said last.
     let (mut looks, mut last) = (0, None::<String>);
@@ -389,6 +398,7 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
     session.taught = Some(kind);
     let mut prompt = format!("{}\n\nThe request: {whole}\nIn front: {}\n", if known { "LIVE CONTROL again, for what is in front now. The same commands as before and only those (reflex \"name\" ... end, click, tap, hold, score, keep, leave); all that was said about them holds." } else { notes(world, board) }, session.disclosure.mask(&place));
     if world { super::trace(started, "a world in 3D"); }
+    if touch { prompt.push_str(PHONE); }
     if keeps { prompt.push_str(KEEPS); }
     if several { prompt.push_str(&format!("{NEXT}\n{}", played(session))); }
     if let Some(b) = &best { prompt.push_str(&format!("The best reflex from an earlier time here ({}) runs already:\n{}end\n", b.says(), b.source)); }

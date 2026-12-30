@@ -58,9 +58,9 @@ public final class Check extends BroadcastReceiver {
         if (intent.hasExtra("island")) {
             String test = intent.getStringExtra("island");
             try {
-                boolean ok = "record-allow".equals(test) ? allowRecording(context) : Endpoint.run(context,test);
+                boolean ok = "record-allow".equals(test) || "play-allow".equals(test) ? allowRecording(context) : Endpoint.run(context,test);
                 setResultCode(ok ? 71 : 72);
-                if (!ok && test.startsWith("live")) setResultData(Endpoint.liveStatus(Session.get(context)));
+                if (!ok && test.matches("(live|play).*")) setResultData(Endpoint.liveStatus(Session.get(context)));
                 if (!ok && !"record-allow".equals(test) && test.startsWith("record"))
                     setResultData(recordingStatus(Session.get(context)));
             } catch (Exception failed) {
@@ -98,7 +98,8 @@ public final class Check extends BroadcastReceiver {
         ConsentButtons buttons = new ConsentButtons();
         String error = "";
         try {
-            if (hands != null && recording != null && recording.waiting() && recording.promptOpened) {
+            if (hands != null && (recording != null && recording.waiting() && recording.promptOpened
+                    || PlayScreen.question != null && !PlayScreen.question.isDone())) {
                 ComponentName prompt = context.getSystemService(MediaProjectionManager.class)
                     .createScreenCaptureIntent().getComponent();
                 if (prompt != null) {

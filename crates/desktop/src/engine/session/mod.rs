@@ -259,6 +259,12 @@ pub trait Hands: Send {
     /// Use the person's own pointer from now on, for apps that look at the real mouse button and
     /// not at what they are sent; or give it back. True when it is in use.
     fn lend(&mut self, _real: bool) -> Result<bool> { Ok(false) }
+    /// A finger on glass: no pointer that floats, no keys, one touch at a time.
+    fn touch(&self) -> bool { false }
+    /// The last picture shows what came of the last touch, or could.
+    fn fresh(&self) -> bool { true }
+    /// Something quick begins: see to it that there are pictures enough, even when the person has to allow that.
+    fn closely(&mut self) -> Result<()> { Ok(()) }
 }
 
 /// A test that did not ask for the real computer: what its stand-in has no answer of its own for must

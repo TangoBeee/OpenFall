@@ -49,6 +49,8 @@ public final class Hands extends AccessibilityService {
     void noteOutsideTouch(long atMs) {
         if (atMs > ourGestureUntilMs) lastUserTouchMs = atMs;
     }
+    long touchedByPerson() { return lastUserTouchMs; }
+    boolean draws(int id) { return overlay != null && overlay.owns(id); }
     static Hands currentService() { return current; }
     static Island currentIsland() {
         Hands h = current;
@@ -611,12 +613,12 @@ public final class Hands extends AccessibilityService {
         return service.dispatch(q,stopped);
     }
 
-    private boolean locked() {
+    boolean locked() {
         return !getSystemService(PowerManager.class).isInteractive()
             || getSystemService(KeyguardManager.class).isKeyguardLocked();
     }
 
-    private boolean blocked(BooleanSupplier stopped) {
+    boolean blocked(BooleanSupplier stopped) {
         return current != this || Recording.consentOpen || locked() || stopped.getAsBoolean();
     }
 

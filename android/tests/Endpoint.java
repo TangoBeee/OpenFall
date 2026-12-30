@@ -43,7 +43,7 @@ final class Endpoint {
     private static volatile int sounds;
     static String liveStatus(Session s) {
         return "open=" + (s.live != null) + " ready=" + (s.live != null && s.live.ready) + " running=" + s.running()
-            + " calls=" + calls + " sounds=" + sounds + " listening=" + s.listening + " reply=" + s.reply + " step=" + s.step;
+            + " score=" + java.util.Arrays.toString(score()) + " picture=" + sawPicture + " streams=" + (PlayScreen.current != null) + " calls=" + calls + " sounds=" + sounds + " listening=" + s.listening + " reply=" + s.reply + " step=" + s.step;
     }
 
     private static void talk(ServerSocket socket) {
@@ -163,8 +163,9 @@ final class Endpoint {
                 out.println(test.equals("quota") ? "{\"error\":{\"code\":\"insufficient_quota\"}}" : "{\"error\":{\"message\":\"private fixture\"}}");
             } else if (test.equals("cut")) out.println("data: {");
             else {
-                String id = Check.elementId(request,"Star");
+                String id = mode.startsWith("play") ? null : Check.elementId(request,"Star");
                 String response = count == 0 && id != null ? "click "+id : "done \"Finished\"";
+                if (mode.startsWith("play")) response = playing(request.getJSONArray("messages").toString());
                 String said = JSONObject.quote(response);
                 out.println(switch (ai) {
                     case ANTHROPIC -> "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
@@ -174,6 +175,33 @@ final class Endpoint {
                 });
             }
         } catch (Exception disconnected) { }
+    }
+
+    private static volatile long playedAt;
+    private static volatile boolean sawPicture;
+    // What a model would say to these two games.
+    private static String playing(String prompt) {
+        if (!prompt.contains("LIVE CONTROL")) return "play";
+        if (playedAt == 0) {
+            playedAt = android.os.SystemClock.uptimeMillis();
+            sawPicture = prompt.contains("data:image");
+            return "reflex \"go\"\nwhile (time() < 9) {\n" + (mode.startsWith("play-fast")
+                ? "  const red = find(\"red\"), me = find(\"orange\");\n  if (red && me && red.left > me.left && red.left - me.right < W * 0.2) tap(\"space\");"
+                : "  const o = find(\"blue\");\n  if (o) click(o.x, o.y);") + "\n  wait(0.02);\n}\nend\n";
+        }
+        return android.os.SystemClock.uptimeMillis() - playedAt < 9000 ? "keep" : "done \"Finished\"";
+    }
+    private static int[] score() {
+        java.util.ArrayDeque<android.view.accessibility.AccessibilityNodeInfo> todo = new java.util.ArrayDeque<>();
+        Hands h = Hands.currentService();
+        if (h != null && h.getRootInActiveWindow() != null) todo.add(h.getRootInActiveWindow());
+        while (!todo.isEmpty()) {
+            android.view.accessibility.AccessibilityNodeInfo n = todo.poll();
+            String[] words = String.valueOf(n.getContentDescription()).split(" ");
+            if (words.length == 4 && words[0].equals("Score")) return new int[]{Integer.parseInt(words[1]),Integer.parseInt(words[3])};
+            for (int i=0;i<n.getChildCount();i++) if (n.getChild(i) != null) todo.add(n.getChild(i));
+        }
+        return new int[]{-1,-1};
     }
 
     private static View find(View view,String title) {
@@ -282,6 +310,24 @@ final class Endpoint {
         }
         if (test.equals("live-check")) return s.live != null && s.live.ready && !s.running() && s.reply.equals("Finished") && calls > 1;
         if (test.equals("live-refused")) return s.live == null && s.listening && s.reply.startsWith("The provider refused your key") && !s.reply.contains("pretend");
+        if (test.equals("play-fast") || test.equals("play-slow")) {
+            if (!s.active || s.running() || s.work == null || !Check.fixture()) return false;
+            if (server != null) server.close();
+            server = new ServerSocket(0,4,InetAddress.getByName("127.0.0.1"));
+            ServerSocket socket = server;
+            mode = test;
+            calls = 0;
+            playedAt = 0;
+            new Thread(() -> serve(socket)).start();
+            s.submit("Play this game for me",false);
+            return true;
+        }
+        if (test.equals("play-asks")) return Recording.consentOpen && PlayScreen.question != null && !PlayScreen.question.isDone();
+        if (test.equals("play-check")) {
+            int[] now = score();
+            if (s.running() || PlayScreen.current != null || !s.reply.contains("Finished") || !sawPicture) return false;
+            return mode.equals("play-fast") ? now[0] >= 5 && now[0] + now[1] == 6 : now[0] >= 8 && now[1] == 0;
+        }
         if (test.equals("live-off")) { s.setLiveVoice(false); return s.live == null; }
         if (test.equals("end")) { s.end(); return true; }
         if (!test.matches("rest|listening|words|working|reply|question|text|dot|clear")) return false;

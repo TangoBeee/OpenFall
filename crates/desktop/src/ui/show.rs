@@ -526,6 +526,11 @@ pub fn source(site: &str) {
     if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}from {}", site.chars().filter(|c| !c.is_control()).take(60).collect::<String>()); }
 }
 
+/// The pictures that belong to the answer that comes next (see `agent::picture`).
+pub fn explain(scene: &Value) {
+    if std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}explain {scene}"); }
+}
+
 /// Live task status kept in memory for quiet-stretch ticks and instant "what are you doing?" answers.
 pub(crate) struct LiveStatus {
     verified: usize,

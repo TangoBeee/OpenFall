@@ -746,6 +746,11 @@ pub struct Session {
     pub entered: bool,
     /// The request was a question that was answered offhand: nobody looked at the screen for it.
     pub offhand: bool,
+    /// Something on the screen is explained, part by part; and until when the mark before is still read.
+    pub explaining: bool,
+    pub(crate) read_until: Option<Instant>,
+    /// The pictures that came with the last answer.
+    pub(crate) pictured: Option<Value>,
     /// Something was done or found out where nobody can see it: by a command, or on the web.
     pub unseen: bool,
     /// It ends with a question to the person.
@@ -1108,7 +1113,7 @@ impl Session {
             mcp_clients: Default::default(),
             asked_in: None,
             disclosure: Default::default(),
-            entered: false, offhand: false, unseen: false, asking: false, tick: false,
+            entered: false, offhand: false, explaining: false, read_until: None, pictured: None, unseen: false, asking: false, tick: false,
             doubted: false, unconfirmed: false, since_last: None, overheard: false, corrects: None,
             held: vec![],
             window: None,

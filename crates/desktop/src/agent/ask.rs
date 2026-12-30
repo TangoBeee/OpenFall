@@ -13,8 +13,8 @@ const MOST: usize = 6;
 /// May this be answered without a look at the screen?
 pub(crate) fn fits(session: &Session, text: &str) -> bool {
     if guard::show_only(text) || guard::names_screen_place(text) || guard::wants_preview(text) { return false; }
-    session.mode == Mode::Run && (guard::chats(text) || guard::parts(guard::question(text)) == 0
-        && (guard::of_the_world(text) || session.history.asked() && guard::asks_on(text)))
+    session.mode == Mode::Run && (guard::chats(text) || picture::wanted(text) || guard::parts(guard::question(text)) == 0
+        && (guard::of_the_world(text) || session.history.asked() && (guard::asks_on(text) || picture::again(text))))
 }
 
 /// What needs no model: sums, measures, dates, the time and the weather somewhere, what money is worth.
@@ -92,7 +92,10 @@ fn first(session: &Session, text: &str, heard: bool, found: Option<&Result<Strin
     let (tongue, before) = if guard::of_the_world(text) { ("Answer in English.".to_string(), String::new()) } else {
         (format!("Answer in English, unless these words ask for another language: {text}"), session.history.last_request().map(|q| format!("\n(It goes on from the last thing they asked: {q})")).unwrap_or_default())
     };
-    format!("{context}A question that needs nothing from the screen: {text}{before}{note}{meant}\n{now}{told}\n\nReply with {one} and nothing else:\n{ANSWER}\n   {how}. {NAMES}\nweb \"other words\"   (looks for something else; web 2 reads all of the second thing it found)\n{LOOK}\n{tongue}")
+    // A picture first and the words after it: the line with the words ends the reply.
+    let draw = if picture::helps(text) || picture::again(text) { format!("{}\n", picture::offer(text)) } else { String::new() };
+    let one = if draw.is_empty() { one } else if heard { "that line, then a picture line and a done line" } else { "a picture line and a done line (or with web or look alone, where that is needed)" };
+    format!("{context}A question that needs nothing from the screen: {text}{before}{note}{meant}\n{now}{told}\n\nReply with {one} and nothing else:\n{draw}{ANSWER}\n   {how}. {NAMES}\nweb \"other words\"   (looks for something else; web 2 reads all of the second thing it found)\n{LOOK}\n{tongue}")
 }
 
 /// What a reply says to do.
@@ -102,6 +105,7 @@ enum Said { Answer(String), Ask(String), Web(Vec<String>), Computer, Nothing }
 fn understood(all: &[String]) -> Said {
     let (mut web, mut prose) = (vec![], vec![]);
     for line in all {
+        if picture::read(line).is_some() { continue; }
         match hearing::said_to(line) { Some(false) => return Said::Answer(hearing::NOTHING.into()), Some(true) => continue, None => () }
         match lines::parse(line) {
             None | Some(Ok(Line::Say(_))) => (),
@@ -159,6 +163,22 @@ fn own_number(answer: &str, sources: &str) -> Option<String> {
     numbers(answer).into_iter().find(|n| n.len() > 1 && !near(n))
 }
 
+/// Does a chart show an amount that was not found?
+fn made_up(p: &picture::Picture, sources: &str) -> bool { made_up_number(p, sources).is_some() }
+fn made_up_number(p: &picture::Picture, sources: &str) -> Option<String> {
+    use crate::net::read::numbers;
+    if !p.counts() { return None; }
+    let digits = |n: &str| n.chars().filter(char::is_ascii_digit).count();
+    let there: Vec<f64> = numbers(sources).iter().filter(|n| digits(n) > 2).filter_map(|n| n.parse().ok()).collect();
+    // "1477" millions for the 1,476,625,576 or the 1.477 billion that stand there: told exactly enough, it is the same.
+    let same = |n: &str| {
+        // As far as it is written out: 0.29 for 287,886,782.
+        let half = 0.51 * 10f64.powi(-(n.split_once('.').map_or(0, |(_, d)| d.len()) as i32));
+        digits(n) > 2 && n.parse::<f64>().is_ok_and(|n| n > 0. && [-9, -6, -3, 3, 6, 9].iter().any(|z| there.iter().any(|t| (t * 10f64.powi(*z) - n).abs() <= half.max(n * 0.006))))
+    };
+    numbers(p.content()).into_iter().find(|n| own_number(n, sources).is_some() && !same(n))
+}
+
 /// Is it in other letters than the question? What was read in another language has no say in that.
 fn foreign(answer: &str, question: &str) -> bool {
     let latin = |t: &str| { let all = t.chars().filter(|c| c.is_alphabetic()).count(); (all > 3).then(|| t.chars().filter(|c| c.is_alphabetic() && *c < '\u{250}').count() * 2 >= all) };
@@ -168,7 +188,8 @@ fn foreign(answer: &str, question: &str) -> bool {
 }
 
 /// The end: the answer, and the site it is from.
-fn told(session: &mut Session, gate: &dyn Gate, said: &str, from: Option<&str>, started: Instant) -> Result<Option<Outcome>> {
+fn told(session: &mut Session, gate: &dyn Gate, said: &str, from: Option<&str>, started: Instant) -> Result<Option<Outcome>> { told_with(session, gate, said, from, &[], started) }
+fn told_with(session: &mut Session, gate: &dyn Gate, said: &str, from: Option<&str>, pictures: &[picture::Picture], started: Instant) -> Result<Option<Outcome>> {
     // They have not finished the sentence yet.
     while gate.talking() && !gate.waiting() { gate.sleep(Duration::from_millis(15))?; }
     gate.check()?;
@@ -177,6 +198,8 @@ fn told(session: &mut Session, gate: &dyn Gate, said: &str, from: Option<&str>, 
     let said = scrub(said);
     let msg = format!("{} · {:.1}s", clip(said.trim(), 600), since(session, started).elapsed().as_secs_f64());
     if let Some(from) = from { crate::ui::show::source(from); }
+    session.pictured = picture::scene(pictures);
+    if let Some(scene) = &session.pictured { crate::ui::show::explain(scene); }
     session.offhand = true;
     session.finish(&msg);
     Ok(Some(Outcome { message: msg, ok: true }))
@@ -192,6 +215,8 @@ pub(crate) fn run(session: &mut Session, gate: &dyn Gate, text: &str, heard: boo
     let mut tries = usize::from(found.is_some());
     let mut sources = format!("{text} {} {}", chrono::Local::now().format("%-d %-m %Y %H %M"), session.history.context());
     let mut checked = false;
+    session.pictured = None;
+    let (mut drawn, mut pictures) = (0, Vec::<picture::Picture>::new());
     if let Some(Ok(f)) = &found { sources.push_str(f); }
     for turn in 0..MOST {
         gate.check()?;
@@ -205,6 +230,10 @@ pub(crate) fn run(session: &mut Session, gate: &dyn Gate, text: &str, heard: boo
         let Ok(said) = reply(session, model, &prompt, gate) else { gate.check()?; break };
         trace(started, "question answered");
         let meaning = understood(&said);
+        let mut new: Vec<picture::Picture> = vec![];
+        for p in said.iter().filter_map(|l| picture::read(l)?).take(picture::MOST) { if !new.iter().any(|n| n.like(&p)) { new.push(p); } }
+        // Asked only to say the words another way, it does not write the picture again.
+        if !new.is_empty() { pictures = new; }
         if session.doubted && (said.iter().any(|l| hearing::said_to(l) == Some(true)) || matches!(&meaning, Said::Answer(t) if !hearing::not_meant(t))) {
             if let Some(told) = hearing::taken(session, gate)? { session.finish(&told); return Ok(Some(Outcome { message: told, ok: true })); }
         }
@@ -221,6 +250,17 @@ pub(crate) fn run(session: &mut Session, gate: &dyn Gate, text: &str, heard: boo
             // "Shall I look it up?" Yes.
             Said::Ask(_) => vec![],
             Said::Answer(t) if !talk && tries < 3 && !session.demo && empty_handed(&t) => vec![],
+            // A chart looks like proof: each amount in it stands in what was found. Those that do not are looked up,
+            // and where a chart was asked for, whole pages are read for them.
+            Said::Answer(_) if !session.demo && pictures.iter().any(|p| made_up(p, &sources)) && (tries == 0 && drawn == 0 || picture::wanted(text) && drawn < 2 && tries < 4) => {
+                drawn += 1;
+                checked = true;
+                if let Some(n) = pictures.iter().find_map(|p| made_up_number(p, &sources)).filter(|_| drawn == 2) {
+                    prompt = format!("(the chart is not shown yet: {n} stands nowhere in what was found. Reply with web \"what to look for\" for that one number, or, where it cannot be found, with the picture line without it and then done.)");
+                    continue;
+                }
+                vec![]
+            }
             Said::Answer(t) => {
                 if let Some(n) = own_number(&t, &sources).filter(|_| !talk && !checked && tries > 0) {
                     checked = true;
@@ -232,8 +272,9 @@ pub(crate) fn run(session: &mut Session, gate: &dyn Gate, text: &str, heard: boo
                     prompt = format!("(not accepted: the question was {text:?}. Say the same in its language, with done.)");
                     continue;
                 }
+                let pictures: Vec<_> = pictures.iter().filter_map(|p| p.only(|p| !made_up(p, &sources))).collect();
                 let from = session.source_of(&t, text);
-                return told(session, gate, &t, from.as_deref(), started);
+                return told_with(session, gate, &t, from.as_deref(), &pictures, started);
             }
             Said::Web(w) => w,
         };
@@ -250,8 +291,9 @@ pub(crate) fn run(session: &mut Session, gate: &dyn Gate, text: &str, heard: boo
                 Err(why) => format!("web {what:?}: {}", scrub(why)),
             });
         }
-        prompt = format!("{}\n\n{}", out.join("\n\n"), if tries > 3 { "Answer now with done \"…\": with what stands there, or say in a few friendly words that you could not find it.".to_string() }
-            else { format!("Now answer the question ({text}) with done \"…\", the plain fact first. Only if it is not in there: web \"other words\", or web 1 to read all of the first thing.") });
+        let again = if drawn > 0 && pictures.iter().any(|p| p.counts()) { "The chart was not shown, as not all of its numbers had been found. Write its line again with the numbers that stand here, and leave out what does not.\n" } else { "" };
+        prompt = format!("{}\n\n{again}{}", out.join("\n\n"), if tries > 3 { "Answer now with done \"…\": with what stands there, or say in a few friendly words that you could not find it.".to_string() }
+            else { format!("Now answer the question ({text}) with done \"…\", {}the plain fact first. Only if it is not in there: web \"other words\", or web 1 to read all of the first thing.", if picture::wanted(text) { "after the picture line they asked for (with the numbers that stand there), " } else if picture::helps(text) { "after its picture line if one helps, " } else { "" }) });
     }
     // What comes next is another way of working: it starts from the beginning.
     let _ = model.fresh();

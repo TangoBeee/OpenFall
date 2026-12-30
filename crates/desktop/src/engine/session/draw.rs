@@ -191,6 +191,11 @@ impl Session {
             s["color"] = json!(c);
         }
         if self.show_only() && !self.show.can_draw() { return Err("I couldn't mark it on screen.".into()); }
+        // One after the other, as they are read: all at once nobody knows where to look first.
+        if self.explaining {
+            while let Some(left) = self.read_until.and_then(|t| t.checked_duration_since(Instant::now())) { gate.sleep(left.min(Duration::from_millis(50)))?; }
+            self.read_until = Some(Instant::now() + Duration::from_millis((500 + 260 * text.split_whitespace().count() as u64).min(2200)));
+        }
         self.show.draw(vec![s]);
         if let Some((rect, Some((id, name, role, area)))) = second.or(first) {
             self.last_mark = Some(crate::agent::Marked { id: Some(id), name, role, rect, app: self.app_name(), area, at: Instant::now() });

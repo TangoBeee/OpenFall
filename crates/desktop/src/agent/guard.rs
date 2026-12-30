@@ -714,6 +714,18 @@ pub fn translates(request: &str) -> bool {
         && LEADS.iter().find(starts).is_some_and(|lead| !["this", "that", "it", "these", "those", "them", "the", "my", "his", "her", "their", "our", "what", "everything", "all", "selected", "page", "text"].contains(&phrase[lead.len()].as_str()))
 }
 
+/// "How does wifi work", "explain how passwords work": the thing as such, and not the one on this computer.
+fn how_a_thing_works(w: &[String]) -> bool {
+    let w = match w { [lead, rest @ ..] if lead == "explain" || lead == "about" => rest, _ => w };
+    let end = w.iter().rposition(|w| !["exactly", "actually", "really", "simply", "please"].contains(&w.as_str())).map_or(0, |i| i + 1);
+    let thing = match &w[..end] {
+        [how, does, thing @ .., work] if how == "how" && ["does", "do", "did"].contains(&does.as_str()) && work == "work" => thing,
+        [how, thing @ .., works] if how == "how" && (works == "works" || works == "work") => thing,
+        _ => return false,
+    };
+    (1..=5).contains(&thing.len()) && !thing.iter().any(|w| ["the", "this", "that", "these", "those", "it", "its", "my", "our", "your", "his", "her", "their", "you", "i", "we", "they", "he", "she", "here", "to", "not"].contains(&w.as_str()))
+}
+
 /// Some where anybody could have asked it, and whether it says what it is about.
 fn anybodys(request: &str) -> Option<bool> {
     // By themselves these mean the thing in front.
@@ -729,7 +741,7 @@ fn anybodys(request: &str) -> Option<bool> {
     const ONLY_OF: &[&str] = &["form", "symbol", "point", "speed", "area", "author", "writer", "director", "founder", "inventor", "currency", "language", "languages", "history", "summary", "types", "kinds", "formula", "definition", "birthplace"];
     let r = question(request);
     let w = said(r);
-    if translates(r) { return Some(true); }
+    if translates(r) || how_a_thing_works(&w) { return Some(true); }
     // "Do you know Akta?", "have you heard of black holes": who or what that is.
     let lead = request[..r.as_ptr() as usize - request.as_ptr() as usize].to_lowercase();
     let knows = ["do you know", "heard of", "heard about", "know about", "know anything about"].iter().any(|k| lead.trim_end().ends_with(k)) && !w.first().is_some_and(|w| WHAT.contains(&w.as_str()));
@@ -766,12 +778,12 @@ fn only_what_anybody_could_ask_is_searched_for() {
         "iphone 17 price in india", "how do you boil an egg", "how long does it take to boil an egg?", "is it safe to eat raw eggs", "how many countries are there in africa", "should i take paracetamol for fever", "where can i see tigers in india", "what does ubiquitous mean", "tell me about black holes", "define ubiquitous",
         "steps to change a flat tyre", "difference between http and https", "full form of nasa", "symptoms of dengue", "tips for better sleep", "calories in a banana", "pros and cons of electric cars", "boiling point of water",
         "translate good morning to spanish", "translate i am hungry to hindi", "how do you say \"I love you\" in french?", "what is नमस्ते in english", "say see you tomorrow in german", "delhi to jaipur distance by road", "who is beyoncé", "what happened in delhi this week", "do you know who invented the telephone", "is it true that the great wall is visible from space", "capital of mongolia", "find out who won the last formula 1 race",
-        "What is Q do?", "what does Q do", "what is x", "what's AI", "what's Akta?", "who is al", "what does R do?", "what is 5g", "what is on tv tonight", "do you know Akta?", "have you heard of the kardashev scale", "what do you know about black holes", "Do you know what Akta is?"] { assert!(of_the_world(q), "{q}"); }
+        "What is Q do?", "what does Q do", "what is x", "what's AI", "what's Akta?", "who is al", "what does R do?", "what is 5g", "what is on tv tonight", "do you know Akta?", "have you heard of the kardashev scale", "what do you know about black holes", "Do you know what Akta is?", "how does wifi work", "explain how passwords work", "how do bluetooth headphones actually work"] { assert!(of_the_world(q), "{q}"); }
     for q in ["is mum's dinner on Friday?", "when is my next meeting?", "what does this page say?", "did Ana reply?", "how many things are in my cart?", "which mail is from the bank?", "who called 9876543210 yesterday?", "what is ana@example.com for?",
         "open the door", "why?", "is there an unread message from Ravi", "मेरा अगला मैच कब है?", "what is the price", "who is the author?", "how much does shipping cost", "what does that mean", "who is she", "what do i have today", "can you open the door", "show me the news", "search for petrol price in delhi",
         "steps to change my password", "point to the save button", "history in chrome", "timer for 5 minutes", "alarm for 7 am", "videos of cats", "summary of this page", "brush size to 10", "playback speed to 2x", "write tips for better sleep in notes",
         "translate this", "translate this page to english", "translate my notes to hindi", "translate the selected text to french", "what's wrong", "sort by price", "price low to high", "who won", "how much is it", "find the cheapest pen in this shop", "what should i do next", "set a price alert for gold", "explain this error", "is it done", "buy milk", "add the next match to my calendar",
-        "what is it", "what's playing", "who's calling", "what's new", "what do i do", "what is up", "what is this q thing", "what does it do", "is it on", "do you know my name?", "do you know if it is open", "do you know the price", "have you heard of my brother", "do you know that", "do you know how"] { assert!(!of_the_world(q), "{q}"); }
+        "what is it", "what's playing", "who's calling", "what's new", "what do i do", "what is up", "what is this q thing", "what does it do", "is it on", "do you know my name?", "do you know if it is open", "do you know the price", "have you heard of my brother", "do you know that", "do you know how", "how does this wifi work", "how does it work", "how does my password work"] { assert!(!of_the_world(q), "{q}"); }
     assert!(of_the_world_too("who won the last race?") && !of_the_world_too("when is my next meeting?") && !of_the_world_too("sort by price"));
     assert_eq!([question("Hey, can you please tell me who won?"), question("Tell Ana that I am late"), question("can you")], ["who won", "Tell Ana that I am late", "can you"]);
 }

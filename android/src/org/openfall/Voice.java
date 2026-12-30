@@ -182,8 +182,10 @@ final class Voice {
                     return list == null || list.isEmpty() || list.get(0) == null ? "" : list.get(0);
                 }
                 public void onPartialResults(Bundle b) {
-                    if (!owner.turn.accept(id) || profile != null || enrollment != null) return;
+                    if (!owner.turn.accept(id)) return;
                     String said = first(b);
+                    if (audio != null && enrollment == null && !owner.dictating) audio.patience = Turn.pause(said,owner.turn.pending != 0);
+                    if (profile != null || enrollment != null) return;
                     if (owner.dictating) {
                         if (!said.isEmpty()) { owner.words = said; owner.draw(); }
                         return;

@@ -424,11 +424,30 @@ public final class Hands extends AccessibilityService {
         return pkg == null ? null : pkg.toString();
     }
 
+    boolean isSettings(String pkg) { initRoles(); return pkg != null && pkg.equals(settingsPackage); }
+
     private boolean isShade(AccessibilityWindowInfo w, Rect r) {
         DisplayMetrics dm = getResources().getDisplayMetrics();
         if (r.height() < dm.heightPixels / 2 || r.width() < dm.widthPixels / 2) return false;
         String pkg = windowPackage(w);
         return pkg != null && isSystemUi(pkg);
+    }
+
+    // The preview of a new screenshot and the volume panel say they are as large as the screen, but they show something
+    // only in a corner or at the side. The shade begins at the top.
+    private boolean smallPanel(AccessibilityWindowInfo w) {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        AccessibilityNodeInfo root = w.getRoot();
+        Rect shown = new Rect(), one = new Rect();
+        java.util.ArrayDeque<AccessibilityNodeInfo> open = new java.util.ArrayDeque<>();
+        if (root != null) open.add(root);
+        for (int n = 0; !open.isEmpty() && n < 60; n++) {
+            AccessibilityNodeInfo node = open.poll();
+            boolean says = node.getText() != null || node.getContentDescription() != null || node.isClickable();
+            if (says && node != root && node.isVisibleToUser()) { node.getBoundsInScreen(one); shown.union(one); }
+            for (int i = 0; i < node.getChildCount(); i++) { AccessibilityNodeInfo c = node.getChild(i); if (c != null) open.add(c); }
+        }
+        return !shown.isEmpty() && (shown.width() < dm.widthPixels / 2 || shown.top > dm.heightPixels / 2);
     }
 
     private boolean isSystemUi(String pkg) {
@@ -464,6 +483,8 @@ public final class Hands extends AccessibilityService {
         AccessibilityWindowInfo focusedApp = null;
         AccessibilityWindowInfo activeApp = null;
         AccessibilityWindowInfo activeShade = null;
+        AccessibilityWindowInfo top = null;
+        boolean small = false;
         for (AccessibilityWindowInfo w : list) {
             int type = w.getType();
             if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
@@ -477,13 +498,19 @@ public final class Hands extends AccessibilityService {
                 if (w.isFocused() && w.isActive()) return w;
                 if (focusedApp == null && w.isFocused()) focusedApp = w;
                 if (activeApp == null && w.isActive()) activeApp = w;
+                // The list goes from the front to the back.
+                if (top == null) top = w;
             } else if (type == AccessibilityWindowInfo.TYPE_SYSTEM) {
-                if (activeShade == null && w.isActive() && w.isFocused() && isShade(w, r)) activeShade = w;
+                if (activeShade == null && w.isActive() && w.isFocused() && isShade(w, r)) {
+                    if (smallPanel(w)) small = true;
+                    else activeShade = w;
+                }
             }
         }
         if (activeShade != null) return activeShade;
         if (focusedApp != null) return focusedApp;
-        return activeApp;
+        // A small panel took the focus: the app behind it is still what the person has before them.
+        return activeApp == null && small ? top : activeApp;
     }
 
     private ComponentName resolvedActivity(Intent intent) {

@@ -113,6 +113,11 @@ public class PersonTest {
         assert Turn.correction("actually make it two") && Turn.correction("wait no") && !Turn.correction("waiting for mail");
         assert Turn.stop("Never mind.") && Turn.stop("रुको") && !Turn.stop("cancel my order") && Turn.reply("Yes, please!") && Turn.reply("haan ji") && !Turn.reply("No, no.") && !Turn.reply("don’t")
             && Turn.reply("okay") == null && Turn.reply("yes no") == null && Turn.reply("yes tomorrow") == null;
+        for (String s : new String[]{"stop","Stop it.","openfall stop","रुको"}) assert Turn.pause(s,false) == 15 : s;
+        assert Turn.pause("yes",true) == 15 && Turn.pause("yes",false) == Turn.PAUSE && Turn.pause("",true) == Turn.PAUSE;
+        for (String s : new String[]{"open maps","Can you open spotify","hey openfall open the camera","turn on auto mode"}) assert Turn.pause(s,false) == 25 : s;
+        for (String s : new String[]{"send this to","open maps and","find me a hotel in","message my","set an alarm for","इसे माँ को"}) assert Turn.pause(s,false) == 80 : s;
+        for (String s : new String[]{"what is the weather today","send hi to Ana","set an alarm for seven","turn the wifi on","zoom in","delete this"}) assert Turn.pause(s,false) == Turn.PAUSE : s;
         assert Turn.polite("Yeah, okay") && Turn.polite("thank you so much!") && !Turn.polite("the cheaper one") && Turn.certain("open maps") && !Turn.certain("open the door for him when he comes");
         assert Turn.limit("the red one",true,999) == 0.5 && Turn.limit("no the red one",true,999) == 0.3 && Turn.limit("the red one",false,10) == 0.5 && Turn.limit("the red one",false,100) == 0.75;
         assert "open maps".equals(Turn.bare("Okay, so open maps")) && "okay".equals(Turn.bare("okay"));

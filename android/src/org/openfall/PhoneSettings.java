@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService;
 import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.media.AudioManager;
@@ -84,10 +85,17 @@ final class PhoneSettings {
                 new String[]{"use wi-fi", "wi-fi", "wifi"}, "on".equals(value), stopped);
             case "bluetooth": return togglePanel(service, Settings.ACTION_BLUETOOTH_SETTINGS,
                 new String[]{"use bluetooth", "bluetooth"}, "on".equals(value), stopped);
-            case "dark": return togglePanel(service, Settings.ACTION_DISPLAY_SETTINGS,
+            case "dark":
+                if (dark(service) == "on".equals(value)) return ok(new JSONObject().put("confirmed", true));
+                return togglePanel(service, Settings.ACTION_DISPLAY_SETTINGS,
                 new String[]{"dark theme", "dark mode"}, "on".equals(value), stopped);
             default: return error("unavailable");
         }
+    }
+
+    /** What Android itself says: the page with the switch is drawn anew just when it is switched. */
+    private static boolean dark(Hands service) {
+        return (service.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
     }
 
     private static JSONObject press(Hands service, int action) throws Exception {
@@ -304,6 +312,7 @@ final class PhoneSettings {
 
     private static JSONObject togglePanel(Hands service, String action, String[] keywords, boolean wantOn,
             BooleanSupplier stopped) throws Exception {
+        boolean isDark = Settings.ACTION_DISPLAY_SETTINGS.equals(action);
         AccessibilityWindowInfo beforeWin = service.activeWindow();
         int prevWin = beforeWin == null ? -1 : beforeWin.getId();
         try {
@@ -312,10 +321,12 @@ final class PhoneSettings {
             return error("unavailable");
         }
         AccessibilityWindowInfo panel = null;
-        long openEnd = SystemClock.uptimeMillis() + 3000;
+        long openEnd = SystemClock.uptimeMillis() + 3000, same = SystemClock.uptimeMillis() + 1000;
         while (!stopped.getAsBoolean() && SystemClock.uptimeMillis() < openEnd) {
             AccessibilityWindowInfo w = service.activeWindow();
-            if (w != null && w.getId() != prevWin) {
+            // After a second it is the page that was open already.
+            if (w != null && (w.getId() != prevWin || SystemClock.uptimeMillis() > same && w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION
+                    && service.isSettings(Hands.windowPackage(w)))) {
                 String pkg = Hands.windowPackage(w);
                 if (pkg != null && service.allowed(pkg, service.activityOf(w.getId()), w)) {
                     panel = w;
@@ -364,6 +375,7 @@ final class PhoneSettings {
                     SystemClock.sleep(50);
                     continue;
                 }
+                if (isDark && dark(service) == wantOn) { confirmed = true; break; }
                 if (found != null) {
                     if (found.toggle.isChecked() == wantOn) {
                         confirmed = true;
@@ -374,6 +386,7 @@ final class PhoneSettings {
                         service.changed(before, stopped);
                         long waitEnd = SystemClock.uptimeMillis() + 2500;
                         while (!stopped.getAsBoolean() && SystemClock.uptimeMillis() < waitEnd) {
+                            if (isDark && dark(service) == wantOn) { confirmed = true; break; }
                             AccessibilityWindowInfo cur = service.activeWindow();
                             AccessibilityNodeInfo r = cur == null ? null : cur.getRoot();
                             SwitchPair after = r != null && r.refresh() ? findSwitch(r, keywords, 0) : null;

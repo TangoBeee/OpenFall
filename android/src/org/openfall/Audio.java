@@ -10,6 +10,8 @@ final class Audio implements Runnable {
     private final Voice voice;
     volatile boolean closed, capturing;
     volatile long resume;
+    // Pieces of 20 ms without a sound that end the sentence. The words heard so far decide.
+    volatile int patience = Turn.PAUSE;
     private volatile OutputStream pipe;
     private volatile boolean pending;
     private volatile VoicePrint.Capture samples;
@@ -26,6 +28,7 @@ final class Audio implements Runnable {
         pipe = null;
         samples = null;
         pending = false;
+        patience = Turn.PAUSE;
         if (old != null && old != sink) try { old.close(); } catch (IOException ignored) {}
     }
 
@@ -92,7 +95,7 @@ final class Audio implements Runnable {
                             if (capture != null) capture.add(next);
                             out.write(next);
                         }
-                        if (quiet > 45 && out == pipe) {
+                        if (quiet > (sink == null ? patience : Turn.PAUSE) && out == pipe) {
                             pipe = null;
                             if (sink == null) out.close();
                             else pending = false;

@@ -73,6 +73,21 @@ final class Turn {
         return s.trim().matches("(?i)(?:(?:can|could) you |please |just )*(?:open|launch|start|close|go to|switch to) \\S+(?: \\S+){0,2}");
     }
 
+    static final int PAUSE = 45;
+    private static final java.util.regex.Pattern OPEN_END = java.util.regex.Pattern.compile(
+        "(?iu).*(?:^|[\\s,])(?:and|or|but|then|because|if|when|which|to|for|from|with|of|in|on|at|by|about|into|the|a|an|my|your|his|her|their|our|um|uh|aur|ya|ki|ke|ko|ka|और|या|कि|को|का|के|की|y|o|de|et|ou|und|oder)[,…]?\\s*$");
+    // How long a silence ends what is being said, in pieces of 20 ms: soon after something whole, later where more has to come.
+    static int pause(String said, boolean asked) {
+        String s = said.trim();
+        if (s.isEmpty()) return PAUSE;
+        if (stop(s) || asked && reply(s) != null) return 15;
+        String rest = addressed(s);
+        // "Turn the light on" and "zoom in" are whole.
+        boolean whole = s.matches("(?iu).*\\b(?:turn|switch|put|log|sign|zoom|play|keep|go|carry|move)\\b.*\\b(?:on|in)[.!]?");
+        if (!whole && OPEN_END.matcher(s).matches()) return 80;
+        return certain(bare(rest == null ? s : rest)) || autoWish(s) != null ? 25 : PAUSE;
+    }
+
     static String bare(String s) {
         String rest = s.trim().replaceFirst("(?i)^(?:(?:hey|hi|ok|okay|so|well|um|uh|now|and|then|please|also)\\b[\\s,]*)+(?=\\S)","");
         return rest.isEmpty() ? s.trim() : rest;

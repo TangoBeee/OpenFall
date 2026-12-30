@@ -83,6 +83,11 @@ final class Screen {
 
     private AccessibilityWindowInfo check() {
         AccessibilityWindowInfo w = activeWindow();
+        // While bars come and go Android tells another size for a moment. Only the very same one goes on.
+        for (int i = 0; i < 6 && !bounds(w).equals(area); ++i) {
+            SystemClock.sleep(40);
+            w = activeWindow();
+        }
         require(bounds(w).equals(area));
         return w;
     }
@@ -329,8 +334,8 @@ final class Screen {
     private List<Item> scan(Rect bounds) throws Exception { return scan(bounds, false); }
 
     private List<Item> scan(Rect bounds, boolean all) throws Exception {
-        AccessibilityWindowInfo w = activeWindow();
         boolean fixed = bounds == null;
+        AccessibilityWindowInfo w = fixed ? check() : activeWindow();
         if (fixed) bounds = new Rect();
         w.getBoundsInScreen(bounds);
         if (fixed) require(bounds.equals(area));

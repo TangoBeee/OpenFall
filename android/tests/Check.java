@@ -666,7 +666,10 @@ public final class Check extends BroadcastReceiver {
             case "touch": {
                 JSONObject stale = request("home").put("ticket", 0);
                 need("stale".equals(call(stale).optString("error")), "global navigation accepted a stale ticket");
-                need(call(request("swipeleft")).optBoolean("ok"), "swipe failed");
+                JSONObject swiped = call(request("swipeleft"));
+                // A window that has only just opened may still change its size: then it is looked at again.
+                if ("stale".equals(swiped.optString("error"))) { read(); swiped = call(request("swipeleft")); }
+                need(swiped.optBoolean("ok"), "swipe failed");
                 read();
                 find("Swiped left");
                 need(call(request("pinchout")).optBoolean("ok"), "pinch failed");

@@ -36,6 +36,23 @@ pub fn opens_behind(text: &str) -> bool {
 }
 
 /// True when a request asks to run in the background without taking the front window.
+/// "What time is it in Tokyo?" while a game is played: a question of its own, answered beside it.
+/// Anything that may be about the task goes to the task. The Mac's bar has the same rule in Tasks.swift.
+pub fn asks_aside(line: &str, jobs: &[&str]) -> bool {
+    const OWN: &str = "win winning won lose losing lost score move moves turn round level stuck doing going progress left done far status next last this that these those them there here he she they his her their another other you your cart total page tab window about if instead openfall";
+    let mut raw: Vec<&str> = line.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’')).filter(|w| !w.is_empty()).collect();
+    for lead in [&["please"][..], &["hey"], &["and"], &["by", "the", "way"], &["can", "you", "tell", "me"], &["tell", "me"]] {
+        if raw.len() >= lead.len() && raw.iter().zip(lead).all(|(a, b)| a.eq_ignore_ascii_case(b)) { raw.drain(..lead.len()); }
+    }
+    let w: Vec<String> = raw.iter().map(|w| w.to_lowercase()).collect();
+    if w.len() < 3 || !matches!(w[0].as_str(), "what" | "what's" | "what’s" | "whats" | "when" | "where" | "who" | "who's" | "who’s" | "why" | "how") { return false; }
+    if w.iter().any(|w| OWN.split(' ').any(|o| o == w)) || !Destination::matches(line, jobs).is_empty() { return false; }
+    let s = format!(" {} ", w.join(" "));
+    if [" what time is it ", " what day is ", " what date is ", " weather ", " the capital of ", " the meaning of ", " who invented ", " who wrote ", " who discovered "].iter().any(|k| s.contains(k)) { return true; }
+    if w.iter().any(|w| w == "it") { return false; }
+    // A name or a number says what it is about.
+    raw[1..].iter().any(|w| *w != "I" && !w.starts_with("I'") && !w.starts_with("I’") && w.starts_with(|c: char| c.is_uppercase() || c.is_numeric()))
+}
 pub fn is_background_text(text: &str) -> bool {
     let low = text.to_lowercase();
     let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
@@ -166,6 +183,7 @@ impl Destination {
         if matches!(first, "meanwhile" | "separately") || is_background_text(line) {
             return Self::Start;
         }
+        if asks_aside(line, jobs) { return Self::Start; }
         if jobs.len() == 1 && first != "stop" {
             if first != "also" && !matches!(first,"find"|"check"|"research"|"compare"|"calculate")
                 && is_background_text(jobs[0]) && Self::matches(line, jobs).is_empty() {
@@ -848,6 +866,13 @@ mod tests {
         assert_eq!(Destination::route("meanwhile open calculator", &jobs), Destination::Start);
         assert_eq!(Destination::route("also check weather", &jobs), Destination::Start);
         assert_eq!(Destination::route("stop it", &jobs), Destination::Which);
+        assert_eq!(Destination::route("what time is it in Tokyo?", &jobs[..1]), Destination::Start);
+        assert_eq!(Destination::route("What's the weather in Pune", &jobs[..1]), Destination::Start);
+        assert_eq!(Destination::route("who invented gravity?", &jobs[..1]), Destination::Start);
+        assert_eq!(Destination::route("hey, how far is Goa from Mumbai", &jobs[..1]), Destination::Start);
+        assert_eq!(Destination::route("can you tell me what is 18% of 2340", &jobs[..1]), Destination::Start);
+        for mine in ["what is the score?", "who is winning", "what move did you play", "how about Tuesday", "what is it doing", "why did you take the Queen", "how about 3 instead", "what does snake mean", "play faster", "what is the cheapest one", "who is this", "where is my cart"] { assert_eq!(Destination::route(mine, &jobs[..1]), Destination::More(0), "{mine}"); }
+        assert_eq!(Destination::route("what time is it in Tokyo?", &jobs), Destination::Start);
         assert_eq!(Destination::split("keep scrolling news and keep playing snake"), vec!["keep scrolling news", "keep playing snake"]);
     }
 

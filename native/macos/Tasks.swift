@@ -112,6 +112,21 @@ enum Destination: Equatable {
     s.removeLast(e.count)
     return ![" and ", " then ", ", ", ". "].contains(where: s.contains)
   }
+  /// "What time is it in Tokyo?" while a game is played: a question of its own, answered beside it.
+  /// Anything that may be about the task goes to the task.
+  static func asksAside(_ line: String, _ jobs: [String]) -> Bool {
+    var raw = line.split { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’" }.map(String.init)
+    for lead in [["please"], ["hey"], ["and"], ["by", "the", "way"], ["can", "you", "tell", "me"], ["tell", "me"]] where raw.prefix(lead.count).map({ $0.lowercased() }) == lead { raw.removeFirst(lead.count) }
+    let w = raw.map { $0.lowercased() }
+    guard w.count > 2, ["what","what's","what’s","whats","when","where","who","who's","who’s","why","how"].contains(w[0]) else { return false }
+    let own = Set("win winning won lose losing lost score move moves turn round level stuck doing going progress left done far status next last this that these those them there here he she they his her their another other you your cart total page tab window about if instead openfall".split(separator: " ").map(String.init))
+    guard own.isDisjoint(with: w), matches(line, jobs).isEmpty else { return false }
+    let s = " " + w.joined(separator: " ") + " "
+    if [" what time is it ", " what day is ", " what date is ", " weather ", " the capital of ", " the meaning of ", " who invented ", " who wrote ", " who discovered "].contains(where: s.contains) { return true }
+    if w.contains("it") { return false }
+    // A name or a number says what it is about.
+    return raw.dropFirst().contains { $0 != "I" && !$0.hasPrefix("I'") && !$0.hasPrefix("I’") && ($0.first!.isUppercase || $0.first!.isNumber) }
+  }
   static func isBackgroundText(_ line: String) -> Bool {
     let words = line.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
     // Music that plays in the background and things in the background of a picture are not web errands.
@@ -133,6 +148,7 @@ enum Destination: Equatable {
     if ["stop", "stop all", "stop everything", "please stop", "stop please"].contains(s) { return .all }
     guard let first = w.first, !jobs.isEmpty else { return .start }
     if ["meanwhile","separately"].contains(first) || isBackgroundText(line) { return .start }
+    if asksAside(line, jobs) { return .start }
     if jobs.count == 1 && first != "stop" {
       if !["also","find","check","research","compare","calculate"].contains(first),
         isBackgroundText(jobs[0]), matches(line, jobs).isEmpty { return .start }

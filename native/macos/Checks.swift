@@ -3311,6 +3311,8 @@ extension Composer {
     precondition(!Destination.isBackgroundText("Remove the tree in the background"))
     precondition(!Destination.isBackgroundText("Open an article about black holes in the background"))
     precondition(Destination.isBackgroundText("Open three shops and compare laptops in the background"))
+    for own in ["what time is it in Tokyo?", "What's the weather in Pune", "who invented gravity?", "hey, how far is Goa from Mumbai", "can you tell me what is 18% of 2340"] { precondition(Destination.route(own, ["keep playing snake"]) == .start, own) }
+    for mine in ["what is the score?", "who is winning", "what move did you play", "how about Tuesday", "what is it doing", "why did you take the Queen", "how about 3 instead", "what does snake mean", "play faster", "what is the cheapest one", "who is this", "where is my cart"] { precondition(Destination.route(mine, ["keep playing snake"]) == .more(0), mine) }
     // A finished card keeps its answer; one that was cut off never stays "running".
     ctrl.ended("t1")
     precondition(ctrl.deck.card("t1")?.state == .done)

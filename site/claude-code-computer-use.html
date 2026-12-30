@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Computer use for Claude Code and Codex: a free MCP server</title>
+<meta name="description" content="Give Claude Code, Codex, Cursor or any MCP agent hands on your desktop. Openfall is a free, open source computer use MCP server for Mac, Windows and Linux.">
+<link rel="canonical" href="https://openfall.app/claude-code-computer-use">
+<meta name="theme-color" content="#ffffff">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Openfall">
+<meta property="og:url" content="https://openfall.app/claude-code-computer-use">
+<meta property="og:title" content="Give Claude Code and Codex hands on your desktop">
+<meta property="og:description" content="Openfall is a computer use MCP server. Your agent gets three tools, and with them it can read and use the apps on your Mac, Windows or Linux computer.">
+<meta property="og:image" content="https://openfall.app/brand/share.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="brand/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="brand/favicon-48.png" sizes="48x48" type="image/png">
+<link rel="apple-touch-icon" href="brand/touch-icon.png">
+<link rel="preload" href="fonts/mona-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "Openfall", "item": "https://openfall.app/"}, {"@type": "ListItem", "position": 2, "name": "For Claude Code and Codex", "item": "https://openfall.app/claude-code-computer-use"}]}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the text</a>
+<svg class="defs" aria-hidden="true" width="0" height="0"><defs><symbol id="bird" viewBox="0 0 64 64"><path fill="var(--wing,#b9b7ae)" d="M3 4C21 5 33 11 40 22L29 32C17 28 9 19 3 4Z"/><path fill="var(--bird,#fffdf2)" d="M62 9C58 30 49 41 32 47L13 61L19 42L10 36C24 38 34 32 43 23Z"/></symbol></defs></svg>
+<header class="nav"><a class="brand" href="./" aria-label="Openfall, start page"><svg class="mark" aria-hidden="true"><use href="#bird"/></svg>Openfall</a><nav aria-label="Pages"><a href="./#show">Demo</a><a href="./#get">Download</a></nav></header>
+<main class="paper-page guide" id="main">
+<h1>Give Claude Code and Codex hands on your desktop</h1>
+<p class="short">Openfall is a computer use MCP server. Your agent gets three tools, and with them it can read and use the apps on your Mac, Windows or Linux computer.</p>
+<h2>Set it up</h2>
+<p>Install Openfall, then run one line:</p>
+<pre><code>openfall setup claude-code
+openfall setup codex</code></pre>
+<p>On a Mac the command is inside the app. This makes it available in the Terminal window you type it in:</p>
+<pre><code>alias openfall=/Applications/Openfall.app/Contents/MacOS/openfall</code></pre>
+<p>For Cursor or another MCP client, add it by hand:</p>
+<pre><code>{"mcpServers": {"openfall": {
+  "command": "/absolute/path/to/openfall",
+  "args": ["mcp"]
+}}}</code></pre>
+<h2>The three tools</h2>
+<ul><li><strong>observe</strong> gives the controls of an app as numbered rows of text.</li><li><strong>act</strong> does up to eight steps at once: click, fill, type, press keys, scroll, open, wait. Each is checked, and the reply says what changed.</li><li><strong>status</strong> tells what was done lately, never what was typed.</li></ul>
+<h2>Why rows and not screenshots?</h2>
+<p>Text is smaller than a picture, so your agent reads it faster, and a button has a number instead of a guessed position. For games and drawing apps there is still a picture when it is needed.</p>
+<h2>Try it without risk</h2>
+<p><code>openfall mcp --demo</code> starts a practice notes app that lives only in memory. Your agent can write, save and delete there, and nothing on your computer changes.</p>
+<h2>Or the other way round</h2>
+<p>You can also start from Openfall and let Codex or Claude Code do the thinking, with your own sign in. Then you just say what you want, without a terminal.</p><p class="act"><a class="fetch" href="./#get">Get Openfall, free</a> <a href="https://github.com/TangoBeee/OpenFall">See the source code</a></p>
+<h2>Read on</h2>
+<ul class="next"><li><a href="skydive-alternative.html">Skydive alternative</a></li><li><a href="computer-agent.html">What a computer agent is</a></li><li><a href="voice-control-mac.html">Voice control on a Mac</a></li><li><a href="windows-ai-agent.html">For Windows</a></li><li><a href="linux-ai-agent.html">For Linux</a></li></ul>
+</main>
+<footer><p>Openfall is open source under the MIT licence. This page sets no cookies and counts no visits.</p><p>ChatGPT, Codex, Skydive, Claude and the other names here belong to their owners. Openfall is not part of them.</p><p class="links"><a href="privacy.html">Privacy</a><a href="terms.html">Terms</a></p></footer>
+</body>
+</html>

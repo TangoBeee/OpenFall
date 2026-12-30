@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'">
+<title>AI computer agent for Linux, free and open source</title>
+<meta name="description" content="Openfall lets AI use your Linux desktop, on X11 and Wayland. Free, MIT licence, works with Claude Code, Codex, API keys or local models. Setup and limits.">
+<link rel="canonical" href="https://openfall.app/linux-ai-agent">
+<meta name="theme-color" content="#ffffff">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Openfall">
+<meta property="og:url" content="https://openfall.app/linux-ai-agent">
+<meta property="og:title" content="An AI agent for the Linux desktop">
+<meta property="og:description" content="Openfall clicks and types in your Linux apps, on X11 and Wayland. Free, under the MIT licence, and it works with a model on your own computer.">
+<meta property="og:image" content="https://openfall.app/brand/share.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="brand/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="brand/favicon-48.png" sizes="48x48" type="image/png">
+<link rel="apple-touch-icon" href="brand/touch-icon.png">
+<link rel="preload" href="fonts/mona-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "Openfall", "item": "https://openfall.app/"}, {"@type": "ListItem", "position": 2, "name": "For Linux", "item": "https://openfall.app/linux-ai-agent"}]}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the text</a>
+<svg class="defs" aria-hidden="true" width="0" height="0"><defs><symbol id="bird" viewBox="0 0 64 64"><path fill="var(--wing,#b9b7ae)" d="M3 4C21 5 33 11 40 22L29 32C17 28 9 19 3 4Z"/><path fill="var(--bird,#fffdf2)" d="M62 9C58 30 49 41 32 47L13 61L19 42L10 36C24 38 34 32 43 23Z"/></symbol></defs></svg>
+<header class="nav"><a class="brand" href="./" aria-label="Openfall, start page"><svg class="mark" aria-hidden="true"><use href="#bird"/></svg>Openfall</a><nav aria-label="Pages"><a href="./#show">Demo</a><a href="./#get">Download</a></nav></header>
+<main class="paper-page guide" id="main">
+<h1>An AI agent for the Linux desktop</h1>
+<p class="short">Openfall clicks and types in your Linux apps, on X11 and Wayland. Free, under the MIT licence, and it works with a model on your own computer.</p>
+<figure><img src="art/pulls.webp" width="1240" height="736" alt="Pull requests being reviewed on a Linux desktop"><figcaption>From the demo on our start page, acted out to show the idea.</figcaption></figure><h2>Install it</h2>
+<p>Download the AppImage from the <a href="./#get">start page</a>, make it executable and start it:</p>
+<pre><code>chmod +x Openfall-Linux-x86_64.AppImage
+./Openfall-Linux-x86_64.AppImage</code></pre>
+<p>There is also a <code>.tar.gz</code> on <a href="https://github.com/TangoBeee/OpenFall/releases/latest">GitHub</a>. Openfall reads apps through AT-SPI, the interface that screen readers use, so desktop accessibility has to be on. On GNOME:</p>
+<pre><code>gsettings set org.gnome.desktop.interface toolkit-accessibility true</code></pre>
+<h2>X11 or Wayland?</h2>
+<p>X11 works best today: keys, scrolling and pictures of single windows all go through. On Wayland, Openfall asks your desktop’s portal for permission to see and to press keys, and how well that works depends on the desktop.</p>
+<h2>With a local model</h2>
+<p>If Ollama or LM Studio is running, its models show up in the menu, and nothing about your screen has to leave the computer. Small models make more mistakes than large ones, so start with small jobs. Any server that speaks the OpenAI format can be added too:</p>
+<pre><code>openfall models add lab --base-url http://localhost:8000/v1 --model qwen3</code></pre>
+<h2>How ready is it?</h2>
+<p>It is an early version. The automatic tests pass, but few people, if any, have used it on a real Linux desktop. Reports from different desktops <a href="https://github.com/TangoBeee/OpenFall/issues">help a lot</a>.</p>
+<h2>What do I need?</h2>
+<p>A 64 bit Intel or AMD computer and a graphical desktop.</p><p class="act"><a class="fetch" href="./#get">Get Openfall, free</a> <a href="https://github.com/TangoBeee/OpenFall">See the source code</a></p>
+<h2>Read on</h2>
+<ul class="next"><li><a href="skydive-alternative.html">Skydive alternative</a></li><li><a href="computer-agent.html">What a computer agent is</a></li><li><a href="claude-code-computer-use.html">For Claude Code and Codex</a></li><li><a href="voice-control-mac.html">Voice control on a Mac</a></li><li><a href="windows-ai-agent.html">For Windows</a></li></ul>
+</main>
+<footer><p>Openfall is open source under the MIT licence. This page sets no cookies and counts no visits.</p><p>ChatGPT, Codex, Skydive, Claude and the other names here belong to their owners. Openfall is not part of them.</p><p class="links"><a href="privacy.html">Privacy</a><a href="terms.html">Terms</a></p></footer>
+</body>
+</html>

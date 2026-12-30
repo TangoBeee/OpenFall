@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>https://openfall.app/</loc></url>
+  <url><loc>https://openfall.app/skydive-alternative</loc></url>
+  <url><loc>https://openfall.app/computer-agent</loc></url>
+  <url><loc>https://openfall.app/claude-code-computer-use</loc></url>
+  <url><loc>https://openfall.app/voice-control-mac</loc></url>
+  <url><loc>https://openfall.app/windows-ai-agent</loc></url>
+  <url><loc>https://openfall.app/linux-ai-agent</loc></url>
   <url><loc>https://openfall.app/privacy</loc></url>
   <url><loc>https://openfall.app/terms</loc></url>
 </urlset>

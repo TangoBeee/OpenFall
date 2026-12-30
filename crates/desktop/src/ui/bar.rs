@@ -142,6 +142,7 @@ struct Bar {
     keys: keys::Keys,
     started: Instant,
     draft: String,
+    movie: movie::Movie,
     result: String,
     /// Since when the tick is there that says it is done.
     ticked: Option<Instant>,
@@ -799,6 +800,7 @@ impl Bar {
         let about = active.first().map(|w| w.last_text.clone()).unwrap_or_default();
         let stands = !active.is_empty() && active.iter().all(|w| w.watches);
         crate::voice::ear::BarVoiceContext {
+            recording: self.movie.running(),
             running_count: active.len(),
             single_running_id,
             stands,
@@ -978,6 +980,7 @@ impl Bar {
                     }
                 }
                 BarVoiceAction::Steer { id, line, perhaps } => {
+                    if !perhaps && self.movie_request(&line, true) { continue; }
                     if let Some(proc) = self.procs.get(&id) {
                         let msg = if perhaps { Tell::Perhaps(line) } else { Tell::More(line) };
                         let _ = proc.tx.send(msg);
@@ -1023,6 +1026,8 @@ impl Bar {
         }
         self.drop_check();
         self.stop_phone();
+        if doubtful.is_none() && self.movie_request(&text, spoken) { return; }
+        let text = if doubtful.is_none() && self.tasks.asking.is_none() { self.movie.followup(&text).unwrap_or(text) } else { text };
         if crate::link::words(&text).is_some() { self.linked.open = true; return; }
         if let Some(on) = auto_wish(&text) {
             if on && !self.auto { (self.offers, self.expanded) = (true, true); return; }
@@ -1380,6 +1385,7 @@ impl Bar {
 }
 impl Drop for Bar {
     fn drop(&mut self) {
+        self.movie.shutdown();
         self.stop_listening();
         self.drop_warm();
         self.minis.close_all();
@@ -1402,6 +1408,7 @@ fn drawable(ctx: &egui::Context, text: &str) -> String {
 }
 
 mod view;
+mod movie;
 mod keys;
 mod linked;
 pub(super) mod mini;
@@ -1516,6 +1523,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 updating: false,
                 started: Instant::now(),
                 draft: String::new(),
+                movie: Default::default(),
                 result: String::new(),
                 ticked: None,
                 tasks: Tasks::default(),

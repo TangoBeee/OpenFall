@@ -86,7 +86,14 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     notice.settle()
     bubble.settle()
   }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard screenRecording != nil else { return .terminateNow }
+    quittingWithRecording = true
+    stopScreenRecording()
+    return .terminateLater
+  }
   func applicationWillTerminate(_ notification: Notification) {
+    stopScreenRecording()
     linkedNetwork?.cancel()
     try? (linkedListener?.standardInput as? Pipe)?.fileHandleForWriting.close()
     CursorOverlay.shared.shutdown()
@@ -793,12 +800,19 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
     }
     if settingUp || dragHelp != nil {
       row("Return to setup","rectangle.on.rectangle",#selector(resumeSetup))
+    } else if voiceTyping != nil {
+      row("Stop voice typing","stop.circle",#selector(toggleMic))
     } else if listening && run == nil {
       row("Stop listening","mic.slash",#selector(toggleMic))
     } else if busy || recording {
       row(live != nil ? "End live voice" : recording ? "Stop dictation" : "Stop request","stop.circle",#selector(toggleMic))
     }
     if !settingUp && dragHelp == nil {
+      if screenRecording != nil || recordingIntent != nil {
+        row("Stop screen recording","stop.circle",#selector(stopScreenRecording))
+      } else {
+        row("Record screen","record.circle",#selector(recordScreenFromMenu)).isEnabled = captureID == nil
+      }
       row(panel.isVisible ? "Hide Openfall" : "Show Openfall", "rectangle.topthird.inset.filled", #selector(togglePanel))
         .toolTip = "Only out of sight: a running task and listening go on"
     }
@@ -1036,6 +1050,10 @@ extension Composer: NSApplicationDelegate, NSMenuDelegate, SCContentSharingPicke
   /// type or a task leaves nothing to type into, it puts the island away.
   func summon() {
     guard !leaving else { return }
+    if voiceTyping != nil, !settingUp, dragHelp == nil {
+      if typing && panel.isKeyWindow { stopTyping() } else { startTyping() }
+      return
+    }
     endTypingVoice()
     clearTypingLine()
     let showing = panel.isVisible

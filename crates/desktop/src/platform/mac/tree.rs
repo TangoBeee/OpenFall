@@ -96,6 +96,12 @@ pub(super) fn secret_fields(pid: i32, rect: [f64; 4], title: &str) -> Option<Vec
     Some(out)
 }
 
+pub(super) fn recording_site(pid: i32, rect: [f64; 4], title: &str) -> Option<String> {
+    let roots = watched(pid, rect, title);
+    let [root] = roots.as_slice() else { return None };
+    root.string("AXDocument").filter(|url| !url.is_empty())
+}
+
 pub(super) fn visible_names(window: Element, until: Instant, visible: &dyn Fn([f64;4]) -> bool, out: &mut Vec<Node>) {
     let keys = CFArray::from_CFTypes(&KEYS.map(CFString::new));
     let mut stack = vec![window];

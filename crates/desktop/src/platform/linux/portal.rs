@@ -30,6 +30,10 @@ fn proxy<'a>(bus: &'a Connection, interface: &'static str) -> Result<Proxy<'a>> 
 
 // Subscribe before sending the method so an immediate denial isn't missed.
 fn request(p: &Proxy, method: &str, args: &(impl serde::Serialize + DynamicType)) -> Result<Props> {
+    request_until(p,method,args,&||crate::ui::show::stopped())
+}
+
+fn request_until(p: &Proxy, method: &str, args: &(impl serde::Serialize + DynamicType), stopped:&dyn Fn()->bool) -> Result<Props> {
     let rule = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender(SERVICE)
@@ -56,7 +60,7 @@ fn request(p: &Proxy, method: &str, args: &(impl serde::Serialize + DynamicType)
         async {
             let deadline = std::time::Instant::now() + Duration::from_secs(90);
             while std::time::Instant::now() < deadline {
-                if crate::ui::show::stopped() {
+                if stopped() {
                     return Err("Stopped".into());
                 }
                 async_io::Timer::after(Duration::from_millis(100)).await;
@@ -292,4 +296,75 @@ fn rejects_desktops_and_ambiguous_streams() {
     assert!(window_stream(vec![stream(1)]).is_err());
     assert!(window_stream(vec![stream(2), stream(2)]).is_err());
     assert!(window_stream(vec![(7, Props::new())]).is_err());
+}
+
+pub(crate) struct RecordingSource {
+    session: Option<(Connection, OwnedObjectPath)>,
+    pub pipe: Option<OwnedFd>,
+    pub source: Vec<String>,
+    pub xid: Option<u32>,
+}
+impl Drop for RecordingSource {
+    fn drop(&mut self) {
+        if let Some((bus, path)) = &self.session {
+            if let Ok(p) = Proxy::new(bus, SERVICE, path.as_str(), "org.freedesktop.portal.Session") {
+                let _ = p.call_noreply("Close", &());
+            }
+        }
+    }
+}
+
+pub(crate) fn recording_source(
+    window: bool,
+    pipewire: bool,
+    ximage: bool,
+    stopped: &dyn Fn() -> bool,
+) -> Result<RecordingSource> {
+    let unavailable = "Install a ScreenCast portal and GStreamer with PipeWire, or GStreamer X11 on X11.";
+    let fallback = || {
+        if super::wayland() || !ximage || std::env::var_os("DISPLAY").is_none() {
+            return Err(unavailable.into());
+        }
+        let mut source = vec!["ximagesrc".into(), "show-pointer=true".into(), "use-damage=false".into()];
+        let xid = if window {
+            let (active, list) = super::x11::arrange_windows().ok_or("No window to record.")?;
+            let id = list.iter().find(|w| Some(w.0) == active).or(list.first()).ok_or("No window to record.")?.0;
+            source.push(format!("xid={id}"));
+            Some(id)
+        } else {
+            None
+        };
+        Ok(RecordingSource { source, xid, session: None, pipe: None })
+    };
+    let Ok(bus) = Connection::session() else { return fallback() };
+    let Ok(cast) = proxy(&bus, CAST) else { return fallback() };
+    let Ok(types) = cast.get_property::<u32>("AvailableSourceTypes") else { return fallback() };
+    if !pipewire {
+        return Err(unavailable.into());
+    }
+    let kind = if window { 2u32 } else { 1 };
+    if types & kind == 0 {
+        return Err("This portal cannot share that source.".into());
+    }
+    let opts = Options::from([("session_handle_token", Value::from("openfall_movie"))]);
+    let mut props = request_until(&cast, "CreateSession", &(opts,), stopped)?;
+    let path = String::try_from(props.remove("session_handle").ok_or(ERROR)?).map_err(error)?;
+    let path = OwnedObjectPath::try_from(path).map_err(error)?;
+    let mut input = RecordingSource { session: Some((bus.clone(), path.clone())), pipe: None, source: vec![], xid: None };
+    let mut options = Options::from([("types", Value::from(kind)), ("multiple", Value::from(false))]);
+    if cast.get_property::<u32>("AvailableCursorModes").unwrap_or(0) & 2 != 0 {
+        options.insert("cursor_mode", Value::from(2u32));
+    }
+    request_until(&cast, "SelectSources", &(&path, options), stopped)?;
+    let mut props = request_until(&cast, "Start", &(&path, "", Options::new()), stopped)?;
+    let streams = Vec::<(u32, Props)>::try_from(props.remove("streams").ok_or(ERROR)?).map_err(error)?;
+    let [(node, mut info)] = <[_; 1]>::try_from(streams).map_err(|_| "Choose one source.")?;
+    let actual = info.remove("source_type").and_then(|v| u32::try_from(v).ok());
+    if actual.is_some_and(|v| v != kind) || window && actual.is_none() {
+        return Err("Couldn’t verify the selected window.".into());
+    }
+    let fd: zbus::zvariant::OwnedFd = cast.call("OpenPipeWireRemote", &(&path, Options::new())).map_err(error)?;
+    input.pipe = Some(fd.into());
+    input.source = vec!["pipewiresrc".into(), "fd=0".into(), format!("path={node}")];
+    Ok(input)
 }

@@ -6,6 +6,7 @@ impl eframe::App for Bar {
         self.poll_phone(ctx);
         self.poll_typing(ctx);
         self.poll_ear(ctx);
+        self.poll_movie(ctx);
         if self.edit.as_ref().is_some_and(|(until,_)| *until <= Instant::now()) { self.edit = None; }
         let signal = crate::providers::config_dir()
             .is_some_and(|d| crate::ui::shortcut::take_summon_signal(&d, &mut self.summon_seen));
@@ -96,6 +97,7 @@ impl eframe::App for Bar {
                 if !self.procs.is_empty() || self.ticked.is_some_and(|t| t.elapsed() > Duration::from_millis(1600)) { self.ticked = None; }
                 if self.ticked.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
                 ui.horizontal(|ui| {
+                    let recording = self.movie.mark(ui);
                     // Amber while auto mode is on.
                     let (sign, color) = if self.ticked.is_some() { ("✔", Color32::from_rgb(134, 224, 157)) } else { ("☰", if self.auto { Color32::from_rgb(255, 181, 61) } else { Color32::from_rgb(255, 253, 242) }) };
                     if ui
@@ -115,10 +117,11 @@ impl eframe::App for Bar {
                         )));
                     }
                     if let Some(mode) = &self.dictation {
+                        let width = if recording { 152. } else { 212. };
                         ui.vertical(|ui| {
-                            ui.set_width(212.);
+                            ui.set_width(width);
                             ui.add(egui::Label::new(&mode.line).truncate());
-                            ui.add(egui::ProgressBar::new(self.ear.level).desired_width(212.).desired_height(3.));
+                            ui.add(egui::ProgressBar::new(self.ear.level).desired_width(width).desired_height(3.));
                         });
                         if ui.button("Stop").clicked() { self.finish_typing(); }
                     } else if self.voice_download.is_some() {
@@ -141,7 +144,7 @@ impl eframe::App for Bar {
                         let edit = ui.add(
                             egui::TextEdit::singleline(&mut self.draft)
                                 .hint_text(hint)
-                                .desired_width(205.),
+                                .desired_width(if recording { 145. } else { 205. }),
                         );
                         if std::mem::take(&mut self.focus_input) { edit.request_focus(); }
                         if edit.changed() {
@@ -209,7 +212,21 @@ impl eframe::App for Bar {
                     ctx.request_repaint_after(Duration::from_secs(4).saturating_sub(at.elapsed()));
                     if !self.expanded { ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.))); }
                 }
+                if self.expanded && self.result.ends_with(movie::SAVED) {
+                    ui.horizontal(|ui| { ui.label(&self.result); self.movie.show(ui, &self.result); });
+                }
                 if self.expanded {
+                    if self.dictation.is_some() {
+                        ui.horizontal(|ui| {
+                            let edit = ui.add(egui::TextEdit::singleline(&mut self.draft).hint_text("Ask Openfall…").desired_width(205.));
+                            if (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || ui.button("Send").clicked() {
+                                self.submit();
+                            }
+                        });
+                    }
+                    if !self.movie.running() && ui.button("Record screen").clicked() {
+                        self.movie_request("record my screen", false);
+                    }
                     egui::ScrollArea::vertical()
                         .max_height(180.)
                         .show(ui, |ui| {
@@ -428,6 +445,7 @@ impl eframe::App for Bar {
                     if !self.result.is_empty() {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             ui.label(drawable(ctx, &self.result));
+                            self.movie.show(ui, &self.result);
                         });
                     }
                 }

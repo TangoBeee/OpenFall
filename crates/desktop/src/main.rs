@@ -3,6 +3,11 @@ mod capture;
 mod cli;
 mod engine;
 mod keep_out;
+mod record_words;
+#[cfg(not(target_os = "android"))]
+mod record_intent;
+#[cfg(any(test, target_os = "linux"))]
+mod record_pipeline;
 mod link;
 mod mcp;
 mod net;
@@ -140,6 +145,14 @@ fn run() -> Result<(), String> {
             },
         )?,
         Some("setup") => cli::setup::setup(&args)?,
+        #[cfg(target_os = "macos")]
+        Some("--record-intent") if args.len() == 3 => {
+            let mut text = String::new();
+            std::io::stdin().read_line(&mut text).map_err(|_| "Missing recording request")?;
+            println!("{}", record_intent::interpret(text.trim_end(), &args[1], &args[2])?);
+        }
+        #[cfg(target_os = "macos")]
+        Some("--recording-windows") => platform::recording_windows()?,
         #[cfg(target_os = "macos")]
         Some("--release-apps") => if let Some(bar) = args.get(1).and_then(|p| p.parse().ok()) { platform::release_apps(bar) },
         #[cfg(not(any(target_os = "macos", target_os = "android")))]

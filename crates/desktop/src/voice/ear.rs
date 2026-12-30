@@ -127,6 +127,7 @@ pub enum EarEvent {
 /// Snapshot of bar state needed to decide what a spoken sentence means.
 #[derive(Clone, Debug, Default)]
 pub struct BarVoiceContext {
+    pub recording: bool,
     pub running_count: usize,
     pub single_running_id: Option<String>,
     pub stands: bool,
@@ -302,6 +303,7 @@ impl Listener {
             return Vec::new();
         }
         let moment = self.moment(now, ctx);
+        if ctx.recording && "stop recording".starts_with(&meant::bare(trimmed).to_lowercase()) { return vec![]; }
         let mut out = Vec::new();
         if ctx.running_count == 1 && !self.held && (meant::steps_in(trimmed) || now - self.last_exchange < 3.0) {
             self.held = true;
@@ -353,6 +355,13 @@ impl Listener {
             return out;
         }
         let moment = self.moment(now, ctx);
+
+        if ctx.recording && (!moment.aside || meant::named(trimmed))
+            && crate::record_words::read(meant::bare(trimmed)) == Some(crate::record_words::Command::Stop) {
+            if self.held { self.held = false; out.push(BarVoiceAction::Go); }
+            out.push(BarVoiceAction::Submit { text: "stop recording".into(), spoken: true, doubtful: false, doubtful_ago: None });
+            return out;
+        }
 
         #[cfg(any(test,windows,target_os="linux"))]
         if super::typing::command(meant::bare(trimmed)) == Some(super::typing::Command::Start) {
@@ -766,6 +775,16 @@ mod tests {
     }
 
     #[test]
+    fn recording_stop_does_not_answer_a_question_or_cancel_work() {
+        let mut ear = Listener::default();
+        ear.turn_on(10.);
+        let ctx = BarVoiceContext { recording: true, inside: true, running_count: 1,
+            asking: Some(("job".into(), 2, "Send this?".into())), ..Default::default() };
+        assert_eq!(ear.on_event(EarEvent::Final("stop recording".into()), 12., &ctx),
+            vec![BarVoiceAction::Submit { text: "stop recording".into(), spoken: true, doubtful: false, doubtful_ago: None }]);
+    }
+
+    #[test]
     fn checked_voice_cannot_use_the_next_utterances_approval_context() {
         let mut ear = Listener::default();
         ear.turn_on(10.0);
@@ -782,7 +801,7 @@ mod tests {
     #[test]
     fn dictation_reserves_only_the_command() {
         let mut ear = Listener::default();
-        let ctx = BarVoiceContext { inside: true, ..Default::default() };
+        let ctx = BarVoiceContext { inside: true, recording: true, ..Default::default() };
         ear.turn_on(10.0);
         let start = "Type what I say.";
         assert!(ear.on_event(EarEvent::Partial(start.into()),11.,&ctx).iter().all(|a| *a == BarVoiceAction::Prewarm));

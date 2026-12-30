@@ -2090,9 +2090,14 @@ extension Composer {
     }
     bubble.say("Done! 🎉", for: 9) { _ in .zero }
     precondition(bubble.frame.width < 120)
+    bubble.say("Saved to Movies", for: 9, show: {}) { _ in .zero }
+    precondition(bubble.subviews.filter { $0 is Control }.count == 1)
+    bubble.say("Done! 🎉", for: 9) { _ in .zero }
+    precondition(bubble.subviews.allSatisfy { $0 is NSTextField })
     // Under an answer stands the site it is from, small and whole, and not under the next one.
     let alone = bubble.frame.size
     bubble.say("Done! 🎉", from: "weather.example.org", for: 9) { _ in .zero }
+    precondition(bubble.subviews.allSatisfy { $0 is NSTextField })
     let below = bubble.subviews.last as! NSTextField
     precondition(!below.isHidden && below.frame.maxY <= bubble.subviews[0].frame.minY && below.frame.maxX <= bubble.frame.width - 16 && below.cell!.cellSize.width <= below.frame.width + 1, "\(below.frame)")
     precondition(bubble.frame.height == alone.height + 20 && bubble.text == "Done! 🎉")
@@ -3239,6 +3244,7 @@ func checkVoiceTyping() {
   events += 1
   precondition(blind.receive("scratch that") == .ignored && edits.count == 4)
   precondition(blind.receive("next") == .wrote("Next"))
+  precondition(blind.receive("stop recording") == .wrote(" stop recording"))
   precondition(VoiceTyping.format("blue", after: "(") == "blue")
   precondition(VoiceTyping.format("blue", after: "a\n  ") == "Blue")
   precondition(VoiceTyping.format("uh, um.", after: "a") == "")
@@ -3250,5 +3256,40 @@ func checkVoiceTyping() {
   precondition(VoiceTyping.hints(Data(#"{"facts":[null,"my project is called Sky Pond."]}"#.utf8)) == ["Sky Pond"])
   precondition(VoiceTyping.hints(Data(#"{"off":true,"facts":["named Stone"]}"#.utf8)).isEmpty)
   precondition(VoiceTyping.hints(Data("{".utf8)).isEmpty)
+}
+
+func checkRecording() {
+  precondition(RecordingCommand.read("record my screen") == .start(.init(window: false, seconds: 600, microphone: false)))
+  precondition(RecordingCommand.read("Please record this window for 20 seconds with my voice.") ==
+    .start(.init(window: true, seconds: 20, microphone: true)))
+  precondition(RecordingCommand.read("record this window for twenty seconds") ==
+    .start(.init(window: true, seconds: 20, microphone: false)))
+  precondition(RecordingCommand.read("record my screen while you open Sketchbook") ==
+    .start(.init(window: false, seconds: 600, microphone: false, task: "open Sketchbook")))
+  precondition(RecordingCommand.read("record while you open Sketchbook") ==
+    .start(.init(window: false, seconds: 600, microphone: false, task: "open Sketchbook")))
+  precondition(RecordingCommand.read("stop recording!") == .stop)
+  precondition(RecordingCommand.read("record this window for 0 seconds") == .badLength)
+  for text in ["record my screen?", "how do I record my screen", "remind me to record my screen",
+               "type record my screen", "record my screen resolution", "play music in the background",
+               "stop recording new entries", "it said record my screen", "record while you work?",
+               "record my screen\nwith my voice", "record this song for 20 seconds"] {
+    precondition(RecordingCommand.read(text) == nil, text)
+  }
+  precondition(RecordingReference.words("send it") && RecordingReference.words("put it on the desktop"))
+  precondition(!RecordingReference.words("what is a screen recording"))
+  let responses = Data(#"[[0,"blocked",10],[1,"blocked",10],[2,"blocked",12],[3,"allowed",12],[4,"unavailable",14],[5,"blocked",15]]"#.utf8)
+  let windows = try! JSONDecoder().decode([RecordingWindow].self, from: responses)
+  let (apps, hidden) = RecordingWindow.exclusions(windows, own: 15)
+  precondition(apps == [10, 15] && hidden == [2, 4])
+  precondition(RecordingWindow.exclusions([], own: 15).1.isEmpty)
+  var segments = RecordingSegments()
+  let first = Data([1, 2]), second = Data([3, 4])
+  precondition(segments.hold(first, checked: 7) && segments.hold(second, checked: 8))
+  precondition(segments.take(checked: 8) == nil)
+  precondition(segments.take(checked: 9) == first)
+  precondition(segments.take(checked: 9) == nil)
+  segments.discard()
+  precondition(segments.take(checked: 10) == nil && segments.isEmpty)
 }
 #endif

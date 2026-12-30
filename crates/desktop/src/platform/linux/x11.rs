@@ -486,6 +486,11 @@ fn window_app_name(c: &impl Connection, id: u32) -> String {
 /// Visible top-level X11 windows on the current workspace, front-to-back:
 /// `(xid, pid, app_name, title, outer_rect)`.
 pub fn arrange_windows() -> Option<(Option<u32>, Vec<(u32, u32, String, String, [f64; 4])>)> {
+    visible_windows(false)
+}
+
+// A private dialog matters even when it can't be moved or resized.
+pub(super) fn visible_windows(recording: bool) -> Option<(Option<u32>, Vec<(u32, u32, String, String, [f64; 4])>)> {
     let (c, screen) = x11rb::connect(None).ok()?;
     let root = c.setup().roots[screen].root;
     let atom = |name: &[u8]| c.intern_atom(true, name).ok().and_then(|q| q.reply().ok()).map(|r| r.atom).unwrap_or(0);
@@ -529,7 +534,7 @@ pub fn arrange_windows() -> Option<(Option<u32>, Vec<(u32, u32, String, String, 
             .flatten()
             .and_then(|p| p.value32()?.next());
         if !on_workspace(win_desktop, current_desktop) { continue; }
-        if wm_type != 0 && type_normal != 0 {
+        if !recording && wm_type != 0 && type_normal != 0 {
             if let Some(types) = c.get_property(false, id, wm_type, AtomEnum::ATOM, 0, 16).ok().and_then(|q| q.reply().ok()) {
                 let vals: Vec<u32> = types.value32().map(|v| v.collect()).unwrap_or_default();
                 if !vals.is_empty() && !vals.contains(&type_normal) { continue; }

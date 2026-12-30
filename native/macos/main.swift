@@ -115,6 +115,13 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var browserTarget: NSRunningApplication?
   var selection: SCContentFilter?
   var captureID: UUID?
+  var recordingIntent: UUID?
+  var screenRecording: ScreenRecording?
+  var screenRecordingSince: Double?, screenRecordingTimer: Timer?, screenRecordingTask: String?
+  var screenRecordingStopping = false
+  var quittingWithRecording = false
+  var screenRecordingNotice: (URL, String?)?
+  var lastScreenRecording: (URL, Double)?
   var agents: [AgentChoice] = []
   var agent = UserDefaults.standard.string(forKey:"openfall.agent").flatMap { $0 == "auto" ? nil : $0 } ?? "codex" {
     // Auto mode is not for every agent, and the island shows whether it is on.
@@ -299,6 +306,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
     island.mark.action = #selector(pressMark)
     island.onPress = { [weak self] in if let self, !self.takesUp() { self.startTyping() } }
     island.onLeave = { [weak self] in self?.layout() }
+    island.recordMark.target = self
+    island.recordMark.action = #selector(stopScreenRecording)
     island.shut.target = self
     island.shut.action = #selector(dismiss)
     island.onNear = { [weak self] in if let self { self.island.shut.toolTip = "Close. " + self.closeHint } }
@@ -383,6 +392,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       return
     }
     if asking != nil {
+      if RecordingCommand.read(field.stringValue) == .stop, recordingRequest(field.stringValue, spoken: false) { return }
       let line = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
       guard line.utf8.count <= 4096 && !line.contains(where: { $0.isNewline }) && !line.contains("\u{1}") else { return }
       if Answer.leaveRunning(line, running.count) { field.stringValue = ""; return }
@@ -414,6 +424,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       return
     }
     if !spoken { cues.addressed() }
+    if recordingRequest(text, spoken: spoken) { return }
     if let filter = selection {
       capture(filter, text)
     } else {
@@ -625,6 +636,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     }
     defer {
       if finished.run == nil {
+        finishRecordingTask(finished.id)
         bgCards.ended(finished.id)
         if finished.asked && !finished.cancelled && (!running.isEmpty || !unanswered.isEmpty) {
           finished.pendingSince = Date()
@@ -1102,6 +1114,9 @@ final class Composer: NSObject, NSTextFieldDelegate {
   /// A close leaves the menu here.
   @objc func dismiss() {
     endShortcutListening()
+    endTypingVoice()
+    clearTypingLine()
+    stopScreenRecording()
     let home = panel.isVisible ? nest : nil
     vanish(flies: true)
     stopLive()

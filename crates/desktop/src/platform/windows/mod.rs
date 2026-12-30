@@ -343,3 +343,96 @@ pub(crate) fn front_app() -> Option<String> {
     let fg = unsafe { GetForegroundWindow() };
     windows(&api().ok()?, false).into_iter().find(|w| w.hwnd == fg).map(|w| w.name)
 }
+
+#[link(name = "user32")]
+extern "system" {
+    fn EnumWindows(callback: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
+    fn GetWindowDisplayAffinity(hwnd: isize, affinity: *mut u32) -> i32;
+    fn SetWindowDisplayAffinity(hwnd: isize, affinity: u32) -> i32;
+}
+
+const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
+
+#[derive(Default)]
+pub(crate) struct RecordingPrivacy {
+    names: std::collections::HashMap<(isize, u32), String>,
+    own: std::collections::HashMap<isize, u32>,
+    sites: std::collections::HashMap<(isize, u32, String), String>,
+}
+impl Drop for RecordingPrivacy {
+    fn drop(&mut self) {
+        for (&hwnd, &old) in &self.own {
+            if owner(hwnd) == std::process::id() {
+                unsafe {
+                    SetWindowDisplayAffinity(hwnd, old);
+                }
+            }
+        }
+    }
+}
+impl RecordingPrivacy {
+    pub(crate) fn allowed(&mut self, target: Option<isize>, rules: &crate::keep_out::Rules) -> bool {
+        unsafe extern "system" fn collect(hwnd: isize, data: isize) -> i32 {
+            unsafe {
+                (*(data as *mut Vec<isize>)).push(hwnd);
+            }
+            1
+        }
+        let mut windows: Vec<isize> = Vec::new();
+        if unsafe { EnumWindows(collect, &mut windows as *mut _ as isize) } == 0 {
+            return false;
+        }
+        let mut allowed = target.is_none_or(|h| windows.contains(&h));
+        let mut sites = std::collections::HashMap::new();
+        let mut names = std::collections::HashMap::new();
+        for hwnd in windows {
+            let pid = owner(hwnd);
+            if pid == std::process::id() {
+                if !self.own.contains_key(&hwnd) {
+                    let mut old = 0;
+                    if unsafe { GetWindowDisplayAffinity(hwnd, &mut old) != 0 && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0 } {
+                        self.own.insert(hwnd, old);
+                    } else if target.is_none() && unsafe { IsWindowVisible(hwnd) != 0 } {
+                        allowed = false;
+                    }
+                }
+                continue;
+            }
+            if target.map_or_else(|| unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 }, |h| h != hwnd) {
+                continue;
+            }
+            let title = window_title(hwnd);
+            if crate::engine::session::place::private_words(&title) {
+                allowed = false;
+                continue;
+            }
+            if !rules.active() {
+                continue;
+            }
+            let name = self.names.remove(&(hwnd, pid)).or_else(|| {
+                process(pid).ok()?.1.file_stem().map(|s| s.to_string_lossy().into_owned())
+            }).unwrap_or_default();
+            if !name.is_empty() { names.insert((hwnd, pid), name.clone()); }
+            if rules.app(&name).is_err() {
+                allowed = false;
+                continue;
+            }
+            if rules.sites() && super::is_browser(&name) {
+                let key = (hwnd, pid, title);
+                let url = self.sites.remove(&key).or_else(|| {
+                    let app = Native { hwnd, name, api: tree::api().ok(), ..Default::default() };
+                    app.document_url()
+                });
+                if let Some(url) = url {
+                    allowed &= rules.url(&url).is_ok();
+                    sites.insert(key, url);
+                } else {
+                    allowed = false;
+                }
+            }
+        }
+        self.names = names;
+        self.sites = sites;
+        allowed
+    }
+}

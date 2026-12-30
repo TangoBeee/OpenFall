@@ -159,6 +159,75 @@ fn windows_of(option: u32) -> Vec<Win> {
     }
     out
 }
+type RecordingEntry = (u32, i32, String, String, [f64; 4], bool, bool);
+
+#[derive(Default)]
+struct RecordingRules {
+    rules: crate::keep_out::Rules,
+    cache: std::collections::HashMap<(u32, i32, String, String, bool, bool), &'static str>,
+}
+
+impl RecordingRules {
+    fn inspect(&mut self, parent: i32, rules: crate::keep_out::Rules, entries: Vec<RecordingEntry>,
+               browser: impl Fn(&str) -> bool, site: impl Fn(i32, [f64; 4], &str) -> Option<String>) -> Vec<(u32, &'static str, i32)> {
+        let mut previous = std::mem::take(&mut self.cache);
+        if rules != self.rules { previous.clear(); }
+        self.rules = rules;
+        entries.into_iter().map(|(id, pid, name, title, rect, shared, normal)| {
+            let key = (id, pid, name, title, shared, normal);
+            let decision = previous.remove(&key).unwrap_or_else(|| {
+                if pid == parent || self.rules.app(&key.2).is_err() || !shared || crate::engine::session::place::private_words(&key.3) {
+                    "blocked"
+                } else if normal && self.rules.sites() && browser(&key.2) {
+                    match site(pid, rect, &key.3) {
+                        Some(url) if self.rules.url(&url).is_ok() => "allowed",
+                        Some(_) => "blocked",
+                        None => "unavailable",
+                    }
+                } else { "allowed" }
+            });
+            if decision != "unavailable" { self.cache.insert(key, decision); }
+            (id, decision, pid)
+        }).collect()
+    }
+}
+
+/// Each line includes apps without windows so the filter covers their first window too.
+pub(crate) fn recording_windows() -> std::result::Result<(), String> {
+    use std::io::Write;
+    let parent = unsafe { libc::getppid() };
+    let mut policy = RecordingRules::default();
+    for line in std::io::stdin().lines() {
+        let entries = serde_json::from_str(&line.map_err(|_| "Recording ended")?).map_err(|_| "Invalid window list")?;
+        let decisions = policy.inspect(parent, crate::keep_out::current(), entries, super::is_browser, tree::recording_site);
+        let mut out = std::io::stdout().lock();
+        if serde_json::to_writer(&mut out, &decisions).is_err() || writeln!(out).and_then(|()| out.flush()).is_err() { break; }
+    }
+    Ok(())
+}
+
+#[test]
+fn recording_rechecks_changed_tabs_and_retries_unknowns() {
+    let mut policy = RecordingRules::default();
+    let calls = std::cell::Cell::new(0);
+    let mut check = |rules: &str, title: &str, url: Option<&str>| {
+        let entries = vec![(1, 2, "Leaf".into(), title.into(), [0.; 4], true, true)];
+        policy.inspect(3, crate::keep_out::Rules::parse(rules), entries, |_| true, |_, _, _| {
+            calls.set(calls.get()+1);
+            url.map(str::to_owned)
+        })[0].1
+    };
+    assert_eq!(check("", "First", None), "allowed");
+    assert_eq!(check("Leaf", "First", None), "blocked");
+    assert_eq!(check("vault.example", "Private window", None), "blocked");
+    assert_eq!(calls.get(), 0);
+    assert_eq!(check("vault.example", "First", None), "unavailable");
+    assert_eq!(check("vault.example", "First", Some("https://paper.example")), "allowed");
+    assert_eq!(check("vault.example", "First", None), "allowed");
+    assert_eq!(calls.get(), 2);
+    assert_eq!(check("vault.example", "Next", Some("https://vault.example")), "blocked");
+}
+
 /// On-screen app windows front to back: (pid, owner name).
 fn windows() -> Vec<(i32, String)> {
     window_list().into_iter().filter(|w| w.layer == 0).map(|w| (w.pid, w.name)).collect()

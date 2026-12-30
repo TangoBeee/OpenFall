@@ -6,7 +6,7 @@ use std::{fs, io::Write, path::Path, sync::OnceLock};
 const FILE: &str = "keep-out";
 pub const BLOCKED: &str = "Blocked by your keep-out list.";
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct Rules { apps: Vec<String>, sites: Vec<String>, unreadable: bool }
 
 pub fn rules() -> &'static Rules {

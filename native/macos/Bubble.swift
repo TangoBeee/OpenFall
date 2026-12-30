@@ -8,6 +8,8 @@ final class Bubble: NSView {
   private let words = NSTextField(wrappingLabelWithString: ""), source = NSTextField(labelWithString: "")
   /// A short notice from the bar itself, not a reply.
   private let small: Bool
+  private var showButton: Control?
+  private var showFile: (() -> Void)?
   private var line: CGFloat { small ? 1 : 1.5 }
   private var place: (NSSize) -> NSPoint = { _ in .zero }
   private(set) var isUp = false
@@ -61,12 +63,13 @@ final class Bubble: NSView {
 
   /// Says it at this place, instead of what it said before. Under it stands the site it is from, or
   /// what a question is about.
-  func say(_ text: String, about: String = "", from site: String = "", for time: Double, at spot: @escaping (NSSize) -> NSPoint) {
+  func say(_ text: String, about: String = "", from site: String = "", for time: Double, show file: (() -> Void)? = nil, at spot: @escaping (NSSize) -> NSPoint) {
     // A notice that changes, such as a number that grows, only changes.
     let same = isUp && small
     (seconds, place, cameAt, tuckedAt) = (time, spot, now, nil)
     if !same { panel.alphaValue = 0 }
     self.about = about
+    showFile = file
     write(text, site)
     turn += 1
     isUp = true
@@ -100,7 +103,7 @@ final class Bubble: NSView {
   }
   func untuck() {
     guard let at = tuckedAt, now - at < 60 else { return }
-    say(said, about: about, from: source.stringValue, for: seconds, at: place)
+    say(said, about: about, from: source.stringValue, for: seconds, show: showFile, at: place)
   }
   /// The screens have changed.
   func settle() { if isUp { panel.setFrameOrigin(place(frame.size)) } }
@@ -121,9 +124,20 @@ final class Bubble: NSView {
     source.isHidden = site.isEmpty
     let size = Self.fit(words), edge = small ? NSSize(width: 13, height: 8) : NSSize(width: 17, height: 13)
     let from = site.isEmpty ? .zero : NSSize(width: min(300, ceil(source.cell!.cellSize.width)), height: 15), under = site.isEmpty ? 0 : from.height + 5
-    panel.setContentSize(NSSize(width: max(size.width, from.width) + 2 * edge.width, height: size.height + under + 2 * edge.height))
-    words.frame = NSRect(origin: NSPoint(x: edge.width, y: edge.height + under), size: size)
-    source.frame = NSRect(origin: NSPoint(x: edge.width, y: edge.height - 1), size: from)
+    if showFile == nil {
+      showButton?.removeFromSuperview()
+      showButton = nil
+    } else if showButton == nil {
+      let control = Control(title: "Show", target: self, action: #selector(revealFile))
+      addSubview(control)
+      showButton = control
+    }
+    let button: CGFloat = showButton == nil ? 0 : 28
+    panel.setContentSize(NSSize(width: max(size.width, from.width, button == 0 ? 0 : 64) + 2 * edge.width,
+                               height: size.height + under + button + 2 * edge.height))
+    words.frame = NSRect(origin: NSPoint(x: edge.width, y: edge.height + under + button), size: size)
+    source.frame = NSRect(origin: NSPoint(x: edge.width, y: edge.height + button - 1), size: from)
+    showButton?.frame = NSRect(x: edge.width, y: edge.height - 2, width: 64, height: 24)
   }
   /// At most 300 points wide and eight lines high; a long answer gets some more. A shorter text is no
   /// wider than its lines need: a last line with one word in it looks lost.
@@ -185,7 +199,12 @@ final class Bubble: NSView {
   }
 
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-  override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard let hit = super.hitTest(point) else { return nil }
+    guard let showButton else { return self }
+    return hit === showButton || hit.isDescendant(of: showButton) ? hit : self
+  }
+  @objc private func revealFile() { showFile?(); close() }
   override func mouseDown(with event: NSEvent) {
     if event.modifierFlags.contains(.control) { rightMouseDown(with: event) } else { close() }
   }

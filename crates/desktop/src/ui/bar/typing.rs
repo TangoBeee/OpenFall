@@ -131,7 +131,11 @@ impl Bar {
             Partial(text) => mode.line.clone_from(text),
             Final(text) | CheckedSpeech(_,text) => {
                 mode.sound = Instant::now();
-                if command(text) == Some(Command::Stop) {
+                if self.movie.capturing()
+                    && crate::record_words::read(crate::voice::meant::bare(text)) == Some(crate::record_words::Command::Stop)
+                {
+                    self.movie.stop();
+                } else if command(text) == Some(Command::Stop) {
                     mode.drained = true;
                     mode.finishing = true;
                 } else if !mode.drained && !text.is_empty() && mode.send.send(text.clone()).is_ok() {

@@ -131,3 +131,77 @@ mod hands;
 /// Bring the app with this process id to the front (the browser does it itself here).
 #[cfg_attr(not(feature = "realtime"), allow(dead_code))]
 pub fn activate_pid(_pid: i32) {}
+
+pub(crate) use portal::recording_source;
+
+#[derive(Default)]
+pub(crate) struct RecordingPrivacy {
+    bus: Option<Connection>,
+    sites: std::collections::HashMap<(Id, String), String>,
+}
+impl RecordingPrivacy {
+    pub(crate) fn allowed(&mut self, xid: Option<u32>) -> bool {
+        let rules = crate::keep_out::current();
+        let allowed = |app: &str, title: &str| rules.app(app).is_ok() && !crate::engine::session::place::private_words(title);
+        if !wayland() {
+            if let Some((_, list)) = x11::visible_windows(true) {
+                if xid.is_some_and(|x| !list.iter().any(|w| w.0 == x)) {
+                    return false;
+                }
+                let mut browser = false;
+                for (id, _, app, title, _) in list {
+                    if xid.is_some_and(|x| x != id) {
+                        continue;
+                    }
+                    if !allowed(&app, &title) {
+                        return false;
+                    }
+                    browser |= super::is_browser(&app);
+                }
+                if !rules.sites() || !browser {
+                    return true;
+                }
+            }
+        }
+        if self.bus.is_none() {
+            self.bus = connect().ok();
+        }
+        let Some(bus) = &self.bus else { return false };
+        let Ok(list) = apps(bus) else {
+            self.bus = None;
+            return false;
+        };
+        if list.is_empty() {
+            return false;
+        }
+        let mut next = std::collections::HashMap::new();
+        for (id, app) in list {
+            let Ok(p) = proxy(bus, &id, ACCESS) else { continue };
+            for win in children(&p) {
+                let Ok(w) = proxy(bus, &win, ACCESS) else { continue };
+                if state(&w) & SHOWING == 0 {
+                    continue;
+                }
+                let title = name(&w);
+                if !allowed(&app, &title) {
+                    return false;
+                }
+                if rules.sites() && super::is_browser(&app) {
+                    let key = (win.clone(), title);
+                    let Some(url) = self.sites.remove(&key).or_else(|| {
+                        Native { bus: Some(bus.clone()), win: Some(win.clone()), app: app.clone(), ..Default::default() }
+                            .document_url()
+                    }) else {
+                        return false;
+                    };
+                    if rules.url(&url).is_err() {
+                        return false;
+                    }
+                    next.insert(key, url);
+                }
+            }
+        }
+        self.sites = next;
+        true
+    }
+}

@@ -364,6 +364,8 @@ extension Composer {
     dropCheck()
     guard selection == nil, captureID == nil, live == nil else { return }
     if speaker.on { interrupted(text); return }
+    if screenRecording != nil || recordingIntent != nil,
+       "stop recording".hasPrefix(Ear.bare(text).lowercased()) { return }
     let moment = self.moment
     if offered {
       guard Ear.meaning(text, moment) == .stop else { return }
@@ -448,7 +450,13 @@ extension Composer {
   static func oneLine(_ s: String, _ most: Int) -> String { String(s.split(whereSeparator: { $0.isNewline }).joined(separator: " ").prefix(most)) }
   /// A finished sentence, the other ways it was written down, and how sure recognition was of it.
   func heard(_ said: String, also others: [String] = [], sure: Double? = nil, fromOffer: Bool = false) {
-    if let mode = voiceTyping { writeVoice(said, mode); return }
+    if let mode = voiceTyping {
+      if screenRecording != nil, !screenRecordingStopping, RecordingCommand.read(Ear.bare(said)) == .stop {
+        mode.lastSound = now
+        stopScreenRecording()
+      } else { writeVoice(said, mode) }
+      return
+    }
     if !fromOffer, VoiceCommand.parse(Ear.bare(said)) == .start {
       dropCheck()
       if held { tell("go"); held = false }
@@ -461,6 +469,12 @@ extension Composer {
     dropCheck()
     guard selection == nil, captureID == nil, live == nil else { return }
     defer { held = false }
+    if screenRecording != nil || recordingIntent != nil, RecordingCommand.read(Ear.bare(said)) == .stop,
+      !speaker.on, (sure ?? 1) >= Ear.Moment.clear, !moment.aside || Ear.named(said) {
+      if held { tell("go") }
+      _ = recordingRequest(Ear.bare(said), spoken: false)
+      return
+    }
     if asking != nil, Answer.leaveRunning(said, running.count) {
       if held { tell("go") }
       return
@@ -586,6 +600,12 @@ extension Composer {
       perhaps = nil
       let line = String(words.split(whereSeparator: { $0.isNewline }).joined(separator: " ").prefix(1000))
       let also = Ear.different(line, rest.map(Ear.bare))
+      if RecordingCommand.read(line) != nil {
+        if held { tell("go") }
+        if unsure { if fed { dropWarm() }; unsure = false; return }
+        _ = recordingRequest(line, spoken: true)
+        return
+      }
       if run == nil {
         // They are writing: talk in the room does not wipe that away.
         if unsure, typing || !field.stringValue.isEmpty || currentAgent?.route == "mcp" {

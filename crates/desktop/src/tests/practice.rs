@@ -1123,6 +1123,14 @@ fn review_setting_evidence() {
     }
 }
 
+/// "I don't see a Chess entry", and its switch is on the screen: one more look, and it is done.
+#[test]
+fn what_stands_there_is_not_missing() {
+    let w = World { app: "Settings".into(), page: "settings".into(), at: 2, on: vec!["Allow for Chess".into()], ..Default::default() };
+    let (w, _, p) = scripted("turn off chess notifications", w, vec!["done \"I don't see a Chess entry there, so I haven't changed anything.\"", "click \"Allow for Chess\"", "done \"Notifications from Chess are off.\""]);
+    assert!(p.len() == 3 && p[1].contains("does stand in the elements") && w.on.is_empty(), "{p:?} {:?}", w.on);
+}
+
 #[test]
 fn review_first_of_four() {
     let (_, _, p) = scripted("approve all four requests", alive().remove(0).1, vec!["click 3", "done \"Approved all four.\"", "done \"Approved all four.\""]);

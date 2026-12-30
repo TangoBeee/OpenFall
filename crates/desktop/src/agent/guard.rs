@@ -925,6 +925,29 @@ pub fn not_here(request: &str, text: &str, rows: &[String]) -> Option<String> {
     let here = telling(request).iter().any(|w| named(w) && said.contains(&stem(w)) && stands_in(w, rows));
     all.iter().find(|w| named(w)).or_else(|| all.iter().find(|w| !here || DO.contains(&w.to_lowercase().as_str()))).cloned()
 }
+/// "I don't see a Chess entry", and "Allow for Chess" stands there to be pressed: the name, where nothing
+/// else that was asked for is missing beside it.
+pub fn overlooked(request: &str, text: &str, rows: &[String]) -> Option<String> {
+    let pressable: Vec<String> = rows.iter().filter(|r| matches!(r.split_whitespace().nth(1), Some("switch" | "checkbox" | "button" | "link" | "radio" | "menuitem" | "tab" | "row" | "cell")) && !r.contains("disabled")).cloned().collect();
+    text.split(['.', '!', '\n', ';', ',']).flat_map(|s| s.split(" but ")).flat_map(|s| s.split(" so ")).find_map(|part| {
+        let low = part.to_lowercase().replace('’', "'");
+        if !["don't see", "do not see", "couldn't find", "could not find", "can't find", "cannot find", "not listed", "isn't listed", "not found", "there is no ", "there's no ", "there isn't a"].iter().any(|k| low.contains(k)) { return None; }
+        let said: Vec<String> = words(&low).map(stem).collect();
+        let named: Vec<String> = telling(request).into_iter().filter(|w| said.contains(&stem(w)) && !DO.contains(&w.to_lowercase().as_str())).collect();
+        // "There is no delete button for Asha": what is missing is the deed, and that is true.
+        if words(&request.to_lowercase()).any(|w| DO.contains(&w) && said.contains(&stem(w))) || named.iter().any(|w| !stands_in(w, &pressable)) { return None; }
+        // Words like "notifications" are everywhere; a name stands in few places.
+        named.into_iter().find(|w| { let name = stem(w); pressable.iter().filter(|r| words(r).any(|x| stem(x) == name)).count() == 1 })
+    })
+}
+#[test]
+fn what_stands_there_was_overlooked() {
+    let rows = ["1 heading \"Notifications\"", "2 switch \"Allow for Mail\"=\"on\"", "3 switch \"Allow for Chess\"=\"on\"", "4 text \"Asha: three days off\"", "5 button \"Approve\"", "6 button \"Add red mug\""].map(String::from);
+    let of = |r: &str, t: &str| overlooked(r, t, &rows);
+    assert_eq!(of("turn on dark mode and stop notifications from chess", "Dark mode is on now 🌙 I checked the notifications list but I don't see a Chess entry there, so I haven't changed anything for it.").as_deref(), Some("chess"));
+    assert_eq!(of("stop chess from sending me anything", "I don't see a Chess entry there.").as_deref(), Some("chess"));
+    for (r, t) in [("delete Asha's request", "There is no delete button for Asha's request."), ("add a blue mug", "I couldn't find a blue mug, only a red one."), ("stop notifications from chess", "Chess is off now."), ("stop notifications from zoom", "I don't see Zoom in the list.")] { assert_eq!(of(r, t), None, "{t}"); }
+}
 #[test]
 fn what_is_not_here_is_told_by_its_name() {
     let rows = ["3 text \"Asha: three days off\"", "4 button \"Approve\"", "5 button \"Decline\""].map(String::from);

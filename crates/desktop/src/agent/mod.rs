@@ -483,6 +483,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     // Ends that were refused one after the other, without a step between them.
     let mut argued = 0;
     // What the model says is not here, how often it was told to look, and whether it did since.
+    let mut pointed = false;
     let (mut lacks, mut told_to_look, mut looked_for, mut other_deed): (Option<String>, u8, bool, bool) = (None, 0, false, false);
     // The model said that it will not do this: told once that another way is fine too.
     let mut declined = false;
@@ -1906,6 +1907,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             feedback.push(ANOTHER_WAY.into());
         }
         looked_for |= ran > 0;
+        // "I don't see a Chess entry", and it stands there.
+        if let Some(name) = ending.as_ref().filter(|(done, _)| *done && !pointed && !halted && !show_only && session.mode == Mode::Run && !gate.waiting()).and_then(|(_, text)| guard::overlooked(request, text, &session.control_rows())) {
+            trace(started, "it stands there");
+            (pointed, ending, aimed) = (true, None, true);
+            feedback.push(format!("(before this counts: {name:?} does stand in the elements below. Do what was asked with it, then end.)"));
+        }
         // "There is no request from Meera." One real look around, then it is believed: who is pushed on takes another one.
         if let Some((done, text)) = ending.clone().filter(|(done, text)| (!halted || told_to_look > 0) && !(if *done || !guard::own_call(text, request) { guard::lacks_date(text) } else { guard::lacks_date(&text.replace('?', ".")) }) && !gate.waiting() && session.mode == Mode::Run && session.deeds == deeds && !show_only && !each.a_list() && !(guard::asks(request) && guard::parts(request) == 0) && !guard::of_the_computer(request)) {
             // "Only Approve and Decline are here", where it is to be deleted.

@@ -4,7 +4,8 @@ import Carbon
 @main final class Agent {
   let keys = SummonShortcut()
   let defaults = UserDefaults(suiteName: ShortcutAgent.domain)!
-  let home = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+  /// The app it lies in. macOS starts it by a path that is short by the app's own folder, so its arguments do not tell.
+  let home = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
   var watching: DispatchSourceProcess?
   var location: DispatchSourceFileSystemObject?
   var pid: pid_t?
@@ -70,11 +71,12 @@ import Carbon
       object: String(app.processIdentifier), userInfo: nil, deliverImmediately: true)
   }
 
+  /// Read from the file: asked for the app's bundle from inside it, macOS answers with the helper's own.
   func valid() -> Bool {
     defaults.synchronize()
     return ShortcutAgent.ownsCopy(enabled: defaults.bool(forKey: ShortcutAgent.enabled),
       registered: defaults.string(forKey: ShortcutAgent.path), location: home.path,
-      identifier: Bundle(url: home)?.bundleIdentifier)
+      identifier: NSDictionary(contentsOf: home.appendingPathComponent("Contents/Info.plist"))?["CFBundleIdentifier"] as? String)
   }
 
   @objc func refresh() { reconcile(excluding: nil) }

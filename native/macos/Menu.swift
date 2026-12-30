@@ -1353,7 +1353,7 @@ extension Composer {
     #endif
   }
   #if !CHECK_UI
-  /// The old helper has to be gone first: macOS would go on expecting its signature, and refuse to start the new one.
+  /// The old helper has to be gone before the new one is put in.
   private func replaceAgent(last: Bool = false) {
     shortcutService.unregister { [weak self] _ in
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if let self, self.afterQuit, !self.leaving { self.putAgent(last: last) } }
@@ -1374,7 +1374,14 @@ extension Composer {
     DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
       guard let self, !self.agentAnswers, self.afterQuit, !self.leaving, self.shortcutService.status == .enabled else { return }
       self.log("shortcut helper does not answer")
-      if last { self.agentProblem = "Shortcut works until Quit. Use Close to keep it." } else { self.replaceAgent(last: true) }
+      if last { self.agentProblem = "Shortcut works until Quit. Use Close to keep it."; return }
+      // Tried: after a helper has changed, macOS keeps the old one's fingerprint however often it is taken off and put
+      // back. Only a start by hand, which fails, makes it look again the next time.
+      let kick = Process()
+      (kick.executableURL, kick.arguments) = (URL(fileURLWithPath: "/bin/launchctl"), ["kickstart", "gui/\(getuid())/org.openfall.shortcut"])
+      (kick.standardOutput, kick.standardError) = (FileHandle.nullDevice, FileHandle.nullDevice)
+      kick.terminationHandler = { _ in DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.replaceAgent(last: true) } }
+      do { try kick.run() } catch { self.replaceAgent(last: true) }
     }
   }
   #endif

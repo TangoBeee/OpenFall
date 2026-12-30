@@ -624,6 +624,15 @@ fn what_a_shop_does_not_have_is_said_after_a_second_look() {
     }
 }
 
+#[test]
+fn a_cart_still_empty_is_an_answer() {
+    let (_, out, p) = scripted("add a pineapple pizza to my cart", World { popup: false, ..world(9) }, vec![
+        "fill \"Search products\" \"pizza\"\nclick \"Search\"",
+        "done \"There is no pizza in this shop: the search gave 0 results. Your cart is still empty.\"",
+    ]);
+    assert!(p.len() == 2 && out.message.contains("0 results"), "{} {p:?}", out.message);
+}
+
 /// Two of a thing are two presses of one button, and no second one is held back for it.
 #[test]
 fn as_many_go_in_as_were_asked_for() {

@@ -303,7 +303,10 @@ pub fn unfinished(result: &str) -> bool {
 pub fn not_loaded(text: &str) -> bool {
     let t = format!(" {} ", text.to_lowercase().replace('’', "'"));
     let any = |k: &[&str]| k.iter().any(|k| t.contains(k));
-    any(&["still loading", "not loaded", "n't loaded", "not load", "n't load", "finished loading", "still blank", "still empty", "is blank", "to load"])
+    // "Your cart is still empty" tells what came of it, not that something is still on its way.
+    let bare = t.replace(", which", " which").split(['.', '!', ';', ',', '\n']).any(|p| ["still blank", "still empty", "is blank"].iter().any(|k| p.contains(k))
+        && !words(p).any(|w| CART.contains(&w) || matches!(w, "inbox" | "folder" | "calendar" | "list" | "trash" | "field" | "form" | "playlist" | "account")));
+    bare || any(&["still loading", "not loaded", "n't loaded", "not load", "n't load", "finished loading", "to load"])
         || any(&["page", "results", "site"]) && any(&["not change", "n't change", "not appear", "n't appear", "not open yet", "not opened yet", "n't opened yet", "not updated", "n't updated"])
         || any(&[" still "]) && any(&[" show", " display", " on ", " at "])
             && any(&["homepage", "home page", "front page", "start page", "main page", "landing page", "search page", "previous page", "old page", "same page", "instead of", "rather than"])
@@ -936,6 +939,8 @@ pub fn none(text: &str) -> bool {
     ["there is no ", "there are no ", "there's no ", "there isn't a", "there isn't one", "there aren't any", "none of ", " no visible ", "no matching ", "nothing from ", "nothing like "].iter().any(|k| t.contains(k))
         // "The row has no delete option", but not "it has no effect".
         || [" has no ", " have no ", " found no ", " see no "].iter().any(|k| t.split(k).skip(1).any(|rest| words(rest).take(4).any(|w| matches!(w, "option" | "options" | "button" | "buttons" | "control" | "link" | "menu" | "command" | "way" | "results" | "match" | "matches"))))
+        // "The search gave 0 results", in whatever words.
+        || [" 0 results", " zero results", " no results", " has neither", " have neither"].iter().any(|k| t.contains(k))
         // "No mail from Ana", but not "No, it is on Thursday".
         || t.starts_with(" no ") || first(&t) == "none"
 }
@@ -943,9 +948,16 @@ pub fn none(text: &str) -> bool {
 fn nothing_like_it_is_an_answer_only_at_the_end() {
     for t in ["No mail from your landlord is shown.", "None of the visible emails is from a landlord", "There are no messages from Ana.", "I see no visible mail from your landlord."] { assert!(none(t), "{t}"); }
     for t in ["Asha's request has no Delete option, only Approve and Decline.", "I found no delete option.", "This page has no way to export."] { assert!(none(t), "{t}"); }
+    for t in ["The search returned 0 results.", "Both searches gave zero results."] { assert!(none(t), "{t}"); }
+    for t in ["The search gave 10 results."] { assert!(!none(t), "{t}"); }
     for t in ["It has no effect on the others.", "They have no mail for you to approve."] { assert!(!none(t), "{t}"); }
     for t in ["There isn't one on this site.", "No, there is no mail from Ana."] { assert!(none(t), "{t}"); }
     for t in ["The rent mail is from your landlord.", "Your landlord wrote on Monday: no need to call.", "\"No\", said Ana.", "Nora wrote it.", "No, it's on Thursday.", "No. The meeting is on Thursday."] { assert!(!none(t), "{t}"); }
+}
+
+/// Does this say itself that nothing came into the cart? After a search that found nothing, that is the answer.
+pub fn cart_left_empty(text: &str) -> bool {
+    text.to_lowercase().split(['.', '!', '\n']).any(|p| words(p).any(|w| CART.contains(&w)) && words(p).any(|w| matches!(w, "empty" | "nothing" | "unchanged")))
 }
 
 /// Does this result say that a game, or whatever was to go on, has not ended?
@@ -2699,4 +2711,11 @@ fn what_stands_there_needs_no_second_look() {
     let rows = v(&["#7 link \"Cart, 0 items\""]);
     assert!(cart_short("add a cable and a sandwich to my cart", &v(&["#7 link \"Cart, 1 items\""]), 2));
     assert!(!cart_short("put a chicken sandwich in my cart and then take it out again", &rows, 2) && !cart_short("put a t-shirt in my cart\nno wait, make it the black one", &rows, 2));
+}
+#[test]
+fn a_cart_that_is_still_empty_is_no_page_that_loads() {
+    for t in ["I couldn't add a pineapple pizza: the search returned 0 results. Your cart is still empty.", "Nothing was archived, so the trash folder is still empty.", "This shop has no food, so nothing went into your cart, which is still empty."] { assert!(!not_loaded(t), "{t}"); }
+    for t in ["This store has neither, so nothing went into your cart.", "Your cart is still empty."] { assert!(cart_left_empty(t), "{t}"); }
+    for t in ["The cable is in your cart.", "The page is empty.", "Nothing else was changed. The cart holds the cable."] { assert!(!cart_left_empty(t), "{t}"); }
+    for t in ["The page is still empty.", "The window is blank.", "It is still loading; your cart is not shown."] { assert!(not_loaded(t), "{t}"); }
 }

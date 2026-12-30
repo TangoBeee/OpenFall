@@ -2027,7 +2027,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 only_pointed = true;
                 feedback.push(format!("(done ignored: pointing does not do the request ({request:?}). Perform the action now, or say why it cannot be done.)"));
             } else if let Some(lead) = Some(session.leads_on()).filter(|lead| done && !halted && !show_only && session.mode == Mode::Run && !each.settled() && (lead.is_some() || !each.one_by_one() && !session.nowhere)
-                && (searched == 0 && guard::gave_up(&text) || searched < 3 && lead.is_some() && looked != Some(useful) && (guard::gave_up(&text) || guard::none(&text)))) {
+                // A search here with one plain word that found nothing has looked already.
+                && (searched == 0 && guard::gave_up(&text) && !(lead.is_none() && session.emptied.iter().any(|q| !q.trim().contains(' '))) || searched < 3 && lead.is_some() && looked != Some(useful) && (guard::gave_up(&text) || guard::none(&text)))) {
                 (searched, looked, looked_for) = (searched + 1, Some(useful), false);
                 feedback.push(match lead {
                     Some(lead) => format!("(not accepted: this page is not all there is. {lead} shows more: click it and look there. End only when it is found or nothing more comes.)"),
@@ -2038,7 +2039,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 && !guard::already_set(request, &text, &session.rows()) && !guard::already_in_cart(request, &session.rows(), items) {
                 idle = true;
                 feedback.push(format!("(done ignored: nothing has been done yet. The request was: {request:?}. Do it now; only if the elements show that all of it is already so, call done again.)"));
-            } else if done && !halted && !carted && tried && items > 0 && !guard::wants_order(request) && !nothing
+            } else if done && !halted && !carted && tried && items > 0 && !guard::wants_order(request) && !nothing && !(!session.emptied.is_empty() && guard::cart_left_empty(&text))
                 && (!added && !guard::already_in_cart(request, &session.rows(), items) || items > 1 && guard::cart_short(request, &session.rows(), items))
                 && session.mode == Mode::Run {
                 carted = true;

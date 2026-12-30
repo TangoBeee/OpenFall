@@ -81,7 +81,7 @@ On Linux, first install `libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-
 
 ## Privacy and safety
 
-There is no account and no server of ours. What the AI you chose needs to see of your screen goes to that AI. Words that have to be looked up go to the search service. A downloaded version also asks GitHub once a day whether there is a newer one, which you can switch off in the menu. Everything else stays on your computer.
+There is no account and no server of ours. What the AI you chose needs to see of your screen goes to that AI. Words that have to be looked up go to the search service. A downloaded version also asks GitHub once a day whether there is a newer one, which you can switch off in the settings. Everything else stays on your computer.
 
 Openfall can act in your real apps, so please read [SECURITY.md](SECURITY.md) before you rely on it. It says what leaves your computer, what is asked first and where the limits are.
 

@@ -1,5 +1,10 @@
 # Third-party notices
 
+## Microsoft Visual C++ runtime
+
+The Windows packages carry `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` and `vcomp140.dll` in the `speech`
+folder, unchanged. Copyright (c) Microsoft Corporation. They are distributable code of Visual Studio, under its license terms.
+
 ## Bundled models
 
 Openfall uses Smart Turn to detect the end of speech on macOS, Windows, and Linux. The following license

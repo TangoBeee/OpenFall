@@ -485,6 +485,17 @@ impl Bar {
         }
     }
 
+    fn back_on_screen(&self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        if super::kept_in_place() { return; }
+        let Some(r) = ctx.input(|i| i.viewport().outer_rect) else { return };
+        let scale = ctx.pixels_per_point();
+        let bar = [r.left(), r.top(), r.width(), r.height()].map(|n| f64::from(n * scale));
+        if let Some([x, y]) = super::overlay::stranded(bar, &crate::platform::displays()) {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x as f32 / scale + 32., y as f32 / scale + 36.)));
+        }
+    }
+
     /// An agent that comes from outside with tools of its own asks as ever, and knows none of the bar's lines.
     fn inside(&self) -> bool {
         !self.agents.as_array().into_iter().flatten().any(|a| a["id"] == self.provider.as_str() && a["route"] == "mcp")
@@ -1589,6 +1600,7 @@ impl Bar {
         if self.screen_locked { return; }
         self.linked.ready(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        self.back_on_screen(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         if self.ear.active {
             self.stop_listening();

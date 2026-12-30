@@ -8,7 +8,7 @@ UninstallDisplayIcon={app}\openfall.ico
 SetupIconFile=openfall.ico
 
 [Files]
-Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Run]
 Filename: "{app}\openfall-start.exe"; WorkingDir: "{app}"; Flags: nowait; Check: StartBar

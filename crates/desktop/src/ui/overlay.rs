@@ -781,6 +781,25 @@ pub fn bar_monitor(path: &std::path::Path, selection: Option<&str>) -> Result<[f
     Ok(rect)
 }
 
+/// The screen it was on is gone: where on one that is left the bar goes. None while enough of it can be seen.
+#[allow(dead_code)]
+pub fn stranded([x, y, w, h]: [f64; 4], screens: &[(String, [f64; 4])]) -> Option<[f64; 2]> {
+    let (_, first) = screens.first()?;
+    let seen = screens.iter().any(|(_, [l, t, sw, sh])| (x + w).min(l + sw) - x.max(*l) >= w / 3. && (y + h).min(t + sh) - y.max(*t) >= h / 2.);
+    (!seen).then_some([first[0], first[1]])
+}
+
+#[test]
+fn a_bar_on_a_screen_that_was_unplugged_comes_back() {
+    let one = ("one".to_string(), [0., 0., 1920., 1080.]);
+    let two = ("two".to_string(), [1920., 0., 1920., 1080.]);
+    let bar = [2000., 36., 350., 46.];
+    assert_eq!(stranded(bar, &[one.clone(), two]), None);
+    assert_eq!(stranded(bar, &[one.clone()]), Some([0., 0.]));
+    assert_eq!(stranded([1800., 36., 350., 46.], &[one.clone()]), None);
+    assert_eq!(stranded(bar, &[]), None);
+}
+
 fn resolve(screens: &[(String, [f64; 4])], id: &str) -> Option<[f64; 4]> {
     screens.iter().find(|(key, _)| key == id).map(|(_, r)| *r)
 }

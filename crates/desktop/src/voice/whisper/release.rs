@@ -27,10 +27,37 @@ fn checked(root: &Path, sub: &str) -> Result<PathBuf> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    if !cmd.arg("--help").output().is_ok_and(|out| out.status.success()) {
+    let out = cmd.arg("--help").output();
+    // Windows says that a file it needs is not there.
+    if out.as_ref().is_ok_and(|out| cfg!(windows) && out.status.code() == Some(0xC000_0135_u32 as i32)) {
+        return Err("Windows lacks the Microsoft Visual C++ files that speech needs. Install “Visual C++ Redistributable” from Microsoft, then try again.".into());
+    }
+    if !out.is_ok_and(|out| out.status.success()) {
         return Err("This system is too old for the ready-made speech program. Openfall will use an installed whisper-cli instead. Install it and try again.".into());
     }
     Ok(path)
+}
+
+/// What the speech program needs from Microsoft came with Openfall. It looks for it beside itself.
+fn runtime(ours: &Path, beside: &Path) {
+    for file in fs::read_dir(ours).into_iter().flatten().flatten() {
+        let to = beside.join(file.file_name());
+        if !to.exists() { let _ = fs::copy(file.path(),to); }
+    }
+}
+
+#[test]
+fn the_speech_program_gets_what_it_needs_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ours,program) = (dir.path().join("speech"),dir.path().join("Release"));
+    runtime(&ours,&program);
+    for d in [&ours,&program] { fs::create_dir(d).unwrap(); }
+    fs::write(ours.join("a.dll"),"ours").unwrap();
+    fs::write(ours.join("b.dll"),"ours").unwrap();
+    fs::write(program.join("b.dll"),"its own").unwrap();
+    runtime(&ours,&program);
+    assert_eq!(fs::read_to_string(program.join("a.dll")).unwrap(),"ours");
+    assert_eq!(fs::read_to_string(program.join("b.dll")).unwrap(),"its own");
 }
 
 pub(super) fn installed(dir: &Path) -> Option<PathBuf> {
@@ -49,6 +76,9 @@ pub(super) fn install(dir: &Path, agreed: bool) -> Result<()> {
     let mut tar = system_tool("tar")?;
     let status = tar.arg("-xf").arg(archive).arg("-C").arg(&unpack).status().map_err(|e| e.to_string())?;
     if !status.success() { return Err("Cannot unpack the local speech program.".into()); }
+    if cfg!(windows) {
+        if let Some(ours) = env::current_exe().ok().and_then(|p| Some(p.parent()?.join("speech"))) { runtime(&ours,&unpack.join(current().2)); }
+    }
     checked(&unpack,current().2)?;
     fs::rename(unpack,dir.join(format!("whisper-{}", current().1))).map_err(|e| e.to_string())
 }

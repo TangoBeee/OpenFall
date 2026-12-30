@@ -192,3 +192,20 @@ fn risky_keys_are_judged_by_the_app_and_not_by_the_page() {
     assert!(matches!(enter("(3) WhatsApp - Google Chrome"), Risk::Ask(_)));
     assert_eq!(enter("Online headlines - Google Chrome"), Risk::Safe);
 }
+
+/// Pick the monitor matching `wanted` (from `MonitorFromWindow`), falling back to `primary`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn pick_monitor<T>(wanted: Option<isize>, monitors: Vec<(isize, T)>, primary: T) -> T {
+    let Some(wanted) = wanted.filter(|&h| h != 0) else { return primary };
+    monitors.into_iter().find_map(|(h, m)| (h == wanted).then_some(m)).unwrap_or(primary)
+}
+
+#[test]
+fn recording_picks_the_front_windows_monitor() {
+    let list = || vec![(101, "primary"), (202, "second")];
+    assert_eq!(pick_monitor(Some(202), list(), "primary"), "second");
+    assert_eq!(pick_monitor(Some(101), list(), "primary"), "primary");
+    assert_eq!(pick_monitor(None, list(), "primary"), "primary");
+    assert_eq!(pick_monitor(Some(0), list(), "primary"), "primary");
+    assert_eq!(pick_monitor(Some(303), list(), "primary"), "primary");
+}

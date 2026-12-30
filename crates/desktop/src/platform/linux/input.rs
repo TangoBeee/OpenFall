@@ -149,7 +149,7 @@ impl Native {
     }
 
     /// Read text and selection from a known field Id, verifying it is still focused and not a password field.
-    fn read_text_of(&self, id: &Id) -> Option<crate::engine::session::FocusedText> {
+    pub(super) fn read_text_of(&self, id: &Id) -> Option<crate::engine::session::FocusedText> {
         let bus = self.bus().ok()?;
         let p = proxy(bus, id, ACCESS).ok()?;
         let bits = states(&p)[0];

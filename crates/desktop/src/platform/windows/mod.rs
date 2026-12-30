@@ -314,6 +314,7 @@ pub fn displays() -> Vec<(String, [f64; 4])> {
 
 mod rules;
 use rules::*;
+pub(crate) use rules::pick_monitor;
 
 mod tree;
 use tree::*;

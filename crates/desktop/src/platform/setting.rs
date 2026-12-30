@@ -41,8 +41,8 @@ fn requested_for(words: &str, os: &str) -> Option<String> {
         "do not disturb" if matches!(os,"linux"|"android") => Some(format!("quiet {state}")),
         "dnd" if os == "android" => Some(format!("quiet {state}")),
         "flashlight" | "torch" if os == "android" => Some(format!("torch {state}")),
-        "wi-fi" | "wifi" if os == "android" || on && matches!(os,"macos"|"linux") => Some(format!("wifi {state}")),
-        "bluetooth" if os == "android" || on && os == "linux" => Some(format!("bluetooth {state}")),
+        "wi-fi" | "wifi" if os == "android" || on && matches!(os,"macos"|"linux"|"windows") => Some(format!("wifi {state}")),
+        "bluetooth" if os == "android" || on && matches!(os,"linux"|"windows") => Some(format!("bluetooth {state}")),
         _ => None,
     }
 }
@@ -70,6 +70,79 @@ fn notify_theme_change() {
     unsafe {
         let _ = SendMessageTimeoutW(HWND(-1isize as *mut _), WM_SETTINGCHANGE, WPARAM(0), LPARAM(name.as_ptr() as isize), SMTO_ABORTIFHUNG, 500, Some(&mut _res));
     }
+}
+
+#[cfg(any(test, windows))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RadioTarget { Wifi, Bluetooth }
+
+#[cfg(any(test, windows))]
+impl RadioTarget {
+    fn key(self) -> &'static str { match self { Self::Wifi => "wifi", Self::Bluetooth => "bluetooth" } }
+    fn label(self) -> &'static str { match self { Self::Wifi => "Wi-Fi", Self::Bluetooth => "Bluetooth" } }
+    fn page(self) -> &'static str { match self { Self::Wifi => "ms-settings:network-wifi", Self::Bluetooth => "ms-settings:bluetooth" } }
+}
+
+#[cfg(any(test, windows))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RadioOutcome { Confirmed, Denied, Missing, Failed }
+
+#[cfg(any(test, windows))]
+fn finish_windows_radio(target: RadioTarget, on: bool, outcome: RadioOutcome, open_page: impl FnOnce(&str) -> Result<()>) -> Result<Ran> {
+    let state = if on { "on" } else { "off" };
+    match outcome {
+        RadioOutcome::Confirmed => Ok(Ran { out: format!("Confirmed {} {state}", target.key()).into_bytes(), code: Some(0), ..Default::default() }),
+        RadioOutcome::Denied => {
+            open_page(target.page())?;
+            Ok(Ran { out: format!("Opened {} settings because Windows did not allow changing {}.", target.label(), target.label()).into_bytes(), code: Some(1), ..Default::default() })
+        }
+        RadioOutcome::Missing => {
+            open_page(target.page())?;
+            Ok(Ran { out: format!("Opened {} settings because no {} radio was found.", target.label(), target.label()).into_bytes(), code: Some(1), ..Default::default() })
+        }
+        RadioOutcome::Failed => Err(FAILED.into()),
+    }
+}
+
+#[cfg(windows)]
+fn set_windows_radio(target: RadioTarget, on: bool) -> RadioOutcome {
+    use windows::{
+        Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState},
+        Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+    };
+    let kind = match target { RadioTarget::Wifi => RadioKind::WiFi, RadioTarget::Bluetooth => RadioKind::Bluetooth };
+    let want = if on { RadioState::On } else { RadioState::Off };
+    // Run WinRT radio calls on a fresh MTA thread so COM apartment state never collides.
+    std::thread::scope(|scope| scope.spawn(move || {
+        if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() { return RadioOutcome::Failed; }
+        let res = (|| -> windows::core::Result<RadioOutcome> {
+            if Radio::RequestAccessAsync()?.join()? != RadioAccessStatus::Allowed {
+                return Ok(RadioOutcome::Denied);
+            }
+            let radios = Radio::GetRadiosAsync()?.join()?;
+            let mut found = false;
+            for i in 0..radios.Size()? {
+                let radio = radios.GetAt(i)?;
+                if radio.Kind()? != kind { continue; }
+                found = true;
+                if radio.SetStateAsync(want)?.join()? != RadioAccessStatus::Allowed {
+                    return Ok(RadioOutcome::Denied);
+                }
+            }
+            if !found { return Ok(RadioOutcome::Missing); }
+            let radios = Radio::GetRadiosAsync()?.join()?;
+            let mut confirmed = false;
+            for i in 0..radios.Size()? {
+                let radio = radios.GetAt(i)?;
+                if radio.Kind()? != kind { continue; }
+                if radio.State()? != want { return Ok(RadioOutcome::Failed); }
+                confirmed = true;
+            }
+            Ok(if confirmed { RadioOutcome::Confirmed } else { RadioOutcome::Failed })
+        })();
+        unsafe { RoUninitialize() };
+        res.unwrap_or(RadioOutcome::Failed)
+    }).join().unwrap_or(RadioOutcome::Failed))
 }
 
 #[cfg(windows)]
@@ -200,6 +273,14 @@ pub fn run(what: &str,stop: &dyn Fn() -> bool) -> Result<Ran> {
         set_windows_volume(parse_percent("volume", v)?)?;
         return Ok(done);
     }
+    #[cfg(windows)]
+    if matches!(what, "wifi on" | "bluetooth on") {
+        let target = if what.starts_with("wifi") { RadioTarget::Wifi } else { RadioTarget::Bluetooth };
+        let outcome = set_windows_radio(target, true);
+        return finish_windows_radio(target, true, outcome, |page| {
+            Command::new("explorer.exe").arg(page).spawn().map(|_| ()).map_err(|_| FAILED.into())
+        });
+    }
     #[cfg(target_os = "macos")]
     if let Some(v) = what.strip_prefix("brightness ") {
         set_macos_brightness(parse_percent("brightness", v)?)?;
@@ -227,6 +308,8 @@ fn only_named_settings_and_verified_changes() {
     assert_eq!(requested_for("set volume to 35%", "windows").as_deref(), Some("volume 35"));
     assert_eq!(requested_for("turn on dark mode", "windows").as_deref(), Some("dark on"));
     assert_eq!(requested_for("turn off dark mode", "windows").as_deref(), Some("dark off"));
+    assert_eq!(requested_for("turn on Wi-Fi", "windows").as_deref(), Some("wifi on"));
+    assert_eq!(requested_for("turn on bluetooth", "windows").as_deref(), Some("bluetooth on"));
     assert_eq!(requested_for("set volume to 35%", "macos"), None);
     for (words, expected) in [
         ("volume up", "volume up"), ("turn down the volume.", "volume down"),
@@ -259,4 +342,22 @@ fn only_named_settings_and_verified_changes() {
     for key in ["wifi off","bluetooth off","volume 201","brightness 0"] {
         assert!(change(key,"linux",&mut |_,_| panic!()).is_err());
     }
+    let mut opened = None;
+    let ran = finish_windows_radio(RadioTarget::Wifi, true, RadioOutcome::Confirmed, |p| { opened = Some(p.to_owned()); Ok(()) }).unwrap();
+    assert_eq!(ran.code, Some(0));
+    assert_eq!(String::from_utf8(ran.out).unwrap(), "Confirmed wifi on");
+    assert_eq!(opened, None);
+
+    let ran = finish_windows_radio(RadioTarget::Wifi, true, RadioOutcome::Denied, |p| { opened = Some(p.to_owned()); Ok(()) }).unwrap();
+    assert_eq!(ran.code, Some(1));
+    assert_eq!(opened.as_deref(), Some("ms-settings:network-wifi"));
+    assert_eq!(String::from_utf8(ran.out).unwrap(), "Opened Wi-Fi settings because Windows did not allow changing Wi-Fi.");
+
+    opened = None;
+    let ran = finish_windows_radio(RadioTarget::Bluetooth, true, RadioOutcome::Missing, |p| { opened = Some(p.to_owned()); Ok(()) }).unwrap();
+    assert_eq!(ran.code, Some(1));
+    assert_eq!(opened.as_deref(), Some("ms-settings:bluetooth"));
+    assert_eq!(String::from_utf8(ran.out).unwrap(), "Opened Bluetooth settings because no Bluetooth radio was found.");
+
+    assert!(finish_windows_radio(RadioTarget::Wifi, true, RadioOutcome::Failed, |_| panic!()).is_err());
 }

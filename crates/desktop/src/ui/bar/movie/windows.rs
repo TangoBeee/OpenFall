@@ -89,19 +89,38 @@ fn fit(pic: &Picture, width: u32, height: u32, out: &mut [u8]) {
     }
 }
 
+fn front_window() -> Option<Window> {
+    let eligible = |w: &Window| w.process_id().is_ok_and(|pid| pid != std::process::id()) && w.is_valid();
+    Window::foreground()
+        .ok()
+        .filter(eligible)
+        .or_else(|| Window::enumerate().ok()?.into_iter().find(eligible))
+}
+
+fn front_monitor() -> Result<Monitor, String> {
+    use ::windows::Win32::{
+        Foundation::HWND,
+        Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST},
+    };
+    let primary = Monitor::primary().map_err(|e| e.to_string())?;
+    let wanted = front_window().map(|w| {
+        let h = unsafe { MonitorFromWindow(HWND(w.as_raw_hwnd()), MONITOR_DEFAULTTONEAREST) };
+        h.0 as isize
+    });
+    let monitors = Monitor::enumerate()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| (m.as_raw_hmonitor() as isize, m))
+        .collect();
+    Ok(crate::platform::pick_monitor(wanted, monitors, primary))
+}
+
 pub(super) fn capture(req: Request) -> Result<PathBuf, String> {
     use ::windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| e.to_string())?;
     let mut privacy = crate::platform::RecordingPrivacy::default();
     let target = if req.window {
-        let eligible = |w: &Window| w.process_id().is_ok_and(|pid| pid != std::process::id()) && w.is_valid();
-        Some(
-            Window::foreground()
-                .ok()
-                .filter(eligible)
-                .or_else(|| Window::enumerate().ok()?.into_iter().find(eligible))
-                .ok_or("No window to record.")?,
-        )
+        Some(front_window().ok_or("No window to record.")?)
     } else {
         None
     };
@@ -114,7 +133,7 @@ pub(super) fn capture(req: Request) -> Result<PathBuf, String> {
     let (tx, rx) = mpsc::sync_channel(1);
     let control = match target {
         Some(w) => Frames::start_free_threaded(settings(w, tx)),
-        None => Frames::start_free_threaded(settings(Monitor::primary().map_err(|e| e.to_string())?, tx)),
+        None => Frames::start_free_threaded(settings(front_monitor()?, tx)),
     }
     .map_err(|e| e.to_string())?;
     let result = (|| {

@@ -85,10 +85,22 @@ fn format(said: &str, after: &str) -> String {
     text
 }
 
+#[cfg(any(test, windows, target_os = "linux"))]
+pub const COPIED_LINE: &str = "Focus changed · Copied to clipboard";
+
+#[cfg(any(test, windows, target_os = "linux"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Wrote(String),
+    Copied(String),
+}
+
 pub struct Writer {
     field: usize,
     blind: Option<(String, Option<(usize,std::time::Instant)>)>,
     undo: Option<(FocusedText, usize, String)>,
+    #[cfg(any(test, windows, target_os = "linux"))]
+    copied: String,
 }
 
 impl Writer {
@@ -102,7 +114,42 @@ impl Writer {
             #[cfg(target_os = "android")]
             None => return Err("Tap a text field first.".into()),
         };
-        Ok(Self { field, blind, undo: None })
+        Ok(Self {
+            field,
+            blind,
+            undo: None,
+            #[cfg(any(test, windows, target_os = "linux"))]
+            copied: String::new(),
+        })
+    }
+
+    #[cfg(any(test, windows, target_os = "linux"))]
+    pub fn write_or_copy(&mut self, desk: &mut dyn Desktop, said: &str) -> Result<WriteOutcome> {
+        let cmd = command(said);
+        if cmd == Some(Command::Stop) { return Ok(WriteOutcome::Wrote(String::new())); }
+        if !self.copied.is_empty() {
+            return Ok(self.append_copied(cmd, said));
+        }
+        match self.write(desk, said) {
+            Ok(text) => Ok(WriteOutcome::Wrote(text)),
+            Err(err) => {
+                if desk.focused_text().is_some_and(|f| f.secure) { return Err(err); }
+                Ok(self.append_copied(cmd, said))
+            }
+        }
+    }
+
+    #[cfg(any(test, windows, target_os = "linux"))]
+    fn append_copied(&mut self, cmd: Option<Command>, said: &str) -> WriteOutcome {
+        let words = match cmd {
+            Some(Command::Scratch) | Some(Command::Stop) => return WriteOutcome::Wrote(String::new()),
+            Some(Command::Line) => "\n".into(),
+            Some(Command::Paragraph) => "\n\n".into(),
+            _ => format(said, &self.copied),
+        };
+        if words.is_empty() { return WriteOutcome::Wrote(String::new()); }
+        self.copied.push_str(&words);
+        WriteOutcome::Copied(self.copied.clone())
     }
 
     pub fn write(&mut self, desk: &mut dyn Desktop, said: &str) -> Result<String> {
@@ -171,10 +218,31 @@ fn focused(desk: &mut dyn Desktop) -> Result<FocusedText> {
         .ok_or_else(|| "Typing unavailable".into())
 }
 
+pub(crate) fn already_inserted(before: &FocusedText, words: &str, after: &FocusedText) -> bool {
+    if after.field != before.field || after.secure { return false; }
+    if before.text.get(before.range.clone()).is_none() { return false; }
+    let mut expected = before.text.clone();
+    expected.replace_range(before.range.clone(), words);
+    expected != before.text && after.text == expected
+}
+
 fn insert(desk: &mut dyn Desktop, field: &FocusedText, words: &str) -> Result<()> {
     for method in [Replacement::Selected, Replacement::Dictation] {
         if !desk.in_front() { return Err("Focus changed".into()); }
-        if desk.replace_selection(field, words, method)? { return Ok(()); }
+        match desk.replace_selection(field, words, method) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                if desk.focused_text().is_some_and(|after| already_inserted(field, words, &after)) {
+                    return Ok(());
+                }
+            }
+            Err(err) => {
+                if desk.focused_text().is_some_and(|after| already_inserted(field, words, &after)) {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        }
     }
     Err("Typing unavailable".into())
 }
@@ -187,6 +255,7 @@ mod tests {
     #[test]
     fn same_words_and_format_as_mac() {
         let swift = include_str!("../../../../native/macos/Listening.swift");
+        assert!(swift.contains(&format!("\"{COPIED_LINE}\"")));
         let table = swift.split_once("private static let commands = [").unwrap().1.split_once("].reduce").unwrap().0;
         assert_eq!(table.lines().map(|l| l.trim().trim_matches([',','"'])).filter(|s| !s.is_empty()).collect::<Vec<_>>(), ROWS);
         for row in ROWS {
@@ -286,5 +355,63 @@ mod tests {
         d.error = true;
         assert!(w.write(&mut d,"once").is_err());
         assert_eq!(d.attempts,7);
+    }
+
+    #[test]
+    fn failed_insert_falls_back_to_clipboard_unless_secure() {
+        let mut d = Paper { field: FocusedText { field: 1, text: "hi".into(), range: 2..2, secure: false, plain_edit: true },
+            front: true, error: false, attempts: 0 };
+        let mut w = Writer::capture(&mut d).unwrap();
+        assert_eq!(w.write_or_copy(&mut d, "there").unwrap(), WriteOutcome::Wrote(" there".into()));
+        // Focus moves away: words are kept for the clipboard and subsequent phrases append.
+        d.front = false;
+        assert_eq!(w.write_or_copy(&mut d, "more").unwrap(), WriteOutcome::Copied("More".into()));
+        assert_eq!(w.write_or_copy(&mut d, "words").unwrap(), WriteOutcome::Copied("More words".into()));
+        assert_eq!(w.write_or_copy(&mut d, "scratch that").unwrap(), WriteOutcome::Wrote(String::new()));
+        assert_eq!(w.write_or_copy(&mut d, "stop typing").unwrap(), WriteOutcome::Wrote(String::new()));
+
+        // Insertion error on a non-secure field also falls back to clipboard.
+        let mut d = Paper { field: FocusedText { field: 1, text: "".into(), range: 0..0, secure: false, plain_edit: true },
+            front: true, error: true, attempts: 0 };
+        let mut w = Writer::capture(&mut d).unwrap();
+        assert_eq!(w.write_or_copy(&mut d, "saved").unwrap(), WriteOutcome::Copied("Saved".into()));
+
+        // Password fields never copy.
+        let mut d = Paper { field: FocusedText { field: 1, text: "".into(), range: 0..0, secure: false, plain_edit: true },
+            front: true, error: false, attempts: 0 };
+        let mut w = Writer::capture(&mut d).unwrap();
+        d.field.secure = true;
+        assert!(w.write_or_copy(&mut d, "secret").is_err());
+    }
+
+    #[test]
+    fn late_insert_does_not_double_type() {
+        struct Late { field: FocusedText, return_err: bool, attempts: usize }
+        impl Desktop for Late {
+            fn app(&self) -> String { "Late".into() }
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+            fn read(&mut self) -> Result<Vec<Node>> { unreachable!() }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { unreachable!() }
+            fn in_front(&self) -> bool { true }
+            fn focused_text(&mut self) -> Option<FocusedText> { Some(self.field.clone()) }
+            fn replace_selection(&mut self, f: &FocusedText, words: &str, method: Replacement) -> Result<bool> {
+                self.attempts += 1;
+                assert!(method == Replacement::Selected, "must not try a second way when text is already there");
+                // The other app applied the edit late, after returning false or timing out.
+                self.field.text.replace_range(f.range.clone(), words);
+                let end = f.range.start + words.len();
+                self.field.range = end..end;
+                if self.return_err { Err("timed out".into()) } else { Ok(false) }
+            }
+        }
+        for return_err in [false, true] {
+            let mut d = Late { field: FocusedText { field: 1, text: "hi".into(), range: 2..2, secure: false, plain_edit: true },
+                return_err, attempts: 0 };
+            let mut w = Writer::capture(&mut d).unwrap();
+            assert_eq!(w.write_or_copy(&mut d, "there").unwrap(), WriteOutcome::Wrote(" there".into()));
+            assert_eq!(d.field.text, "hi there");
+            assert_eq!(d.attempts, 1);
+        }
     }
 }

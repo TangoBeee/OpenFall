@@ -294,14 +294,21 @@ impl Desktop for Native {
                 let e_off = byte_to_char(&field.text, field.range.end).ok_or("Text range out of bounds")? as i32;
                 let old = &field.text[field.range.clone()];
                 let toolkit = &self.toolkit;
-                replace_editable(
+                let res = replace_editable(
                     s_off,
                     e_off,
                     old,
                     with,
                     |s, end| edit.call::<_, _, bool>("DeleteText", &(s, end)).map_err(e),
                     |at, text| edit.call::<_, _, bool>("InsertText", &(at, text, length(text, toolkit))).map_err(e),
-                )
+                );
+                // If InsertText timed out or returned false after the app applied it late, read only this field.
+                if !matches!(res, Ok(true))
+                    && self.read_text_of(&id).is_some_and(|after| crate::voice::typing::already_inserted(field, with, &after))
+                {
+                    return Ok(true);
+                }
+                res
             }
             crate::engine::session::Replacement::Dictation => {
                 self.keyboard_target()?;

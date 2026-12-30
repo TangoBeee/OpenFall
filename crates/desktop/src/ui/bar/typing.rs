@@ -1,5 +1,5 @@
 use super::*;
-use crate::{engine::session::Desktop, voice::typing::{command, Command, Writer}};
+use crate::{engine::session::Desktop, voice::typing::{command, Command, Writer, WriteOutcome, COPIED_LINE}};
 use std::sync::{Arc, atomic::{AtomicBool,Ordering}};
 
 pub(super) fn tidy_enabled() -> bool {
@@ -23,9 +23,10 @@ pub(in crate::ui) fn typing_target() -> Option<u64> {
 
 pub(super) struct Dictation {
     send: mpsc::Sender<String>,
-    results: mpsc::Receiver<Result<String,String>>,
+    results: mpsc::Receiver<Result<WriteOutcome,String>>,
     cancel: Arc<AtomicBool>,
     pub line: String,
+    copied: bool,
     down: Option<Instant>,
     pub(super) launch: Option<i64>,
     sound: Instant,
@@ -69,8 +70,8 @@ impl Dictation {
                     rules.app(name)?;
                     if rules.sites() { rules.document(name,desk.document_url())?; }
                     if stopped.load(Ordering::Acquire) { break; }
-                    let text = writer.write(&mut desk,&words)?;
-                    if reply.send(Ok(text)).is_err() { break; }
+                    let outcome = writer.write_or_copy(&mut desk,&words)?;
+                    if reply.send(Ok(outcome)).is_err() { break; }
                     ctx.request_repaint();
                 }
                 Ok(())
@@ -80,7 +81,7 @@ impl Dictation {
                 ctx.request_repaint();
             }
         });
-        Self { send,results,cancel,line:"Listening…".into(),down:down.then(Instant::now),
+        Self { send,results,cancel,line:"Listening…".into(),copied:false,down:down.then(Instant::now),
             launch:launch.map(|v| v.0),sound:Instant::now(),finishing:false,drained:false,pending:0,resume }
     }
 }
@@ -184,7 +185,13 @@ impl Bar {
         }
         for reply in mode.results.try_iter() {
             match reply {
-                Ok(text) => { mode.pending -= 1; if !text.is_empty() { mode.line = text; } }
+                Ok(WriteOutcome::Wrote(text)) => { mode.pending -= 1; if !text.is_empty() { mode.line = text; } }
+                Ok(WriteOutcome::Copied(text)) => {
+                    mode.pending -= 1;
+                    ctx.copy_text(text);
+                    mode.line = COPIED_LINE.into();
+                    mode.copied = true;
+                }
                 Err(reason) => {
                     self.result = reason;
                     ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350.,160.)));
@@ -195,7 +202,9 @@ impl Bar {
         }
         if mode.drained && mode.pending == 0 {
             let resume = mode.resume;
+            let copied = mode.copied;
             self.stop_listening();
+            if copied { self.result = COPIED_LINE.into(); }
             if resume { self.start_listening(ctx); }
         } else if finish || mode.down.is_none() && mode.sound.elapsed() >= Duration::from_secs(8) {
             self.finish_typing();

@@ -188,6 +188,10 @@ impl Session {
             for path in new.into_iter().filter(|p| p.is_file() && !p.is_symlink()).filter_map(|p| p.canonicalize().ok()) { plan.made(path); }
         }
         let mut v = json!({"verified": ok, "output": crate::providers::redact::scrub(self.disclosure.mask(&told(&ran, &home)))});
+        if !ok && line.starts_with("setting ") {
+            let msg = String::from_utf8_lossy(&ran.out).trim().to_owned();
+            if !msg.is_empty() { v["tell"] = json!(msg); }
+        }
         if job.review == crate::platform::portable::Review::Confined {
             v["note"] = json!("Sandbox sees only selected files and folders. Use run files to keep changes.");
         } else if shell::searches_home(line, &home) { v["note"] = json!("Home searches have a 5 second limit. Use run files {\"find\":[\"~\",\"latest report pdf\"]} then open the full path."); }

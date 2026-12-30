@@ -162,6 +162,8 @@ pub struct SystemSnapshot {
 pub trait SystemProbe {
     fn snapshot(&self, need_apps: bool, need_power: bool, need_net: bool, need_displays: bool) -> SystemSnapshot;
     fn scan_folder(&self, name: &str, suffix: &str) -> Option<HashMap<u64, Stamp>>;
+    /// How full the battery is, in percent.
+    fn battery(&self) -> Option<u8> { None }
 }
 
 #[derive(Default)]
@@ -172,6 +174,7 @@ pub struct Signals {
     pub suppress_until: f64,
     prev_apps: Option<HashSet<String>>,
     prev_power: Option<bool>,
+    prev_battery: Option<u8>,
     prev_online: Option<bool>,
     prev_displays: Option<usize>,
     folders: HashMap<u64, (String, String, Arrivals)>,
@@ -297,6 +300,16 @@ impl Signals {
             }
         }
 
+        if self.rows.iter().any(|r| r.event.as_ref().is_some_and(|e| e.kind == "battery_low")) {
+            if let Some(now) = probe.battery() {
+                let was = self.prev_battery.replace(now).unwrap_or(now);
+                // Only on the way down, once: 19 after 20, not 18 after 19.
+                let low: Vec<u64> = self.rows.iter().filter(|r| r.event.as_ref().is_some_and(|e| e.kind == "battery_low"
+                    && e.name.parse::<u8>().is_ok_and(|limit| was >= limit && now < limit))).map(|r| r.id).collect();
+                for id in low { self.enqueue(Hit { id, file_id: 0, stamp: None, at: now_unix }); }
+            }
+        } else { self.prev_battery = None; }
+
         let mut file_hits = Vec::new();
         for (&id, (name, suffix, arrivals)) in &mut self.folders {
             let Some(files) = probe.scan_folder(name, suffix) else { continue };
@@ -385,6 +398,17 @@ impl NativeProbe {
     }
 
     #[cfg(target_os = "linux")]
+    fn level() -> Option<u8> {
+        std::fs::read_dir("/sys/class/power_supply").ok()?.flatten().find_map(|e| {
+            let dir = e.path();
+            // A mouse or headphones have one too, of their own.
+            if std::fs::read_to_string(dir.join("type")).ok()?.trim() != "Battery"
+                || std::fs::read_to_string(dir.join("scope")).is_ok_and(|s| s.trim() == "Device") { return None; }
+            std::fs::read_to_string(dir.join("capacity")).ok()?.trim().parse().ok()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
     fn linux_online() -> Option<bool> {
         let entries = std::fs::read_dir("/sys/class/net").ok()?;
         let mut saw_any = false;
@@ -425,6 +449,19 @@ impl NativeProbe {
 
     #[cfg(windows)]
     fn windows_power() -> Option<bool> {
+        match Self::windows_battery()?.0 {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn level() -> Option<u8> { Self::windows_battery().map(|b| b.1).filter(|n| *n <= 100) }
+
+    /// Whether it is plugged in, and how full the battery is.
+    #[cfg(windows)]
+    fn windows_battery() -> Option<(u8, u8)> {
         #[repr(C)]
         #[derive(Default)]
         struct SystemPowerStatus {
@@ -441,11 +478,7 @@ impl NativeProbe {
         }
         let mut status = SystemPowerStatus::default();
         if unsafe { GetSystemPowerStatus(&mut status) } == 0 { return None; }
-        match status.ac_line_status {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        }
+        Some((status.ac_line_status, status.battery_life_percent))
     }
 
     #[cfg(windows)]
@@ -461,6 +494,8 @@ impl NativeProbe {
 
 #[cfg(not(target_os = "macos"))]
 impl SystemProbe for NativeProbe {
+    #[cfg(any(windows, target_os = "linux"))]
+    fn battery(&self) -> Option<u8> { Self::level() }
     fn snapshot(&self, need_apps: bool, need_power: bool, need_net: bool, need_displays: bool) -> SystemSnapshot {
         #[cfg(target_os = "linux")]
         let (apps, on_power, online) = (

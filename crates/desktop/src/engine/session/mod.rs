@@ -398,6 +398,10 @@ pub trait Desktop {
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { None }
     /// The person's own resume, the likeliest first, and what stands in that one.
     fn resumes(&self, _stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { vec![] }
+    /// On platforms without broad folder access, the person picks their resume once.
+    fn ensure_resume(&mut self, _gate: &dyn Gate) -> Result<()> { Ok(()) }
+    /// On platforms where the system picker is a separate app, pick the file there directly.
+    fn pick_in_system_picker(&mut self, _path: &std::path::Path, _gate: &dyn Gate) -> Result<Option<bool>> { Ok(None) }
     /// The system's window to choose a file is open: tell it where the file is, and take it.
     fn path_for_window(&mut self, path: &str, had: &HashSet<String>, gate: &dyn Gate) -> Result<()> { upload::choose(self, path, had, gate) }
     /// The system asks whether this app, new here, may be opened: say yes. False while it does not ask.
@@ -1728,12 +1732,18 @@ impl Session {
         let done = |r: &String| r.contains(" checkbox ") && Self::proves_human(r) && r.contains("=\"on\"") || ["you are verified", "verification success", "verification complete"].iter().any(|k| low(r).contains(k));
         rows.iter().any(|r| asks(&r)) && !rows.iter().any(done)
     }
+    /// The Android name of the app in front.
+    #[cfg(target_os = "android")]
+    pub(crate) fn package(&self) -> Option<String> {
+        self.desk.instance().ok()??.executable.to_str().filter(|p| !p.is_empty()).map(str::to_owned)
+    }
     /// Is this page a form with more to fill in than such a check? Then the check is a part of it, and stops nobody
     /// from filling in the rest.
     pub fn is_a_form(&self) -> bool { self.nodes.iter().filter(|n| !n.toolbar && (n.edit || matches!(n.role.as_str(), "popup" | "combobox"))).count() > 1 }
     /// What is known of the person for a form: where their resume is, and what stands in it.
-    pub fn about_them(&mut self, gate: &dyn Gate) -> String {
+    pub fn about_them(&mut self, wanted: bool, gate: &dyn Gate) -> String {
         let _folders = self.alone().then(|| self.desk.allow_folders()).flatten();
+        if wanted { let _ = self.desk.ensure_resume(gate); }
         let all = self.desk.resumes(&|| gate.check().is_err());
         self.resumes = all.iter().map(|(p, _)| p.clone()).collect();
         let Some((first, text)) = all.first() else { return "\n\n(No resume of theirs was found on this computer, by name or by what stands in it: do not search the computer for it again. Look in their Google Drive with goto \"drive.google.com/drive/search?q=resume\", and download it from there. Else leave that field, and say so in done.)".into() };

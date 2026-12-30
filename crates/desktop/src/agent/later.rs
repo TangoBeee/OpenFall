@@ -4,7 +4,7 @@
 //! task itself ("tell Ana to come at 5") nobody guesses: the model tells, with the words of the person.
 mod events;
 pub use events::*;
-mod window_watch;
+pub(crate) mod window_watch;
 pub use window_watch::*;
 use super::early::{trim_fillers, LOOK};
 use super::guard::DO;

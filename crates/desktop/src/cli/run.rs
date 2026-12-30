@@ -74,7 +74,10 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
     let mut shown = false;
     // This process may have waited since before a shortcut was made: read when they begin to speak.
     #[cfg(target_os = "android")]
-    if !demo && std::env::var_os("OPENFALL_SOCKET").is_some() { session.starts = agent::later::Starts::On; }
+    if !demo && std::env::var_os("OPENFALL_SOCKET").is_some() {
+        session.starts = agent::later::Starts::On;
+        session.watch_enabled = true;
+    }
     let mut late = None;
     let mut remembered = demo;
     let mut input = io::stdin().lock();
@@ -846,19 +849,19 @@ pub(crate) fn route(session: &mut Session, gate: &dyn session::Gate, text: &str,
             session.finish(&msg);
             return Ok(agent::Outcome { message: msg, ok: true });
         }
-        if session.watch_enabled {
-            if let Ok(store) = agent::watch::store::Store::default_store() {
-                if let Some((routine, values)) = agent::watch::voice::match_run(text, &store)? {
-                    let mut model_opt = if provider != "local" {
-                        if ready.is_none() { ready = joined(warm.take()).ok(); }
-                        ready.take()
-                    } else {
-                        None
-                    };
-                    let m = model_opt.as_mut().map(|m| m.as_mut() as &mut dyn providers::Model);
-                    let report = agent::watch::replay::run(session, gate, &routine, &values, m)?;
-                    return Ok(report.outcome);
-                }
+    }
+    if plainly && !session.starts.fired() && session.mode == session::Mode::Run && !session.demo && session.watch_enabled {
+        if let Ok(store) = agent::watch::store::Store::default_store() {
+            if let Some((routine, values)) = agent::watch::voice::match_run(text, &store)? {
+                let mut model_opt = if provider != "local" {
+                    if ready.is_none() { ready = joined(warm.take()).ok(); }
+                    ready.take()
+                } else {
+                    None
+                };
+                let m = model_opt.as_mut().map(|m| m.as_mut() as &mut dyn providers::Model);
+                let report = agent::watch::replay::run(session, gate, &routine, &values, m)?;
+                return Ok(report.outcome);
             }
         }
     }

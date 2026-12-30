@@ -95,6 +95,15 @@ public final class Main extends Activity {
         super.onSaveInstanceState(out);
     }
 
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == 6 && result == RESULT_OK && data != null && data.getData() != null) {
+            if (!ResumeFile.save(this, data.getData()))
+                Toast.makeText(this, "Could not keep access to that file.", Toast.LENGTH_LONG).show();
+            if (page == 5) show(5);
+        }
+    }
+
     @Override protected void onResume() {
         super.onResume();
         session.screen = this;
@@ -706,6 +715,28 @@ public final class Main extends Activity {
         row(phone,"Do Not Disturb access",on(nm != null && nm.isNotificationPolicyAccessGranted()),() -> {
             away = true;
             settings(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS);
+        });
+        boolean hasResume = ResumeFile.has(this);
+        row(phone,"Resume",hasResume ? ResumeFile.name(this) : "Not set",() -> {
+            if (!hasResume) {
+                away = true;
+                try { startActivityForResult(ResumeFile.pickIntent(), 6); }
+                catch (ActivityNotFoundException | SecurityException unavailable) {
+                    Toast.makeText(this,"No file picker is available.",Toast.LENGTH_LONG).show();
+                }
+            } else {
+                new android.app.AlertDialog.Builder(this).setTitle("Resume")
+                    .setMessage(ResumeFile.name(this) + " stays on this phone only.")
+                    .setPositiveButton("Choose another",(d,w) -> {
+                        away = true;
+                        try { startActivityForResult(ResumeFile.pickIntent(), 6); }
+                        catch (ActivityNotFoundException | SecurityException unavailable) {
+                            Toast.makeText(this,"No file picker is available.",Toast.LENGTH_LONG).show();
+                        }
+                    })
+                    .setNeutralButton("Remove",(d,w) -> { ResumeFile.clear(this); show(5); })
+                    .setNegativeButton("Close",null).show();
+            }
         });
         if (!free) add(text("Some phones stop apps to save battery. Allow Openfall there if the dot goes away.",14,quiet),16);
     }

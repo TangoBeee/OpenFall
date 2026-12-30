@@ -282,7 +282,26 @@ impl Desktop for Native {
         }
         out
     }
-    fn home(&self) -> Option<std::path::PathBuf> { None }
+    fn home(&self) -> Option<std::path::PathBuf> {
+        // Only what the person chose for forms may be given to a page, never the app's own files.
+        std::env::var_os("OPENFALL_HOME").map(|h| std::path::PathBuf::from(h).join("resume"))
+    }
+    fn ensure_resume(&mut self, gate: &dyn Gate) -> Result<()> {
+        ensure_resume_with(gate, call)
+    }
+    fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> {
+        if stop() { return vec![]; }
+        let Ok(v) = call(json!({"op": "resume_get"})) else { return vec![]; };
+        parse_resume_entry(&v, stop).into_iter().collect()
+    }
+    fn pick_in_system_picker(&mut self, path: &std::path::Path, gate: &dyn Gate) -> Result<Option<bool>> {
+        gate.check()?;
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.is_empty() { return Ok(Some(false)); }
+        let origin = self.bound.as_ref().and_then(|b| b.executable.to_str()).unwrap_or("");
+        let res = call(json!({"op": "pick_file", "name": name, "origin_package": origin}))?;
+        Ok(Some(res["picked"].as_bool() == Some(true)))
+    }
 }
 
 pub(crate) fn edit_selection(

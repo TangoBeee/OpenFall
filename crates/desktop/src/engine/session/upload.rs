@@ -138,6 +138,19 @@ impl Session {
         }
         let had: HashSet<String> = before.iter().map(|x| x.key.clone()).collect();
         self.run(&Step::Click { id, expect: None }, gate)?;
+        if let Some(picked) = self.desk.pick_in_system_picker(&path, gate)? {
+            if !picked {
+                return Ok(self.outcome(&before, false, Some("Could not pick the file in the system file picker. Choose it yourself.".into())));
+            }
+            if let Some(plan) = self.editor.as_mut() { plan.imported(path.clone()); }
+            let _ = self.again_now(gate);
+            let stem = name.rsplit_once('.').map_or(name.as_str(), |s| s.0).chars().take(12).collect::<String>().to_lowercase();
+            let shows = |s: &Self| s.nodes.iter().any(|x| !x.toolbar && (x.name.to_lowercase().contains(&stem) || x.value.to_lowercase().contains(&stem)));
+            let begun = Instant::now();
+            while !shows(self) && begun.elapsed() < Duration::from_secs(5) { gate.sleep(Duration::from_millis(200))?; let _ = self.again_now(gate); }
+            let ok = shows(self);
+            return Ok(self.outcome(&before, ok, (!ok).then(|| "The file was given; the page does not show its name yet. Look at it before you go on.".into())));
+        }
         // The computer's own window: it has a button to open and one to cancel, and both are new.
         let up = |s: &Self| { let new = |k: &[&str]| s.nodes.iter().any(|x| !had.contains(&x.key) && x.role == "button" && k.contains(&x.name.trim())); new(&["Cancel"]) && new(&["Open", "Upload", "Choose", "Select"]) };
         let begun = Instant::now();

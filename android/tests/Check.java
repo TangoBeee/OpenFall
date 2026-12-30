@@ -70,7 +70,7 @@ public final class Check extends BroadcastReceiver {
         }
         PendingResult result = goAsync();
         String screen = intent.getStringExtra("screen");
-        String label = screen != null && screen.matches("list|form|touch|password|secure|dialog|toast|clock|number|back|settings|engine|pressed|idle|touched|facts|fetch|doubletap|mini|reminder|emoji|typing|phone_settings|select_edit") ? screen : "unknown";
+        String label = screen != null && screen.matches("list|form|touch|password|secure|dialog|toast|clock|number|back|settings|engine|pressed|idle|touched|facts|fetch|doubletap|mini|reminder|emoji|typing|phone_settings|select_edit|web|resume_file|phone_triggers|window_watch|learn_watch") ? screen : "unknown";
         new Thread(() -> {
             long start = SystemClock.uptimeMillis();
             try {
@@ -227,6 +227,58 @@ public final class Check extends BroadcastReceiver {
         throw new IllegalStateException("front did not settle (expected=" + expectedPkg + ", avoid=" + avoidWindow + ", last=" + last + ")");
     }
 
+    private Context app;
+    private static final long CHECK_LATER = 999002L;
+    private interface Step { void run() throws Exception; }
+
+    private void home() throws Exception {
+        need(Hands.currentService() != null && Hands.currentService().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME), "home");
+        waitFront(null, -1);
+    }
+
+    private void openFixture(String page) {
+        app.startActivity(new Intent().setClassName(FIXTURE, FIXTURE + ".Page").putExtra("screen", page)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+        // The page before it is still closing.
+        SystemClock.sleep(900);
+    }
+
+    private static boolean say(Session s, String text) throws Exception {
+        java.util.concurrent.CompletableFuture<Boolean> done = new java.util.concurrent.CompletableFuture<>();
+        s.ui.post(() -> done.complete(s.learnWatch.handleCommand(s, text)));
+        return done.get(5, TimeUnit.SECONDS);
+    }
+
+    private boolean laterHas(long id) throws Exception {
+        return Session.get(app).setting("later", "list").contains(Long.toString(id));
+    }
+
+    private boolean noticed(String text, long ms) {
+        android.app.NotificationManager nm = app.getSystemService(android.app.NotificationManager.class);
+        for (long end = SystemClock.uptimeMillis() + ms; SystemClock.uptimeMillis() < end; SystemClock.sleep(150))
+            for (android.service.notification.StatusBarNotification n : nm.getActiveNotifications()) {
+                CharSequence said = n.getNotification().extras.getCharSequence(android.app.Notification.EXTRA_TEXT);
+                if (said != null && said.toString().contains(text)) { nm.cancel(n.getId()); return true; }
+            }
+        return false;
+    }
+
+    // One waiting task of the person's list for as long as the step runs.
+    private void withLater(JSONObject event, String text, Step step) throws Exception {
+        File file = new File(app.getFilesDir(), "later.json");
+        need(!file.isFile() || file.length() < 5, "the list is not empty");
+        try {
+            JSONArray list = new JSONArray().put(new JSONObject().put("id", CHECK_LATER).put("at", System.currentTimeMillis() / 1000L)
+                .put("text", text).put("remind", true).put("event", event));
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) { out.write(list.toString().getBytes(StandardCharsets.UTF_8)); }
+            Hands.reloadTriggers();
+            step.run();
+        } finally {
+            file.delete();
+            Hands.reloadTriggers();
+        }
+    }
+
     private void read() throws Exception {
         JSONObject reply = call(request("tree"));
         need(reply.optBoolean("ok"), "tree failed: " + reply);
@@ -268,6 +320,7 @@ public final class Check extends BroadcastReceiver {
     }
 
     private void run(Context app, String screen) throws Exception {
+        this.app = app;
         if ("settings".equals(screen)) {
             ComponentName target = new Intent(Settings.ACTION_SETTINGS).resolveActivity(app.getPackageManager());
             need(target != null, "no system Settings activity");
@@ -411,6 +464,129 @@ public final class Check extends BroadcastReceiver {
             }
             return;
         }
+        if ("resume_file".equals(screen)) {
+            ResumeFile.clear(app);
+            JSONObject got = call(new JSONObject().put("op", "resume_get"));
+            need(got.optBoolean("ok") && got.getJSONObject("data").optBoolean("need_pick"), "expected need_pick: " + got);
+            need("My Resume 2026.pdf".equals(ResumeFile.safeName("../dir/My Resume 2026.pdf")), "safeName failed");
+            need("My Resume 2026".equals(ResumeFile.stemOf("My Resume 2026.pdf")), "stemOf failed");
+            Intent pick = ResumeFile.pickIntent();
+            need(Intent.ACTION_OPEN_DOCUMENT.equals(pick.getAction())
+                && (pick.getFlags() & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0, "pickIntent flags missing");
+            JSONObject emptyPick = call(new JSONObject().put("op", "pick_file").put("name", ""));
+            need(emptyPick.optBoolean("ok") && !emptyPick.getJSONObject("data").optBoolean("picked"), "empty pick_file");
+            return;
+        }
+        if ("phone_triggers".equals(screen)) {
+            need(PhoneTriggers.matchesApp("Notes", "com.example.notes", "Notes"), "matchesApp label");
+            need(!PhoneTriggers.matchesApp("Notes", "com.example.mail", "Mail"), "matchesApp mismatch");
+            File tmp = new File(app.getCacheDir(), "check-triggers.json");
+            try {
+                JSONArray list = new JSONArray()
+                    .put(new JSONObject().put("id", 701L).put("at", 0L).put("text", "low battery").put("remind", true)
+                        .put("event", new JSONObject().put("kind", "battery_low").put("name", "20").put("suffix", "").put("words", "battery is below 20 percent")))
+                    .put(new JSONObject().put("id", 702L).put("at", 0L).put("text", "turn down volume").put("remind", false)
+                        .put("event", new JSONObject().put("kind", "open").put("name", "Notes").put("suffix", "").put("words", "I open Notes")));
+                try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                    out.write(list.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                List<PhoneTriggers.Trigger> parsed = PhoneTriggers.readTriggers(tmp);
+                need(parsed.size() == 2 && "battery_low".equals(parsed.get(0).kind) && "open".equals(parsed.get(1).kind),
+                    "trigger parse count=" + parsed.size());
+            } finally { tmp.delete(); }
+            home();
+            withLater(new JSONObject().put("kind", "open").put("name", "Pebble Fixture").put("suffix", "").put("words", "I open Pebble Fixture"),
+                "check trigger fired", () -> {
+                    SystemClock.sleep(1200);
+                    need(laterHas(CHECK_LATER), "trigger fired before the app was opened");
+                    openFixture("list");
+                    need(noticed("check trigger fired", 8000), "opening the app did not fire the trigger");
+                });
+            return;
+        }
+        if ("window_watch".equals(screen)) {
+            need(WindowWatch.MIN_CHECK_MS >= 2_000L, "window watch interval too fast");
+            Set<String> base = new java.util.HashSet<>(java.util.Arrays.asList("driver is 8 mins away"));
+            need(WindowWatch.matches("the driver is near", base, java.util.Arrays.asList("Driver is 8 mins away")) == null,
+                "far driver matched");
+            need(WindowWatch.matches("the driver is near", base, java.util.Arrays.asList("Driver is 1 min away")) != null,
+                "1 min driver missed");
+            need(WindowWatch.matches("the driver is near", base, java.util.Arrays.asList("Your driver is arriving now")) != null,
+                "arriving driver missed");
+            need(WindowWatch.matches("something changes in this window", base, java.util.Arrays.asList("Driver is 8 mins away")) == null,
+                "unchanged screen matched");
+            need(WindowWatch.matches("something changes in this window", base, java.util.Arrays.asList("Driver is 8 mins away", "Order updated")) != null,
+                "changed screen missed");
+            File tmp = new File(app.getCacheDir(), "check-watch.json");
+            try {
+                JSONArray list = new JSONArray().put(new JSONObject()
+                    .put("id", 801L).put("at", 0L).put("text", "the driver is near").put("remind", true)
+                    .put("event", new JSONObject().put("kind", "window").put("name", FIXTURE).put("suffix", "").put("words", "the driver is near")));
+                try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                    out.write(list.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                List<WindowWatch.Watch> ws = WindowWatch.readWatches(tmp);
+                need(ws.size() == 1 && FIXTURE.equals(ws.get(0).pkg), "window watch parse failed");
+            } finally { tmp.delete(); }
+            openFixture("touch");
+            waitFront(FIXTURE, -1);
+            withLater(new JSONObject().put("kind", "window").put("name", FIXTURE).put("suffix", "").put("words", "something changes in this window"),
+                "something changes in this window", () -> {
+                    SystemClock.sleep(3500);
+                    need(laterHas(CHECK_LATER), "watch reported before anything changed");
+                    openFixture("clock");
+                    need(noticed("something changes in this window", 9000), "a change in the watched window was not told");
+                });
+            return;
+        }
+        if ("learn_watch".equals(screen)) {
+            need(LearnWatch.isStartCommand("watch me") && LearnWatch.isDoneCommand("done"), "watch command parse");
+            need("morning check".equals(LearnWatch.extractName("call it morning check")), "extractName");
+            need(LearnWatch.isSensitiveLabel("Password") && LearnWatch.isSensitiveLabel("OTP") && !LearnWatch.isSensitiveLabel("Topic"), "sensitive label");
+            need("top-left".equals(LearnWatch.regionForBounds(100, 100, 1080, 2400)), "regionForBounds");
+            String sample = new JSONArray()
+                .put(new JSONObject().put("kind", "switch_app").put("app", "Notes").put("window_kind", "normal"))
+                .put(new JSONObject().put("kind", "click").put("app", "Notes").put("window_kind", "normal")
+                    .put("control", new JSONObject().put("role", "button").put("label", "New").put("place", new JSONObject().put("region", "bottom-right"))))
+                .toString();
+            Session s = Session.get(app);
+            openFixture("form");
+            waitFront(FIXTURE, -1);
+            try {
+                need(say(s, "watch me") && s.learnWatch.recording(), "watching did not start");
+                SystemClock.sleep(600);
+                read();
+                // The script types it with the phone's own keys: text set by a program tells nobody.
+                for (long end = SystemClock.uptimeMillis() + 9000; !tree.toString().contains("Clouds"); SystemClock.sleep(200)) {
+                    need(SystemClock.uptimeMillis() < end, "nothing was typed");
+                    if (call(request("values")).getJSONObject("data").toString().contains("Clouds")) break;
+                    read();
+                }
+                read();
+                need(call(action("click", "Send")).optBoolean("ok"), "click while watching");
+                SystemClock.sleep(2500);
+                need(say(s, "done"), "done was not taken");
+                need(!say(s, "and then we could all go and have something to eat later"), "a long sentence became the name");
+                need(say(s, "call it check taps"), "name was not taken");
+                String shown = "";
+                for (long end = SystemClock.uptimeMillis() + 6000; SystemClock.uptimeMillis() < end; SystemClock.sleep(200)) {
+                    try { shown = s.setting("watch", "show", "check taps"); } catch (Exception notYet) { continue; }
+                    if (!shown.isEmpty()) break;
+                }
+                need(shown.contains("Fill “Topic”") && shown.contains("Click “Send”"), "learned steps: " + shown);
+            } finally {
+                try { s.setting("watch", "delete", "check taps"); } catch (Exception ignored) {}
+            }
+            try {
+                String summary = s.settingInput(sample, "watch", "finish", "check_demo", "--save");
+                need(summary.contains("check_demo"), "watch finish summary: " + summary);
+                String list = s.setting("watch", "list");
+                need(list.contains("check_demo"), "watch list missing check_demo: " + list);
+            } finally {
+                try { s.setting("watch", "delete", "check_demo"); } catch (Exception ignored) {}
+            }
+            return;
+        }
         attach(FIXTURE);
         if ("pressed".equals(screen)) {
             read();
@@ -526,7 +702,7 @@ public final class Check extends BroadcastReceiver {
             }
             case "web": {
                 // The browser builds its tree after the page is drawn.
-                for (int i = 0; i < 30 && findOrNull("Straw hat 1") == null; i++) { SystemClock.sleep(200); read(); }
+                for (int i = 0; i < 30 && (findOrNull("Straw hat 1") == null || !tree.getBoolean("complete") || tree.getInt("below") <= 100); i++) { SystemClock.sleep(200); read(); }
                 need("link".equals(find("Straw hat 1").getString("role")), "a link is not called one: " + find("Straw hat 1"));
                 need(findOrNull("Straw hat 333") == null && tree.getInt("below") > 100 && tree.getInt("above") == 0
                     && tree.getBoolean("complete"), "out of view: " + tree.getInt("above") + "/" + tree.getInt("below") + " complete " + tree.getBoolean("complete"));

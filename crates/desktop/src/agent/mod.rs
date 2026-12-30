@@ -321,7 +321,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if cells { prompt.push_str(CELLS); }
     if session.mode == Mode::Run && session.alone() { prompt.push_str(ALONE); }
     if session.mode == Mode::Run && session.wants_program() { prompt.push_str(INSTALLS); }
-    if session.mode == Mode::Run && guard::fills_form(request) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(gate)); }
+    if session.mode == Mode::Run && guard::fills_form(request) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(guard::wants_resume(request), gate)); }
     if session.mode == Mode::Run && session.wants_gone() { prompt.push_str(UNINSTALLS); }
     // Optional external MCP tools: zero cost when off or unrelated; one-line summaries only when fitting.
     if session.mode == Mode::Run && !crate::agent::is_private() && !session.private_task {

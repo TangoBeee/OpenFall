@@ -24,6 +24,7 @@ final class Session {
 
     final Context app;
     final Turn turn = new Turn();
+    final LearnWatch learnWatch = new LearnWatch();
     final Voice voice;
     final Handler ui = new Handler(Looper.getMainLooper());
     Main screen;
@@ -144,6 +145,7 @@ final class Session {
     void end() {
         voice.abandonEnrollment();
         stopRecording();
+        learnWatch.abort();
         boolean was = active;
         active = listening = typing = offeringAuto = false;
         lastEdit = "";
@@ -307,6 +309,37 @@ final class Session {
         stopLinkedListener();
     }
 
+    private void connected(Map<String,String> env, Bridge link) {
+        if (link.ai == Ai.OPENFALL) env.put("OPENAI_BASE_URL",link.ai.base);
+        else if (link.ai == Ai.CUSTOM && !customBase().isEmpty()) env.put("OPENAI_BASE_URL",customBase());
+        env.put("OPENFALL_SOCKET",link.name);
+        env.put("OPENFALL_WORD",link.word);
+    }
+
+    // The chosen AI says whether a watched window meets its condition. Null without an AI.
+    JSONObject judge(JSONObject window) throws Exception {
+        try (Bridge link = new Bridge(this)) {
+            if (link.ai == null) return null;
+            ProcessBuilder builder = engine("later","judge",link.ai.engine,selectedModel(link.ai))
+                .redirectError(new File("/dev/null"));
+            connected(builder.environment(),link);
+            java.lang.Process child = builder.start();
+            Runnable late = child::destroy;
+            ui.postDelayed(late,30000);
+            try {
+                new Thread(link::serve).start();
+                try (java.io.OutputStream out = child.getOutputStream()) { out.write(window.toString().getBytes(StandardCharsets.UTF_8)); }
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                try (InputStream in = child.getInputStream()) {
+                    byte[] part = new byte[4096];
+                    for (int n; (n = in.read(part)) != -1 && bytes.size() < 65536;) bytes.write(part,0,n);
+                }
+                if (child.waitFor() != 0) throw new IOException("No answer");
+                return new JSONObject(bytes.toString("UTF-8"));
+            } finally { ui.removeCallbacks(late); child.destroy(); }
+        }
+    }
+
     String setting(String... args) throws Exception {
         return settingInput(null, args);
     }
@@ -354,6 +387,14 @@ final class Session {
                 if (keys == null) keys = new HashSet<>();
                 for (int i = 0; i < starts.length(); i++) keys.add(starts.getString(i));
             } catch (Exception unavailable) {}
+            try {
+                org.json.JSONArray routines = new org.json.JSONArray(setting("watch", "list"));
+                if (keys == null) keys = new HashSet<>();
+                for (int i = 0; i < routines.length(); i++) {
+                    String rn = routines.getJSONObject(i).optString("name", "");
+                    if (!rn.isEmpty()) keys.add(Turn.shortcut(rn));
+                }
+            } catch (Exception unavailable) {}
             Meaning result = model;
             Set<String> phrases = keys;
             ui.post(() -> {
@@ -368,7 +409,37 @@ final class Session {
         ui.removeCallbacks(due);
         laterRequested = true;
         ReminderAlarm.sync(app);
+        Hands.reloadTriggers();
         resumeLater();
+    }
+
+    void showNotice(String message) {
+        if (locked() || message == null || message.isEmpty()) return;
+        dismiss();
+        reply = message;
+        ui.postDelayed(hide, Math.min(30000, 5000 + reply.length() * 55L));
+        draw();
+    }
+
+    private final java.util.ArrayDeque<JSONObject> waitingTriggers = new java.util.ArrayDeque<>();
+
+    void deliverTrigger(JSONObject task) {
+        String text = task.optString("text", "").trim();
+        if (text.isEmpty()) return;
+        if (task.optBoolean("remind", false)) {
+            ReminderAlarm.post(app, "⏰ " + text);
+            if (!locked()) showNotice(text);
+            return;
+        }
+        if (!active || work == null || locked() || running() || typing) {
+            if (waitingDue != null) { if (waitingTriggers.size() < 10) waitingTriggers.add(task); return; }
+            waitingDue = task;
+            waitingSince = SystemClock.elapsedRealtime();
+            laterRequested = true;
+            return;
+        }
+        begin(new Job(text, false, false, task));
+        draw();
     }
 
     private void resumeLater() {
@@ -383,7 +454,8 @@ final class Session {
         laterRequested = false;
         if (waitingDue != null) {
             JSONObject result = waitingDue;
-            waitingDue = null;
+            waitingDue = waitingTriggers.poll();
+            laterRequested = waitingDue != null;
             try {
                 if (result.has("text") && !result.has("question") && SystemClock.elapsedRealtime()-waitingSince > 1800000)
                     result.put("question","“"+result.optString("text")+"” was due earlier, and I could not do it then. Shall I do it now?");
@@ -434,10 +506,11 @@ final class Session {
 
     void heard(String text) {
         if (!canListen()) return;
-        if (Turn.stop(text)) { stop(); return; }
+        if (Turn.stop(text)) { if (!learnWatch.stopped(this)) stop(); return; }
         String called = Turn.addressed(text);
         String request = called == null ? text.trim() : called;
         if (!Turn.valid(request)) return;
+        if (learnWatch.active() && learnWatch.handleCommand(this, request)) return;
         if (RecordingRequest.heardImmediate(request, recording != null) && recordingCommand(request,true)) return;
         if (turn.pending != 0) {
             if (answer(turn.pending,request) || job == null) return;
@@ -518,8 +591,9 @@ final class Session {
 
     private void submit(String text, boolean speech, boolean ambient) {
         if (locked()) return;
-        if (Turn.stop(text)) { stop(); return; }
+        if (Turn.stop(text)) { if (!learnWatch.stopped(this)) stop(); return; }
         if (!Turn.valid(text) || !active || work == null) return;
+        if (!ambient && learnWatch.handleCommand(this, text)) return;
         if (!ambient && recordingCommand(text,speech)) return;
         Boolean autoWish = Turn.autoWish(text);
         if (autoWish != null) {
@@ -747,6 +821,7 @@ final class Session {
                     catch (NumberFormatException ignored) { ReminderAlarm.sync(app); }
                     ui.removeCallbacks(due);
                     laterRequested = true;
+                    Hands.reloadTriggers();
                     resumeLater();
                 } else {
                     laterChanged();
@@ -1000,10 +1075,7 @@ final class Session {
                     ? engine("run","--provider",link.ai.engine,"--model",chosenModel)
                     : engine("run","--provider",link.ai == null ? "local" : link.ai.engine);
                 Map<String,String> env = builder.environment();
-                if (link.ai == Ai.OPENFALL) env.put("OPENAI_BASE_URL",link.ai.base);
-                else if (link.ai == Ai.CUSTOM && !customBase().isEmpty()) env.put("OPENAI_BASE_URL",customBase());
-                env.put("OPENFALL_SOCKET",link.name);
-                env.put("OPENFALL_WORD",link.word);
+                connected(env,link);
                 env.put("OPENFALL_ASKS","voice");
                 env.put("OPENFALL_BAR_STATUS","1");
                 env.put("OPENFALL_BAR_OVERLAY","1");

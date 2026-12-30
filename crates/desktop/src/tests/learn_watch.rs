@@ -738,3 +738,29 @@ fn mac_stop_run_releases_the_recorder() {
     let stop = tasks.split_once("func stopRun() {").unwrap().1.split_once("func stop(").unwrap().0;
     assert!(stop.contains("watchRecorder = nil"));
 }
+
+#[test]
+fn bare_routine_name_and_android_json_events_roundtrip() {
+    let raw_json = r#"[
+        {"kind":"switch_app","app":"Notes","window_kind":"normal"},
+        {"kind":"click","app":"Notes","window_kind":"normal","control":{"role":"button","label":"New note","place":{"region":"bottom-right"}}},
+        {"kind":"field_text","app":"Notes","window_kind":"normal","control":{"role":"textfield","label":"Title","place":{"region":"top-left"}},"text":"Daily log"},
+        {"kind":"field_text","app":"Notes","window_kind":"normal","control":{"role":"textfield","label":"Password","place":{"region":"center"},"secure":true},"text":"secret123","secure_input":true}
+    ]"#;
+    let raw: Vec<RawEvent> = serde_json::from_str(raw_json).unwrap();
+    let rules = crate::keep_out::Rules::default();
+    let mut rec = Recorder::start(&rules);
+    for ev in raw { assert!(rec.push(ev)); }
+    let routine = rec.finish("morning check");
+    assert_eq!(routine.name, "morning check");
+    assert!(!serde_json::to_string(&routine).unwrap().contains("secret123"));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(dir.path().to_path_buf());
+    store.save(&routine).unwrap();
+
+    let (found, vals) = voice::match_run("morning check", &store).unwrap().expect("bare name must match");
+    assert_eq!(found.name, "morning check");
+    assert!(vals.is_empty());
+    assert!(voice::match_run("do my morning check", &store).unwrap().is_some());
+    assert!(voice::match_run("morning check the news", &store).unwrap().is_none());
+}

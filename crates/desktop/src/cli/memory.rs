@@ -14,6 +14,8 @@ pub fn later(args: &[String]) -> Result<()> {
         (Some("resume"), _) => { l.resume(now)?; println!("Ready"); }
         (Some("event"), Some(id)) => if let Some(t) = l.claim_due(now, Some(id.parse().map_err(|_| "Invalid task")?)) { println!("{}", row(&t)) },
         #[cfg(target_os = "android")]
+        (Some("judge"), Some(provider)) => println!("{}", judge(provider, args.get(2).map_or("", String::as_str))?),
+        #[cfg(target_os = "android")]
         (Some("phone-due"), _) => println!("{}", phone_due(&mut l, now)),
         #[cfg(target_os = "android")]
         (Some("phone-remind"), _) => println!("{}", phone_remind(&mut l, now)),
@@ -23,6 +25,19 @@ pub fn later(args: &[String]) -> Result<()> {
         _ => return Err("later show | list | take | watch <number> | cancel <number>".into()),
     }
     Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn judge(provider: &str, model: &str) -> Result<serde_json::Value> {
+    use {crate::agent::later::window_watch as watch, std::io::Read};
+    let mut input = String::new();
+    std::io::stdin().take(65536).read_to_string(&mut input).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+    let rows: Vec<String> = v["rows"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_owned)).collect();
+    let gate = crate::mcp::Control::default();
+    let mut model = crate::providers::brief(provider, model, watch::WATCH_SYSTEM, &gate)?;
+    let (yes, note) = watch::judge(model.as_mut(), &gate, v["condition"].as_str().unwrap_or_default(), &rows, v["previous"].as_str())?;
+    Ok(serde_json::json!({ "yes": yes, "note": note }))
 }
 
 #[cfg(any(test, target_os = "android"))]

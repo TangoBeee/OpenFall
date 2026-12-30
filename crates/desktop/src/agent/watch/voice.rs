@@ -80,15 +80,18 @@ pub fn parse_control(text: &str) -> Option<Command> {
 }
 
 /// Match a spoken/typed request against saved routines, e.g.
-/// "do my weekly report", "run my weekly report for 2026-06-01", "run routine weekly report with date 2026-06-01".
+/// "do my weekly report", "run my weekly report for 2026-06-01", "run routine weekly report with date 2026-06-01",
+/// or saying the exact routine name ("weekly report").
 pub fn match_run(text: &str, store: &Store) -> Result<Option<(Routine, BTreeMap<String, String>)>> {
     let trimmed = text.trim().trim_end_matches(['.', '!', '?']);
-    let Some(rest) = strip_ci_prefix(
+    let prefixed = strip_ci_prefix(
         trimmed,
         &["do my ", "run my ", "run routine ", "do routine ", "run the routine ", "do the routine "],
-    ) else {
+    );
+    let rest = prefixed.unwrap_or(trimmed);
+    if rest.is_empty() {
         return Ok(None);
-    };
+    }
     let names = store.list()?;
     if names.is_empty() {
         return Ok(None);
@@ -98,10 +101,13 @@ pub fn match_run(text: &str, store: &Store) -> Result<Option<(Routine, BTreeMap<
     let mut best: Option<&String> = None;
     for name in &names {
         let nl = name.to_ascii_lowercase();
-        if rest_low == nl || rest_low.starts_with(&format!("{nl} ")) {
-            if best.is_none_or(|b| name.len() > b.len()) {
-                best = Some(name);
-            }
+        let matched = if prefixed.is_some() {
+            rest_low == nl || rest_low.starts_with(&format!("{nl} "))
+        } else {
+            rest_low == nl
+        };
+        if matched && best.is_none_or(|b| name.len() > b.len()) {
+            best = Some(name);
         }
     }
     let Some(matched_name) = best else { return Ok(None) };

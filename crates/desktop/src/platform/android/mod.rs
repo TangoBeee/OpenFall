@@ -364,6 +364,29 @@ pub(super) fn apply_selection_edit(
     }
 }
 
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn ensure_resume_with(gate: &dyn Gate, mut call: impl FnMut(Value) -> Result<Value>) -> Result<()> {
+    gate.check()?;
+    let res = call(json!({"op": "resume_get"}))?;
+    if res["need_pick"].as_bool() != Some(true) {
+        return Ok(());
+    }
+    // The chooser is the question: it is closed with Back.
+    let picked = call(json!({"op": "resume_pick"}))?;
+    if picked["cancelled"].as_bool() == Some(true) || picked["path"].as_str().is_none() {
+        return Err("No resume was chosen.".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn parse_resume_entry(v: &Value, stop: &dyn Fn() -> bool) -> Option<(std::path::PathBuf, String)> {
+    let path = std::path::PathBuf::from(v["path"].as_str()?);
+    if !path.is_file() { return None; }
+    let text = crate::platform::resume::extract_text(&path, stop);
+    Some((path, text))
+}
+
 #[cfg(target_os = "android")]
 pub(crate) fn from_app() -> bool {
     let ppid = unsafe { libc::getppid() };
@@ -854,4 +877,51 @@ fn model_stream_requires_a_complete_reply() {
     assert!(end("data: {\"text\":\"say \\\"finishReason\\\"\"}\n").is_err());
     for whole in ["event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n","data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\r\n\r\n"] { end(whole).unwrap(); }
     assert!(end("data: {\"choices\":[{\"finish_reason\":null}]}\n").is_err());
+}
+
+#[test]
+fn android_resume_is_chosen_once_and_then_reused() {
+    use std::cell::RefCell;
+    struct AskGate { asks: RefCell<Vec<String>>, allow: bool }
+    impl Gate for AskGate {
+        fn check(&self) -> Result<()> { Ok(()) }
+        fn ask(&self, q: &str, _: &str) -> Result<()> {
+            self.asks.borrow_mut().push(q.to_owned());
+            if self.allow { Ok(()) } else { Err("User said no".into()) }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Maya_Resume.txt");
+    std::fs::write(&file, "Maya Lin\nmaya@example.com").unwrap();
+    let path_str = file.to_string_lossy().to_string();
+
+    // First time: opens the chooser.
+    let g1 = AskGate { asks: RefCell::new(vec![]), allow: true };
+    let mut ops = vec![];
+    ensure_resume_with(&g1, |q| {
+        let op = q["op"].as_str().unwrap().to_owned();
+        ops.push(op.clone());
+        match op.as_str() {
+            "resume_get" => Ok(json!({"need_pick": true})),
+            "resume_pick" => Ok(json!({"path": path_str, "name": "Maya_Resume.txt"})),
+            _ => unreachable!(),
+        }
+    }).unwrap();
+    assert_eq!(ops, ["resume_get", "resume_pick"]);
+    assert!(g1.asks.borrow().is_empty());
+
+    // Next time: already stored -> zero questions, no picker.
+    let g2 = AskGate { asks: RefCell::new(vec![]), allow: false };
+    let mut ops2 = vec![];
+    ensure_resume_with(&g2, |q| {
+        ops2.push(q["op"].as_str().unwrap().to_owned());
+        Ok(json!({"path": path_str, "name": "Maya_Resume.txt"}))
+    }).unwrap();
+    assert_eq!(ops2, ["resume_get"]);
+    assert!(g2.asks.borrow().is_empty());
+
+    // Text extraction works on stored file.
+    let (p, text) = parse_resume_entry(&json!({"path": path_str}), &|| false).unwrap();
+    assert_eq!(p, file);
+    assert!(text.contains("Maya Lin"));
 }

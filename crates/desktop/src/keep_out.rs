@@ -192,6 +192,8 @@ impl Desktop for Guard<'_> {
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { self.inner.files(want, stop) }
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { self.inner.allow_folders() }
     fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { self.inner.resumes(stop) }
+    fn ensure_resume(&mut self, gate: &dyn Gate) -> Result<()> { self.inner.ensure_resume(gate) }
+    fn pick_in_system_picker(&mut self, path: &std::path::Path, gate: &dyn Gate) -> Result<Option<bool>> { self.inner.pick_in_system_picker(path, gate) }
     fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.here()?; self.inner.path_for_window(path, had, gate) }
     fn opens_with(&self, path: &std::path::Path) -> Option<String> { self.inner.opens_with(path) }
     fn settings(&self, words: &str) -> Option<(String, bool)> { self.inner.settings(words) }

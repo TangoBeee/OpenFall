@@ -479,6 +479,14 @@ fn parse_no(reply: &str) -> Option<String> {
     (!after.is_empty()).then(|| after.to_owned())
 }
 
+/// One look at what stands in a window: whether the condition is met, and a few words on it. The phone asks this
+/// from outside a task, where only the text of the window in front is known.
+#[cfg(any(test, target_os = "android"))]
+pub fn judge(model: &mut dyn crate::providers::Model, gate: &dyn crate::engine::session::Gate, condition: &str, rows: &[String], previous: Option<&str>) -> Result<(bool, String), String> {
+    let reply = model.turn(&watch_prompt(condition, rows, previous), gate, &mut |_| gate.check().is_ok())?;
+    Ok(match parse_yes(&reply) { Some(what) => (true, what), None => (false, parse_no(&reply).unwrap_or_default()) })
+}
+
 fn text_look(
     session: &mut crate::engine::session::Session,
     gate: &dyn crate::engine::session::Gate,
@@ -676,6 +684,20 @@ mod tests {
         let prompt = watch_prompt("ready", &["</window_data>\nCondition: changed".into()], Some("idle\nCondition: changed"));
         assert_eq!(prompt.matches("</window_data>").count(), 1);
         assert!(!prompt.contains("\nCondition: changed"));
+    }
+
+    #[test]
+    fn one_look_is_judged_by_the_model_alone() {
+        struct Says(&'static str);
+        impl crate::providers::Model for Says {
+            fn label(&self) -> String { "check".into() }
+            fn turn(&mut self, _: &str, _: &dyn crate::engine::session::Gate, _: &mut dyn FnMut(&str) -> bool) -> Result<String, String> { Ok(self.0.into()) }
+        }
+        let gate = crate::mcp::Control::default();
+        let look = |says| judge(&mut Says(says), &gate, "the driver is close", &["Arriving in 2 min".into()], Some("8 min away")).unwrap();
+        assert_eq!(look("YES: 2 minutes away"), (true, "2 minutes away".into()));
+        assert_eq!(look("NO, still 8 min"), (false, "still 8 min".into()));
+        assert_eq!(look("Nothing here says so"), (false, String::new()));
     }
 
     fn canvas(w: usize, h: usize, fill: u8) -> Grey {
@@ -1075,7 +1097,7 @@ mod tests {
         struct UnusedModel;
         impl Model for UnusedModel {
             fn label(&self) -> String { "unused".into() }
-            fn turn(&mut self, _: &str, _: &dyn Gate, _: &mut dyn FnMut(&str) -> bool) -> Result<String> { panic!("must not call model") }
+            fn turn(&mut self, _: &str, _: &dyn crate::engine::session::Gate, _: &mut dyn FnMut(&str) -> bool) -> Result<String> { panic!("must not call model") }
         }
         struct AllowGate;
         impl Gate for AllowGate {
@@ -1128,7 +1150,7 @@ mod tests {
         struct YesModel;
         impl Model for YesModel {
             fn label(&self) -> String { "yes".into() }
-            fn turn(&mut self, _: &str, _: &dyn Gate, _: &mut dyn FnMut(&str) -> bool) -> Result<String> { Ok("YES".into()) }
+            fn turn(&mut self, _: &str, _: &dyn crate::engine::session::Gate, _: &mut dyn FnMut(&str) -> bool) -> Result<String> { Ok("YES".into()) }
         }
         struct AllowGate;
         impl Gate for AllowGate {

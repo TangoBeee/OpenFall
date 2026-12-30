@@ -111,7 +111,8 @@ impl Later {
         self.read();
         let n = self.all.len();
         self.all.retain(|t| name.is_some_and(|s| !t.event.as_ref().is_some_and(|e| e.name.eq_ignore_ascii_case(s) || e.words.eq_ignore_ascii_case(s)
-            || e.kind == s || s == "charger" && matches!(e.kind.as_str(), "power" | "battery"))));
+            || e.kind == s || s == "charger" && matches!(e.kind.as_str(), "power" | "battery")
+            || s == "battery" && matches!(e.kind.as_str(), "battery" | "battery_low"))));
         if n == self.all.len() { return Ok("Nothing like that is waiting.".into()); }
         self.save()?;
         Ok("Stopped watching.".into())
@@ -165,6 +166,19 @@ fn condition(words: &str) -> Option<Event> {
             return Some(e);
         }
     }
+    for (start, kind) in [("i open ", "open"), ("i launch ", "open"), ("i close ", "quit"), ("i quit ", "quit")] {
+        if low.starts_with(start) {
+            e.name = words.get(start.len()..)?.trim().to_owned();
+            if !app_name(&e.name) { return None; }
+            e.kind = kind.into();
+            return Some(e);
+        }
+    }
+    if let Some(pct) = battery_below(&low) {
+        e.kind = "battery_low".into();
+        e.name = pct.to_string();
+        return Some(e);
+    }
     for prep in [" comes into ", " arrives in ", " is added to "] {
         if let Some((file, folder)) = low.split_once(prep) {
             let ext = file.strip_prefix("a new ").or_else(|| file.strip_prefix("a ")).or_else(|| file.strip_prefix("new "))?;
@@ -179,8 +193,8 @@ fn condition(words: &str) -> Option<Event> {
         }
     }
     e.kind = match low.as_str() {
-        "i connect my charger" | "i plug in my charger" | "power connects" | "my charger connects" => "power",
-        "i unplug my charger" | "power disconnects" | "my charger disconnects" => "battery",
+        "i connect my charger" | "i plug in my charger" | "i plug in the charger" | "power connects" | "my charger connects" | "charger connects" => "power",
+        "i unplug my charger" | "i unplug the charger" | "power disconnects" | "my charger disconnects" | "charger disconnects" => "battery",
         "a display connects" | "i connect a display" => "display",
         "a display disconnects" | "i disconnect a display" => "undisplay",
         "the network connects" | "i go online" | "the network comes back" => "online",
@@ -188,6 +202,20 @@ fn condition(words: &str) -> Option<Event> {
         _ => return None,
     }.into();
     Some(e)
+}
+
+fn battery_below(low: &str) -> Option<u8> {
+    let rest = low.strip_prefix("my ").or_else(|| low.strip_prefix("the ")).unwrap_or(low);
+    let after = rest.strip_prefix("battery ")?;
+    let num = ["is below ", "drops below ", "goes below ", "falls below ", "is under ", "drops under ", "below ", "under "]
+        .iter().find_map(|p| after.strip_prefix(p))?;
+    let digits = num.trim()
+        .strip_suffix(" percent")
+        .or_else(|| num.trim().strip_suffix('%'))
+        .unwrap_or(num.trim())
+        .trim();
+    let pct: u8 = digits.parse().ok()?;
+    (1..=99).contains(&pct).then_some(pct)
 }
 
 const NOTIFY: &[&str] = &["tell me when ", "notify me when ", "let me know when "];
@@ -222,7 +250,17 @@ fn window_condition(words: &str, repeated: bool) -> Option<Event> {
     ];
     let has_progress = progress_nouns.iter().any(|n| has_word(&low, n))
         && finishing_states.iter().any(|s| low.contains(s));
-    if !has_target && !has_progress { return None; }
+    let arrival_nouns = [
+        "driver", "ride", "cab", "taxi", "courier", "delivery", "order", "food", "package",
+        "queue", "waitlist", "ticket", "tickets", "price",
+    ];
+    let arrival_states = [
+        "is near", "is close", "is here", "is arriving", "arrives", "arrived", "is ready",
+        "is outside", "approaching", "away", "drops", "in stock", "available", "changes", "changed",
+    ];
+    let has_arrival = arrival_nouns.iter().any(|n| has_word(&low, n))
+        && arrival_states.iter().any(|s| low.contains(s));
+    if !has_target && !has_progress && !has_arrival { return None; }
     Some(Event {
         kind: "window".into(),
         name: String::new(),
@@ -354,8 +392,8 @@ pub fn control(s: &mut Session, text: &str, classify: impl FnOnce(&str) -> Optio
         return if parsed.is_some() { Err("I can’t keep that watch.".into()) } else { Ok(None) };
     }
     let Some((mut e, action, remind)) = parsed.or_else(|| if s.starts.on() { classified(text, classify) } else { None }) else { return Ok(None); };
-    if cfg!(target_os = "android") {
-        return Ok(Some("On this phone I can schedule by time. App, window, file and display watches are unavailable.".into()));
+    if cfg!(target_os = "android") && matches!(e.kind.as_str(), "display" | "undisplay" | "file") {
+        return Ok(Some(if e.kind == "file" { "Android does not show me the files that other apps save, so I can’t watch for them." } else { "I can’t watch for displays on this phone." }.into()));
     }
     if e.is_window() {
         let app = s.app_name();
@@ -367,6 +405,12 @@ pub fn control(s: &mut Session, text: &str, classify: impl FnOnce(&str) -> Optio
         if s.later.window_watch_count() >= super::MAX_WINDOWS {
             return Ok(Some(format!("I can watch up to {} windows at a time. Stop one first.", super::MAX_WINDOWS)));
         }
+        #[cfg(target_os = "android")]
+        if let Some(pkg) = s.package() {
+            crate::keep_out::rules().app(&pkg)?;
+            e.name = pkg;
+        }
+        #[cfg(not(target_os = "android"))]
         match s.watch_window(None) {
             super::WatchSample::Picture { id, .. } if id != 0 => e.name = id.to_string(),
             super::WatchSample::Refused(why) => return Err(why),
@@ -385,7 +429,7 @@ pub fn control(s: &mut Session, text: &str, classify: impl FnOnce(&str) -> Optio
     if matches!(e.kind.as_str(), "open" | "quit") { crate::keep_out::rules().app(&e.name)?; }
     let now = Local::now();
     let place = e.is_window().then(|| super::window_place(s));
-    let told = format!("When {}, I’ll {}.", e.words, if remind { "tell you" } else { &action });
+    let told = format!("When {}, I’ll {}.{}", e.words, if remind { "tell you" } else { &action }, if cfg!(target_os = "android") && e.is_window() { " Keep that app on the screen." } else { "" });
     s.claim()?;
     let spoken_one = e.allows_without_switch(s.spoken);
     s.later.insert(Plan { when: When { at: now, every: None }, text: if remind { e.words.clone() } else { action }, remind }, place, now, Some(e), spoken_one)?;
@@ -643,5 +687,37 @@ mod tests {
         assert_eq!(stable_file_id("statement.pdf", Some(42)), stable_file_id("statement.pdf", Some(42)));
         assert_ne!(stable_file_id("statement.pdf", Some(42)), stable_file_id("other.pdf", Some(42)));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn phone_trigger_phrases_parse_into_same_event_form() {
+        let (e1, a1, r1) = parse("when I plug in the charger, turn on Do Not Disturb").unwrap();
+        assert_eq!((e1.kind.as_str(), a1.as_str(), r1), ("power", "turn on Do Not Disturb", false));
+
+        let (e2, a2, r2) = parse("when battery is below 20 percent, tell me").unwrap();
+        assert_eq!((e2.kind.as_str(), e2.name.as_str(), a2.as_str(), r2), ("battery_low", "20", "tell me", true));
+
+        let (e3, a3, r3) = parse("when battery drops below 15%, turn on dark mode").unwrap();
+        assert_eq!((e3.kind.as_str(), e3.name.as_str(), a3.as_str(), r3), ("battery_low", "15", "turn on dark mode", false));
+
+        let (e4, a4, r4) = parse("when I open Notes, turn down the volume").unwrap();
+        assert_eq!((e4.kind.as_str(), e4.name.as_str(), a4.as_str(), r4), ("open", "Notes", "turn down the volume", false));
+
+        let (e6, _, _) = parse("tell me when the price drops below 500").unwrap();
+        assert_eq!(e6.kind, "window");
+        // A time or a sum of the day, not what is in this window.
+        assert!(parse("tell me when the match starts").is_none() && parse("tell me when my train leaves").is_none());
+
+        let (e5, a5, r5) = parse("when a file arrives in Downloads, tell me").unwrap();
+        assert_eq!((e5.kind.as_str(), e5.name.as_str(), e5.suffix.as_str(), a5.as_str(), r5), ("file", "Downloads", "", "tell me", true));
+
+        assert!(parse("when battery is below 0 percent, tell me").is_none());
+        assert!(parse("when battery is below 100 percent, tell me").is_none());
+        assert!(parse("when I open the door, open Notes").is_none());
+
+        let (ew, aw, rw) = parse("tell me when the driver is near").unwrap();
+        assert_eq!((ew.kind.as_str(), ew.words.as_str(), aw.as_str(), rw), ("window", "the driver is near", "the driver is near", true));
+        let (ew2, _, rw2) = parse("notify me when my order is ready").unwrap();
+        assert_eq!((ew2.kind.as_str(), rw2), ("window", true));
     }
 }

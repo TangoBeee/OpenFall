@@ -1744,7 +1744,15 @@ pub fn fills_form(request: &str) -> bool {
     let r = request.to_lowercase();
     let w: Vec<&str> = words(&r).collect();
     let any = |k: &[&str]| w.iter().any(|w| k.contains(w));
-    any(&["form", "forms", "application", "applications"]) && any(&["fill", "complete", "finish", "apply", "submit"]) || any(&["apply"]) && any(&["job", "jobs", "role", "roles", "position", "internship"])
+    any(&["form", "forms", "application", "applications"]) && any(&["fill", "complete", "finish", "apply", "submit"])
+        || any(&["apply"]) && any(&["job", "jobs", "role", "roles", "position", "internship"])
+        || any(&["resume", "cv"]) && any(&["attach", "upload", "submit"])
+}
+/// A form that wants a resume, not just an address.
+pub fn wants_resume(request: &str) -> bool {
+    let r = request.to_lowercase();
+    let found = words(&r).any(|w| matches!(w, "resume" | "cv" | "job" | "jobs" | "apply" | "career" | "careers" | "internship" | "vacancy"));
+    found
 }
 /// "Fill the form but don't submit": the end is a form that is filled in and stays there.
 pub fn never_submits(request: &str) -> bool {
@@ -1827,6 +1835,7 @@ pub fn theirs(question: &str) -> bool {
 fn some_good_ones_are_not_all_of_them() {
     for r in ["check my profile and based on it find some good jobs for me and fill their job forms but dont apply", "find me some links about rust"] { assert!(matches!(each(r).0, Wants::No), "{r}"); }
     assert!(!matches!(each("approve all the PRs in that message").0, Wants::No));
+    assert!(wants_resume("apply for this role") && fills_form("attach my resume here") && !wants_resume("fill this form with my address") && !fills_form("add my new job to my resume"));
     assert!(fills_form("find some good jobs and fill their job forms but dont apply") && never_submits("fill the form but don't submit") && !fills_form("what is this form about"));
 }
 #[test]

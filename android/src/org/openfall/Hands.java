@@ -136,6 +136,8 @@ public final class Hands extends AccessibilityService {
 
     private Island island;
     private Overlay overlay;
+    PhoneTriggers triggers;
+    WindowWatch windowWatch;
     private volatile int secure = -1;
     int secureWindow() { return secure; }
     String activityOf(int id) { return activities.getOrDefault(id, ""); }
@@ -177,6 +179,7 @@ public final class Hands extends AccessibilityService {
             if (s.running() && s.job.bridge != null) s.job.bridge.changed();
             if (off) {
                 s.stopRecording();
+                s.learnWatch.abort();
                 if (s.dictating) s.stop();
                 s.lastEdit = "";
                 s.voice.quiet();
@@ -243,6 +246,11 @@ public final class Hands extends AccessibilityService {
         current = this;
         island = new Island(this);
         overlay = new Overlay(this);
+        triggers = new PhoneTriggers(this);
+        windowWatch = new WindowWatch(this);
+        triggers.reload();
+        windowWatch.reload();
+        syncWatch();
         android.content.IntentFilter filter = new android.content.IntentFilter(Intent.ACTION_SCREEN_OFF);
         filter.addAction(Intent.ACTION_USER_PRESENT);
         filter.addAction(Intent.ACTION_SCREEN_ON);
@@ -268,12 +276,20 @@ public final class Hands extends AccessibilityService {
         } catch (RuntimeException disconnected) { }
     }
 
+    void syncWatch() {
+        Session s = Session.get(this);
+        boolean need = s.recording != null || s.running()
+            || s.learnWatch.recording()
+            || (windowWatch != null && windowWatch.active());
+        watch(need);
+    }
+
     static void idle() {
         Hands service = current;
         if (service != null) {
             synchronized (service) {
                 service.front = null;
-                service.watch(Session.get(service).recording != null);
+                service.syncWatch();
             }
             if (service.overlay != null) service.getMainExecutor().execute(() -> service.overlay.clear());
         }
@@ -281,7 +297,17 @@ public final class Hands extends AccessibilityService {
 
     static void watchRecording(boolean running) {
         Hands service = current;
-        if (service != null) service.watch(running || Session.get(service).running());
+        if (service != null) service.watch(running || Session.get(service).running() || Session.get(service).learnWatch.recording()
+            || (service.windowWatch != null && service.windowWatch.active()));
+    }
+
+    static void reloadTriggers() {
+        Hands h = current;
+        if (h != null) h.getMainExecutor().execute(() -> {
+            if (h.triggers != null) h.triggers.reload();
+            if (h.windowWatch != null) h.windowWatch.reload();
+            h.syncWatch();
+        });
     }
 
     static void show(Session s) {
@@ -308,6 +334,8 @@ public final class Hands extends AccessibilityService {
     private void disconnect() {
         if (current != this) return;
         current = null;
+        if (triggers != null) triggers.stop();
+        if (windowWatch != null) windowWatch.stop();
         if (overlay != null) overlay.clear();
         if (island != null) { unregisterReceiver(locks); island.clear(); }
         Session session = Session.get(this);
@@ -353,6 +381,10 @@ public final class Hands extends AccessibilityService {
                         if (!activities.containsKey(id)) activities.put(id, c);
                     }
                     if (front != null && front.window == id && !front.activity.equals(activities.get(id))) front = null;
+                    // The shade, a keyboard or a dialog of the system is not leaving the app.
+                    if (triggers != null && triggers.apps() && (launchers().containsKey(p) || p.equals(homePackage()))
+                            && allowed(p, activities.get(id), null))
+                        triggers.onAppChanged(p, frontLabel(p));
                 }
             }
             windowChanges++;
@@ -369,6 +401,13 @@ public final class Hands extends AccessibilityService {
         }
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || type == AccessibilityEvent.TYPE_WINDOWS_CHANGED)
             refresh();
+        if (windowWatch != null && windowWatch.active() && (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                || type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || type == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+                || type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED)) {
+            CharSequence ep = event.getPackageName();
+            windowWatch.onScreenEvent(ep == null ? null : ep.toString());
+        }
+        Session.get(this).learnWatch.onEvent(this, event);
         changes++;
         notifyAll();
     }
@@ -551,7 +590,13 @@ public final class Hands extends AccessibilityService {
         } catch (Exception failed) { return null; }
     }
 
-    private String frontLabel(String pkg) {
+    private String homePackage() {
+        ResolveInfo home = getPackageManager().resolveActivity(
+            new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY);
+        return home == null ? "" : home.activityInfo.packageName;
+    }
+
+    String frontLabel(String pkg) {
         ResolveInfo launcher = launchers().get(pkg);
         return launcher == null ? appLabel(pkg) : launcher.loadLabel(getPackageManager()).toString();
     }
@@ -630,6 +675,10 @@ public final class Hands extends AccessibilityService {
             case "setting_right":
             case "setting_right_check":
                 return PhoneSettings.handle(this, q, () -> blocked(stopped));
+            case "resume_get":
+            case "resume_pick":
+            case "pick_file":
+                return ResumeFile.handle(this, q, () -> blocked(stopped));
             case "fetch": {
                 return fetchPage(q, stopped, null);
             }

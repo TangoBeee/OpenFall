@@ -341,10 +341,12 @@ pub(crate) fn extract_text(path: &Path, stop: &dyn Fn() -> bool) -> String {
             .unwrap_or_default(),
         #[cfg(windows)]
         "pdf" => pdf_text_windows(path, stop),
-        #[cfg(not(windows))]
+        #[cfg(target_os = "android")]
+        "pdf" => pdf_text(path, stop),
+        #[cfg(not(any(windows, target_os = "android")))]
         "pdf" => run_tool(Command::new("pdftotext").arg("-layout").arg(path).arg("-"), stop)
             .map(|b| clean_lines(&String::from_utf8_lossy(&b)))
-            .unwrap_or_default(),
+            .unwrap_or_else(|| { #[cfg(target_os = "linux")] { pdf_text(path, stop) } #[cfg(not(target_os = "linux"))] { String::new() } }),
         "docx" => zip_entry(path, "word/document.xml").map(|b| xml_text(&b)).unwrap_or_default(),
         "odt" => zip_entry(path, "content.xml").map(|b| xml_text(&b)).unwrap_or_default(),
         #[cfg(target_os = "linux")]
@@ -353,6 +355,23 @@ pub(crate) fn extract_text(path: &Path, stop: &dyn Fn() -> bool) -> String {
             .unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+/// The text of a PDF without a tool of the system. The file comes from anywhere: a broken one must not end the task.
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+fn pdf_text(path: &Path, stop: &dyn Fn() -> bool) -> String {
+    let Some(raw) = read_capped(path, 4 << 20) else { return String::new() };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(&raw).unwrap_or_default()).unwrap_or_default()); });
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(6) && !stop() {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(text) => return clean_lines(&text),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(_) => {}
+        }
+    }
+    String::new()
 }
 
 pub(crate) fn resume_want() -> Want {
@@ -545,5 +564,24 @@ mod tests {
             .map(|f| f.path.strip_prefix(home).unwrap().display().to_string())
             .collect();
         assert_eq!(ranked, ["Documents/Asha CV.pdf", "Documents/Old Resume.pdf", "code/resume.md"]);
+    }
+
+    #[test]
+    fn a_pdf_is_read_without_a_tool_and_a_broken_one_harms_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("Sample_Resume.pdf");
+        let page = "BT /F1 12 Tf 72 700 Td [(M) -20 (aya Lin)] TJ 0 -20 Td (Product Designer) Tj ET";
+        let parts = ["<</Type/Catalog/Pages 2 0 R>>".to_owned(), "<</Type/Pages/Kids[3 0 R]/Count 1>>".into(),
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>".into(),
+            format!("<</Length {}>>stream\n{page}\nendstream", page.len()), "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>".into()];
+        let (mut out, mut at) = ("%PDF-1.4\n".to_owned(), vec![]);
+        for (i, p) in parts.iter().enumerate() { at.push(out.len()); out += &format!("{} 0 obj\n{p}\nendobj\n", i + 1); }
+        let xref = out.len();
+        out += &format!("xref\n0 6\n0000000000 65535 f \n{}trailer<</Size 6/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF", at.iter().map(|a| format!("{a:010} 00000 n \n")).collect::<String>());
+        std::fs::write(&pdf, &out).unwrap();
+        let text = pdf_text(&pdf, &|| false);
+        assert!(text.contains("Maya Lin") && text.contains("Product Designer"), "{text:?}");
+        std::fs::write(&pdf, &out[..out.len() / 2]).unwrap();
+        pdf_text(&pdf, &|| false);
     }
 }

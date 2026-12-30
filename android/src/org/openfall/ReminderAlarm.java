@@ -78,7 +78,7 @@ public final class ReminderAlarm extends BroadcastReceiver {
         }
     }
 
-    private static boolean post(Context c, String message) {
+    static boolean post(Context c, String message) {
         if (message == null || message.isEmpty()) return false;
         NotificationManager nm = c.getSystemService(NotificationManager.class);
         if (nm == null) return false;

@@ -173,15 +173,16 @@ failures=
 if ! record; then failed=1; failures="$failures record"; fi
 if ! record_saved list; then failed=1; failures="$failures record-saved"; fi
 if ! record_saved long; then failed=1; failures="$failures record-long"; fi
-for page in list web form touch password secure dialog toast clock number doubletap emoji typing select_edit back settings phone_settings facts fetch mini engine; do
+for page in list web form touch password secure dialog toast clock number doubletap emoji typing select_edit back settings phone_settings resume_file phone_triggers window_watch learn_watch facts fetch mini engine; do
     p0=$(date +%s)
-    case $page in settings|phone_settings|facts|fetch|mini) ;; *)
+    case $page in settings|phone_settings|resume_file|phone_triggers|window_watch|learn_watch|facts|fetch|mini) ;; *)
         activity=org.openfall.fixture/.Page
         if [ "$page" = secure ]; then activity='org.openfall.fixture/.Page\$Locked'; fi
         target_screen=$page
         if [ "$page" = typing ]; then target_screen=form; fi
         device shell am start -W -S -n "$activity" --es screen "$target_screen" >/dev/null
     esac
+    if [ "$page" = learn_watch ]; then (sleep 4; device shell input text Clouds) & fi
     result=$(device shell am broadcast -n org.openfall/.Check --es screen "$page")
     dt=$(( $(date +%s) - p0 ))
     case "$result" in

@@ -84,6 +84,7 @@ final class Signals {
   private var remove = [() -> Void]()
   private var receive: (Hit) -> Void = { _ in }
   private var plugged = false
+  var level: Int?
   private var generation = 0
   deinit { for cancel in remove { cancel() } }
 
@@ -134,13 +135,15 @@ final class Signals {
       monitor.start(queue: .main)
       remove.append { monitor.cancel() }
     }
-    if !kinds.isDisjoint(with: ["power", "battery"]) {
+    if !kinds.isDisjoint(with: ["power", "battery", "battery_low"]) {
       plugged = Self.onPower()
+      level = Self.battery()
       let callback: IOPowerSourceCallbackType = { ptr in
         guard let ptr else { return }
         let s = Unmanaged<Signals>.fromOpaque(ptr).takeUnretainedValue()
         let up = Signals.onPower()
         if up != s.plugged { s.plugged = up; s.send(up ? "power" : "battery") }
+        s.drained(to: Signals.battery())
       }
       if let source = IOPSNotificationCreateRunLoopSource(callback, Unmanaged.passUnretained(self).toOpaque())?.takeRetainedValue() {
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
@@ -160,6 +163,23 @@ final class Signals {
       // Another launch needs an intervening quit, and conversely.
       else if kind == "open" && row.kind == "quit" || kind == "quit" && row.kind == "open" { disarmed.remove(row.id) }
     }
+  }
+
+  /// Only on the way down, once: 19 after 20, not 18 after 19.
+  func drained(to now: Int?) {
+    guard let now else { return }
+    let was = level ?? now
+    level = now
+    for row in rows where row.kind == "battery_low" { if let limit = Int(row.name), was >= limit, now < limit { receive(Hit(id: row.id)) } }
+  }
+  static func battery() -> Int? {
+    guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(), let all = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+    for one in all {
+      guard let d = IOPSGetPowerSourceDescription(info, one)?.takeUnretainedValue() as? [String: Any], d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+        let now = d[kIOPSCurrentCapacityKey] as? Int, let full = d[kIOPSMaxCapacityKey] as? Int, full > 0 else { continue }
+      return now * 100 / full
+    }
+    return nil
   }
 
   static func onPower() -> Bool {

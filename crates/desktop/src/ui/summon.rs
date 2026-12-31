@@ -169,27 +169,36 @@ mod worker {
             c.grab_key(false, root, ModMask::from(mods | lock), space, GrabMode::ASYNC, GrabMode::ASYNC)
                 .map_err(|_| BUSY.to_owned())?.check().map_err(|_| BUSY.to_owned())?;
         }
-        let mut down = false;
+        /// While the keys are held the space key does not repeat: it would take the keyboard from the field again and again,
+        /// or open the menu of the window as soon as Ctrl is let go.
+        struct Quiet { c: x11rb::rust_connection::RustConnection, space: u8, repeats: bool }
+        impl Quiet {
+            fn repeat(&self, on: bool) {
+                use x11rb::protocol::xproto::{AutoRepeatMode, ChangeKeyboardControlAux};
+                if !self.repeats { return; }
+                let how = ChangeKeyboardControlAux::new().key(u32::from(self.space)).auto_repeat_mode(if on { AutoRepeatMode::ON } else { AutoRepeatMode::OFF });
+                if let Ok(done) = self.c.change_keyboard_control(&how) { let _ = done.check(); }
+            }
+        }
+        impl Drop for Quiet { fn drop(&mut self) { self.repeat(true); } }
+        let bit = move |keys: &[u8; 32]| keys[space as usize / 8] & (1 << (space % 8)) != 0;
+        let mut held: Option<Quiet> = None;
         Ok((Box::new(move || {
-            if down {
-                let keys = c.query_keymap().map_err(|_| ())?.reply().map_err(|_| ())?.keys;
-                if keys[space as usize / 8] & (1 << (space % 8)) != 0 { return Ok(None); }
-                down = false;
-                for lock in [0, 2, 16, 18] {
-                    c.grab_key(false, root, ModMask::from(mods | lock), space, GrabMode::ASYNC, GrabMode::ASYNC).map_err(|_| ())?.check().map_err(|_| ())?;
-                }
+            if held.is_some() {
+                if bit(&c.query_keymap().map_err(|_| ())?.reply().map_err(|_| ())?.keys) { return Ok(None); }
+                held = None;
                 while c.poll_for_event().map_err(|_| ())?.is_some() {}
                 return Ok(Some(false));
             }
             while let Some(event) = c.poll_for_event().map_err(|_| ())? {
                 if matches!(event, Event::KeyPress(e) if e.detail == space) {
-                    // As long as the key is ours the field in the app has no focus, and nothing can be typed into it by voice.
-                    // The key that repeats would take it again.
-                    for lock in [0, 2, 16, 18] {
-                        c.ungrab_key(space, root, ModMask::from(mods | lock)).map_err(|_| ())?;
-                    }
+                    let (own, _) = x11rb::connect(None).map_err(|_| ())?;
+                    let repeats = own.get_keyboard_control().map_err(|_| ())?.reply().is_ok_and(|k| bit(&k.auto_repeats));
+                    let quiet = Quiet { c: own, space, repeats };
+                    quiet.repeat(false);
+                    held = Some(quiet);
+                    // As long as the keyboard is ours the field in the app has no focus, and nothing can be typed into it by voice.
                     c.ungrab_keyboard(x11rb::CURRENT_TIME).map_err(|_| ())?.check().map_err(|_| ())?;
-                    down = true;
                     return Ok(Some(true));
                 }
             }

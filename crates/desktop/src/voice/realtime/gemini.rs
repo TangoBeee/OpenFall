@@ -1693,7 +1693,8 @@ mod tests {
 
     #[test]
     fn no_tool_response_with_old_id_after_reconnect() {
-        let (url, server) = spawn_server(|listener| {
+        let (arrived, wait) = mpsc::channel();
+        let (url, server) = spawn_server(move |listener| {
             let mut ws1 = accept_bounded(&listener);
             let _ = read_json(&mut ws1);
             ws1.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
@@ -1709,6 +1710,7 @@ mod tests {
             let msg = read_json(&mut ws2);
             assert!(msg.get("toolResponse").is_none(), "unexpected toolResponse: {msg}");
             assert_eq!(msg["realtimeInput"]["text"], "fresh after reconnect");
+            let _ = arrived.send(());
             let _ = ws2.read();
         });
         let mut rt = super::super::Realtime::connect_gemini_url(&url, "", false, &Open).unwrap();
@@ -1718,7 +1720,7 @@ mod tests {
         rt.close_pending("Finished.").unwrap();
         rt.note("fresh after reconnect").unwrap();
         rt.start_reply().unwrap();
-        thread::sleep(Duration::from_millis(40));
+        let _ = wait.recv_timeout(Duration::from_secs(5));
         drop(rt);
         server.join().unwrap();
     }
@@ -1726,6 +1728,7 @@ mod tests {
     #[test]
     fn message_sent_while_away_arrives() {
         let (tx_away, rx_away) = mpsc::channel();
+        let (arrived, wait) = mpsc::channel();
         let (url, server) = spawn_server(move |listener| {
             let mut ws1 = accept_bounded(&listener);
             let _ = read_json(&mut ws1);
@@ -1741,6 +1744,7 @@ mod tests {
             ws2.send(Message::text(r#"{"setupComplete":{}}"#)).unwrap();
             let msg = read_json(&mut ws2);
             assert_eq!(msg["realtimeInput"]["text"], "sent while away");
+            let _ = arrived.send(());
             let _ = ws2.read();
         });
         let mut rt = super::super::Realtime::connect_gemini_url(&url, "", false, &Open).unwrap();
@@ -1748,7 +1752,7 @@ mod tests {
         // Socket is None right now during handshake; message must be queued and delivered after setup.
         rt.note("sent while away").unwrap();
         rt.start_reply().unwrap();
-        thread::sleep(Duration::from_millis(120));
+        let _ = wait.recv_timeout(Duration::from_secs(5));
         drop(rt);
         server.join().unwrap();
     }

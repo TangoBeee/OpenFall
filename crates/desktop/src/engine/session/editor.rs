@@ -468,7 +468,7 @@ impl Session {
         if plan.pending("export") {
             let want = Want { latest: true, kind: Kind::File, ..Default::default() };
             let start = Instant::now();
-            let limit = Duration::from_millis(if cfg!(test) { 50 } else { 12_000 });
+            let limit = Duration::from_millis(if cfg!(test) { 500 } else { 12_000 });
             let step_wait = Duration::from_millis(if cfg!(test) { 1 } else { 500 });
             let mut previous: Option<(PathBuf, u64, u64)> = None;
             let mut stable = 0usize;

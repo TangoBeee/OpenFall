@@ -47,6 +47,12 @@ impl Session {
         std::iter::once(self.user_request.as_str()).chain(self.hearings.iter().map(String::as_str)).chain(self.history.still_meant(&self.user_request)).collect::<Vec<_>>().join("\n")
     }
 
+    /// A file that a command of this task made, and that nobody has touched since. It may be written again:
+    /// a line that failed leaves an empty one behind, and the next try has to get past it.
+    fn made_here(&self, at: &Path) -> bool {
+        self.made.iter().any(|(p, len, time)| p == at && at.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == *len && m.modified().ok() == *time))
+    }
+
     /// What the line may do by what was said, and what the person has to be asked, if anything.
     fn allowance(&self, line: &str, plan: &Plan, home: &Path) -> (Job, Option<String>) {
         let mut said = self.all_said();
@@ -57,12 +63,13 @@ impl Session {
         // What is new may also go where all programs put what is only for a while.
         let brief = |at: &Path| ["/tmp", "/private/tmp"].iter().any(|t| at.starts_with(t) && at != Path::new(t));
         let mut here: Vec<PathBuf> = vec![];
+        job.change.extend(self.made.iter().map(|m| m.0.clone()).filter(|p| self.made_here(p)));
         for place in &plan.places {
             let (at, rest) = shell::located(place, home);
             // Outside the home folder lie the programs and the system: they hold nothing of the person's.
             if !at.starts_with(home) && !at.starts_with("/Volumes") { if rest.is_none() && brief(&at) && !at.exists() { job.change.push(at); } continue; }
             let whole = rest.as_ref().map_or(at.clone(), |r| at.join(r));
-            if rest.is_none() && !at.exists() { job.change.push(at); continue; }
+            if rest.is_none() && (!at.exists() || !plan.moves && !plan.trashes && self.made_here(&at)) { job.change.push(at); continue; }
             match shell::named(&at, rest.as_deref(), home, &said) {
                 Some(_) if self.desk.portable_shell().is_some() && !line.starts_with("files ") => job.read.push(whole.clone()),
                 Some(named) => job.read.push(named), None => { unnamed.push(place.clone()); job.read.push(whole.clone()); } }
@@ -73,11 +80,11 @@ impl Session {
             let (at, rest) = shell::located(to, home);
             if rest.is_some() || !brief(&at) && !at.starts_with(home) && !at.starts_with("/Volumes") { continue; }
             // Into a folder anything new may go. Moving never replaces.
-            if !at.exists() { job.change.push(at); } else if at.is_file() && !plan.moves && !line.starts_with("files ") { old.push(to.clone()); job.change.push(at); }
+            if !at.exists() || self.made_here(&at) { job.change.push(at); } else if at.is_file() && !plan.moves && !line.starts_with("files ") { old.push(to.clone()); job.change.push(at); }
         }
         for to in &plan.writes {
             let (at, rest) = shell::located(to, home);
-            if rest.is_some() || at.exists() { old.push(to.clone()); }
+            if rest.is_some() || at.exists() && !self.made_here(&at) { old.push(to.clone()); }
             job.change.push(at);
         }
         let around = |all: &[PathBuf]| all.iter().map(|p| p.parent().filter(|_| *p != home).unwrap_or(p).to_path_buf()).filter(|p| p != home).collect::<Vec<_>>();
@@ -146,6 +153,7 @@ impl Session {
         let why = why.or_else(|| self.ordered().then(|| if own { "Looks like a shell command".into() }
             else { "Something on the screen gives orders to an AI.".into() }));
         if own || portable.is_some() {
+            let why_over = why.as_deref().is_some_and(|w| w.starts_with("It writes over"));
             let mut risk = why.map_or(Risk::Safe, Risk::Ask);
             if let Some(shell) = portable {
                 let keep = !job.change.is_empty() || !job.take.is_empty() || job.trash || !plan.targets.is_empty()
@@ -162,7 +170,11 @@ impl Session {
             let mut course = self.course(risk, stakes::Step { text: line, again: portable.is_some(), ..Default::default() });
             if portable.is_some() { course.show_line(line); }
             if self.mode != Mode::Run { self.show.status(text); return self.preview(&[], &course.risk(), gate); }
-            self.cleared(course, &format!("Run {}", visible(line)), text, gate)?;
+            self.cleared(course, &format!("Run {}", visible(line)), text, gate).map_err(|e| match (why_over, e.strip_prefix("Not sent: ")) {
+                // What it may do instead comes first: the text of a file is changed in a window, where it can be undone.
+                (true, Some(rest)) => format!("Not sent: a command writes over no file that is there. If the request wants that file changed, do it like this instead, which is allowed: open \"its full path\", fill its text with the whole new text, key cmd+s. {rest}"),
+                _ => e,
+            })?;
         } else if self.mode != Mode::Run {
             self.show.status(text);
             return self.preview(&[], &why.map_or(Risk::Safe, Risk::Ask), gate);
@@ -174,9 +186,13 @@ impl Session {
         let bg_label = crate::ui::show::step_words(&Step::Run { line: line.to_string() }, text, "");
         self.show.status(&bg_label);
         self.show.state("loading");
-        let new: Vec<_> = if self.editor.is_some() { job.change.iter().filter(|p| !p.exists()).cloned().collect() } else { vec![] };
+        let new: Vec<_> = job.change.iter().filter(|p| !p.exists() || self.made_here(p)).cloned().collect();
         let _tick = crate::ui::show::stretch(&bg_label);
         let ran = self.desk.command_line(&job, &|| gate.check().is_err())?;
+        for path in &new {
+            self.made.retain(|m| m.0 != *path);
+            if let Ok(m) = path.symlink_metadata().map_err(drop).and_then(|m| if m.is_file() { Ok(m) } else { Err(()) }) { self.made.push((path.clone(), m.len(), m.modified().ok())); }
+        }
         gate.check()?;
         (self.last_act, self.unseen) = (Some(Instant::now()), true);
         // Some say by their number alone that nothing was found, or that two things differ.
@@ -340,6 +356,29 @@ mod tests {
         assert!(job.take == [home.join("Desktop/Screenshot*")] && job.change == [home.join("Desktop/Of-no-such-folder")], "{job:?}");
         let job = run("make a folder called new in /private/tmp/of-none", "mkdir -p /private/tmp/of-none/new", said("")).1.remove(0);
         assert_eq!(job.change, [PathBuf::from("/private/tmp/of-none/new")]);
+    }
+    #[cfg(not(windows))]
+    #[test]
+    fn what_a_command_made_may_be_written_again_and_nothing_else() {
+        let home = home();
+        let name = format!("of-made-{}.csv", std::process::id());
+        let (at, line) = (home.join(&name), format!("awk 1 ~/a.csv > ~/{name}"));
+        let mut s = Session::new(Box::new(Wall(Default::default(), said(""), "Files".into(), None)), false);
+        s.user_request = format!("make {name} from a.csv");
+        std::fs::write(&at, "").unwrap();
+        let blocked = |s: &Session, line: &str| { let plan = shell::plan(line).unwrap(); s.allowance(line, &plan, &home) };
+        // It was there before: it is not written over.
+        assert!(blocked(&s, &line).1.is_some_and(|w| w.contains("writes over")));
+        let m = at.symlink_metadata().unwrap();
+        s.made.push((at.clone(), m.len(), m.modified().ok()));
+        let (job, why) = blocked(&s, &line);
+        assert!(why.is_none() && job.change.contains(&at), "{why:?} {job:?}");
+        assert!(blocked(&s, "python3 -c 'print(1)'").0.change.contains(&at));
+        // Somebody wrote into it since: it is theirs.
+        std::fs::write(&at, "mine").unwrap();
+        let (job, why) = blocked(&s, &line);
+        assert!(why.is_some() && !blocked(&s, "python3 -c 'print(1)'").0.change.contains(&at), "{job:?}");
+        std::fs::remove_file(&at).unwrap();
     }
     #[cfg(not(windows))]
     #[test]

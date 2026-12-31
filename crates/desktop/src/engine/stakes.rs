@@ -841,11 +841,24 @@ pub fn firm(kind: Kind, why: &str, step: &Step, said: &Said, flagged: bool) -> b
     // "Replace 40 occurrences with 'bar'?"
     let word = || quoted(step.why).and_then(|q| { let from = q.find(" '")? + 2; q[from..].find('\'').map(|to| q[from..from + to].to_string()) });
     let whose = match kind { Send | Call | Invite => other_end(step).or_else(|| thing(step)), Book => thing(step).or_else(title), Overwrite => thing(step).or_else(word), _ => thing(step) };
-    let theirs = whose.is_some_and(|of| in_it(&acts::words(&risk::folded(&of)).into_iter().map(|a| a.0.to_string()).filter(|w| w.chars().count() > 2 && !ANY.contains(&w.as_str())).collect::<Vec<_>>(), said.request))
+    let theirs = whose.is_some_and(|of| {
+        let name = acts::words(&risk::folded(&of)).into_iter().map(|a| a.0.to_string()).filter(|w| w.chars().count() > 2 && !ANY.contains(&w.as_str())).collect::<Vec<_>>();
+        // What is gone afterwards has to be that one: one word of a long name that is only alike does not name it.
+        let asked = risk::words(&risk::folded(said.request));
+        in_it(&name, said.request) && !(matches!(kind, Delete | Discard) && name.iter().filter(|w| asked.contains(&format!(" {w} "))).count() * 3 < name.len())
+    })
         || matches!(kind, Install | Run) && named(kind, step, said);
     let w = risk::words(&risk::folded(said.request));
     !open || flagged || far && !theirs || matches!(kind, Money | Guard | Account | Power) || only_looks(said.request) || said.request.lines().any(|l| forbids(l, ways(kind)))
         || matches!(kind, Send | Post | Submit | Call | Invite | Live) && ["draft", "drafts", "only write", "just write", "only type", "just type", "prepare"].iter().any(|k| w.contains(&format!(" {k} ")))
+}
+#[test]
+fn what_is_only_alike_is_not_taken_away_in_auto_mode() {
+    let request = "put the backpack into the cart and go through the checkout as Test Person, zip 12345, up to the overview";
+    let said = |request| Said { request, hearings: &[], before: None, spoken: false, auto: true };
+    let remove = |of| Step { text: "Click", label: "Remove", of: Some(of), ..Default::default() };
+    assert!(firm(Delete, NOBODY, &remove("A red light isn't the desired state in testing but it sure helps when riding your bike at night"), &said(request), false));
+    assert!(!firm(Delete, NOBODY, &remove("Sauce Labs Backpack"), &said(request), false));
 }
 /// Does the request itself speak of a key or a password? Then it is no accident that one goes out.
 pub fn names_secret(request: &str) -> bool { let w = risk::words(&risk::folded(request)); ["key", "keys", "password", "passwords", "token", "tokens", "secret", "secrets", "credential", "credentials", "passcode", "code", "otp", "pin"].iter().any(|k| w.contains(&format!(" {k} "))) }

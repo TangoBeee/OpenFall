@@ -930,6 +930,8 @@ pub struct Session {
     pub away_for: Duration,
     /// When an app was last opened by a step of its own: that one is to be seen.
     pub opened_at: Option<Instant>,
+    /// Files that commands of this task have made, with their size and time then: these are no one else's.
+    pub made: Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>)>,
     /// How long a site may take to answer a link or a search.
     pub load_for: Duration,
     /// How long an app may take to show its first window after being opened.
@@ -1213,6 +1215,7 @@ impl Session {
             give_way_for: Duration::from_secs(20),
             away_for: Duration::from_secs(180),
             opened_at: None,
+            made: vec![],
             load_for: Duration::from_secs(8),
             startup_wait: Duration::from_secs(20),
             stall_after: Duration::from_secs(20),

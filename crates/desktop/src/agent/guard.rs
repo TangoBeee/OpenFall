@@ -441,9 +441,13 @@ fn words_in_a_search_field_are_no_search_yet() {
 /// seconds rather than halfway"? Not where one thing instead of another is just what is wanted, and not where it
 /// was put right already.
 pub fn came_out_wrong(text: &str, request: &str) -> bool {
-    let (t, r) = (format!(" {} ", own(text)), format!(" {} ", request.to_lowercase()));
+    let (mut t, r) = (format!(" {} ", own(text)), format!(" {} ", request.to_lowercase()));
+    // "Tell me if you'd like it corrected" is an offer: it has not been put right.
+    if let Some(i) = [" tell me if", " let me know", " if you'd like", " if you’d like", " if you want", " want me to", " should i "].iter().filter_map(|k| t.find(k)).min() { t.truncate(i + 1); }
     let any = |t: &str, all: &[&str]| all.iter().any(|k| t.contains(k));
-    if asks(request) || any(&t, &[" again", " undid", " undone", " fixed", " corrected", " reverted", " put back", " took it back", " put it right", " moved it back"]) { return false; }
+    // A question may come with something to do: "how many are there? write it into a file".
+    let slip = any(&t, &[" i typed ", " i clicked ", " i wrote ", " i entered ", " i pressed ", " i put ", " i saved "]) && any(&t, &[" by mistake", " by accident", " mistakenly ", " accidentally "]);
+    if asks(request) && !slip || any(&t, &[" again", " undid", " undone", " fixed", " corrected", " reverted", " put back", " took it back", " put it right", " moved it back"]) { return false; }
     any(&t, &[" accidentally ", " by mistake", " by accident", " mistakenly ", " the wrong place", " the wrong position", " the wrong spot", " the wrong time"]) && !any(&r, &[" mistake", " wrong", " accident"])
         || t.split_once(" but ").is_some_and(|(_, but)| any(but, &[" rather than ", " instead of "])) && !any(&r, &[" rather", " instead"])
 }
@@ -453,6 +457,9 @@ fn what_came_out_differently_is_put_right() {
     for t in ["Sunset.mp4 is on Track 2, but the split landed at 0.10 seconds rather than halfway. I can’t call the requested halfway split complete.", "The clip is on Track 2 but starts at 4 s instead of 0.", "I accidentally deleted the clip.", "The title is there, but at the wrong place."] { assert!(came_out_wrong(t, split), "{t}"); }
     for t in ["Sunset.mp4 is on Track 2 and split in half.", "It landed at 0.10 seconds rather than halfway, but I undid that and cut it at 4 seconds.", "Split it at 4 seconds, but kept both halves.", "I accidentally opened Notes, but closed it again."] { assert!(!came_out_wrong(t, split), "{t}"); }
     assert!(!came_out_wrong("Added oat milk, but the large pack instead of the small one.", "add oat milk, the large pack instead of the small one"));
+    let sum = "how many hours does a normal year have? work it out in the calculator app and write the number into hours.txt";
+    assert!(came_out_wrong("A normal year has 8,760 hours, which the calculator shows as 840 after I typed 24 × 35 by mistake. I wrote 840 into hours.txt, so tell me if you'd like it corrected to 8760.", sum));
+    assert!(!came_out_wrong("A normal year has 8,760 hours. I typed 24 × 35 by mistake first, then corrected it.", sum));
     assert!(!came_out_wrong("The shop opens at 9, but at 10 rather than 9 on Sundays.", "when does the shop open?"));
 }
 
@@ -1560,8 +1567,11 @@ pub fn wants_preview(request: &str) -> bool {
     let r = request.to_lowercase().replace('’', "'");
     let w: Vec<&str> = words(&r).collect();
     // "In Preview", "open the Preview app": that is the name of a program.
-    let shown = w.iter().enumerate().any(|(i, x)| *x == "preview" && (w.get(i + 1) == Some(&"mode") || w.get(i + 1) != Some(&"app")
-        && !(i > 0 && matches!(w[i - 1], "in" | "with" | "using" | "use" | "open" | "launch" | "start" | "quit" | "close" | "from" | "into" | "via" | "to"))));
+    // "Preview on the right half" too: only what is to be looked at first, or "a preview", asks for one.
+    let shown = w.iter().enumerate().any(|(i, x)| *x == "preview" && (w.get(i + 1) == Some(&"mode")
+        || !(i > 0 && matches!(w[i - 1], "in" | "with" | "using" | "use" | "open" | "launch" | "start" | "quit" | "close" | "from" | "into" | "via" | "to"))
+        && (w.get(i + 1).is_some_and(|n| matches!(*n, "the" | "it" | "this" | "that" | "these" | "those" | "my" | "a" | "all" | "each" | "every" | "what" | "how" | "first" | "only" | "please" | "changes" | "before" | "of"))
+            || i > 0 && matches!(w[i - 1], "a" | "just" | "only" | "quick" | "me" | "first" | "please") && w.get(i + 1) != Some(&"app") || w.len() == 1)));
     shown || ["dry run", "dry-run", "guide me", "show me how", "teach me", "walk me through", "don't do it", "dont do it"]
         .iter().any(|k| r.contains(k))
         || (r.contains("how do i ") || r.contains("how can i ")) && (r.contains("show me") || r.contains("guide"))
@@ -1569,8 +1579,8 @@ pub fn wants_preview(request: &str) -> bool {
 
 #[test]
 fn preview_is_a_program_too() {
-    for r in ["open the picture in preview, turn it and save it", "open preview", "quit the Preview app", "open a.pdf with Preview"] { assert!(!wants_preview(r), "{r}"); }
-    for r in ["preview the changes first", "do it in preview mode", "just a preview please", "show me how to rename a file", "dry run"] { assert!(wants_preview(r), "{r}"); }
+    for r in ["open the picture in preview, turn it and save it", "open preview", "quit the Preview app", "open a.pdf with Preview", "open a.png in preview and b.txt in textedit, preview on the right half and textedit on the left", "textedit left, preview right"] { assert!(!wants_preview(r), "{r}"); }
+    for r in ["preview the changes first", "do it in preview mode", "just a preview please", "preview", "show me a preview of the mail", "show me how to rename a file", "dry run"] { assert!(wants_preview(r), "{r}"); }
 }
 
 pub(crate) fn pointing_words(request: &str) -> String {

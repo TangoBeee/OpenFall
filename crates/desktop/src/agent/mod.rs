@@ -2144,7 +2144,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 feedback.push("(before this counts: is it over? Only a won, lost or drawn game, or what the request waits for, is the end. If the screen says so, call done again with no steps and quote it; otherwise go on.)".into());
             } else if done && !halted && left < 2 && session.mode == Mode::Run && guard::came_out_wrong(&text, request) {
                 left += 1;
-                feedback.push("(done ignored: by your own words it came out differently from what was asked. Take the wrong step back first, with its Undo or key cmd+z, then do it right.)".into());
+                feedback.push("(done ignored: by your own words it came out differently from what was asked. Take the wrong step back first, with its Undo or key cmd+z, then do it right. A wrong number or text that was saved is written anew.)".into());
             // Its search found nothing: that is no part left undone. One more try with fewer words, and then it is the answer.
             } else if done && !halted && nothing && session.emptied.len() == 1 && !fewer && session.emptied[0].contains(' ') && session.deeds == deeds && session.mode == Mode::Run {
                 fewer = true;

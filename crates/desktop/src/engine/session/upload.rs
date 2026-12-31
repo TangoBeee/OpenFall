@@ -26,7 +26,13 @@ pub(crate) fn picker_wait<T>(desk: &mut (impl Desktop + ?Sized), gate: &dyn Gate
     let start = Instant::now();
     loop {
         gate.check()?;
-        if gate.waiting() || !desk.in_front() { return Err("File selection interrupted.".into()); }
+        if gate.waiting() { return Err("File selection interrupted.".into()); }
+        // While its sheet comes up, the system's own helper may have the keys for a moment.
+        if !desk.in_front() {
+            if start.elapsed() >= Duration::from_millis(900) { return Err("File selection interrupted.".into()); }
+            gate.sleep(Duration::from_millis(35))?;
+            continue;
+        }
         // A sheet that comes up or goes away is another window of the same app.
         let nodes = match desk.read() {
             Ok(nodes) => nodes,
@@ -35,8 +41,9 @@ pub(crate) fn picker_wait<T>(desk: &mut (impl Desktop + ?Sized), gate: &dyn Gate
         };
         if let Some(value) = ready(&nodes) {
             gate.check()?;
-            if !gate.waiting() && desk.in_front() { return Ok(value); }
-            return Err("File selection interrupted.".into());
+            if gate.waiting() { return Err("File selection interrupted.".into()); }
+            if desk.in_front() { return Ok(value); }
+            continue;
         }
         if start.elapsed() >= Duration::from_secs(3) { return Err("Could not verify the file selection.".into()); }
         gate.sleep(Duration::from_millis(35))?;

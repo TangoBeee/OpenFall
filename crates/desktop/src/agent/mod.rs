@@ -329,7 +329,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if session.mode == Mode::Run && session.alone() { prompt.push_str(ALONE); }
     if session.mode == Mode::Run && session.wants_program() { prompt.push_str(INSTALLS); }
     if session.mode == Mode::Run && guard::fills_form(request) && (!session.for_job || guard::fills_form(&own)) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); let told = guard::tells_enough(request); let resume = guard::wants_resume(if session.for_job { &own } else { request }); if resume || !told { prompt.push_str(&session.about_them(resume, gate)); } if told { prompt.push_str("\n(The request itself says what goes into it: fill it in from that. Leave this page only if the form asks for a file.)"); } }
-    if session.mode == Mode::Run && guard::gathers(request) { prompt.push_str("\n\n(Read the facts without a browser: one web \"…\" line for each thing, all of them in this reply and nothing else yet. Then write only what they say. Where pages differ, the number with the newest year counts.)"); }
+    if session.mode == Mode::Run && guard::carries_words(request) { prompt.push_str("\n\n(Words that stand in the elements need no copying and no selecting: write them out in full with type where they belong.)"); }
+    if session.mode == Mode::Run && guard::gathers(request) { prompt.push_str("\n\n(Read the facts without a browser: one web \"…\" line for each thing, all of them in this reply and nothing else yet. Then write or tell only what they say. Where pages differ, the number with the newest year counts.)"); }
     if session.mode == Mode::Run && guard::wants_new(request) { prompt.push_str("\n\n(They want a new one. What stands open is from before, also where it says the same: make the new one first, and leave the old one as it is.)"); }
     if session.mode == Mode::Run && session.number_keys() { prompt.push_str("\n\n(This window has keys for numbers. Never click them one by one: write all of it in one line, such as `type \"12.5*(3+4)=\"`, after `key escape` if something old stands there. Then read the result.)"); }
     if session.mode == Mode::Run && session.wants_gone() { prompt.push_str(UNINSTALLS); }
@@ -529,7 +530,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     // Of several games: the way to the next one, whether the last one was refused as played already, and
     // whether the model has forgotten what was before it.
     let (mut onward, mut replayed, mut anew) = (Vec::<String>::new(), false, false);
-    let (mut lower, mut unwon) = (false, 0);
+    let (mut lower, mut deeper, mut unwon) = (false, false, 0);
     session.playing = false;
     (session.games, session.onward, session.closing, session.anew, session.taught) = (vec![], vec![], false, false, None);
     // The turn in which it was last asked to wait some seconds.
@@ -2083,6 +2084,18 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             } else if done && !halted && !lower && guard::several_games(request) && guard::wants_all_games(request) && !session.games.is_empty() && session.more_below() && session.mode == Mode::Run && !gate.waiting() {
                 lower = true;
                 feedback.push(format!("(before this counts: the page goes on further down, and more games may stand there. Write scroll down and look; play those that are left. {})", play::played(session)));
+            // Told from the part in view, while the page goes on: its end is not known, or not all of it.
+            } else if let Some(reach) = (done && !halted && !deeper && session.more_of_it() && !session.read_all_of_it() && session.mode == Mode::Run && !gate.waiting()).then(|| guard::reaches(request)).flatten().filter(|r| *r == guard::Reach::All || session.more_below()) {
+                deeper = true;
+                if reach == guard::Reach::End {
+                    feedback.push("(done ignored: the page goes on further down, so what you saw last is not its last. This is its end now. Answer from that.)".into());
+                    next = Some(("key end".into(), "So its end was looked at."));
+                } else if let Some(page) = session.open_page() {
+                    feedback.push("(done ignored: you have seen only a part of the page. All of it was read now. Answer from that.)".into());
+                    next = Some((format!("web {page:?}"), "So all of the page was read."));
+                } else {
+                    feedback.push("(done ignored: the page goes on further down, and you have seen only a part of it. Read all of it, with one line web and its address, or scroll down to its end. Then answer from the whole of it.)".into());
+                }
             // Figures that nobody has read: made up, or left out of the list.
             } else if let Some(heart) = figures.as_ref().filter(|_| done && !halted && !gate.waiting()).map(|read| guard::by_heart(&text, read, request)).filter(|h| !h.is_empty()) {
                 figures = None;

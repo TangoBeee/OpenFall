@@ -261,7 +261,12 @@ impl Session {
         if let Some(now) = sent.is_err().then(|| self.desk.commands(true)).flatten().and_then(|all| all.iter().position(renamed).or_else(|| pick(&all, name).ok()).map(|i| all[i].clone())) {
             if now.path != it.path && (deed && renamed(&now) || self.command_risk(&now) == Risk::Safe) { self.guard_window(now.title())?; self.guard_window(&now.keys)?; self.input_target(None)?; (sent, it) = (self.desk.command(&now.path), now); }
         }
-        if !sent? { return Err(format!("{:?} is greyed out now, so nothing was done. Open or select what it is for first.", self.disclosure.mask(&it.place()))); }
+        if !sent? {
+            let place = self.disclosure.mask(&it.place());
+            // A click on words of a page selects none of them, so there was nothing to copy either.
+            let words = place.rsplit('>').next().is_some_and(|l| l.trim().to_lowercase().starts_with("paste"));
+            return Err(format!("{place:?} is greyed out now, so nothing was done. {}", if words { "Nothing that fits was copied. Words that you have read need no copying: write them here in full with type." } else { "Open or select what it is for first." }));
+        }
         let action = if super::place::private_key(&it.keys) && self.private_place() { "new private window" }
             else if super::place::normal(&it.keys) { "new window" }
             else if matches!(it.keys.as_str(), "cmd+t" | "ctrl+t") { "new tab" } else { it.title() };

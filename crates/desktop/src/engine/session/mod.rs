@@ -736,6 +736,8 @@ pub struct Session {
     eye: Option<pointer::Eye>,
     pub(crate) private: std::sync::Arc<crate::agent::TaskState>,
     pub(crate) private_task: bool,
+    /// The last page that was read as a whole, by its address.
+    pub(super) read_page: Option<String>,
     place_failed: bool,
     pub private_answer: bool,
     pub file_answer: bool,
@@ -1116,6 +1118,7 @@ impl Session {
             mode: Mode::Run,
             private: Default::default(),
             private_task: false,
+            read_page: None,
             place_failed: false,
             private_answer: false,
             file_answer: false,
@@ -2055,6 +2058,8 @@ impl Session {
     pub fn has_looked(&mut self) -> bool { self.first_seen.take().is_some_and(|t| self.attached && t.elapsed() < Duration::from_millis(250)) }
     /// Does the page or the list go on further down?
     pub fn more_below(&self) -> bool { self.truncation.below > 0 }
+    /// Is any of it out of view, on either side?
+    pub fn more_of_it(&self) -> bool { self.truncation.above + self.truncation.below > 0 }
     pub fn view(&self) -> Value {
         let app = self.disclosure.mask(&self.app());
         let app = if self.rebound.take() { format!("Now in: {app}") } else { app };

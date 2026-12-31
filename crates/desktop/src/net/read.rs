@@ -198,6 +198,18 @@ fn facts(json: &str, out: &mut Vec<String>) {
     if let Ok(v) = serde_json::from_str(json.trim()) { say(&v, "", out); }
 }
 
+/// How many entries a page holds: products, posts, quotes. Small models count badly.
+pub fn entries(html: &str) -> Option<usize> {
+    let mut all: std::collections::HashMap<(u8, String), usize> = Default::default();
+    for piece in pieces(html) {
+        let Piece::Open(name, tag) = piece else { continue };
+        let kind = if name == "article" { 0 } else if attribute(tag, "itemscope").is_some() { 1 } else if name == "li" { 2 } else { continue };
+        let says = attribute(tag, if kind == 1 { "itemtype" } else { "class" }).unwrap_or_default();
+        if kind < 2 || !says.is_empty() { *all.entry((kind, says)).or_default() += 1; }
+    }
+    (0..3).find_map(|k| all.iter().filter(|(key, n)| key.0 == k && **n > 2).map(|(_, n)| *n).max())
+}
+
 pub fn page(html: &str) -> Page {
     let (mut w, mut title, mut about, mut told) = (Writer::default(), String::new(), String::new(), vec![]);
     // The tag that is left out, and how many of its kind stand open in it.
@@ -357,6 +369,13 @@ mod tests {
     fn a_saved_page_is_told() {
         let html = std::fs::read_to_string(std::env::var("PAGE").unwrap()).unwrap();
         println!("{}", fitting(&page(&html).lines, &std::env::var("WORDS").unwrap(), 1300));
+    }
+    #[test]
+    fn the_entries_of_a_page_are_counted() {
+        let book = r#"<li class="col"><article class="book"><h3>A</h3></article></li>"#.repeat(19);
+        assert_eq!(entries(&format!("<nav><ul>{}</ul></nav><ol>{book}</ol>", "<li>Poetry</li>".repeat(50))), Some(19));
+        assert_eq!(entries(&r#"<div class="quote" itemscope itemtype="x/Work">Q</div>"#.repeat(10)), Some(10));
+        assert_eq!(entries("<p>Only words</p><li>one</li>"), None);
     }
     #[test]
     fn drawn_stars_are_told() {

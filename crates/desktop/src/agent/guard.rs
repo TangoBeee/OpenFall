@@ -2032,11 +2032,13 @@ pub fn from_reading(request: &str) -> bool {
     let low = format!(" {} ", words(&request.to_lowercase()).collect::<Vec<_>>().join(" "));
     [" look up ", " look it up ", " look them up ", " looked up ", " find out ", " research ", " google "].iter().any(|k| low.contains(k)) || crate::net::navigation::looked_up_on(request).is_some()
 }
-/// Are facts looked up only to be written down somewhere else? Then no page has to be opened for them.
+/// Are facts looked up only to be written down somewhere else, or compared? Then no page has to be opened for them.
 pub fn gathers(request: &str) -> bool {
     let low = format!(" {} ", words(&request.to_lowercase()).collect::<Vec<_>>().join(" "));
     let any = |k: &[&str]| k.iter().any(|k| low.contains(&format!(" {k} ")));
-    from_reading(request) && any(&["write", "put", "note", "type", "make", "create", "save", "list"]) && any(&["document", "doc", "note", "notes", "file", "textedit", "notepad", "table", "sheet", "list", "word", "pages"]) && !any(&["open", "go to", "visit", "show", "screenshot", "copy"])
+    let compares = any(&["compare", "comparison", "by how much", "difference between", "which is the largest", "which is larger", "which is bigger", "which is older"])
+        && !any(&["price", "prices", "cost", "costs", "cheap", "cheaper", "cheapest", "buy", "shop", "product", "products", "open", "go to", "visit", "show", "tab", "tabs"]);
+    from_reading(request) && compares || from_reading(request) && any(&["write", "put", "note", "type", "make", "create", "save", "list"]) && any(&["document", "doc", "note", "notes", "file", "textedit", "notepad", "table", "sheet", "list", "word", "pages"]) && !any(&["open", "go to", "visit", "show", "screenshot", "copy"])
 }
 /// The numbers of a text that are too exact to be said by heart, and stand nowhere in what was read.
 pub fn by_heart(text: &str, read: &std::collections::HashSet<String>, request: &str) -> Vec<String> {
@@ -2050,6 +2052,29 @@ pub fn reads_off(request: &str) -> bool {
     any(&["here", "this page", "this site", "this list", "this window", "on screen", "on the screen", "open", "go to", "visit"])
         && any(&["points", "price", "prices", "cost", "costs", "votes", "stars", "comments", "views", "score", "scores", "how many", "how much", "downloads", "likes", "rating", "ratings", "reviews", "number", "numbers"])
         && !any(&["total", "sum", "average", "altogether", "together", "in all", "difference", "convert", "percent", "count", "add", "more than", "calculate", "words"])
+}
+/// Are words of a page to be put into something else: "paste a quote from there into a new document"?
+pub fn carries_words(request: &str) -> bool {
+    let low = format!(" {} ", words(&request.to_lowercase()).collect::<Vec<_>>().join(" "));
+    let any = |k: &[&str]| k.iter().any(|k| low.contains(&format!(" {k} ")));
+    any(&["copy", "paste"]) && any(&["quote", "sentence", "paragraph", "line", "title", "titles", "headline", "headlines", "name", "names", "address", "number", "price", "words", "text", "answer"])
+        && any(&["document", "doc", "note", "notes", "textedit", "notepad", "word", "email", "mail", "message", "field", "search"]) && !any(&["image", "picture", "file", "files", "clipboard", "whole", "entire", "all of it"])
+}
+/// What has to be seen of a page before this can be told: its end, or all of it. What came last in time is no matter of place.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Reach { End, All }
+pub fn reaches(request: &str) -> Option<Reach> {
+    let low = request.to_lowercase();
+    let w: Vec<&str> = words(&low).collect();
+    let has = |k: &[&str]| w.iter().any(|w| k.contains(w));
+    let things = &["quote", "comment", "item", "entry", "row", "line", "link", "paragraph", "section", "book", "product", "result", "name", "word", "sentence", "answer", "question", "reply", "step", "chapter", "picture", "image", "heading", "one"];
+    let here = has(&["here", "there", "page", "list", "category", "table", "site"]);
+    let asks = has(&["tell", "what", "what's", "which", "who", "who's", "how", "read", "find"]);
+    if !here || !asks { return None; }
+    if w.windows(2).any(|p| matches!(p[0], "last" | "final" | "bottom") && things.contains(&p[1])) || low.contains("at the bottom") || low.contains("at the end of the") { return Some(Reach::End); }
+    let most = has(&["cheapest", "dearest", "highest", "lowest", "longest", "shortest", "biggest", "largest", "oldest", "newest", "fewest"]) || low.contains("most expensive") || low.contains("least expensive");
+    let count = low.contains("how many") && w.windows(3).any(|p| matches!(p, ["on", "this", "page"] | ["in", "this", "list"] | ["on", "the", "page"] | ["in", "this", "category"] | ["in", "this", "table"]));
+    (most && !has(&["price", "prices"]) || most && has(&["this", "category", "list", "page"]) || count).then_some(Reach::All)
 }
 /// Is it asked for that something is kept in a file?
 pub fn keeps(request: &str) -> bool {
@@ -2069,6 +2094,12 @@ fn what_is_known_by_heart_is_not_looked_up() {
     assert!(from_reading("look up the population of Iceland") && from_reading("get it from wikipedia") && !from_reading("write a list of three fruits"));
     assert_eq!(by_heart("Iceland: about 395,000 (2026)", &read, "look it up"), ["395000"]);
     assert!(by_heart("Iceland: 394,324 (2026), 12 towns, 250 g", &read, "250 g").is_empty());
+    assert!(gathers("compare the populations of Norway, Sweden and Denmark on Wikipedia and tell me which is the largest") && !gathers("compare the prices of kettles on Amazon") && !gathers("open Wikipedia and compare Norway and Sweden"));
+    assert!(carries_words("find a quote by Albert Einstein and paste it into a new TextEdit document") && !carries_words("copy the picture into the document") && !carries_words("copy this text"));
+    assert_eq!(reaches("on quotes.toscrape.com go to page 3 and tell me who said the last quote there"), Some(Reach::End));
+    assert_eq!(reaches("what is the cheapest book on this page?"), Some(Reach::All));
+    assert_eq!(reaches("how many books are on this page"), Some(Reach::All));
+    for r in ["who won the last race", "read my last email", "open the last link here", "what was the last word of the king", "what is the oldest city in Europe", "play the last game here"] { assert_eq!(reaches(r), None, "{r}"); }
     assert!(reads_off("open Hacker News and tell me the title and points of the top three stories") && reads_off("how many comments does the third story here have"));
     assert!(!reads_off("what is the total price of the things here") && !reads_off("how many people live in Malta") && !reads_off("open the calculator"));
     assert!(saves("key cmd+s") && saves("menu \"File > Save…\"") && !saves("menu \"File > New\"") && !saves("click \"Save\""));

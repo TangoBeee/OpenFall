@@ -186,15 +186,24 @@ impl Session {
         Ok(json!({"verified": true, "output": crate::providers::redact::scrub(self.disclosure.mask(&out))}))
     }
 
-    /// The page at an address, when that is what was asked for. Only of a site that the person named:
-    /// an address can carry words away, and a page may have asked for that.
+    /// The address of the page in front, where it can be read from outside as well.
+    pub fn open_page(&self) -> Option<String> {
+        if self.private_task || self.private_place() || crate::agent::is_private() || !crate::platform::is_browser(&self.app_name()) { return None; }
+        navigation::normalize_url(self.address()?).ok().map(|u| u.url).filter(|u| !u.contains(['?', '#']))
+    }
+    /// Has all of the page in front been read?
+    pub fn read_all_of_it(&self) -> bool { self.read_page.is_some() && self.read_page == self.open_page() }
+    /// The page at an address, when that is what was asked for. Only of a site that the person named, or the
+    /// one that is open: an address can carry words away, and a page may have asked for that.
     fn site(&mut self, what: &str, gate: &dyn Gate) -> Option<Result<String>> {
         if what.contains(' ') || !what.contains('.') { return None; }
         let url = navigation::normalize_url(what).ok()?;
-        if !navigation::mentioned(&self.user_request, &url.host) || url.url.contains(['?', '#']) { return None; }
+        if !navigation::mentioned(&self.user_request, &url.host) && self.open_page().as_ref() != Some(&url.url) || url.url.contains(['?', '#']) { return None; }
         if let Err(e) = self.may_go_out(&url.url).and_then(|_| self.ask_to_look_up(&url.url, gate)) { return Some(Err(e)); }
         let words = self.user_request.clone();
-        Some(self.pages(&[url.url], PAGES, 1, gate).and_then(|mut all| all.pop().unwrap_or_else(|| Err("nobody answered".into()))).and_then(|page| search::page_told(&page.body, &words, 4200).ok_or_else(|| "There is no text on that page. Open it with goto.".into())))
+        let read = self.pages(&[url.url.clone()], PAGES, 1, gate).and_then(|mut all| all.pop().unwrap_or_else(|| Err("nobody answered".into()))).and_then(|page| search::page_told(&page.body, &words, 4200).ok_or_else(|| "There is no text on that page. Open it with goto.".into()));
+        if read.is_ok() { self.read_page = Some(url.url); }
+        Some(read)
     }
 }
 

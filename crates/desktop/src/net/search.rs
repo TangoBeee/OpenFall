@@ -94,7 +94,10 @@ pub const MOST: usize = 8;
 pub fn page_told(html: &str, words: &str, most: usize) -> Option<String> {
     let p = page(html);
     let text = super::read::fitting(&p.lines, words, most);
-    (text.chars().filter(|c| c.is_alphanumeric()).count() > 60).then(|| format!("{}\n{text}", short(&p.title, 120)).trim().to_string())
+    (text.chars().filter(|c| c.is_alphanumeric()).count() > 60).then(|| {
+        let count = super::read::entries(html).filter(|_| words.to_lowercase().contains("how many")).map(|n| format!("(counted by code: this page holds {n} entries of one kind)\n")).unwrap_or_default();
+        format!("{}\n{count}{text}", short(&p.title, 120)).trim().to_string()
+    })
 }
 
 #[cfg(test)]

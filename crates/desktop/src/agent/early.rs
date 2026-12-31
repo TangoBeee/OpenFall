@@ -170,7 +170,9 @@ fn site(text: &str, whole: bool, browser: Option<&str>, names: &dyn Names) -> Op
     if !over && matches!(word(next), "app" | "website" | "site") { over = w[next].1; next += 1; }
     // "On Amazon in Chrome": a browser that is named at the end counts just as much.
     let said = (next..w.len()).filter(|&i| matches!(word(i), "in" | "using")).find_map(|i| (1..=2).rev().find_map(|n| joined(i + 1, n).filter(|b| names.browser(b))));
-    let ends = if next >= w.len() { whole } else { over || AFTER.contains(&word(next)) || matches!(word(next), "in" | "using") && (whole || w.len() > next + 2) };
+    // "On example.com what is the …": the place comes first, and then what is wanted there.
+    let begins = last == 1 && matches!(one, "on" | "in") && (asks(word(next)) || matches!(word(next), "what" | "what's" | "whats" | "who" | "which" | "how" | "when" | "where"));
+    let ends = if next >= w.len() { whole } else { begins || over || AFTER.contains(&word(next)) || matches!(word(next), "in" | "using") && (whole || w.len() > next + 2) };
     let first = if last == 1 && matches!(one, "on" | "in" | "from") { word(next) } else { word(0) };
     let a_noun = |i: usize| i > 0 && matches!(word(i - 1), "a" | "an" | "the" | "my" | "first" | "last" | "latest" | "newest" | "next" | "top" | "new" | "recent");
     let elsewhere = (0..last).any(|i| HERE.contains(&word(i)) || WRITES.contains(&word(i)) && (one == "from" || !a_noun(i))
@@ -181,7 +183,7 @@ fn site(text: &str, whole: bool, browser: Option<&str>, names: &dyn Names) -> Op
         || one == "from" && ["order", "buy", "get", "take", "remove", "book", "add", "reorder", "cancel", "return", "play", "stream", "rent", "delete"].contains(&first);
     let looks = two.is_empty() && matches!(one, "search" | "check" | "browse");
     let own = OWN.contains(&word(next)) && (mine || matches!(word(next), "cart" | "basket" | "wishlist"));
-    if !asks(first) || elsewhere || !(ends && (place || looks) || own) { return None; }
+    if !(asks(first) || begins) || elsewhere || !(ends && (place || looks) || own) { return None; }
     let browser = said.or_else(|| browser.map(str::to_string));
     let app = name.strip_prefix("the ").unwrap_or(&name);
     if browser.is_none() && !spelled && names.app(app) { return Some(Certain::App(app.to_string())); }
@@ -638,7 +640,7 @@ mod tests {
         for (said, host) in [
             ("take the steel water bottle out of my amazon cart", "amazon.com"), ("remove the pen from my amazon cart", "amazon.com"), ("search amazon for a blue pen", "amazon.com"), ("search a pen in amazon", "amazon.com"),
             ("play some jazz on YouTube", "youtube.com"), ("order a biryani from swiggy under 300", "swiggy.com"), ("Openfall, what is in my Swiggy cart?", "swiggy.com"), ("empty the swiggy cart", "swiggy.com"),
-            ("find a cab on the uber eats app and book it", "ubereats.com"), ("check my gmail", "mail.google.com"), ("on amazon, find a pen and add it to my amazon cart", "amazon.com"),
+            ("find a cab on the uber eats app and book it", "ubereats.com"), ("check my gmail", "mail.google.com"), ("on quotes.toscrape.com go to page 3 and tell me who said the last quote there", "quotes.toscrape.com"), ("on amazon what is the cheapest kettle", "amazon.com"), ("on amazon, find a pen and add it to my amazon cart", "amazon.com"),
             ("find a pen and a pencil on amazon and tell Ana", "amazon.com"), ("find a pen on amazon and the same on flipkart", "amazon.com"), ("read the last email in gmail", "mail.google.com"),
             ("start a game with a bot on chess dot com", "chess.com"), ("what's new on hacker news", "news.ycombinator.com"),
         ] {

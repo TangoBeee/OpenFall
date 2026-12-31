@@ -649,6 +649,8 @@ pub fn run() -> Result<(), String> {
         .with_mouse_passthrough(true)
         .with_always_on_top()
         .with_active(false)
+        // On Linux only a window of this kind does not take the keyboard from the app that is used.
+        .with_window_type(egui::X11WindowType::Notification)
         .with_taskbar(false)
         .with_resizable(false)
         .with_position([0., 0.])

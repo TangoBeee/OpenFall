@@ -148,7 +148,7 @@ impl Bar {
     fn needs_ai(&self) -> bool { self.keys.wrong() || !keys::thinks(&self.agents) }
     /// Words that only say what the island shows by itself.
     fn only_says_it_hears(&self) -> bool { self.live.is_some() && ["Listening…", "Starting…"].contains(&self.result.as_str()) }
-    fn has_answer(&self) -> bool { !self.result.is_empty() && !self.only_says_it_hears() }
+    fn has_answer(&self) -> bool { !self.result.is_empty() && !self.only_says_it_hears() && !(self.watch.is_recording() && self.result.starts_with("Watching")) }
     fn has_bubbles(&self) -> bool {
         self.request.is_some() || self.expanded || self.welcomes() || self.voice_consent || self.late_question.is_some() || self.tasks.asking.is_some()
             || self.tasks.running.len() > 1 || !self.tasks.backlog.is_empty() || self.watch.is_recording() || self.watch.pending.is_some()
@@ -703,6 +703,7 @@ impl Bar {
                 .with_title(&card.title)
                 .with_decorations(false)
                 .with_active(false)
+                .with_window_type(egui::X11WindowType::Notification)
                 .with_window_level(if card.state.over() { egui::WindowLevel::Normal } else { egui::WindowLevel::AlwaysOnTop })
                 .with_transparent(true)
                 .with_taskbar(false)

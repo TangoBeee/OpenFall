@@ -444,6 +444,23 @@ fn a_key_is_pressed_when_nothing_else_can_be_meant() {
     check_in("Notes", &[("save", &save, ""), ("reload", "", "reload"), ("new tab", "", "new tab"), ("open notes and save it", &format!("app Notes, {save}"), "")]);
 }
 
+/// A field that does not know the key for "select all" has its text selected all the same, but no terminal has.
+#[test]
+fn everything_is_selected_where_the_key_does_nothing() {
+    for (app, secure, selects) in [("Notes", false, true), ("Terminal", false, false), ("Notes", true, false)] {
+        let mut c = Command::new();
+        (c.session.user_request, c.session.mode) = ("select all".into(), crate::engine::session::Mode::Run);
+        {
+            let mut s = c.state.borrow_mut();
+            s.app = app.into();
+            s.text = Some(crate::engine::session::FocusedText { field: 1, text: "violet sky".into(), range: 10..10, secure, plain_edit: false });
+        }
+        c.session.observe(None, &Allow).unwrap();
+        let out = c.session.run(&Step::Key { keys: if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" }.into() }, &Allow);
+        assert_eq!(c.state.borrow().text.as_ref().unwrap().range == (0..10), selects, "{app} {secure}: {out:?}");
+    }
+}
+
 /// The keys that close a window on Windows and Linux go out when that is what was asked, and only then.
 #[test]
 fn a_window_is_closed_by_its_keys_when_that_was_asked() {

@@ -35,10 +35,18 @@ impl Session {
     pub(super) fn check_key(&mut self, was: Option<(char, Evidence)>, v: &mut Value) {
         let Some((key, was)) = was else { return };
         if key == 'a' {
-            // What is selected changes no name and no value: the field itself has to say it.
-            if v["verified"] != true && self.desk.focused_text().is_some_and(|f| all_selected(&f)) {
+            // What is selected changes no name and no value: the field itself has to say it, whatever else moved.
+            let Some(field) = self.desk.focused_text() else { return };
+            // The oldest text fields of Windows know no such key: there the text itself is told. In a terminal
+            // the key goes to the start of the line, and that is what was meant.
+            let done = all_selected(&field) || !field.secure && !field.text.trim_end().is_empty() && !risk::is_terminal(&self.app_name().to_lowercase()) && {
+                let _ = self.desk.set_text_range(&field, 0..field.text.len());
+                self.desk.focused_text().is_some_and(|now| now.field == field.field && now.text == field.text && all_selected(&now))
+            };
+            if done {
                 v["verified"] = json!(true);
                 v["note"] = json!("All of its text is selected.");
+                for no in ["quiet", "uncertain"] { v.as_object_mut().map(|v| v.remove(no)); }
             }
             return;
         }

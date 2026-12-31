@@ -236,7 +236,8 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install psutil pywinauto pillow pycaw
-          cargo test --locked -p openfall --no-default-features --test windows_e2e -- --ignored --nocapture
+          cargo build --locked -p openfall-runner
+          cargo test --locked -p openfall --test windows_e2e -- --ignored --nocapture
       # What a person sees who starts it for the first time. The pictures are kept.
       - if: always() && runner.os == 'Windows'
         shell: pwsh
@@ -244,20 +245,26 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends openbox xdg-user-dirs gsettings-desktop-schemas picom python3-pil pulseaudio-utils xdotool x11-xserver-utils python3-psutil xvfb xauth dbus-x11 at-spi2-core python3-gi gir1.2-gtk-3.0 libatk-adaptor libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev libx11-dev
+          sudo apt-get install -y --no-install-recommends openbox xdg-user-dirs gsettings-desktop-schemas picom hsetroot espeak-ng pulseaudio libasound2-plugins libasound2-dev pkg-config gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly python3-pil pulseaudio-utils xdotool x11-xserver-utils python3-psutil xvfb xauth dbus-x11 at-spi2-core python3-gi gir1.2-gtk-3.0 libatk-adaptor libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev libx11-dev
           # shellcheck disable=SC2016
           xvfb-run -a dbus-run-session -- bash -ec '
             export PATH=/usr/bin:$PATH NO_AT_BRIDGE=0 GTK_MODULES=gail:atk-bridge
             gsettings set org.gnome.desktop.interface toolkit-accessibility true
             openbox --sm-disable &
-            cargo test --locked -p openfall --no-default-features --test linux_e2e -- --ignored --nocapture
+            cargo build --locked -p openfall-runner
+            cargo test --locked -p openfall --test linux_e2e -- --ignored --nocapture
           '
       - if: always() && runner.os == 'Linux'
         run: |
           xvfb-run -a -s '-screen 0 1280x800x24 +extension Composite' dbus-run-session -- bash -ec '
             openbox --sm-disable &
             picom --backend xrender --config /dev/null &
-            xsetroot -solid "#5b7a99" || true
+            hsetroot -solid "#5b7a99"
+            # The microphone of this computer hears what the computer plays.
+            pulseaudio --start --exit-idle-time=-1
+            pactl load-module module-null-sink sink_name=room
+            pactl set-default-sink room
+            pactl set-default-source room.monitor
             sleep 1
             /usr/bin/python3 crates/desktop/tests/fixtures/bar_look.py target/debug/openfall bar-look
           '

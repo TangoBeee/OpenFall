@@ -1,7 +1,9 @@
-"""Starts the real bar as a new person would, uses it with mouse and keys, and keeps a picture of every step.
+"""Uses the finished app as a new person would, with mouse, keys and voice, and keeps a picture of every step.
 
-python bar_look.py <openfall program> <folder for the pictures>. Use a dedicated desktop.
+python bar_look.py <openfall program> <folder for the pictures>. Only for a throwaway computer: it speaks into
+the microphone, records the screen and downloads the speech model.
 """
+import json
 import os
 import subprocess
 import sys
@@ -11,9 +13,13 @@ from pathlib import Path
 
 from PIL import ImageGrab
 
+from desktop import fixture
+
 WINDOWS = sys.platform == "win32"
 if WINDOWS:
+    import win32con
     import win32gui
+    import winsound
     from pywinauto import keyboard, mouse
 
 
@@ -21,25 +27,28 @@ def tool(*args):
     return subprocess.run(["xdotool", *map(str, args)], capture_output=True, text=True, timeout=10).stdout
 
 
-def place(title="Openfall"):
-    """Left, top, width and height of the window, or None."""
+def place(title="Openfall", small=True):
+    """Left, top, width and height of what is inside a window. The island and the settings share a name."""
+    found = []
     if WINDOWS:
-        window = win32gui.FindWindow(None, title)
-        if not window or not win32gui.IsWindowVisible(window):
-            return None
-        left, top, right, bottom = win32gui.GetWindowRect(window)
-        return left, top, right - left, bottom - top
-    for window in tool("search", "--onlyvisible", "--name", f"^{title}$").split():
-        lines = dict(line.split("=") for line in tool("getwindowgeometry", "--shell", window).split() if "=" in line)
-        return tuple(int(lines[k]) for k in ("X", "Y", "WIDTH", "HEIGHT"))
-    return None
-
-
-def click(x, y, button="left"):
-    if WINDOWS:
-        mouse.click(button=button, coords=(int(x), int(y)))
+        def look(window, _):
+            if win32gui.IsWindowVisible(window) and win32gui.GetWindowText(window) == title:
+                _, _, wide, high = win32gui.GetClientRect(window)
+                found.append((*win32gui.ClientToScreen(window, (0, 0)), wide, high))
+        win32gui.EnumWindows(look, None)
     else:
-        tool("mousemove", int(x), int(y), "click", 3 if button == "right" else 1)
+        for window in tool("search", "--onlyvisible", "--name", f"^{title}$").split():
+            lines = dict(line.split("=") for line in tool("getwindowgeometry", "--shell", window).split() if "=" in line)
+            if "HEIGHT" in lines:
+                found.append(tuple(int(lines[k]) for k in ("X", "Y", "WIDTH", "HEIGHT")))
+    return next((f for f in found if (f[2] < 600) == small), None)
+
+
+def click(x, y):
+    if WINDOWS:
+        mouse.click(coords=(int(x), int(y)))
+    else:
+        tool("mousemove", int(x), int(y), "click", 1)
 
 
 def write(text):
@@ -56,6 +65,29 @@ def press(key):
         tool("key", key)
 
 
+def hold(down):
+    """The keys for typing by voice."""
+    if WINDOWS:
+        way = "down" if down else "up"
+        keyboard.send_keys("".join(f"{{{k} {way}}}" for k in ("VK_CONTROL", "VK_MENU", "SPACE")))
+    else:
+        tool("keydown" if down else "keyup", "ctrl", "alt", "space")
+
+
+def say(text):
+    """Into the microphone, which hears what this computer plays."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        sound = str(Path(folder) / "said.wav")
+        if WINDOWS:
+            subprocess.run(["powershell", "-NoProfile", "-Command", "Add-Type -AssemblyName System.Speech; $s = New-Object "
+                            f"System.Speech.Synthesis.SpeechSynthesizer; $s.SetOutputToWaveFile('{sound}'); $s.Speak('{text}'); $s.Dispose()"],
+                           check=True, timeout=60)
+            winsound.PlaySound(sound, winsound.SND_FILENAME)
+        else:
+            subprocess.run(["espeak-ng", "-v", "en-us", "-s", "140", "-w", sound, text], check=True, timeout=60)
+            subprocess.run(["paplay", sound], check=True, timeout=60)
+
+
 class Look:
     def __init__(self, folder):
         self.folder, self.wrong, self.count = Path(folder), [], 0
@@ -68,10 +100,11 @@ class Look:
                 return True
             time.sleep(0.1)
         self.wrong.append(f"{what}: {place()}")
+        self.picture("wrong-" + what.replace(" ", "-"))
         return False
 
-    def picture(self, name):
-        time.sleep(0.6)
+    def picture(self, name, wait=0.6):
+        time.sleep(wait)
         self.count += 1
         image = ImageGrab.grab().convert("RGB")
         image.save(self.folder / f"{self.count:02}-{name}.png")
@@ -92,45 +125,153 @@ class Look:
             self.wrong.append(f"{name}: a black box around it")
 
 
-def run(program, look, ai):
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
+def hears():
+    """Whether this computer has a microphone at all."""
+    if WINDOWS:
+        import ctypes
+        return ctypes.windll.winmm.waveInGetNumDevs() > 0
+    return True
+
+
+def ask(text):
+    """Opens the field and writes it there."""
+    left, top, wide, _ = place()
+    if wide < 300:
+        click(left + wide / 2, top + 22)
+        time.sleep(0.6)
+        left, top, wide, _ = place()
+    click(left + wide / 2, top + 22)
+    time.sleep(0.2)
+    write(text)
+    time.sleep(0.2)
+    press("Return")
+
+
+def movies():
+    return {p for d in ("Videos", "Movies", "Desktop") for p in (Path.home() / d).glob("**/Screen Recording*.*")}
+
+
+def welcome(look):
+    look.until("no welcome", lambda: place("Welcome to Openfall", False), 30)
+    look.picture("welcome-1", 1.5)
+    for step in (2, 3):
+        left, top, _, high = place("Welcome to Openfall", False)
+        click(left + 72, top + high - 43)
+        look.picture(f"welcome-{step}", 1.2)
+    left, top, _, high = place("Welcome to Openfall", False)
+    click(left + 58, top + high - 43)
+    look.until("welcome does not end", lambda: not place("Welcome to Openfall", False))
+    look.island("after-welcome")
+
+
+def everyday(look):
+    left, top, wide, _ = place()
+    click(left + wide / 2, top + 22)
+    write("what is 12 times 9")
+    look.island("typed")
+    press("Return")
+    look.until("no answer", lambda: place()[2] > 300 and place()[3] > 70, 20)
+    look.island("answer")
+    screen = ImageGrab.grab().size
+    click(screen[0] * 0.05, screen[1] * 0.75)
+    look.until("does not get small", lambda: place()[2] < 160, 25)
+    look.island("small")
+
+
+def settings(look):
+    ask("open Openfall settings")
+    if not look.until("no settings", lambda: place("Openfall", False)):
+        return
+    for i, name in enumerate(("activity", "agent", "voice", "look", "tasks", "memory", "connections", "updates")):
+        left, top, _, _ = place("Openfall", False)
+        click(left + 90, top + 82 + 37 * i)
+        look.picture(f"settings-{name}")
+    left, top, _, _ = place("Openfall", False)
+    click(left + 500, top + 12)
+    if WINDOWS:
+        keyboard.send_keys("%{F4}")
+    else:
+        tool("key", "alt+F4")
+    look.until("settings do not close", lambda: not place("Openfall", False))
+
+
+def recording(look):
+    before = movies()
+    ask("record my screen for 4 seconds")
+    look.island("records")
+    if look.until("no recording", lambda: movies() - before, 40):
+        time.sleep(2)
+        film = max(movies() - before, key=lambda p: p.stat().st_mtime)
+        if film.stat().st_size < 5000:
+            look.wrong.append(f"the recording has only {film.stat().st_size} bytes")
+        look.island("recorded")
+
+
+def watching(look, state, window):
+    ask("watch me")
+    look.island("watches")
+    click(*window)
+    write("violet sky")
+    look.picture("watched")
+    left, top, wide, _ = place()
+    ask("stop watching")
+    look.until("nothing learned", lambda: place()[3] > 110, 30)
+    look.island("learned")
+
+
+def speaking(look, state, window):
+    left, top, wide, _ = place()
+    click(left + wide - 22, top + 22)
+    look.until("no question about the speech model", lambda: place()[3] > 90)
+    look.island("speech-model")
+    at = place()
+    click(at[0] + 62, at[1] + at[3] - 32)
+    look.picture("speech-downloads", 1.5)
+    # Without words it shows only the island.
+    look.until("speech model does not come", lambda: place()[3] < 60, 240)
+    look.island("listens")
+    if not hears():
+        print("NOT TRIED: hearing and typing by voice, this computer has no microphone")
+        return
+    say("Openfall. What is twelve times nine?")
+    look.until("does not hear", lambda: place()[3] > 70, 40)
+    look.island("heard")
+    left, top, wide, _ = place()
+    click(left + wide - 22, top + 22)
+    click(*window)
+    time.sleep(1)
+    hold(True)
+    time.sleep(1.2)
+    say("The meeting is on Monday morning.")
+    look.picture("types-by-voice", 0.2)
+    time.sleep(0.5)
+    hold(False)
+    look.until("does not type what is said", lambda: "monday" in json.loads(state.read_text(encoding="utf-8"))["text"].lower(), 40)
+    look.picture("typed-by-voice")
+
+
+def run(program, look):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home, fixture() as (title, state, _):
         env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
         env |= {"OPENFALL_HOME": home, "OPENFALL_SHOWN": "1"}
-        if ai:
-            env["OPENAI_API_KEY"] = "sk-made-up-for-a-picture"
-        with open(look.folder / f"said-{'ai' if ai else 'new'}.txt", "w") as said:
+        (Path(home) / "learn-by-watching").touch()
+        print(subprocess.run([program, "agents"], env=env, capture_output=True, text=True, timeout=60).stdout[:6000])
+        with open(look.folder / "said.txt", "w") as said:
             process = subprocess.Popen([program], env=env, stdout=said, stderr=said)
-        name = "ai" if ai else "new"
         try:
             if not look.until("no window", place, 30):
-                look.picture(f"{name}-nothing")
                 return
-            look.until("no first words", lambda: place()[3] > 90)
-            look.island(f"{name}-first-start")
-            if ai:
-                return
-            left, top, wide, _ = place()
-            click(left + wide / 2, top + 22)
-            write("what is 12 times 9")
-            look.island("typed")
-            press("Return")
-            time.sleep(2.5)
-            look.island("answer")
-            screen = ImageGrab.grab().size
-            click(screen[0] * 0.2, screen[1] * 0.75)
-            look.until("does not get small", lambda: place()[2] < 160, 25)
-            look.island("small")
-            left, top, wide, _ = place()
-            click(left + wide / 2, top + 22)
-            look.until("does not open", lambda: place()[2] > 300)
-            look.island("open")
-            left, top, _, _ = place()
-            click(left + 23, top + 24)
-            time.sleep(1)
-            look.island("menu")
-            click(left + 90, top + 113)
-            time.sleep(2.5)
-            look.picture("settings")
+            inside = place(title, True) or place(title, False)
+            window = (inside[0] + inside[2] / 2, inside[1] + inside[3] / 2) if inside else (300, 500)
+            for step in (welcome, everyday, settings, recording, lambda l: watching(l, state, window), lambda l: speaking(l, state, window)):
+                try:
+                    step(look)
+                except Exception as error:  # The next step is to be seen as well.
+                    look.wrong.append(f"{getattr(step, '__name__', 'step')}: {error!r}")
+                    look.picture("broken")
+                if process.poll() is not None:
+                    look.wrong.append(f"Openfall ended by itself with {process.returncode}")
+                    return
         finally:
             process.kill()
             process.wait()
@@ -138,7 +279,6 @@ def run(program, look, ai):
 
 if __name__ == "__main__":
     look = Look(sys.argv[2])
-    for ai in (False, True):
-        run(sys.argv[1], look, ai)
-    print("\n".join(look.wrong) or "The bar looks and works as it should.")
+    run(str(Path(sys.argv[1]).resolve()), look)
+    print("\n".join(look.wrong) or "The app looks and works as it should.")
     sys.exit(bool(look.wrong))

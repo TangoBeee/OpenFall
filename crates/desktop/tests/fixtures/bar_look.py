@@ -257,7 +257,8 @@ def recording(look):
     ask("record my screen for 4 seconds")
     look.picture("records")  # On Windows the island is not in pictures while it records.
     if look.until("no recording", lambda: any(p.stat().st_size > 5000 for p in movies() - before), 40):
-        time.sleep(4)  # The end of it is written, and what it says is there.
+        look.until("does not say that it is saved", lambda: place()[3] > 70, 30)
+        time.sleep(1)
         look.island("recorded")
 
 

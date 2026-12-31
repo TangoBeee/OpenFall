@@ -243,6 +243,12 @@ impl Session {
         if let Some(place) = splits(name).filter(|_| self.mode == Mode::Run && !wants_split(&self.user_request)) {
             self.show.status(text);
             let app = self.app_name();
+            // The request says who stands where: then both are placed at once.
+            if let Some((a, b)) = self.wanted_halves() {
+                if let Some(Ok(())) = self.both_placed(&format!("put {} left and {} right", a.to_lowercase(), b.to_lowercase()), gate) {
+                    return Ok(json!({"verified": true, "note": format!("Both are placed now, side by side: {a} on the left half and {b} on the right half. That part is done.")}));
+                }
+            }
             let words = place.command(&app.to_lowercase());
             let mut done = self.arrange(&words, gate);
             // Opened just now, it may still be on its way into view.
@@ -253,8 +259,8 @@ impl Session {
             }
             return match done {
                 Some(Ok(_)) => Ok(json!({"verified": true, "note": format!("{app} fills the {} half now, on the same desktop as the rest.", place.label())})),
-                Some(Err(e)) if gate.check().is_err() => Err(e),
-                _ => Err(format!("That command would give {app} a desktop of its own, where nothing else can be seen. It could not be placed another way: go on without it.")),
+                Some(Err(e)) => Err(if gate.check().is_err() { e } else { format!("{app} was not placed: {e} Bring it to the front and try once more.") }),
+                None => Err(format!("That command would give {app} a desktop of its own, where nothing else can be seen. It could not be placed another way: go on without it.")),
             };
         }
         self.leave_menu(&Step::Menu { id: None, name: name.into() }, gate)?;

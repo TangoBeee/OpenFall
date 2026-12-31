@@ -204,6 +204,7 @@ impl Desktop for Guard<'_> {
     fn before_system_picker(&mut self) { if self.here().is_ok() { self.inner.before_system_picker(); } }
     fn pick_in_system_picker(&mut self, path: &std::path::Path, gate: &dyn Gate) -> Result<Option<bool>> { self.inner.pick_in_system_picker(path, gate) }
     fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.here()?; self.inner.path_for_window(path, had, gate) }
+    fn asks_password(&self) -> bool { self.inner.asks_password() }
     fn file_field(&self, index: usize, path: bool) -> bool { self.inner.file_field(index, path) }
     fn save_folder(&mut self, folder: &str, gate: &dyn Gate) -> Result<bool> { self.here()?; self.inner.save_folder(folder, gate) }
     fn opens_with(&self, path: &std::path::Path) -> Option<String> { self.inner.opens_with(path) }

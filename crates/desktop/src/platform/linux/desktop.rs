@@ -212,6 +212,7 @@ impl Desktop for Native {
     fn open_windows(&self) -> Vec<(String, String)> {
         connect().map(|bus| all_windows(&bus)).unwrap_or_default()
     }
+    fn asks_password(&self) -> bool { self.secure.any() }
     fn file_field(&self, index: usize, path: bool) -> bool {
         let Some(p) = self.gtk_file_window().and_then(|_| self.bus().ok())
             .and_then(|bus| proxy(bus, &self.handles.get(index)?.id, ACCESS).ok()) else { return false };

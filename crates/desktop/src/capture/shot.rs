@@ -365,6 +365,9 @@ impl SecureFields {
         Self { window, ..Default::default() }
     }
 
+    /// Is there one at all?
+    pub fn any(&self) -> bool { self.missing || !self.rects.is_empty() }
+
     pub fn record(&mut self, rect: Option<[f64; 4]>) {
         if let Some(r) = rect.filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0. && r[3] > 0.) {
             self.rects.push(r);

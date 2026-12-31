@@ -2035,6 +2035,17 @@ pub fn for_a_person(question: &str) -> bool {
     let q = question.to_lowercase();
     ["captcha", "human check", "robot check", "you're human", "you are human", "not a robot"].iter().any(|k| q.contains(k))
 }
+/// Does it ask them to type their password? They do that themselves, and the task goes on by itself then.
+pub fn for_their_password(question: &str) -> bool {
+    let q = question.to_lowercase();
+    let w: Vec<&str> = words(&q).collect();
+    w.iter().any(|w| matches!(*w, "password" | "passwort" | "passcode")) && w.iter().any(|w| matches!(*w, "type" | "enter" | "fill" | "put")) && !w.iter().any(|w| matches!(*w, "typed" | "entered" | "which" | "what"))
+}
+#[test]
+fn a_password_is_theirs_to_type() {
+    for t in ["Please type the password and press Login, then I'll go on.", "Enter your password in the field and I'll continue."] { assert!(for_their_password(t), "{t}"); }
+    for t in ["What is the password?", "You are signed in.", "Which password should I enter?"] { assert!(!for_their_password(t), "{t}"); }
+}
 /// Is a form to be filled in?
 pub fn fills_form(request: &str) -> bool {
     let r = request.to_lowercase();

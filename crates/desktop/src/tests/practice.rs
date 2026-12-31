@@ -596,7 +596,7 @@ fn results_that_are_there_already_are_not_waited_for() {
 #[test]
 fn a_short_page_and_the_same_search_twice_are_not_waited_for() {
     let took = |request, replies: Vec<&'static str>| { let begun = Instant::now(); (scripted(request, World { popup: false, ..world(9) }, replies), begun.elapsed()) };
-    let ((w, ..), time) = took("sign in to my account", vec!["click \"Sign in\"", "ask \"Please type your password, then say continue.\""]);
+    let ((w, ..), time) = took("sign in to my account", vec!["click \"Sign in\"", "ask \"What is the code that was sent to your phone?\""]);
     assert!(w.page == "signin" && time < Duration::from_millis(900), "{} {time:?}", w.page);
     let again = "fill \"Search products\" \"pizza\"\nclick \"Search\"";
     let ((_, _, p), time) = took("is there a pizza in this shop?", vec![again, again, "done \"No\"", "done \"There is no pizza in this shop\""]);
@@ -1195,4 +1195,44 @@ fn review_short_item_already_in_cart() {
     let w = World { app: "Browser".into(), page: "cart".into(), cart: vec![("Red mug".into(), 299)], ..Default::default() };
     let (_, _, p) = scripted("add a red mug to my cart", w, vec!["done \"Red mug already in your cart.\""; 2]);
     assert_eq!(p.len(), 1);
+}
+
+/// Words with a Return at the end, and the cursor in no field: they go nowhere. It is told so, and
+/// the task does not end there as if something may have been sent.
+#[test]
+fn words_without_a_cursor_are_not_counted_as_sent() {
+    let w = World { app: "Mail".into(), page: "reply".into(), query: "Priya: photos".into(), ..Default::default() };
+    let (w, _, prompts) = scripted("reply to priya that the photos are lovely", w, vec!["type \"The photos are lovely!\\n\"", "fill \"Message text\" \"The photos are lovely!\"\nclick \"Send\"\ndone \"Sent.\"", "done \"Sent.\""]);
+    assert!(prompts.iter().any(|p| p.contains("No field has the cursor")), "{prompts:?}");
+    assert!(w.page == "sent" && w.field("Message text").contains("lovely"), "{}", w.page);
+}
+
+/// Tab can lead into a password field that no list shows: nothing is typed there, nor pasted.
+#[test]
+fn nothing_is_typed_into_a_password_field() {
+    struct Login(std::rc::Rc<std::cell::Cell<usize>>);
+    impl Desktop for Login {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { "Firefox — Shop".into() }
+        fn read(&mut self) -> Result<Vec<Node>> {
+            let mut name = Node::new("u", "textfield", "Username", "");
+            name.edit = true;
+            Ok(vec![name, Node::new("b", "button", "Login", "")])
+        }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { self.0.set(self.0.get() + 1); Ok(()) }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn asks_password(&self) -> bool { true }
+        fn focused_text(&mut self) -> Option<FocusedText> { Some(FocusedText { field: 0, text: String::new(), range: 0..0, secure: true, plain_edit: false }) }
+    }
+    let sent = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut s = Session::new(Box::new(Login(sent.clone())), false);
+    s.user_request = "log in with the password secret_sauce".into();
+    s.observe(None, &Allow).unwrap();
+    assert!(s.listed(20).iter().any(|r| r.contains("password field here")));
+    let text = |t: &str| Step::Type { id: None, text: t.into() };
+    let key = |k: &str| Step::Key { keys: k.into() };
+    for step in [text("secret_sauce"), text("secret_sauce\n"), key("a"), key("cmd+v")] {
+        let e = s.run(&step, &Allow).unwrap_err();
+        assert!(e.contains("password field") && sent.get() == 0, "{step:?}: {e}");
+    }
 }

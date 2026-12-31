@@ -511,6 +511,14 @@ pub(crate) fn side_by_side(said: &str) -> Option<(&str, &str)> {
     { let _ = said; None }
 }
 
+/// Who is to stand on the left half and who on the right, and whether that is all they ask.
+pub(crate) fn halves(said: &str) -> Option<((&str, &str), bool)> {
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    return arrange::halves(said);
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    { let _ = said; None }
+}
+
 #[cfg(any(test, target_os = "android"))]
 pub(crate) mod android;
 #[cfg(target_os = "android")]

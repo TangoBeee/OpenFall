@@ -94,6 +94,7 @@ impl Desktop for Native {
     fn let_in(&mut self, app: &str) -> bool { install::let_in(app) }
     fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { let all = resume::find(stop); all.into_iter().enumerate().map(|(i, p)| { let t = if i == 0 { resume::text(&p, stop) } else { String::new() }; (p, t) }).collect() }
     fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.give_path(path, had, gate) }
+    fn asks_password(&self) -> bool { self.secure.any() }
     fn file_field(&self, index: usize, path: bool) -> bool {
         self.handles.get(index).is_some_and(|(e, _)| e.string("AXIdentifier").as_deref() == Some(if path { "PathTextField" } else { "saveAsNameTextField" }))
     }

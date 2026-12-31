@@ -219,6 +219,7 @@ impl Desktop for Native {
             (w.name, full)
         }).collect()
     }
+    fn asks_password(&self) -> bool { self.secure.any() }
     fn file_field(&self, index: usize, path: bool) -> bool {
         use ::windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetDlgItem};
         if class(self.hwnd) != "#32770" { return false; }

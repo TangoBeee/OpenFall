@@ -629,7 +629,8 @@ impl Program {
         let global = Data { owner: Rc::downgrade(&owner), kind: "scope".into(), ..Data::default() }.link();
         Ok(Self {
             owner,
-            steps: 300000,
+            // One that works out moves may think a little longer.
+            steps: if source.contains("function moves(") { 6_000_000 } else { 300000 },
             started: false,
             root: node(1, "root", "", a),
             global: global.clone(),
@@ -789,7 +790,7 @@ impl Run<'_> {
     fn tick(&mut self, i: usize) -> R<()> { if i > self.left { return err(self.line, LONG); } self.left -= i; Ok(()) }
     fn charge(&mut self, i: usize) -> R<()> {
         self.p.used = self.p.used.saturating_add(i);
-        if self.p.used > 1000000 { err(self.line, BIG) } else { Ok(()) }
+        if self.p.used > if self.p.steps > 300000 { 8_000_000 } else { 1_000_000 } { err(self.line, BIG) } else { Ok(()) }
     }
     // Implicit array conversion also walks user-controlled graphs.
     fn as_text(&mut self, v: &V) -> R<String> {

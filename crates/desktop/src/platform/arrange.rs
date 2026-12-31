@@ -91,6 +91,45 @@ pub(crate) fn side_by_side(words: &str) -> Option<(&str, &str)> {
     Some((&words[a.0..a.1], &words[b.0..b.1]))
 }
 
+/// "Preview on the right half of the screen and TextEdit on the left": who stands left, who right, and whether
+/// the request says nothing else. The names are only as they were said; whether they are apps is for others to see.
+pub(crate) fn halves(words: &str) -> Option<((&str, &str), bool)> {
+    let mut all: Vec<(usize, &str)> = vec![];
+    for piece in words.split_whitespace() {
+        let at = piece.as_ptr() as usize - words.as_ptr() as usize;
+        let bare = piece.trim_end_matches([',', '.', ';', '!']);
+        if !bare.is_empty() { all.push((at, bare)); }
+        if bare.len() < piece.len() { all.push((at + bare.len(), ",")); }
+    }
+    const EDGE: &[&str] = &[",", "and", "then", "with", "while"];
+    const LEAD: &[&str] = &["please", "can", "could", "you", "put", "open", "move", "place", "have", "show", "keep", "snap", "set", "me", "the", "my", "app", "window"];
+    let said = |i: usize| all.get(i).map_or("", |w| w.1);
+    let (mut left, mut right, mut used) = (None, None, vec![false; all.len()]);
+    let mut from = 0;
+    for i in 0..all.len() {
+        if i < from || !matches!(said(i), "left" | "right") { continue; }
+        let half = matches!(said(i + 1), "half" | "side" | "hand");
+        let mut name_to = i;
+        if name_to > from && said(name_to - 1) == "the" { name_to -= 1; }
+        if name_to > from && matches!(said(name_to - 1), "on" | "to" | "in" | "at") { name_to -= 1; } else if !half { return None; }
+        let mut end = i + 1 + usize::from(half);
+        if said(end) == "side" { end += 1; }
+        if matches!(said(end), "of" | "on") && matches!(said(end + 1), "the" | "my") && matches!(said(end + 2), "screen" | "display" | "desktop") { end += 3; }
+        let mut start = (from..name_to).rev().find(|&k| EDGE.contains(&said(k))).map_or(from, |k| k + 1);
+        while start < name_to && LEAD.contains(&said(start)) { used[start] = true; start += 1; }
+        if start < name_to && matches!(said(name_to - 1), "app" | "window") { used[name_to - 1] = true; name_to -= 1; }
+        if start >= name_to || name_to - start > 3 { return None; }
+        let (a, b) = (all[start].0, all[name_to - 1]);
+        let name = &words[a..b.0 + b.1.len()];
+        let slot = if said(i) == "left" { &mut left } else { &mut right };
+        if slot.replace(name).is_some() { return None; }
+        used[start..end.min(all.len())].iter_mut().for_each(|u| *u = true);
+        from = end;
+    }
+    let whole = all.iter().zip(&used).all(|(w, u)| *u || EDGE.contains(&w.1));
+    Some(((left?, right?), whole))
+}
+
 pub(crate) fn recognizes(words: &str) -> bool { request(words).is_some() }
 
 pub(crate) fn named_apps(words: &str) -> Vec<&str> {
@@ -166,6 +205,18 @@ fn two_apps_side_by_side() {
     for said in ["open calculator and textedit", "put it next to notes", "open notes, mail and chess side by side", "what is side by side", "put this next to that", "open notes and write a list side by side with my plan for the next week"] {
         assert_eq!(side_by_side(said), None, "{said}");
     }
+}
+
+#[test]
+fn who_stands_on_which_half() {
+    for (said, pair, whole) in [
+        ("put firefox on the left half of the screen and the dictionary app on the right half", ("firefox", "dictionary"), true),
+        ("notes on the right and mail on the left please", ("mail", "notes"), false),
+        ("open google chrome on the right side, visual studio code on the left side.", ("visual studio code", "google chrome"), true),
+        ("preview right half, textedit left half", ("textedit", "preview"), true),
+        ("open sunset.png from documents in preview and poem.txt in textedit, preview on the right half of the screen and textedit on the left half", ("textedit", "preview"), false),
+    ] { assert_eq!(halves(said), Some((pair, whole)), "{said}"); }
+    for said in ["put notes on the left", "turn left and then right", "is it right that he left", "put it on the left half", "move the left one to the left and the right one to the left"] { assert!(halves(said).is_none(), "{said}: {:?}", halves(said)); }
 }
 
 #[test]

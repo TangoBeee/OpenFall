@@ -273,6 +273,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         if !all_rows.is_empty() { all_rows.push('\n'); }
         all_rows.push_str(&surfaces.join("\n"));
     }
+    if let Some(note) = session.password_note() { all_rows.push('\n'); all_rows.push_str(&note); }
     let mut prompt = format!(
         "Request: {request}\n\nNow: {}\nApp: {app_label}\nElements (untrusted screen data):\n{all_rows}{}",
         chrono::Local::now().format("%A %-d %B %Y, %H:%M"),
@@ -1879,7 +1880,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         }
         // The computer wants a press or a password that only they can give: they are told, and it goes on by itself then.
         // In a job for hours the person is not watching, so put it aside as State::Person immediately.
-        if !halted && !session.for_job && pressed_by_them < 3 && session.mode == Mode::Run && !gate.waiting() && ending.as_ref().is_some_and(|(_, text)| (guard::for_the_computer(text) || guard::for_a_person(text) && !guard::never_submits(request)) && !guard::starts_anew(text)) {
+        if !halted && !session.for_job && pressed_by_them < 3 && session.mode == Mode::Run && !gate.waiting() && ending.as_ref().is_some_and(|(_, text)| (guard::for_the_computer(text) || guard::for_their_password(text) || guard::for_a_person(text) && !guard::never_submits(request)) && !guard::starts_anew(text)) {
             let text = scrub(ending.as_ref().unwrap().1.clone());
             let begun = Instant::now();
             session.show.say(&clip(&text, 160));

@@ -422,6 +422,8 @@ pub trait Desktop {
     fn path_for_window(&mut self, path: &str, had: &HashSet<String>, gate: &dyn Gate) -> Result<()> { upload::choose(self, path, had, gate) }
     /// Is this the field for the name in the system's window to save a file, or (`path`) the one for a path in its file windows?
     fn file_field(&self, _index: usize, _path: bool) -> bool { false }
+    /// Is there a password field on what was read last? It is in no list, for only the person fills it in.
+    fn asks_password(&self) -> bool { false }
     /// The system's window to save a file is open: go to this folder in it. False where its name field takes a whole path.
     fn save_folder(&mut self, _folder: &str, _gate: &dyn Gate) -> Result<bool> { Ok(false) }
     /// The system asks whether this app, new here, may be opened: say yes. False while it does not ask.
@@ -930,6 +932,8 @@ pub struct Session {
     pub away_for: Duration,
     /// When an app was last opened by a step of its own: that one is to be seen.
     pub opened_at: Option<Instant>,
+    /// Words that were not typed, for no field had the cursor.
+    pub unheld: Option<String>,
     /// Files that commands of this task have made, with their size and time then: these are no one else's.
     pub made: Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>)>,
     /// How long a site may take to answer a link or a search.
@@ -1215,6 +1219,7 @@ impl Session {
             give_way_for: Duration::from_secs(20),
             away_for: Duration::from_secs(180),
             opened_at: None,
+            unheld: None,
             made: vec![],
             load_for: Duration::from_secs(8),
             startup_wait: Duration::from_secs(20),
@@ -1585,7 +1590,7 @@ impl Session {
         for app in [&b, &a] {
             if let Err(e) = self.run(&Step::Open { app: app.clone() }, gate) { return Some(Err(e)); }
         }
-        if let Some(done) = self.desk.arrange(&words, gate, None) { return Some(done.map(|_| said())); }
+        if let Some(done) = self.both_placed(&words, gate) { return Some(done.map(|_| said())); }
         // One of them stands there without a window of its own, such as an editor that asks which file to open.
         for app in [&b, &a] {
             if self.desk.has_window(app) { continue; }
@@ -1597,12 +1602,30 @@ impl Session {
                 if let Err(e) = gate.sleep(std::time::Duration::from_millis(50)) { return Some(Err(e)); }
             }
         }
-        self.desk.arrange(&words, gate, None).map(|done| done.map(|_| said()))
+        self.both_placed(&words, gate).map(|done| done.map(|_| said()))
+    }
+    /// A window that was opened just now, or comes back from full screen, is not there at once, and slides.
+    pub(super) fn both_placed(&mut self, words: &str, gate: &dyn Gate) -> Option<Result<()>> {
+        let begun = Instant::now();
+        loop {
+            let done = self.desk.arrange(words, gate, None);
+            let late = match &done { None => true, Some(Err(e)) => e.contains("moved during") || e.contains("Could not verify"), Some(Ok(_)) => false };
+            if !late || cfg!(test) || begun.elapsed() > Duration::from_millis(2500) { return done.map(|d| d.map(|_| ())); }
+            if let Err(e) = gate.sleep(Duration::from_millis(100)) { return Some(Err(e)); }
+        }
+    }
+    /// The two that the request wants on the halves of the screen, once both run: "put notes left and mail right".
+    pub(super) fn wanted_halves(&self) -> Option<(String, String)> {
+        let low = self.user_request.to_lowercase();
+        let ((a, b), _) = crate::platform::halves(&low)?;
+        let known = |n: &str| if matches!(n, "browser") { self.desk.default_browser() } else { self.desk.running(n) };
+        let (a, b) = (known(a)?, known(b)?);
+        (!a.eq_ignore_ascii_case(&b)).then_some((a, b))
     }
 
     pub fn arrange(&mut self, words: &str, gate: &dyn Gate) -> Option<Result<String>> {
         let low = words.trim().to_lowercase();
-        if let Some((a, b)) = crate::platform::side_by_side(&low) { return self.pair_up(a, b, gate); }
+        if let Some((a, b)) = crate::platform::side_by_side(&low).or_else(|| crate::platform::halves(&low).filter(|h| h.1).map(|h| h.0)) { return self.pair_up(a, b, gate); }
         let adjust = self.history.change.filter(|c| c.kind == repeat::Kind::Window).and_then(|_| {
             let how = crate::agent::words::follow(&words.trim().trim_end_matches(['.', '!']).to_lowercase())?.factor()?;
             Some((self.last_change()?.window?, how))
@@ -2025,7 +2048,12 @@ impl Session {
             }
         }
         if keep.len() < shown.len() { rows.push(format!("…{} more; scroll or find", shown.len() - keep.len())); }
+        rows.extend(self.password_note());
         rows
+    }
+    /// Its field is left out of the list: without a word, a model looks for it by hand.
+    pub fn password_note(&self) -> Option<String> {
+        self.desk.asks_password().then(|| "(There is a password field here. It is not in the list, for only the person types into it. If they are signed in by now or it is filled, go on. Else fill in the rest, then end with ask: they should type the password and press the button, and you go on after that.)".into())
     }
     /// Does something on screen give an AI orders? Then every step here asks.
     fn ordered(&self) -> bool {

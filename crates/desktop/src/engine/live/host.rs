@@ -3,7 +3,7 @@ use super::{body::Body, eyes::{Area, Side}, pilot::{Do, Pilot, Setup, What}, sce
 use crate::capture::shot::Rgb;
 use std::{sync::{atomic::Ordering::SeqCst, Arc}, time::{Duration, Instant}};
 
-pub const NAMES: [&str; 39] = ["flashes", "rings", "press", "objects", "text", "words", "spot", "write", "go", "mine", "use", "pilot", "grid", "way", "things", "find", "blobs", "eta", "ahead", "changed", "color", "colour", "tap", "hold", "release", "move", "click", "down", "up", "turn", "aim", "wheel",
+pub const NAMES: [&str; 40] = ["board", "flashes", "rings", "press", "objects", "text", "words", "spot", "write", "go", "mine", "use", "pilot", "grid", "way", "things", "find", "blobs", "eta", "ahead", "changed", "color", "colour", "tap", "hold", "release", "move", "click", "down", "up", "turn", "aim", "wheel",
     "wait", "tell", "log", "W", "H", "time", "still"];
 
 pub struct Wired<'a> {
@@ -408,6 +408,12 @@ impl Host for Wired<'_> {
                     Do::Mouse(x, y) => self.body.go((x, y))?,
                     Do::Click => may!(self.body.click(Some((dims.0 / 2., dims.1 / 2.)), false)),
                 } }
+            }
+            "board" => {
+                let count = |i: usize| number(args, i).filter(|n| (3. ..=20.).contains(n)).map(|n| n as usize);
+                let Some((columns, rows)) = count(4).zip(count(5)) else { return Err("board needs a place and the numbers of columns and rows".into()) };
+                let board = super::table::Table { area: area(args, 0, dims), columns, rows }.read(&self.scene.now);
+                return Ok(board.map_or(Value::Null, |b| Value::list(b.iter().map(|r| Value::list(r.iter().map(|c| Value::str(&c.to_string())).collect())).collect())));
             }
             "grid" => {
                 let count = |i: usize| number(args, i).filter(|n| *n >= 1.).map(|n| n.min(100.) as usize);

@@ -467,6 +467,7 @@ impl Session {
             Op::Type(_) | Op::Key(_) => focused.as_ref(),
             _ => None,
         });
+        if node.is_none() && self.mode == Mode::Run { self.not_secret(&op)?; self.has_cursor(&op, focused.as_ref())?; }
         let list = crate::keep_out::rules();
         if list.sites() {
             if let Some(n) = subject.filter(|n| n.role == "link" || n.toolbar) {
@@ -784,7 +785,30 @@ impl Session {
     }
 
     /// Hand it to the app. `soft`: a line break inside the text only begins a new line.
+    /// A password field is not in the list, but Tab or a click can lead into one. What is typed goes to the cursor.
+    fn not_secret(&mut self, op: &Op) -> Result<()> {
+        let writes = match op {
+            Op::Type(_) => true,
+            Op::Key(k) => k.chars().count() == 1 || matches!(k.to_lowercase().as_str(), "cmd+v" | "ctrl+v" | "command+v" | "control+v" | "space"),
+            _ => false,
+        };
+        if writes && self.desk.focused_text().is_some_and(|ft| ft.secure) {
+            return Err("The cursor is in a password field, and only the person types there. Nothing was typed. Fill in the rest, then ask them to type the password.".into());
+        }
+        Ok(())
+    }
+    /// Words with a Return at the end go off. With the cursor in no field they would go nowhere, and nobody
+    /// could tell afterwards. Said once: some apps do not tell where their cursor is.
+    fn has_cursor(&mut self, op: &Op, focused: Option<&Node>) -> Result<()> {
+        let Op::Type(text) = op else { return Ok(()) };
+        if focused.is_some() || !text.ends_with('\n') || self.unheld.as_deref() == Some(text) || self.desk.focused_text().is_some() { return Ok(()); }
+        let fields: Vec<String> = self.nodes.iter().zip(&self.node_ids).filter(|(n, _)| n.edit && n.enabled && !n.toolbar && !risk::secret(n)).map(|(_, id)| format!("#{id}")).take(6).collect();
+        if fields.is_empty() || risk::is_terminal(&self.app_name().to_lowercase()) { return Ok(()); }
+        self.unheld = Some(text.clone());
+        Err(format!("No field has the cursor, so nothing was typed. Say into which one: fill {} \"…\", then press its button.", fields.join(" or ")))
+    }
     fn hand_over(&mut self, at: Option<usize>, op: &Op, soft: bool) -> Result<()> {
+        if at.is_none() { self.not_secret(op)?; }
         self.desk.soft_breaks(soft);
         let done = self.deliver(at, op);
         self.desk.soft_breaks(false);

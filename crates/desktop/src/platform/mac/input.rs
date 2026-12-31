@@ -616,7 +616,7 @@ impl Native {
         };
         Ok((code, flags))
     }
-    fn press_chord(&self, keys: &str) -> Result<()> {
+    pub(super) fn press_chord(&self, keys: &str) -> Result<()> {
         let (code, flags) = Self::parse_chord(keys)?;
         self.post_key(code, flags)
     }

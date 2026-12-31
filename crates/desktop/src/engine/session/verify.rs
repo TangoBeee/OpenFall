@@ -527,6 +527,8 @@ fn wordless(text: &str) -> bool { unpictured(text).is_empty() }
 /// in their own way. Chat boxes make pictures of emojis, and then say nothing of them, or their name.
 fn reads_back(want: &str, got: &str) -> bool {
     if got == want || got.trim_end() == want.trim_end() || want.contains('\n') && got.split_whitespace().eq(want.split_whitespace()) { return true; }
+    // The day or month of a date: "2" stands there as "02".
+    if let (1..=2, 1..=2, Ok(a), Ok(b)) = (want.len(), got.len(), want.parse::<u8>(), got.parse::<u8>()) { return a == b; }
     let bare: String = want.split_whitespace().collect();
     let words = unpictured(want);
     words != bare && !words.is_empty() && words == unpictured(got)

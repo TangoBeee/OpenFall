@@ -52,7 +52,7 @@ fn requested_for(words: &str, os: &str) -> Option<String> {
     let state = if on { "on" } else { "off" };
     match name.strip_prefix("system ").unwrap_or(name) {
         "dark mode" | "dark theme" if matches!(os,"macos"|"linux"|"windows"|"android") => Some(format!("dark {state}")),
-        "light mode" | "light theme" if on && matches!(os,"linux"|"windows") => Some("dark off".into()),
+        "light mode" | "light theme" if on && matches!(os,"macos"|"linux"|"windows"|"android") => Some("dark off".into()),
         "do not disturb" if matches!(os,"linux"|"android") => Some(format!("quiet {state}")),
         "dnd" if os == "android" => Some(format!("quiet {state}")),
         "flashlight" | "torch" | "flash light" if os == "android" => Some(format!("torch {state}")),
@@ -520,6 +520,7 @@ fn only_named_settings_and_verified_changes() {
     assert_eq!(requested_for("turn on Wi-Fi", "windows").as_deref(), Some("wifi on"));
     assert_eq!(requested_for("turn on bluetooth", "windows").as_deref(), Some("bluetooth on"));
     assert_eq!(requested_for("set volume to 35%", "macos"), None);
+    for os in ["macos", "windows", "linux", "android"] { assert_eq!(requested_for("turn on light mode", os).as_deref(), Some("dark off"), "{os}"); }
     for (words, expected) in [
         ("volume up", "volume up 12"), ("turn down the volume.", "volume down 12"),
         ("mute", "volume mute"), ("unmute the volume", "volume unmute"),

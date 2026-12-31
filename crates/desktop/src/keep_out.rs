@@ -218,6 +218,7 @@ impl Desktop for Guard<'_> {
     fn capture(&mut self, full: bool) -> Result<Shot> { self.here()?; self.inner.capture(full) }
     fn sees(&mut self) -> bool { if self.here().is_err() { return Default::default(); } self.inner.sees() }
     fn pictured(&mut self) -> bool { if self.here().is_err() { return Default::default(); } self.inner.pictured() }
+    fn unfolded(&self, index: usize) -> Option<bool> { self.here().ok()?; self.inner.unfolded(index) }
     fn place(&mut self, index: usize) -> Option<Option<[f64; 4]>> { self.here().ok()?; self.inner.place(index) }
     fn words(&mut self, shot: &Shot) -> Vec<(String, [f64; 4])> { if self.here().is_err() { return Default::default(); } self.inner.words(shot) }
     fn click_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> { self.here()?; self.inner.click_at(x, y, borrow) }

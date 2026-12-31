@@ -509,6 +509,8 @@ pub trait Desktop {
     fn place(&mut self, _index: usize) -> Option<Option<[f64; 4]>> {
         None
     }
+    /// Does the list of this control stand open? None where this system does not tell.
+    fn unfolded(&self, _index: usize) -> Option<bool> { None }
     /// The text in a screenshot, recognized on this machine, in global screen coordinates.
     fn words(&mut self, shot: &Shot) -> Vec<(String, [f64; 4])> {
         crate::capture::ocr::read_text(shot)

@@ -83,6 +83,7 @@ impl Desktop for Hybrid {
     fn bounds(&mut self) -> Option<[f64; 4]> {
         if self.in_browser() { None } else { self.native.bounds() }
     }
+    fn unfolded(&self, index: usize) -> Option<bool> { if self.in_browser() { None } else { self.native.unfolded(index) } }
     fn place(&mut self, index: usize) -> Option<Option<[f64; 4]>> {
         if self.in_browser() { None } else { self.native.place(index) }
     }

@@ -328,7 +328,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if cells { prompt.push_str(CELLS); }
     if session.mode == Mode::Run && session.alone() { prompt.push_str(ALONE); }
     if session.mode == Mode::Run && session.wants_program() { prompt.push_str(INSTALLS); }
-    if session.mode == Mode::Run && guard::fills_form(request) && (!session.for_job || guard::fills_form(&own)) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(guard::wants_resume(if session.for_job { &own } else { request }), gate)); if guard::tells_enough(request) { prompt.push_str("\n(The request itself says what goes into it: fill it in from that. Leave this page only if the form asks for a file.)"); } }
+    if session.mode == Mode::Run && guard::fills_form(request) && (!session.for_job || guard::fills_form(&own)) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); let told = guard::tells_enough(request); let resume = guard::wants_resume(if session.for_job { &own } else { request }); if resume || !told { prompt.push_str(&session.about_them(resume, gate)); } if told { prompt.push_str("\n(The request itself says what goes into it: fill it in from that. Leave this page only if the form asks for a file.)"); } }
+    if session.mode == Mode::Run && guard::wants_new(request) { prompt.push_str("\n\n(They want a new one. What stands open is from before, also where it says the same: make the new one first, and leave the old one as it is.)"); }
     if session.mode == Mode::Run && session.wants_gone() { prompt.push_str(UNINSTALLS); }
     // Optional external MCP tools: zero cost when off or unrelated; one-line summaries only when fitting.
     if session.mode == Mode::Run && !crate::agent::is_private() && !session.private_task {
@@ -883,6 +884,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     // The page went on while it waited, and a look is what it wants anyway: the next turn has
                     // the new elements and a new picture. No turn is lost with asking for them again.
                     if changed && act.verb() == "look" { look_next = true; return Ok(()); }
+                    // Text for the new document that the line before it just opened: the cursor is in it.
+                    let kept = kept || guard::opens_new(&last_line) && guard::types_on(&act) && session.writing();
                     if changed && !kept && !guard::safe_after_change(&act) {
                         feedback.push(format!("(not run, the screen changed first: {:?}. Plan it from the new elements.)", clip(line, 60)));
                         halted = true;
@@ -1373,6 +1376,10 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                 let what = v["note"].as_str().filter(|_| v["quiet"] == true).unwrap_or("sent; effect not verified.");
                                 (useful, did) = (useful + usize::from(v["quiet"] == true), did || v["quiet"] == true);
                                 feedback.push(format!("· {label}: {what}"));
+                                return Ok(());
+                            // Nothing stood open that it could close: that is as good, and the next lines go on.
+                            } else if matches!(&step, Step::Key { keys } if matches!(keys.trim().to_lowercase().as_str(), "escape" | "esc")) && guard::idle(&v) {
+                                feedback.push(format!("· {label}: there was nothing to close."));
                                 return Ok(());
                             // It moved nothing: that is the end of the page, which is an answer and no failure.
                             } else if guard::turns_page(&step) && guard::idle(&v) && !crafts.0 && !session.thin() {

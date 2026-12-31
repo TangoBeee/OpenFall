@@ -122,8 +122,12 @@ fn node_of(el: &Element, raw: &Raw, web: bool, layer: Option<&'static str>) -> N
     let key = format!("{}:{}", number(el), raw.role);
     // The value of a heading is its level. Behind "Delhi, sunny" a 3 reads like the temperature.
     let mut n = Node::new(key, raw.kind, &raw.name, if matches!(raw.kind, "text" | "heading") { "" } else { &raw.value });
-    n.click = !raw.editable && !matches!(raw.kind, "text" | "heading" | "image");
-    n.edit = raw.editable && (web || el.settable("AXValue"));
+    // A number field of a page is written into like any other. Some browsers say "nan" of an empty
+    // one and of each part of a date, and tell what stands there in words.
+    if raw.kind == "stepper" && n.value.trim().eq_ignore_ascii_case("nan") { n.value = el.string("AXValueDescription").unwrap_or_default(); }
+    let writes = raw.editable || web && raw.kind == "stepper" && el.settable("AXValue");
+    n.click = !writes && !matches!(raw.kind, "text" | "heading" | "image");
+    n.edit = writes && (web || el.settable("AXValue"));
     n.focused = raw.focused;
     n.selected = raw.selected;
     n.enabled = raw.enabled;
@@ -339,7 +343,8 @@ impl Native {
             }
             let cx = Ctx { web, layer };
             let place = raw.rect.map_or(Side::In, |r| side(r, view));
-            let leaf = raw.leaf();
+            // The day, month and year of a date in a page are fields of their own.
+            let leaf = raw.leaf() && !(web && raw.kind == "datefield");
             // Some browsers report what is scrolled out of view as a line along the page's edge.
             let place = if web && leaf && !raw.focused && raw.rect.is_some_and(squashed) && !raw.rect.is_some_and(|r| joined(r, if raw.name.is_empty() { &raw.value } else { &raw.name }, view)) { Side::Above } else { place };
             // Its own place says nothing about what is in it.
@@ -463,7 +468,7 @@ impl Native {
                 continue;
             }
             let cx = Ctx { web: cx.web || raw.role == "AXWebArea", layer: cx.layer.or(raw.layer) };
-            if !raw.leaf() {
+            if !raw.leaf() || cx.web && raw.kind == "datefield" {
                 let kids = el.children();
                 if icon(&el, &raw, cx.web, &kids) {
                     raw.kind = "button";

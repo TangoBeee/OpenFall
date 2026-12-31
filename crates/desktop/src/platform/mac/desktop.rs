@@ -279,6 +279,13 @@ impl Desktop for Native {
                 }
                 // Web fields: real keystrokes so the page's scripts see the change.
                 self.focus(el);
+                // One for numbers tells no text and no selection.
+                if el.string("AXRole").as_deref() == Some("AXIncrementor") {
+                    self.press_chord("cmd+a")?;
+                    thread::sleep(Duration::from_millis(30));
+                    if t.is_empty() { self.post_key(51, 0)?; } else { self.type_text(t)?; }
+                    return Ok(());
+                }
                 if !t.is_empty() && el.get("AXValue").is_some() && el.string("AXValue").is_none_or(|v| v.trim().is_empty()) {
                     self.mark(el, true);
                     return self.type_text(t);
@@ -575,6 +582,7 @@ impl Desktop for Native {
         let _turn = self.guard(input::Input::Target)?;
         Ok(self.handles.get(index).is_some_and(|(el, _)| el.act("AXScrollToVisible") == 0))
     }
+    fn unfolded(&self, index: usize) -> Option<bool> { self.handles.get(index)?.0.get("AXExpanded").and_then(|v| v.downcast::<CFBoolean>()).map(bool::from) }
     fn place(&mut self, index: usize) -> Option<Option<[f64; 4]>> {
         let (el, _) = self.handles.get(index)?;
         // One that is gone says nothing at all any more.

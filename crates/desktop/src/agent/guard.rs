@@ -2008,6 +2008,27 @@ pub fn fills_form(request: &str) -> bool {
 pub fn tells_enough(request: &str) -> bool {
     request.split_once(':').is_some_and(|(_, told)| !told.starts_with("//") && told.split([',', ';', '\n']).filter(|p| !p.trim().is_empty()).count() >= 2)
 }
+/// Is a new document, note or the like asked for, and not something in the one that is open?
+pub fn wants_new(request: &str) -> bool {
+    let r = request.to_lowercase();
+    let w: Vec<&str> = words(&r).collect();
+    let thing = |w: &str| matches!(w, "document" | "doc" | "note" | "file" | "sheet" | "spreadsheet" | "presentation" | "drawing" | "canvas" | "page" | "email" | "mail");
+    w.iter().enumerate().any(|(i, x)| *x == "new" && w[i + 1..].iter().take(2).any(|x| thing(x)) && !w[..i].iter().rev().take(2).any(|x| matches!(*x, "the" | "this" | "my")))
+}
+/// The key that opens a new document.
+pub fn opens_new(line: &str) -> bool {
+    matches!(line.trim().to_lowercase().replace(' ', "").as_str(), "keycmd+n" | "keyctrl+n" | "keycommand+n" | "keycontrol+n")
+}
+/// Text for where the cursor is.
+pub fn types_on(line: &crate::engine::lines::Line) -> bool {
+    matches!(line, crate::engine::lines::Line::Act { verb, target: None, .. } if verb == "type")
+}
+#[test]
+fn a_new_document_is_not_the_one_that_is_open() {
+    for r in ["open textedit, make a new document and write a list", "create a new google doc about cats", "start a new blank page", "new note: buy milk"] { assert!(wants_new(r), "{r}"); }
+    for r in ["write in the new document", "what is new in this file", "open a new tab", "add milk to the note"] { assert!(!wants_new(r), "{r}"); }
+    assert!(opens_new("key cmd+n") && opens_new("key Ctrl+N") && !opens_new("key cmd+t"));
+}
 /// A form that wants a resume, not just an address.
 pub fn wants_resume(request: &str) -> bool {
     let r = request.to_lowercase();

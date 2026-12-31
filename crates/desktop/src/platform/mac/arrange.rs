@@ -66,19 +66,30 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
     }
     Some((|| {
         gate.settle()?;
-        for (e, old, [x, y, w, h]) in &jobs {
-            gate.check()?;
+        for (e, old, _) in &jobs {
             if !e.rect().is_some_and(|r| near(r, *old)) { return Err("A window moved during arrangement.".into()); }
+        }
+        // In a pair, an app may keep to its smallest or largest size: what counts is that it stands at its place.
+        let there = |r: Rect, t: Rect| near(r, t) || jobs.len() == 2 && (r[0] - t[0]).abs() <= 2. && (r[1] - t[1]).abs() <= 2.;
+        let place = |(e, _, [x, y, w, h]): &(Element, Rect, Rect)| -> Result<()> {
+            gate.check()?;
             for (key, kind, pair) in [("AXSize", kAXValueTypeCGSize, [*w, *h]), ("AXPosition", kAXValueTypeCGPoint, [*x, *y]), ("AXSize", kAXValueTypeCGSize, [*w, *h])] {
                 unsafe {
                     let v = AXValueCreate(kind, pair.as_ptr().cast());
                     if v.is_null() || e.set(key, &CFType::wrap_under_create_rule(v.cast())) != 0 && !(key == "AXSize" && jobs.len() == 2) { return Err("A window refused the new layout.".into()); }
                 }
             }
+            Ok(())
+        };
+        for job in &jobs { place(job)?; }
+        // Some apps answer late, or miss it while they are still opening a window: they are told again.
+        let begun = std::time::Instant::now();
+        let mut again = 0;
+        while let Some(late) = jobs.iter().find(|(e, _, target)| !e.rect().is_some_and(|r| there(r, *target))) {
+            if begun.elapsed().as_millis() > 900 { return Err("Could not verify every window's position and size.".into()); }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            if begun.elapsed().as_millis() / 200 > again { again += 1; place(late)?; }
         }
-        // In a pair, an app may keep to its smallest or largest size: what counts is that it stands at its place.
-        let there = |r: Rect, t: Rect| near(r, t) || jobs.len() == 2 && (r[0] - t[0]).abs() <= 2. && (r[1] - t[1]).abs() <= 2.;
-        if jobs.iter().any(|(e, _, target)| !e.rect().is_some_and(|r| there(r, *target))) { return Err("Could not verify every window's position and size.".into()); }
         Ok(if jobs.len() == 1 {
             ("Window placed.".into(), Some(Placement { number: placed_window.unwrap_or(wins[0].number), before: jobs[0].1, after: jobs[0].2 }))
         } else { (format!("Arranged {} windows.", jobs.len()), None) })

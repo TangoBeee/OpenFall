@@ -46,8 +46,12 @@ const CODEX_FAIL: &str = "Codex failed. Check that the Codex CLI is installed an
 const CODEX_SILENT: &str = "Codex stopped answering. Try again, or pick another agent or model in the Openfall menu.";
 /// The longest it may think at one go before that counts as silence, too.
 const THINKS: Duration = Duration::from_secs(45);
+/// So many blanks one after the other are no part of an answer.
+const BLANK: usize = 200;
 /// Takes the place of a reply that never came. The thread still has the message it was for.
 const AGAIN: &str = "(Your last reply did not arrive. Give it again now, for the message before this one.)";
+/// What it is asked after a reply without a word in it.
+const EMPTY: &str = "(Your last reply was empty. Answer the message before it now, in the form that was asked for.)";
 
 /// What became of one turn.
 #[derive(Debug, PartialEq)]
@@ -100,6 +104,32 @@ fn patience(usual: f64, least: f64, asked: usize) -> Duration { Duration::from_s
 fn it_waits_as_long_as_makes_sense() {
     let s = |usual, asked| patience(usual, LEAST, asked).as_secs_f64();
     assert!(s(1.2, 0) == 5. && (7. ..8.).contains(&s(2.4, 0)) && s(9., 0) == 8. && s(2.4, 1) > 10. && s(9., 1) <= 12.);
+}
+
+/// The commands in a remark that begins with them and does something, not only says something. What it makes
+/// up of the screen after them is left out: it has not seen that yet.
+fn commands(text: &str) -> Option<String> {
+    use crate::engine::lines::{parse_line, Parsed};
+    let first = |l: &str| l.split_whitespace().next().unwrap_or_default().to_lowercase();
+    let made_up = |l: &str| { let l = l.trim(); l.starts_with(['✓', '✗']) || l == "Results:" || l.strip_prefix('#').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())) };
+    if first(text) == "reflex" { return Some(text.into()); }
+    for l in text.lines().filter(|l| !l.trim().is_empty()) {
+        let says = matches!(first(l).as_str(), "say" | "think");
+        match parse_line(l) {
+            Parsed::Line(_) if !says => return Some(text.lines().take_while(|l| !made_up(l)).collect::<Vec<_>>().join("\n")),
+            Parsed::Skip => {}
+            _ if says => {}
+            _ => return None,
+        }
+    }
+    None
+}
+#[test]
+fn commands_that_come_as_a_remark_are_commands() {
+    for t in ["click 3\nclick 9\nclick \"Next page\"", "say \"One moment\"\nfill 6 \"veg sandwich\"", "done \"All archived\"", "reflex \"rules\"\nfunction moves(b) { return [] }\nend",
+        "fill 16 \"Dinner\"\nclick 19\ndone \"Added\"\nLi:VEVENT\nThe batch parser likely done okay."] { assert_eq!(commands(t).as_deref(), Some(t)); }
+    assert_eq!(commands("click \"Next page\"\n#1 heading \"Inbox, page 2 of 3\"\nclick 3").as_deref(), Some("click \"Next page\""));
+    for t in ["", "I'll archive the newsletters first.", "say \"One moment\"", "#1 heading \"Inbox\"\n#2 text \"x\"", "Now I will do it:\nclick 3"] { assert_eq!(commands(t), None, "{t}"); }
 }
 
 /// The person's own AGENTS.md is written for work on their code. No setting leaves the global one out.
@@ -184,6 +214,9 @@ impl Codex {
             "features.in_app_browser=false",
             "features.request_permissions_tool=false",
             "features.memories=false",
+            "features.sleep_tool=false",
+            "features.goals=false",
+            "features.tool_suggest=false",
             "notify=[]",
         ] {
             cmd.args(["-c", setting]);
@@ -233,12 +266,17 @@ impl Codex {
                 servers[name] = json!({"enabled":false})
             }
         }
-        let mut params = json!({"ephemeral":true,"sandbox":"read-only","approvalPolicy":"never","environments":[],"baseInstructions":system,"developerInstructions":NOT_FOR_THIS,"config":{"mcp_servers":servers}});
+        let mut params = json!({"ephemeral":true,"sandbox":"read-only","approvalPolicy":"never","environments":[],"baseInstructions":system,"developerInstructions":NOT_FOR_THIS,"config":{"mcp_servers":servers,"agents":{"enabled":false}}});
         if !model.is_empty() {
             params["model"] = json!(model)
         }
         c.thread_params = params;
-        c.new_thread(gate)?;
+        if let Err(e) = c.new_thread(gate) {
+            // An older Codex does not know the switch for its helpers, and has the old one from above.
+            if !e.starts_with("Codex: ") { return Err(e); }
+            if let Some(config) = c.thread_params["config"].as_object_mut() { config.remove("agents"); }
+            c.new_thread(gate)?;
+        }
         Ok(c)
     }
     /// Codex keeps the effort level per thread, so the level is set when the thread starts.
@@ -310,7 +348,9 @@ impl Codex {
                     }
                     if let Some("item/started" | "item/completed") = v["method"].as_str() {
                         if !matches!(v["params"]["item"]["type"].as_str(), Some("userMessage" | "agentMessage" | "reasoning" | "contextCompaction")) {
-                            return Err("Codex tried to use a tool. Stopped.".into());
+                            let item = &v["params"]["item"];
+                            let name = item["tool"].as_str().or(item["name"].as_str()).map(|n| format!(" {n}")).unwrap_or_default();
+                            return Err(format!("Codex tried to use a tool ({}{name}). Stopped.", item["type"].as_str().unwrap_or("unknown")));
                         }
                     }
                     if !super::BRIEF.get() && !crate::agent::is_private() && env::var_os("OPENFALL_DEBUG_CODEX").is_some() { eprintln!("CODEX< {}", crate::providers::redact::scrub(v.to_string()).chars().take(300).collect::<String>()); }
@@ -360,6 +400,7 @@ impl Codex {
         let mut final_text = None;
         // What it says to itself before the answer is a message of its own: no command.
         let (mut aside, mut remarks) = (Value::Null, String::new());
+        let (mut murmur, mut blank) = (String::new(), 0);
         let (mut retry_low, mut trouble) = (false, false);
         // The same, asked beside it, and whether any sign of life came.
         let (mut second, mut alive, mut raced) = (None::<Beside>, false, false);
@@ -443,10 +484,39 @@ impl Codex {
                 (m, _) if m.starts_with("item/") || m == "error" => (heard, alive) = (Instant::now(), true),
                 _ => {}
             }
+            // Some models go on with blank lines without end after what they had to say. What came before counts.
+            if method == "item/agentMessage/delta" {
+                let d = p["delta"].as_str().unwrap_or_default();
+                if d.trim().is_empty() { blank += d.len(); } else { blank = 0; }
+                if !aside.is_null() && p["itemId"] == aside { murmur.push_str(d); }
+                if blank > BLANK {
+                    crate::agent::trace(sent, "only blank lines come: cut off");
+                    if let Some(t) = &turn.id { self.interrupt(t); }
+                    if !streamed.trim().is_empty() { on_text("\n"); return Ok(Heard::All(streamed)); }
+                    let said = final_text.filter(|t: &String| !t.trim().is_empty()).unwrap_or_else(|| {
+                        let said = commands(&murmur).unwrap_or_else(|| remarks.clone() + murmur.trim_end());
+                        if !said.trim().is_empty() { on_text(said.trim_end()); on_text("\n"); }
+                        said.trim_end().to_owned()
+                    });
+                    return Ok(Heard::All(said));
+                }
+            }
             match method {
-                "item/started" if p["item"]["type"] == "agentMessage" && p["item"]["phase"] == "commentary" => aside = p["item"]["id"].clone(),
+                "item/started" if p["item"]["type"] == "agentMessage" && p["item"]["phase"] == "commentary" => { aside = p["item"]["id"].clone(); murmur.clear(); }
                 "item/agentMessage/delta" if !aside.is_null() && p["itemId"] == aside => {}
-                "item/completed" if !aside.is_null() && p["item"]["id"] == aside => remarks.push_str(p["item"]["text"].as_str().unwrap_or_default()),
+                "item/completed" if !aside.is_null() && p["item"]["id"] == aside => {
+                    let said = p["item"]["text"].as_str().unwrap_or_default();
+                    // Some models give their commands this way. What it wrote after them would be about a screen
+                    // that it has not seen yet.
+                    if let Some(said) = commands(said).filter(|_| streamed.is_empty() && final_text.is_none()) {
+                        if !raced { self.usual = self.usual * 0.6 + sent.elapsed().as_secs_f64() * 0.4; }
+                        on_text(&said);
+                        on_text("\n");
+                        if let Some(t) = &turn.id { self.interrupt(t); }
+                        return Ok(Heard::All(said));
+                    }
+                    remarks.push_str(said);
+                }
                 "item/agentMessage/delta" => {
                     if let Some(d) = p["delta"].as_str() {
                         if streamed.is_empty() && final_text.is_none() && !raced { self.usual = self.usual * 0.6 + sent.elapsed().as_secs_f64() * 0.4; }
@@ -483,8 +553,8 @@ impl Codex {
                         failure::record(failure::limited(&why));
                         return Err(crate::providers::redact::scrub(format!("Codex: {why}")));
                     }
-                    // It said nothing else: then that was the answer.
-                    return Ok(Heard::All(final_text.unwrap_or_else(|| { if !remarks.is_empty() { on_text(&remarks); } remarks })));
+                    // It said nothing else, or nothing with a word in it: then that was the answer.
+                    return Ok(Heard::All(final_text.filter(|t: &String| !t.trim().is_empty()).unwrap_or_else(|| { if !remarks.is_empty() { on_text(&remarks); } remarks })));
                 }
                 "error" => {
                     trouble = true;
@@ -540,9 +610,19 @@ impl Model for Codex {
         let image = self.image.take();
         let (mut text, mut picture) = (user, image.as_deref());
         let before = super::EXTRA.get();
+        let (careful, mut stopped) = (self.careful, false);
         for asked in 0..2 {
             if asked > 0 { super::extra(); }
-            match self.once(text, picture, patience(self.usual, self.least, asked), asked == 0 && !super::BRIEF.get(), gate, on_text)? {
+            let heard = self.once(text, picture, patience(self.usual, self.least, asked), asked == 0 && !super::BRIEF.get(), gate, &mut |t| { let on = on_text(t); stopped |= !on; on });
+            self.careful = careful;
+            match heard? {
+                // A model that does not think at all sometimes says nothing. Asked the same way it says nothing
+                // again, so this once it thinks a little.
+                Heard::All(said) if said.trim().is_empty() && !stopped && asked == 0 && !super::BRIEF.get() => {
+                    crate::agent::trace(Instant::now(), "Codex said nothing: asked again with some thought");
+                    self.careful = true;
+                    (text, picture) = (EMPTY, None);
+                }
                 Heard::All(said) => { self.talk.push((user.into(), said.clone())); return Ok(said); }
                 Heard::Nothing { took, begun } => {
                     crate::agent::trace(Instant::now(), if begun { "Codex fell silent in the middle of a reply" } else { "Codex gave no answer" });
@@ -586,6 +666,7 @@ while IFS= read -r line; do
   id=${{line#*\"id\":}}; id=${{id%%,*}}
   case "$line" in
     *'"method":"initialize"'*|*config/read*) echo '{{"id":'"$id"',"result":{{"config":{{}}}}}}';;
+    *thread/start*'"agents"'*) if [ {name} = older ]; then echo '{{"id":'"$id"',"error":{{"code":-32600,"message":"invalid type: boolean"}}}}'; else ths=$((ths+1)); echo '{{"id":'"$id"',"result":{{"thread":{{"id":"T'$ths'"}}}}}}'; fi;;
     *thread/start*) ths=$((ths+1)); echo '{{"id":'"$id"',"result":{{"thread":{{"id":"T'$ths'"}}}}}}';;
     *turn/interrupt*) case "$plan" in late*) ;; *) ended "t$n" interrupted;; esac;;
     *turn/start*)
@@ -600,6 +681,8 @@ while IFS= read -r line; do
         say*) said item/agentMessage/delta "t$n" '"delta":"'"$word"'"'; said item/completed "t$n" '"item":{{"type":"agentMessage","id":"m","text":"'"$word"'"}}'; ended "t$n" completed;;
         late*) said item/agentMessage/delta "t$n" '"delta":"'"$word"'"'; left="$word";;
         begun*) said item/started "t$n" '"item":{{"type":"agentMessage","id":"m"}}';;
+        blank*) said item/started "t$n" '"item":{{"type":"agentMessage","id":"m","phase":"commentary"}}'; said item/agentMessage/delta "t$n" '"delta":"'"$word"'"'; i=0; while [ $i -lt 90 ]; do said item/agentMessage/delta "t$n" '"delta":" \\n\\n"'; i=$((i+1)); done;;
+        white*) said item/agentMessage/delta "t$n" '"delta":"'"$word"'"'; i=0; while [ $i -lt 90 ]; do said item/agentMessage/delta "t$n" '"delta":" \\n\\n"'; i=$((i+1)); done;;
         half*) said item/agentMessage/delta "t$n" '"delta":"'"$word"'"';;
       esac;;
   esac
@@ -614,6 +697,41 @@ done
         let mut all = String::new();
         let r = c.turn(what, &Go, &mut |t| { all.push_str(t); !stop });
         (r, all.trim().to_string())
+    }
+    #[test]
+    fn an_older_codex_that_does_not_know_a_setting_is_started_without_it() {
+        let (c, dir) = codex("older", &[]);
+        assert_eq!(c.thread, "T1");
+        assert!(c.thread_params["config"].get("agents").is_none() && c.thread_params["config"].get("mcp_servers").is_some());
+        drop(c);
+        fs::remove_dir_all(&dir).unwrap();
+        let (c, dir) = codex("newer", &[]);
+        assert_eq!(c.thread_params["config"]["agents"]["enabled"], false);
+        drop(c);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn blank_lines_without_end_are_cut_off_and_what_came_before_counts() {
+        let (mut c, dir) = codex("blank", &["blank click 1", "white click 2", "say click 3"]);
+        for i in 1..4 {
+            let (r, all) = said(&mut c, "go", false);
+            assert_eq!((r.as_deref().map(str::trim), all.as_str()), (Ok(format!("click {i}").as_str()), format!("click {i}").as_str()));
+        }
+        drop(c);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn a_reply_without_a_word_is_asked_for_again_with_some_thought() {
+        let (mut c, dir) = codex("hollow", &["say ", "say click 1", "say click 2"]);
+        for i in [1, 2] {
+            let (r, all) = said(&mut c, "go", false);
+            assert_eq!((r.as_deref(), all.as_str()), (Ok(format!("click {i}").as_str()), format!("click {i}").as_str()));
+        }
+        let log = fs::read_to_string(dir.join("log")).unwrap();
+        let efforts: Vec<_> = log.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["method"] == "turn/start").map(|v| v["params"]["effort"].as_str().unwrap_or("").to_owned()).collect();
+        assert_eq!(efforts, ["none", "low", "none"]);
+        drop(c);
+        fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn a_reply_that_was_stopped_early_is_not_read_again() {

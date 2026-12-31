@@ -476,6 +476,16 @@ pub(crate) fn told_of(path: &Path) -> String { load(path).unwrap().unwrap().piec
 /// Kept while a piece runs, for the case that the computer goes off: then it goes on after that time.
 pub const LEASE: i64 = 900;
 pub(crate) fn running() -> bool { crate::engine::acting_lock::acquire_named("job-run.lock").is_err() }
+/// One piece at a time. Whoever only asks whether one is `running` holds this for an instant: that is waited for.
+fn only_one() -> std::io::Result<std::fs::File> {
+    let mut tries = 0;
+    loop {
+        match crate::engine::acting_lock::acquire_named("job-run.lock") {
+            Err(_) if tries < 20 => { tries += 1; std::thread::sleep(std::time::Duration::from_millis(5)); }
+            got => return got,
+        }
+    }
+}
 fn arm(at: Option<i64>) -> Result<()> { later::Later::load().job_at(at) }
 /// Merge concurrent `add` / `end` updates under `job.lock` before writing. Returns false if a new job replaced it.
 fn save_merged(job: &mut Job, path: &Path) -> Result<bool> {
@@ -546,7 +556,7 @@ pub fn forget() { stopped(); if let Some(p) = path() { let _ = std::fs::remove_f
 
 /// One piece of the work: the list first where it is empty, then the next thing on it.
 pub fn work(s: &mut Session, gate: &dyn Gate, planner: impl FnOnce() -> Result<Box<dyn Model + Send>>, agent: impl FnOnce() -> Result<Box<dyn Model + Send>>) -> Result<Outcome> {
-    let Ok(_run) = crate::engine::acting_lock::acquire_named("job-run.lock") else {
+    let Ok(_run) = only_one() else {
         let message = "Already working on the job.".to_string();
         s.finish(&message);
         return Ok(Outcome { message, ok: true });
@@ -1094,6 +1104,16 @@ mod tests {
     }
 
     #[test]
+    fn asking_whether_a_job_runs_does_not_keep_one_from_starting() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|all| {
+            all.spawn(|| while !stop.load(std::sync::atomic::Ordering::Relaxed) { running(); std::thread::sleep(std::time::Duration::from_micros(200)); });
+            let got: Vec<_> = (0..50).map(|_| only_one().is_ok()).collect();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(got.into_iter().all(|ok| ok));
+        });
+    }
+    #[test]
     fn a_whole_working_day_and_night_simulation() {
         use std::collections::{HashMap, HashSet};
         use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst};
@@ -1500,7 +1520,7 @@ mod tests {
             }
 
             // Hold job-run.lock as work() does, and verify a second lock attempt fails (no double run).
-            let _run_lock = crate::engine::acting_lock::acquire_named("job-run.lock").unwrap();
+            let _run_lock = only_one().unwrap();
             assert!(running(), "job-run.lock must prevent concurrent pieces");
 
             let mut s = Session::new(Box::<Notes>::default(), true);

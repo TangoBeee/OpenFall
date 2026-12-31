@@ -337,15 +337,17 @@ def widest(pid):
 
 
 def kept_out(pid):
-    """Whether the window of a program is left out of screenshots."""
+    """Whether what a program draws over the screen is there, and left out of screenshots."""
     import ctypes
     import win32process
     said = []
     def see(window, _):
-        if win32gui.IsWindowVisible(window) and win32process.GetWindowThreadProcessId(window)[1] == pid:
+        # The program has an empty window for its messages as well.
+        if win32gui.GetWindowText(window) == "Openfall overlay" and win32process.GetWindowThreadProcessId(window)[1] == pid:
             how = ctypes.c_uint(0)
             ctypes.windll.user32.GetWindowDisplayAffinity(window, ctypes.byref(how))
-            said.append(how.value == 0x11)
+            left, top, right, bottom = win32gui.GetWindowRect(window)
+            said.append(how.value == 0x11 and win32gui.IsWindowVisible(window) and right - left > 100 and bottom - top > 30)
     win32gui.EnumWindows(see, None)
     return bool(said) and all(said)
 

@@ -48,6 +48,7 @@ impl Sheets {
         }
     }
     /// Only after the frame that still uses them.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn free(&mut self, delta: &TexturesDelta) { for id in &delta.free { self.all.remove(id); } }
 }
 
@@ -81,6 +82,7 @@ pub(crate) fn same(a: &[egui::ClippedPrimitive], b: &[egui::ClippedPrimitive]) -
 const FINE: f32 = 256.;
 
 impl Paper<'_> {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn clear(&mut self, color: [u8; 4]) { for y in 0..self.high { self.dots[y * self.row..y * self.row + self.wide].fill(color); } }
 
     pub fn draw(&mut self, parts: &[egui::ClippedPrimitive], sheets: &Sheets, k: f32) {

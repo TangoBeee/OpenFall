@@ -342,6 +342,13 @@ use layout::*;
 
 mod capture;
 pub(crate) use capture::whole_screen;
+/// Waits until Ctrl, Alt and the Windows keys are let go.
+pub(crate) fn keys_let_go() {
+    #[link(name = "user32")]
+    extern "system" { fn GetAsyncKeyState(key: i32) -> i16; }
+    let began = std::time::Instant::now();
+    while began.elapsed().as_secs() < 120 && [0x11, 0x12, 0x5B, 0x5C].iter().any(|k| unsafe { GetAsyncKeyState(*k) } < 0) { std::thread::sleep(std::time::Duration::from_millis(20)); }
+}
 
 mod apps;
 pub use apps::*;

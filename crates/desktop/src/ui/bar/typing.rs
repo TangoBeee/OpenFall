@@ -66,6 +66,8 @@ impl Dictation {
                             cleaned.unwrap_or(words)
                         } else { words }
                     } else { words };
+                    // The words can be there while the keys are still held: with them each letter would be a shortcut.
+                    crate::platform::keys_let_go();
                     let rules = crate::keep_out::current();
                     let app = desk.app();
                     let name = app.split(" — ").next().unwrap_or_default();

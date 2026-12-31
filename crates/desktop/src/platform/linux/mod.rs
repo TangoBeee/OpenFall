@@ -37,6 +37,8 @@ const DOCUMENT: &str = "org.a11y.atspi.Document";
 pub(crate) use input::WatchProbe;
 /// The part of the screen that panels and docks leave free.
 pub(crate) fn work_area() -> Option<[f64; 4]> { x11::work_area() }
+/// Waits until Ctrl, Alt and Super are let go. The desktop gives the keyboard back to the field only then.
+pub(crate) fn keys_let_go() { if !crate::platform::wayland() && x11::hands_off() { std::thread::sleep(std::time::Duration::from_millis(80)); } }
 pub(crate) fn whole_screen() -> Option<Rgb> { x11::whole_screen() }
 pub(crate) fn screenshot_by_the_desktop(stop: &dyn Fn() -> bool) -> Result<std::path::PathBuf> { portal::screenshot(stop) }
 pub(crate) fn wayland() -> bool {

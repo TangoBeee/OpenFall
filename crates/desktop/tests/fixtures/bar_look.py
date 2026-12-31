@@ -317,10 +317,11 @@ def speaking(look, state, window, title):
 
 
 def drivers(pid):
-    """The graphics drivers a program has loaded. Real ones turn see-through windows black, so there must be none."""
+    """The graphics drivers a program draws with. Real ones turn see-through windows black, so there must be none.
+    The screen recorder of Windows loads Direct3D: that one draws nothing."""
     import psutil
     names = {Path(m.path).name.lower() for m in psutil.Process(pid).memory_maps()}
-    return sorted(n for n in names if n.startswith(("opengl32", "libgallium", "d3d11", "d3d12", "vulkan")))
+    return sorted(n for n in names if n.startswith(("opengl32", "libgallium", "vulkan")))
 
 
 def widest(pid):
@@ -333,6 +334,20 @@ def widest(pid):
             most.append((right - left) * (bottom - top) / (screen[0] * screen[1]))
     win32gui.EnumWindows(see, None)
     return max(most)
+
+
+def kept_out(pid):
+    """Whether the window of a program is left out of screenshots."""
+    import ctypes
+    import win32process
+    said = []
+    def see(window, _):
+        if win32gui.IsWindowVisible(window) and win32process.GetWindowThreadProcessId(window)[1] == pid:
+            how = ctypes.c_uint(0)
+            ctypes.windll.user32.GetWindowDisplayAffinity(window, ctypes.byref(how))
+            said.append(how.value == 0x11)
+    win32gui.EnumWindows(see, None)
+    return bool(said) and all(said)
 
 
 def quick(seconds):
@@ -404,6 +419,17 @@ def pointing(look, program, env):
         look.wrong.append("nothing is seen of the pointer")
     if worst > 0.08 or most > 0.5:
         look.wrong.append(f"it covers the screen while it points: {worst:.1%} changed, a window of {most:.1%}")
+    # As on a real computer: not to be seen in screenshots, and not told so again and again.
+    hidden = {k: v for k, v in env.items() if k not in ("OPENFALL_SHOWN", "OPENFALL_OVERLAY_IN_CAPTURES")}
+    helper = subprocess.Popen([program, "--overlay"], env=hidden, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+    try:
+        tell(ev="aim", text="Not in pictures", rect=[wide * 0.7, high * 0.6, 120, 40])
+        look.until("the pointer is not hidden from screenshots", lambda: kept_out(helper.pid))
+        now = look.picture("hidden").resize((160, 100))
+        if sum(max(abs(a - b) for a, b in zip(p, q)) > 40 for p, q in zip(small.getdata(), now.getdata())) > 8:
+            look.wrong.append("hidden from screenshots it leaves a mark in them")
+    finally:
+        helper.kill()
     if found:
         look.wrong.append(f"the pointer uses a graphics driver: {found}")
     look.picture("pointed")

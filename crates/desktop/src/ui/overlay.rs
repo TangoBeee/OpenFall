@@ -25,10 +25,13 @@ pub(super) fn exclude_window(title: &str) -> bool {
     extern "system" {
         fn FindWindowW(class: *const u16, title: *const u16) -> isize;
         fn SetWindowDisplayAffinity(hwnd: isize, affinity: u32) -> i32;
+        fn GetWindowDisplayAffinity(hwnd: isize, affinity: *mut u32) -> i32;
     }
     let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
     let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-    hwnd != 0 && unsafe { SetWindowDisplayAffinity(hwnd, 0x11) != 0 }
+    let mut now = 0;
+    // Asked with every picture: said again to Windows each time, the window would be put together anew each time.
+    hwnd != 0 && unsafe { GetWindowDisplayAffinity(hwnd, &mut now) != 0 && now == 0x11 || SetWindowDisplayAffinity(hwnd, 0x11) != 0 }
 }
 
 struct Step {

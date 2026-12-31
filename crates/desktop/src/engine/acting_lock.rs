@@ -141,11 +141,18 @@ pub(crate) fn reserve(destination: u64) -> Result<File, String> {
 
 use std::time::{Duration, Instant, SystemTime};
 
-// Fast controls refresh the timestamp. Ordinary input waits for a gap, then competes
-// for the next turn even if the controls never pause. A crash leaves no owner.
+// Fast controls refresh the timestamp. Ordinary input waits for a gap, then is let in at the
+// next turn even if the controls never pause: it says that it waits by holding a second lock,
+// and they leave room for whoever holds that. A crash leaves no owner.
 fn turn(name: &str, urgent: bool, patience: Duration) -> io::Result<File> {
     let file = open_lock(name)?;
-    if !urgent {
+    let next = format!("{name}.next");
+    // Let go of when this returns: by then the turn is theirs.
+    let waits = std::cell::RefCell::new(None);
+    if urgent {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(40) && acquire_named(&next).is_err() { std::thread::sleep(Duration::from_millis(2)); }
+    } else {
         let start = Instant::now();
         while start.elapsed() < patience {
             if crate::ui::show::stopped() { return Err(io::Error::other("Stopped")); }
@@ -158,7 +165,10 @@ fn turn(name: &str, urgent: bool, patience: Duration) -> io::Result<File> {
             std::thread::sleep(Duration::from_millis(8));
         }
     }
-    wait_for(&file, Duration::from_secs(3), crate::ui::show::stopped)?;
+    wait_for(&file, Duration::from_secs(3), || {
+        if !urgent && waits.borrow().is_none() { *waits.borrow_mut() = acquire_named(&next).ok(); }
+        crate::ui::show::stopped()
+    })?;
     if urgent {
         if file.metadata()?.len() == 0 { file.set_len(1)?; }
         file.set_modified(SystemTime::now())?;
@@ -353,15 +363,20 @@ fn continuous_input_yields() {
                 if done.load(Relaxed) { break; }
                 let _guard = turn(&name, true, patience).unwrap();
                 if i == 0 { started.send(()).unwrap(); }
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(12));
             }
         });
         ready.recv().unwrap();
-        let start = Instant::now();
-        let _guard = turn(&name, false, patience).unwrap();
+        let mut took = vec![];
+        for _ in 0..8 {
+            let start = Instant::now();
+            drop(turn(&name, false, patience));
+            took.push(start.elapsed());
+        }
         done.store(true, Relaxed);
-        assert!(start.elapsed() >= patience && start.elapsed() < Duration::from_secs(1));
+        assert!(took.iter().all(|t| *t >= patience && *t < Duration::from_millis(400)), "{took:?}");
     });
+    let _ = std::fs::remove_file(directory().unwrap().join(format!("{name}.next")));
     std::fs::remove_file(directory().unwrap().join(name)).unwrap();
 }
 

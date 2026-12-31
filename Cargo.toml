@@ -11,6 +11,10 @@ debug=false
 [profile.test]
 opt-level=1
 
+# The app itself is translated twice as fast without that, and its tests take no longer.
+[profile.test.package.openfall]
+opt-level=0
+
 [profile.release]
 strip=true
 opt-level="s"

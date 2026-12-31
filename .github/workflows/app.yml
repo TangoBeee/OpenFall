@@ -60,7 +60,8 @@ jobs:
           - { name: Linux, os: ubuntu-22.04 }
           # What has to happen at the right moment: one at a time, for these computers are small. Those of the
           # Mac and of Windows are too uneven to measure it.
-          - { name: 'Linux, by the clock', os: ubuntu-22.04, timed: true }
+          - { name: 'Linux, by the clock', os: ubuntu-22.04, timed: rest }
+          - { name: 'Linux, boards by the clock', os: ubuntu-22.04, timed: boards }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
@@ -92,8 +93,10 @@ jobs:
       - if: matrix.timed
         name: Test what is a matter of time
         shell: bash
+        env:
+          PART: ${{ matrix.timed }}
         run: |
-          read -ra timed <<< "$TIMED"
+          if [ "$PART" = boards ]; then timed=(tests::board); else read -ra timed <<< "$TIMED --skip tests::board"; fi
           cargo test --locked --workspace --bin openfall -- --test-threads=1 "${timed[@]}"
 
   build:

@@ -43,6 +43,7 @@ mod prompt;
 pub(crate) mod point;
 pub(crate) mod shortcuts;
 pub mod words;
+mod totals;
 pub(crate) mod stands;
 pub(crate) mod telling;
 pub(crate) mod which;
@@ -1164,6 +1165,10 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     let once = press.as_ref().filter(|_| on.is_some_and(|id| session.counts(id))).map(|press| format!("{} {press}", session.app()));
                     if let Some(held) = once.as_ref().filter(|_| !guard::again(request)).and_then(|k| pressed.get_mut(k)).filter(|held| !**held) {
                         *held = true;
+                        if on.is_some_and(|id| session.name(id).trim().to_lowercase().starts_with("add")) {
+                            feedback.push(format!("(skipped {label}: that was pressed already and it worked, and a second press puts a second one in. A cart often fills only some seconds after it opens: open it, wait 3 \"\" and look again before you call it missing.)"));
+                            return Ok(());
+                        }
                         feedback.push(format!("(skipped {label}: you already did that and it worked. Pressing it again would undo or repeat it. Go on with the rest, or press it again only if the request wants that.)"));
                         return Ok(());
                     }
@@ -1456,6 +1461,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                 _ => label,
                             };
                             feedback.push(result_line(ok, &evidence, &v));
+                            if let (true, Some(sums)) = (matches!(step, Step::Run { .. }), v["output"].as_str().and_then(|o| totals::told(request, o))) { feedback.push(sums); }
                             // A notice that came meanwhile is no change of the page.
                             if covered && !halted {
                                 if let Some(told) = session.clear_way(gate)? {

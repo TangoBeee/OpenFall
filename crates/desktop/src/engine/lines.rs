@@ -209,6 +209,9 @@ pub fn parse_line(line: &str) -> Parsed {
         return Parsed::Line(Err(format!("Broken call. If intended, reply with this plain line: {hint}")));
     }
     let line = line.trim().trim_start_matches(['-', '*', '>']).trim();
+    // The end of a call in the model's own signs is no part of the command, not of one for the shell either.
+    let line = line.find("</｜").map_or(line, |i| line[..i].trim_end());
+    let line = ["</parameter>", "</invoke>", "</tool_call>"].iter().fold(line, |l, tag| l.strip_suffix(tag).map_or(l, str::trim_end));
     if let Some(res) = mcp_tool_line(line) { return Parsed::Line(res); }
     if let Some(text) = shell(line) { return Parsed::Line(Ok(Line::Act { verb: "run".into(), target: None, text: Some(text), expect: None, extra: vec![] })); }
     let line = unbracketed(nested(line).as_deref().unwrap_or(line));
@@ -778,6 +781,7 @@ mod tests {
             ("run \"wc -w \\\"$HOME/My Essay.txt\\\"\"", "wc -w \"$HOME/My Essay.txt\""), ("run \"wc -w \"$HOME/My Essay.txt\"\"", "wc -w \"$HOME/My Essay.txt\""),
             ("run if [ -d ~/x ]; then ls ~/x; fi", "if [ -d ~/x ]; then ls ~/x; fi"), ("run \"ls ~\" # what is there", "ls ~"), ("run \"cd ~/Desktop\\nls\"", "cd ~/Desktop\nls"),
             ("run mdfind \"kind:pdf\" | head -3", "mdfind \"kind:pdf\" | head -3"), ("- run ls 'a [1].txt'", "ls 'a [1].txt'")] { assert_eq!(line(said), meant, "{said}"); }
+        for l in ["run \"df -h / /System\"</｜DSML｜ parameter>", "run df -h / /System</｜DSML｜ parameter>", "run \"df -h / /System\"</parameter>"] { assert!(matches!(parse_line(l), Parsed::Line(Ok(Line::Act { text: Some(t), .. })) if t == "df -h / /System"), "{l}"); }
         for prose in ["Run the search again and pick the first one.", "run it", "Running late", "run"] { assert!(!matches!(parse_line(prose), Parsed::Line(Ok(_))), "{prose}"); }
         let mut s = Splitter::default();
         assert_eq!(s.push("run \"for f in ~/Desktop/*; do\necho x\ndone\"\ndone \"ok\"\n"), ["run \"for f in ~/Desktop/*; do\\necho x\\ndone\"", "done \"ok\""]);

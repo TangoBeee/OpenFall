@@ -706,7 +706,10 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
                     if early > 40 { live.halt(); return Ok(End::Over(format!("I stopped before it was won. {t}"))); }
                     prompt.push_str("(Not the end: they want you to keep playing until you win. Go on with what is on the screen now. Is this game over, the next one begins by itself or with its button: play that one too.)\n");
                 } else if super::guard::shows_the_end(&seen) || says && claim.is_some() && !acted && there { live.halt(); return Ok(End::Done(t)); }
-                if says && claim.is_none() { prompt.push_str(&over(&t)); doubt = Some(t); } else {
+                // Not every game says it in words. With the end told four times, each after a new look and with no move of
+                // its own in between, it is one: the next move would begin another game.
+                if says && !keeps && !acted && early >= 3 { live.halt(); return Ok(End::Done(t)); }
+                if says && claim.is_none() { early += 1; prompt.push_str(&over(&t)); doubt = Some(t); } else {
                     early += 1;
                     if early > 5 { live.halt(); return Ok(End::Over(format!("I stopped before the game was over. {t}"))); }
                     prompt.push_str("(Not the end: no words in the picture say who has won, so the game goes on, and you play it. Write your next move. If the board waits for the other side: wait turn.)\n");

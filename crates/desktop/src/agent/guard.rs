@@ -1366,10 +1366,27 @@ fn a_text_written_again_replaces_the_old_one() {
     assert!(once("rotate it once and flip it") && once("press it once") && !once("do it at once") && !once("once it is open, press play"));
 }
 
+/// Is there a number that says how many: "add 3 pens", "press it 4 times", "2x"? The one in a name is none: "add the
+/// Nexus 6 to the cart".
+fn quantity(request: &str) -> bool {
+    let w: Vec<&str> = words(request).collect();
+    let n = |s: &str| s.parse::<u32>().is_ok_and(|n| (2..=20).contains(&n));
+    w.iter().enumerate().any(|(i, x)| {
+        let times = x.strip_suffix('x').or_else(|| x.strip_prefix('x')).is_some_and(n);
+        times || n(x) && (i == 0 || matches!(w.get(i + 1), Some(&("times" | "x" | "of" | "pieces" | "copies")))
+            || matches!(w[i - 1], "add" | "buy" | "order" | "put" | "get" | "me" | "need" | "want" | "take" | "press" | "click" | "tap" | "hit" | "roll" | "and" | "with" | "by" | "to" | "it" | "them" | "quantity" | "all" | "first" | "next" | "last" | "x"))
+    })
+}
+#[test]
+fn a_number_in_a_name_is_no_quantity() {
+    for r in ["go to demoblaze.com and add the nexus 6 to the cart", "add a raspberry pi 5 to my cart", "put the iphone 6 in the basket", "add the window seat of row 4 cushion"] { assert!(!again(r), "{r}"); }
+    for r in ["add 3 pens to my cart", "press it 4 times", "add 2 of them", "add the pen 2x", "change the quantity to 3", "add two pens", "add another one"] { assert!(again(r), "{r}"); }
+}
+
 /// Does the request want something more than once: "two of them", "twice", "3x"?
 pub fn again(request: &str) -> bool {
     let r = request.to_lowercase();
-    goes_on(request) || copies(request).is_some() || words(&r).any(|w| matches!(w, "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten" | "dozen" | "twice" | "both" | "couple" | "again" | "another" | "more" | "2" | "3" | "4" | "5" | "6" | "2x" | "3x" | "x2" | "x3"))
+    goes_on(request) || copies(request).is_some() || quantity(&r) || words(&r).any(|w| matches!(w, "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten" | "dozen" | "twice" | "both" | "couple" | "again" | "another" | "more"))
 }
 
 /// Do the elements already show the setting in the state the request asks for?
@@ -1541,9 +1558,19 @@ fn what_starts_with_a_search() {
 /// Whether the person asked to preview or be coached instead of having it done.
 pub fn wants_preview(request: &str) -> bool {
     let r = request.to_lowercase().replace('’', "'");
-    ["dry run", "dry-run", "preview", "guide me", "show me how", "teach me", "walk me through", "don't do it", "dont do it"]
+    let w: Vec<&str> = words(&r).collect();
+    // "In Preview", "open the Preview app": that is the name of a program.
+    let shown = w.iter().enumerate().any(|(i, x)| *x == "preview" && (w.get(i + 1) == Some(&"mode") || w.get(i + 1) != Some(&"app")
+        && !(i > 0 && matches!(w[i - 1], "in" | "with" | "using" | "use" | "open" | "launch" | "start" | "quit" | "close" | "from" | "into" | "via" | "to"))));
+    shown || ["dry run", "dry-run", "guide me", "show me how", "teach me", "walk me through", "don't do it", "dont do it"]
         .iter().any(|k| r.contains(k))
         || (r.contains("how do i ") || r.contains("how can i ")) && (r.contains("show me") || r.contains("guide"))
+}
+
+#[test]
+fn preview_is_a_program_too() {
+    for r in ["open the picture in preview, turn it and save it", "open preview", "quit the Preview app", "open a.pdf with Preview"] { assert!(!wants_preview(r), "{r}"); }
+    for r in ["preview the changes first", "do it in preview mode", "just a preview please", "show me how to rename a file", "dry run"] { assert!(wants_preview(r), "{r}"); }
 }
 
 pub(crate) fn pointing_words(request: &str) -> String {

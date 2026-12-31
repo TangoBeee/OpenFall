@@ -12,7 +12,7 @@ impl Page {
     }
 }
 #[derive(Default)]
-pub(super) struct Window { pub open: bool, pub page: Page, pub activity: Activity, busy: bool }
+pub(super) struct Window { pub open: bool, pub page: Page, pub activity: Activity, busy: bool, before: String }
 
 /// "Open Openfall settings", "show my Openfall activity": the page that is meant, when the sentence says nothing else.
 pub(super) fn wish(text: &str) -> Option<Page> {
@@ -43,6 +43,8 @@ pub(super) fn part(ui: &mut egui::Ui, name: impl Into<String>, add: impl FnOnce(
 impl Bar {
     pub(super) fn open_window(&mut self, page: Page) {
         (self.window.open, self.window.page) = (true, page);
+        // The answer to an earlier request does not belong to a setting.
+        self.window.before.clone_from(&self.result);
         self.extras.refresh();
         self.refresh_waiting();
         self.instructions_draft = crate::agent::instructions::load();
@@ -135,7 +137,7 @@ impl Bar {
                 part(ui, "Bar", |ui| { self.monitor_choice(ui); });
             }
         }
-        if self.window.page != Page::Activity && !self.result.is_empty() {
+        if self.window.page != Page::Activity && !self.result.is_empty() && self.result != self.window.before {
             ui.add_space(14.);
             ui.label(drawable(&ctx, &self.result));
         }

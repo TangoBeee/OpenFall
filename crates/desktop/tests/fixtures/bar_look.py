@@ -46,6 +46,15 @@ def place(title="Openfall", small=True):
     return next((f for f in found if (f[2] < 600) == small), None)
 
 
+def here():
+    """Where the island is. While it changes its size it can be away for a moment."""
+    for _ in range(20):
+        if at := place():
+            return at
+        time.sleep(0.1)
+    raise RuntimeError("the island is gone")
+
+
 def click(x, y):
     if WINDOWS:
         mouse.click(coords=(int(x), int(y)))
@@ -98,8 +107,11 @@ class Look:
     def until(self, what, check, seconds=15):
         end = time.time() + seconds
         while time.time() < end:
-            if check():
-                return True
+            try:
+                if check():
+                    return True
+            except (TypeError, ValueError):  # In this moment there is no window, or half a file.
+                pass
             time.sleep(0.1)
         self.wrong.append(f"{what}: {place()}")
         self.picture("wrong-" + what.replace(" ", "-"))
@@ -147,14 +159,14 @@ def hears():
 def middle():
     """Into the field: the first click opens it when it is closed."""
     for _ in range(2):
-        left, top, wide, _ = place()
+        left, top, wide, _ = here()
         click(left + wide / 2, top + 22)
         time.sleep(0.8)
 
 
 def microphone():
     """The button at the right end of the small island."""
-    left, top, wide, _ = place()
+    left, top, wide, _ = here()
     click(left + wide / 2 + 22, top + 22)
 
 
@@ -231,8 +243,10 @@ def watching(look, state, window):
     click(*window)
     write("violet sky")
     look.picture("watched")
+    look.until("does not reach the field", lambda: "violet" in json.loads(state.read_text(encoding="utf-8"))["text"])
     ask("stop watching")
-    look.until("nothing learned", lambda: place()[3] > 110, 30)
+    look.picture("stops-watching")
+    look.until("nothing learned", lambda: place()[3] > 130, 30)
     look.island("learned")
 
 
@@ -240,17 +254,18 @@ def speaking(look, state, window):
     microphone()
     look.until("no question about the speech model", lambda: place()[3] > 90)
     look.island("speech-model")
-    at = place()
-    click(at[0] + 62, at[1] + at[3] - 32)
+    at = here()
+    click(at[0] + 66, at[1] + 116)
     look.picture("speech-downloads", 1.5)
-    # Without words it shows only the island.
-    look.until("speech model does not come", lambda: place()[3] < 60, 240)
+    look.until("speech model does not come", lambda: any(p.stat().st_size > 50_000_000 for p in look.home.rglob("*.bin")), 240)
+    time.sleep(3)
     look.island("listens")
     if not hears():
         print("NOT TRIED: hearing and typing by voice, this computer has no microphone")
         return
+    before = here()[3]
     say("Openfall. What is twelve times nine?")
-    look.until("does not hear", lambda: place()[3] > 70, 40)
+    look.until("does not hear", lambda: place()[3] > before + 20, 40)
     look.island("heard")
     microphone()
     click(*window)
@@ -273,12 +288,12 @@ def run(program, look):
         print(subprocess.run([program, "agents"], env=env, capture_output=True, text=True, timeout=60).stdout[:6000])
         with open(look.folder / "said.txt", "w") as said:
             process = subprocess.Popen([program], env=env, stdout=said, stderr=said)
-        look.app = process.pid
+        look.app, look.home = process.pid, Path(home)
         try:
             if not look.until("no window", place, 30):
                 return
             inside = place(title, True) or place(title, False)
-            window = (inside[0] + inside[2] / 2, inside[1] + inside[3] / 2) if inside else (300, 500)
+            window = (inside[0] + 60, inside[1] + 11) if inside else (300, 500)
             for step in (welcome, everyday, settings, recording, lambda l: watching(l, state, window), lambda l: speaking(l, state, window)):
                 try:
                     step(look)

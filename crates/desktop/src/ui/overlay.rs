@@ -639,6 +639,23 @@ impl eframe::App for Overlay {
     }
 }
 
+/// A window manager gives a new window the keyboard and lays a frame around it that catches clicks. This one it never sees.
+/// The window is not shown yet, only then this counts.
+#[cfg(target_os = "linux")]
+fn leave_alone(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::{connection::Connection, protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt}};
+    let window = match cc.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Xlib(w)) => w.window as u32,
+        Ok(RawWindowHandle::Xcb(w)) => w.window.get(),
+        _ => return,
+    };
+    if let Ok((c, _)) = x11rb::connect(None) {
+        if let Ok(done) = c.change_window_attributes(window, &ChangeWindowAttributesAux::new().override_redirect(1)) { let _ = done.check(); }
+        let _ = c.flush();
+    }
+}
+
 pub fn run() -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     let pace = if crate::platform::rhythm::slow() { 450 } else { 120 };
@@ -649,8 +666,6 @@ pub fn run() -> Result<(), String> {
         .with_mouse_passthrough(true)
         .with_always_on_top()
         .with_active(false)
-        // On Linux only a window of this kind does not take the keyboard from the app that is used.
-        .with_window_type(egui::X11WindowType::Notification)
         .with_taskbar(false)
         .with_resizable(false)
         .with_position([0., 0.])
@@ -659,6 +674,8 @@ pub fn run() -> Result<(), String> {
         TITLE,
         eframe::NativeOptions { viewport, event_loop_builder: super::event_loop(), ..Default::default() },
         Box::new(move |cc| {
+            #[cfg(target_os = "linux")]
+            leave_alone(cc);
             let ctx = cc.egui_ctx.clone();
             std::thread::spawn(move || {
                 for line in io::stdin().lock().lines().map_while(|l| l.ok()) {

@@ -118,7 +118,7 @@ impl Observer {
                 self.note_app(&app, window_kind.clone(), url);
                 let Some(ctrl) = focused else { return };
                 let role = ctrl.role.trim().to_lowercase();
-                let label = ctrl.label.trim().to_owned();
+                let label = named(&role, &ctrl.label);
                 if role.is_empty() && label.is_empty() && !ctrl.secure {
                     return;
                 }
@@ -166,7 +166,7 @@ impl Observer {
                 self.note_app(&app, window_kind.clone(), url);
                 self.flush_field();
                 let role = control.role.trim().to_lowercase();
-                let label = control.label.trim().to_owned();
+                let label = named(&role, &control.label);
                 let cref = make_control(&role, &label, control.secure);
                 if is_sensitive_control(&cref) {
                     self.events.push(RawEvent::AskMeHere { app, reason: "password or sensitive field".into() });
@@ -274,6 +274,12 @@ fn window_kind_for(app: &str, url: Option<&str>) -> WindowKind {
     } else {
         WindowKind::Normal
     }
+}
+
+/// A field without a name is one all the same: what was typed there belongs to the steps.
+fn named(role: &str, label: &str) -> String {
+    let label = label.trim();
+    if label.is_empty() && is_text_role(role) { "text field".into() } else { label.to_owned() }
 }
 
 fn is_text_role(role: &str) -> bool {
@@ -504,7 +510,9 @@ fn run_watch_loop<F: FnMut() -> Rules>(
         if action.click {
             let mut pt = Pt::default();
             if unsafe { GetCursorPos(&mut pt) } != 0 {
-                if let Some(el) = ui.as_ref().and_then(|u| u.element_from_point(Point::new(pt.x, pt.y)).ok()) {
+                if let Some(el) = ui.as_ref().and_then(|u| u.element_from_point(Point::new(pt.x, pt.y)).ok())
+                    // A click on the island is none in the app behind it.
+                    .filter(|el| el.get_process_id().is_ok_and(|p| p as u32 != std::process::id())) {
                     let control = read_el(&el, false);
                     obs.handle(WatchInput::Click { app: app.clone(), title: title.clone(), url: url.clone(), control }, rules);
                 }
@@ -975,6 +983,16 @@ mod tests {
         assert!(json.contains("Save"));
         assert!(json.contains("Export"));
         assert!(json.contains("ctrl+s"));
+    }
+
+    #[test]
+    fn what_is_typed_into_a_field_without_a_name_is_kept() {
+        let mut obs = Observer::default();
+        for text in ["", "violet", "violet sky"] {
+            let focused = Some(ControlSnap { role: "textfield".into(), text: Some(text.into()), ..Default::default() });
+            obs.handle(WatchInput::Focus { app: "Notes".into(), title: "Draft".into(), url: None, focused, wayland_focus_activates: false }, &Rules::default());
+        }
+        assert!(matches!(obs.finish().last(), Some(RawEvent::FieldText { text, .. }) if text == "violet sky"));
     }
 
     #[test]

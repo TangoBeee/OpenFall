@@ -210,7 +210,9 @@ impl<'a> Recorder<'a> {
                 control.role = clean_str(&control.role, 40).to_lowercase();
                 control.label = clean_str(&control.label, 120);
                 let text = clean_str(&text, 400);
-                if control.label.is_empty() || text.is_empty() { return None; }
+                if text.is_empty() { return None; }
+                // A field without a name is one all the same.
+                if control.label.is_empty() { control.label = "text field".into(); }
                 Some(RawEvent::FieldText { app, window_kind, control, text, private_window: false, secure_input: false })
             }
             RawEvent::FileChosen { app, path, private_window } => {
@@ -736,4 +738,13 @@ mod sensitivity_tests {
             assert!(looks_like_secret("1234", sens), "{sens} should trigger code check");
         }
     }
+}
+
+#[test]
+fn what_is_typed_into_a_field_without_a_name_is_a_step() {
+    let rules = Rules::default();
+    let mut all = Recorder::start(&rules);
+    let control = ControlRef { role: "textfield".into(), label: String::new(), place: ControlPlace::default(), secure: false };
+    all.push(RawEvent::FieldText { app: "Notes".into(), window_kind: WindowKind::Normal, control, text: "violet sky".into(), private_window: false, secure_input: false });
+    assert!(serde_json::to_string(all.events()).unwrap().contains("violet sky"));
 }

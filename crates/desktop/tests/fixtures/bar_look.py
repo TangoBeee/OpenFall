@@ -123,7 +123,7 @@ class Look:
             try:
                 if check():
                     return True
-            except (TypeError, ValueError):  # In this moment there is no window, or half a file.
+            except (TypeError, ValueError, OSError):  # In this moment there is no window, or half a file.
                 pass
             time.sleep(0.1)
         self.wrong.append(f"{what}: {place()}")
@@ -243,12 +243,9 @@ def settings(look):
 def recording(look):
     before = movies()
     ask("record my screen for 4 seconds")
-    look.island("records")
-    if look.until("no recording", lambda: movies() - before, 40):
-        time.sleep(2)
-        film = max(movies() - before, key=lambda p: p.stat().st_mtime)
-        if film.stat().st_size < 5000:
-            look.wrong.append(f"the recording has only {film.stat().st_size} bytes")
+    look.picture("records")  # On Windows the island is not in pictures while it records.
+    if look.until("no recording", lambda: any(p.stat().st_size > 5000 for p in movies() - before), 40):
+        time.sleep(4)  # The end of it is written, and what it says is there.
         look.island("recorded")
 
 
@@ -264,6 +261,10 @@ def watching(look, state, window, title):
     look.picture("stops-watching")
     look.until("nothing learned", lambda: place()[3] > 130, 30)
     look.island("learned")
+    left, top, _, high = here()
+    click(left + 242, top + high - 32)
+    look.until("what was typed is not learned", lambda: any("violet sky" in p.read_text(encoding="utf-8", errors="ignore") for p in look.home.glob("routines/*")))
+    look.picture("saved")
 
 
 def speaking(look, state, window, title):

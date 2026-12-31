@@ -560,6 +560,10 @@ pub(crate) fn turn_end_frames(partial: &str, finished_prob: Option<f64>) -> usiz
     (secs / 0.02).round().max(1.0) as usize
 }
 
+/// Nothing was said after the pause in which this was understood: the end of a sentence loses its quiet, so it is not longer then.
+#[cfg(any(test, all(feature = "mic", any(windows, target_os = "linux"))))]
+fn only_quiet_since(of: u64, much: usize, utterance: u64, whole: usize) -> bool { of == utterance && whole <= much }
+
 /// Coordinates `Gate` with an asynchronous end-of-turn judge and partial transcripts.
 /// Ignores stale judge results if speech resumed or a new utterance started.
 #[cfg(any(test, all(feature = "mic", any(windows, target_os = "linux"))))]
@@ -862,6 +866,8 @@ impl Worker {
             let start = || super::whisper::server::Server::start(&cli,&model,silero.as_deref());
             let mut server = start();
             let mut failed = Instant::now();
+            // What was understood in the last pause: whose, how much of it, and the words.
+            let mut said: Option<(u64, usize, String)> = None;
             while !tx_stop.load(Ordering::Relaxed) {
                 match job_rx.recv_timeout(std::time::Duration::from_millis(150)) {
                     Ok(mut job) => {
@@ -882,7 +888,8 @@ impl Worker {
                             server = start();
                             failed = Instant::now();
                         }
-                        let heard = server.as_mut().and_then(|s| s.hear(&job.samples,&tx_stop));
+                        let known = said.take().filter(|(of, much, _)| job.is_final && only_quiet_since(*of, *much, job.utterance_id, job.samples.len())).map(|(_, _, text)| text);
+                        let heard = known.or_else(|| server.as_mut().and_then(|s| s.hear(&job.samples,&tx_stop)));
                         if tx_stop.load(Ordering::Relaxed) { break; }
                         match heard.map(Ok).unwrap_or_else(|| {
                             if server.take().is_some() { failed = Instant::now(); }
@@ -890,6 +897,7 @@ impl Worker {
                         }) {
                             Ok(text) if !text.is_empty() => {
                                 if !job.is_final {
+                                    said = Some((job.utterance_id, job.samples.len(), text.clone()));
                                     let _ = partial_tx.send((job.utterance_id, text.clone()));
                                 }
                                 let ev = if let Some(number) = job.checked {
@@ -908,6 +916,7 @@ impl Worker {
                             }
                             _ => {}
                         }
+                        if job.is_final { if let Some(s) = &mut server { s.learn(&job.samples,&tx_stop); } }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -929,6 +938,23 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sentence_understood_in_its_pause_is_not_listened_to_again() {
+        use super::super::vad::GateEvent::{Pause, Utterance};
+        let voice = |frames: usize, level: i16| (0..frames * 320).map(|i| if i % 40 < 20 { level } else { -level }).collect::<Vec<i16>>();
+        for more in [false, true] {
+            let mut gate = TurnGate::default();
+            let mut audio = [voice(5, 0), voice(40, 4000), voice(14, 0)].concat();
+            if more { audio.extend(voice(12, 4000)); }
+            audio.extend(voice(40, 0));
+            let (mut pauses, mut whole) = (vec![], None);
+            for ev in gate.push(&audio, false, |_, _| {}) { match ev { Pause(s) => pauses.push(s.len()), Utterance(s) => whole = Some(s.len()), _ => {} } }
+            let id = gate.utterance_id();
+            assert_eq!(only_quiet_since(id, pauses[0], id, whole.unwrap()), !more);
+            assert!(!only_quiet_since(id + 1, pauses[0], id, whole.unwrap()));
+        }
+    }
 
     #[test]
     fn watchdog_recovers_from_unplug_silence_and_device_switch() {

@@ -1237,10 +1237,6 @@ impl MiniWindows {
                     close_now = true;
                     return;
                 }
-                vctx.set_visuals(match vctx.system_theme() {
-                    Some(egui::Theme::Light) => egui::Visuals::light(),
-                    _ => egui::Visuals::dark(),
-                });
                 egui::CentralPanel::default().show(vctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;

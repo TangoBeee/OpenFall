@@ -13,6 +13,7 @@ pub(crate) struct Hook { mid: f32, y: f32, up: bool }
 impl Hook {
     /// At the top middle of a screen, whose place is given in dots.
     pub(crate) fn top([x, y, w, _]: [f64; 4], scale: f32) -> Self { Self { mid: (x + w / 2.) as f32 / scale, y: y as f32 / scale + 6., up: false } }
+    pub(crate) fn lower(self, by: f32) -> Self { Self { y: self.y + by, ..self } }
     /// The window was at `was` and is to go to `to`. In the lower part of the screen it must not grow out of it.
     pub(crate) fn beside([x, y]: [f32; 2], was: Rect) -> Self {
         let up = y > was.top() + 1.;

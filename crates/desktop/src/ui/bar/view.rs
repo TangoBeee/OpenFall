@@ -1,7 +1,7 @@
 use super::*;
 
 impl eframe::App for Bar {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.request.is_none() { ctx.request_repaint_after(Duration::from_millis(500)); }
         #[cfg(windows)]
         if self.place_bar && std::env::var_os("OPENFALL_SHOWN").is_none() { crate::ui::overlay::exclude_window("Openfall"); }
@@ -16,6 +16,7 @@ impl eframe::App for Bar {
         if self.updating {
             egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(place::EDGE)).show(ctx, |ui| self.island(ui));
             self.fit(ctx, island::HIGH);
+            self.cut(ctx, frame);
             return;
         }
         self.poll_phone(ctx);
@@ -60,8 +61,10 @@ impl eframe::App for Bar {
             }).response.rect;
             self.fit(ctx, used.height());
         });
+        self.cut(ctx, frame);
         self.linked.show(ctx);
         self.show_window(ctx);
+        self.show_tour(ctx);
         self.show_background_cards(ctx);
         self.minis.show(ctx);
     }
@@ -108,6 +111,24 @@ impl Bar {
         ctx.request_repaint();
     }
 
+    /// Some graphics drivers paint what is transparent black. Windows cuts it off then, and clicks beside the island go through.
+    #[cfg(windows)]
+    fn cut(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle::Win32};
+        let k = ctx.pixels_per_point();
+        let parts: Vec<[i32; 5]> = island::covered(ctx).iter().map(|(r, round)| {
+            let r = *r * k;
+            // One more on each side: the soft edge stays where transparency works.
+            [r.left().floor() as i32 - 1, r.top().floor() as i32 - 1, r.right().ceil() as i32 + 1, r.bottom().ceil() as i32 + 1, (2. * round * k) as i32]
+        }).collect();
+        if parts.is_empty() || parts == self.cut { return; }
+        if let Ok(Win32(window)) = frame.window_handle().map(|h| h.as_raw()) {
+            if crate::ui::overlay::cut_window(window.hwnd.get(), &parts) { self.cut = parts; }
+        }
+    }
+    #[cfg(not(windows))]
+    fn cut(&mut self, ctx: &egui::Context, _: &eframe::Frame) { island::covered(ctx); }
+
     fn enrolling(&self) -> bool {
         #[cfg(feature = "mic")]
         { self.voice_enrollment.is_some() }
@@ -131,8 +152,8 @@ impl Bar {
             || self.enrolling() || self.notice().is_some() || self.has_answer()
     }
     /// The first words, and later on only as long as there is no AI and the field is open.
-    fn welcomes(&self) -> bool { !self.expanded && self.procs.is_empty() && !self.has_answer() && (self.welcome || self.typing && self.needs_ai()) }
-    fn welcomed(&mut self) {
+    fn welcomes(&self) -> bool { self.tour.is_none() && !self.expanded && self.procs.is_empty() && !self.has_answer() && (self.welcome || self.typing && self.needs_ai()) }
+    pub(super) fn welcomed(&mut self) {
         if std::mem::take(&mut self.welcome) { let _ = preference("practiced", true); }
     }
 
@@ -462,13 +483,8 @@ impl Bar {
     pub(super) fn shortcut_choice(&mut self, ui: &mut egui::Ui) {
         super::window::part(ui, "Shortcut", |ui| {
             let previous = self.shortcut;
-            egui::ComboBox::from_label("Summon shortcut")
-                .selected_text(self.shortcut)
-                .show_ui(ui, |ui| {
-                    for key in SHORTCUTS {
-                        ui.selectable_value(&mut self.shortcut, key, key);
-                    }
-                });
+            ui.weak("Opens Openfall in any app");
+            ui.horizontal_wrapped(|ui| for key in SHORTCUTS { controls::chip(ui, &mut self.shortcut, key, key.replace('-', " + ")); });
             if previous != self.shortcut {
                 self.save_failed = save_shortcut(self.shortcut).is_err();
                 if self.save_failed {
@@ -479,7 +495,7 @@ impl Bar {
                 ui.label("Could not save shortcut.");
             }
             ui.small(&self.summon.status);
-            if ui.checkbox(&mut self.resident, "Keep shortcut active after closing & at login").changed() {
+            if controls::switch(ui, &mut self.resident, "Always ready", "The shortcut works after closing Openfall and after the start of the computer").changed() {
                 let saved = preference("shortcut-after-quit", self.resident).is_ok()
                     && crate::ui::shortcut::set_autostart(self.resident).is_ok();
                 if !saved {
@@ -493,12 +509,12 @@ impl Bar {
 
     pub(super) fn typing_choice(&mut self, ui: &mut egui::Ui) {
         super::window::part(ui, "Type by voice", |ui| {
-            if ui.checkbox(&mut self.dictate,"Type by voice · Ctrl-Alt-Space").changed() {
+            if controls::switch(ui, &mut self.dictate, "Type by voice", "Hold Ctrl + Alt + Space in any app and speak").changed() {
                 if preference("dictation-off",!self.dictate).is_err() { self.dictate = !self.dictate; }
                 if !self.dictate && self.dictation.is_some() { self.stop_listening(); }
                 self.bind_typing();
             }
-            if ui.checkbox(&mut self.tidy,"Tidy up long dictation").on_hover_text("Send pieces over 40 words to the selected model for punctuation.").changed()
+            if controls::switch(ui, &mut self.tidy, "Tidy up long dictation", "Pieces over 40 words go to the chosen AI for punctuation").changed()
                 && preference("tidy-dictation",self.tidy).is_err() {
                 self.tidy = !self.tidy;
             }
@@ -517,43 +533,17 @@ impl Bar {
                 if entry["available"] != true {
                     continue;
                 }
-                if ui
-                    .selectable_value(
-                        &mut self.provider,
-                        id.into(),
-                        entry["name"].as_str().unwrap_or_default(),
-                    )
-                    .changed()
-                {
-                    self.model = if id == "ollama" {
-                        entry["models"][0]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned()
-                    } else {
-                        String::new()
-                    };
+                let name = entry["name"].as_str().unwrap_or_default();
+                if controls::row(ui, self.provider == id, name, "").clicked() && self.provider != id {
+                    self.provider = id.into();
+                    self.model = if id == "ollama" { entry["models"][0].as_str().unwrap_or_default().to_owned() } else { String::new() };
                 }
                 if self.provider == id {
-                    if id != "ollama" {
-                        ui.selectable_value(
-                            &mut self.model,
-                            String::new(),
-                            entry["usual"].as_str().map_or("Default".into(), |m| format!("Default ({m})")),
-                        );
-                    }
-                    for model in entry["models"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str())
-                    {
-                        ui.selectable_value(
-                            &mut self.model,
-                            model.to_owned(),
-                            model,
-                        );
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(8.);
+                        if id != "ollama" { controls::chip(ui, &mut self.model, String::new(), entry["usual"].as_str().map_or("Default".into(), |m| format!("Default ({m})"))); }
+                        for model in entry["models"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) { controls::chip(ui, &mut self.model, model.to_owned(), model); }
+                    });
                 }
             }
         }
@@ -604,19 +594,19 @@ impl Bar {
         use crate::ui::look::{Color, CursorSpeed, WordSize};
         super::window::part(ui, "Cursor and drawings", |ui| {
             let before = self.look;
-            ui.small("Colour");
+            ui.weak("Colour");
             ui.horizontal_wrapped(|ui| for c in Color::ALL {
-                ui.selectable_value(&mut self.look.color, c, c.label());
+                controls::chip(ui, &mut self.look.color, c, c.label());
             });
-            ui.separator();
-            ui.small("Words on screen");
+            ui.add_space(6.);
+            ui.weak("Words on screen");
             ui.horizontal_wrapped(|ui| for s in WordSize::ALL {
-                ui.selectable_value(&mut self.look.size, s, s.label());
+                controls::chip(ui, &mut self.look.size, s, s.label());
             });
-            ui.separator();
-            ui.small("Cursor speed");
+            ui.add_space(6.);
+            ui.weak("Cursor speed");
             ui.horizontal_wrapped(|ui| for sp in CursorSpeed::ALL {
-                ui.selectable_value(&mut self.look.speed, sp, sp.label());
+                controls::chip(ui, &mut self.look.speed, sp, sp.label());
             });
             if self.look != before {
                 if self.look.save().is_err() {

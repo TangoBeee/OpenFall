@@ -6,6 +6,10 @@ use super::{activity::{Activity, Press}, *};
 pub(super) enum Page { #[default] Activity, Agent, Voice, Look, Tasks, Memory, Tools, System }
 impl Page {
     const ALL: [(Page, &'static str); 8] = [(Page::Activity, "Activity"), (Page::Agent, "Agent"), (Page::Voice, "Voice"), (Page::Look, "Shortcut and look"), (Page::Tasks, "Tasks"), (Page::Memory, "Memory"), (Page::Tools, "Connections"), (Page::System, "Updates and bar")];
+    fn sign(self) -> controls::Sign {
+        use controls::Sign::*;
+        match self { Page::Activity => Bars, Page::Agent => Mind, Page::Voice => Voice, Page::Look => Keys, Page::Tasks => List, Page::Memory => Book, Page::Tools => Plug, Page::System => Gear }
+    }
 }
 #[derive(Default)]
 pub(super) struct Window { pub open: bool, pub page: Page, pub activity: Activity, busy: bool }
@@ -28,9 +32,9 @@ pub(super) fn wish(text: &str) -> Option<Page> {
 /// A part of a page: its name, and what belongs to it.
 pub(super) fn part(ui: &mut egui::Ui, name: impl Into<String>, add: impl FnOnce(&mut egui::Ui)) {
     let name = name.into();
-    ui.add_space(10.);
-    ui.strong(&name);
-    egui::Frame::group(ui.style()).inner_margin(12.).show(ui, |ui| {
+    ui.add_space(12.);
+    ui.label(egui::RichText::new(&name).size(12.5).weak());
+    controls::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.push_id(name, add);
     });
@@ -54,7 +58,7 @@ impl Bar {
         // A task that has just ended is in the log now.
         let busy = !self.procs.is_empty();
         if std::mem::replace(&mut self.window.busy, busy) && !busy { self.read_activity(); self.extras.refresh(); }
-        let builder = egui::ViewportBuilder::default().with_title("Openfall").with_inner_size([780., 580.]).with_min_inner_size([620., 400.]);
+        let builder = egui::ViewportBuilder::default().with_title("Openfall").with_inner_size([820., 620.]).with_min_inner_size([640., 420.]).with_icon(self.icon.clone());
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("openfall-window"), builder, |ctx, kind| {
             if ctx.input(|i| i.viewport().close_requested()) { self.window.open = false; }
             if kind == egui::ViewportClass::Embedded {
@@ -63,13 +67,18 @@ impl Bar {
                 self.window.open &= open;
                 return;
             }
-            egui::SidePanel::left("pages").resizable(false).exact_width(168.).show(ctx, |ui| {
-                ui.add_space(10.);
-                ui.spacing_mut().item_spacing.y = 4.;
-                ui.spacing_mut().button_padding = egui::vec2(10., 6.);
+            egui::SidePanel::left("pages").resizable(false).exact_width(196.).show_separator_line(false).frame(egui::Frame::new().fill(controls::SIDE).inner_margin(12.)).show(ctx, |ui| {
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    let (mark, _) = ui.allocate_exact_size(egui::vec2(36., 30.), egui::Sense::hover());
+                    island::bird(ui.painter(), mark.center(), 22., 0.);
+                    ui.label(egui::RichText::new("Openfall").size(16.).strong());
+                });
+                ui.add_space(8.);
+                ui.spacing_mut().item_spacing.y = 3.;
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| self.page_names(ui));
             });
-            egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(20.)).show(ctx, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(26, 22))).show(ctx, |ui| {
                 // Each page begins at its top.
                 egui::ScrollArea::vertical().id_salt(self.window.page as u8).auto_shrink(false).show(ui, |ui| self.page(ui));
             });
@@ -77,7 +86,7 @@ impl Bar {
     }
     fn page_names(&mut self, ui: &mut egui::Ui) {
         for (page, name) in Page::ALL {
-            if ui.selectable_label(self.window.page == page, name).clicked() && self.window.page != page { self.open_window(page); }
+            if controls::tab(ui, self.window.page == page, page.sign(), name).clicked() && self.window.page != page { self.open_window(page); }
         }
     }
     fn page(&mut self, ui: &mut egui::Ui) {
@@ -86,6 +95,8 @@ impl Bar {
         ui.visuals_mut().override_text_color = Some(egui::Color32::from_gray(if ui.visuals().dark_mode { 228 } else { 38 }));
         let free = self.procs.is_empty() && self.live.is_none() && !self.is_listening();
         let mut start = None;
+        ui.label(egui::RichText::new(Page::ALL.iter().find(|(p, _)| *p == self.window.page).map_or("", |(_, n)| *n)).size(24.));
+        ui.add_space(4.);
         match self.window.page {
             Page::Activity => match self.window.activity.show(ui, self.extras.memory_on, |t| drawable(&ctx, t)) {
                 Some(Press::Clear) => { crate::agent::diary::clear(); self.window.activity.open = None; self.read_activity(); }

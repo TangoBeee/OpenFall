@@ -118,7 +118,6 @@ struct Bar {
     linked: linked::Linked,
     events: mpsc::Receiver<Event>,
     send: mpsc::Sender<Event>,
-    practice: Option<usize>,
     preview: Option<String>,
     preview_at: Option<Instant>,
     setup: String,
@@ -177,6 +176,9 @@ struct Bar {
     had_keyboard: bool,
     /// Nothing was asked yet: a few words of welcome stand under the field.
     welcome: bool,
+    /// The step of the welcome that is open.
+    tour: Option<usize>,
+    icon: std::sync::Arc<egui::IconData>,
     /// Where the island hangs, and the size and place its window has got.
     home: Option<place::Hook>,
     hook: Option<place::Hook>,
@@ -193,6 +195,9 @@ struct Bar {
     result: String,
     /// Since when the tick is there that says it is done.
     ticked: Option<Instant>,
+    /// The parts of its window that are seen.
+    #[cfg(windows)]
+    cut: Vec<[i32; 5]>,
     tasks: Tasks,
     cards: crate::ui::cards::CardDeck,
     minis: mini::MiniWindows,
@@ -507,15 +512,17 @@ impl Bar {
         }
         #[cfg(target_os = "linux")]
         if super::kept_in_place() { return; }
+        // The question of an agent from outside stands under the island.
+        let low = if self.request.is_some() { 60. } else { 0. };
         match crate::ui::overlay::bar_monitor(&dir.join("bar-monitor"), selection) {
             Ok([x, y, w, h]) => {
-                self.home = Some(place::Hook::top([x, y, w, h], ctx.pixels_per_point()));
+                self.home = Some(place::Hook::top([x, y, w, h], ctx.pixels_per_point()).lower(low));
                 self.hook = self.home;
             }
             Err(e) if selection.is_some() => self.setup = e,
             Err(_) => {
                 // None was chosen: the first one there is.
-                self.home = crate::platform::displays().first().map(|(_, r)| place::Hook::top(*r, ctx.pixels_per_point()));
+                self.home = crate::platform::displays().first().map(|(_, r)| place::Hook::top(*r, ctx.pixels_per_point()).lower(low));
                 self.hook = self.home;
             }
         }
@@ -609,7 +616,7 @@ impl Bar {
             return;
         }
         let mut on = self.automatic;
-        if ui.checkbox(&mut on, "Automatic tasks").changed() {
+        if controls::switch(ui, &mut on, "Automatic tasks", "Saved tasks and events may start while Openfall is open").changed() {
             if on { self.offers_automatic = true; } else { self.set_automatic(false); }
         }
     }
@@ -767,7 +774,7 @@ impl Bar {
             return;
         }
         let mut on = self.auto;
-        if ui.checkbox(&mut on, "Auto mode: never ask").changed() {
+        if controls::switch(ui, &mut on, "Auto mode", "Never ask, just do it").changed() {
             if on { self.offers = true; } else { self.set_auto(false); }
         }
     }
@@ -788,23 +795,6 @@ impl Bar {
         });
     }
     fn seeing(&mut self, ui: &mut egui::Ui) {
-        if let Some(step) = self.practice {
-            ui.heading("Practice Notes");
-            ui.small("Local simulation · No files are changed.");
-            let notes = ["Try a request", "Empty draft", "Hello!", "Delete this note? · Hello!", "Denied · Hello!", "Allowed once · Note deleted"];
-            ui.label(notes[step]);
-            if step == 3 {
-                if ui.button("Deny").clicked() { self.practice = Some(4); }
-                if ui.button("Allow once").clicked() { self.practice = Some(5); }
-            } else if step < 3 && ui.button(["Open Practice Notes", "Type “Hello!”", "Delete practice note…"][step]).clicked() {
-                self.practice = Some(step+1);
-            }
-            if ui.button(if step >= 4 { "Finish" } else { "Skip practice" }).clicked() {
-                self.practice = None;
-                if preference("practiced", true).is_err() { ui.label("Could not save preference."); }
-            }
-            return;
-        }
         if let Some(text) = &self.preview {
             let close = ui.button("Close local preview").clicked();
             ui.monospace(text);
@@ -831,8 +821,8 @@ impl Bar {
             self.preview = Some("Switch to the target window within 3 seconds…".into());
             self.preview_at = Some(Instant::now() + Duration::from_secs(3));
         }
-        if ui.button("Practice").clicked() { self.practice = Some(0); }
-        if ui.checkbox(&mut self.checks, "Check uncertain actions with AI").changed() {
+        if ui.button("Show the welcome again").clicked() { (self.tour, self.window.open) = (Some(0), false); }
+        if controls::switch(ui, &mut self.checks, "Check uncertain actions with AI", "A second look before a step that could be the wrong one").changed() {
             if preference("checks-off", !self.checks).is_err() { self.checks = !self.checks; }
             self.drop_check();
             self.drop_warm();
@@ -879,7 +869,7 @@ impl Bar {
     }
     #[cfg(feature = "realtime")]
     fn extension(&mut self, ui: &mut egui::Ui) {
-        if ui.checkbox(&mut self.ext, "Use the extension").changed() {
+        if controls::switch(ui, &mut self.ext, "Use the extension", "Works in the tabs of your own browser").changed() {
             let targets = crate::browser::bridge::default_targets();
             let res = crate::browser::bridge::state_dir().and_then(|dir| {
                 if self.ext {
@@ -897,7 +887,7 @@ impl Bar {
         }
     }
     fn updates(&mut self, ui: &mut egui::Ui) {
-        if ui.checkbox(&mut self.updates, "Check for updates daily").changed() {
+        if controls::switch(ui, &mut self.updates, "Check for updates daily", "").changed() {
             if preference("updates-off", !self.updates).is_err() {
                 self.updates = !self.updates;
             } else if self.updates {
@@ -1199,7 +1189,6 @@ impl Bar {
         if text.trim().is_empty() {
             return;
         }
-        self.practice = None;
         self.keys.settled();
         self.drop_check();
         self.stop_phone();
@@ -1725,6 +1714,8 @@ fn drawable(ctx: &egui::Context, text: &str) -> String {
 
 mod view;
 mod island;
+mod controls;
+mod tour;
 mod place;
 mod movie;
 mod picture;
@@ -1796,7 +1787,8 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
         .with_always_on_top()
         .with_inner_size([island::WIDE + 2. * place::EDGE, island::HIGH + 2. * place::EDGE]);
     if review { viewport = viewport.with_position([32., 110.]); }
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("bar/icon.png")) { viewport = viewport.with_icon(icon); }
+    let icon = std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("bar/icon.png")).unwrap_or_default());
+    viewport = viewport.with_icon(icon.clone());
     eframe::run_native(
         "Openfall",
         eframe::NativeOptions {
@@ -1855,11 +1847,12 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 typing: !review && !summoned,
                 had_keyboard: false,
                 welcome: first,
+                tour: first.then_some(0),
+                icon,
                 home: None,
                 hook: None,
                 fitted: None,
                 said: None,
-                practice: None,
                 send, events, updates, auto,
                 offers: false,
                 automatic,
@@ -1912,6 +1905,8 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                     if !review { e.run_mode = crate::cli::memory::load_bar_mode(); }
                     e
                 },
+                #[cfg(windows)]
+                cut: vec![],
                 watch: watch::WatchUi::load(!review && dir.as_ref().is_some_and(|d| d.join("learn-by-watching").exists())),
                 #[cfg(feature = "mic")]
                 voice_print: if review { None } else { dir.as_deref().and_then(crate::voice::print::load) },
@@ -1920,7 +1915,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 #[cfg(feature = "mic")]
                 voice_notice: None,
                 voice_download: None,
-                place_bar: !review,
+                place_bar: true,
             }))
         }),
     )

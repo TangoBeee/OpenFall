@@ -196,7 +196,7 @@ impl Bar {
                 }
                 Err(reason) => {
                     self.result = reason;
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350.,160.)));
+                    ctx.request_repaint();
                     self.stop_listening();
                     return;
                 }

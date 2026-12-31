@@ -9,6 +9,9 @@ mod island;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "bar/place.rs"]
 mod place;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "bar/controls.rs"]
+mod controls;
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub(crate) mod overlay;
 pub mod look;

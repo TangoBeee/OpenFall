@@ -204,7 +204,7 @@ impl Linked {
                     Form::Join => {
                         ui.label("Paste the invitation from the computer.");
                         ui.text_edit_singleline(&mut self.room);
-                        ui.checkbox(&mut self.share, "Usually share what I ask Openfall to remember");
+                        super::controls::switch(ui, &mut self.share, "Usually share what I ask Openfall to remember", "");
                         ui.horizontal(|ui| {
                             if ui.button("Join").clicked() {
                                 let setup = json!({"room":self.room.trim(),"share":self.share});
@@ -219,7 +219,7 @@ impl Linked {
                         ui.text_edit_singleline(&mut self.address);
                         ui.label("Relay access key");
                         ui.add(egui::TextEdit::singleline(&mut self.access).password(true));
-                        ui.checkbox(&mut self.share, "Usually share what I ask Openfall to remember");
+                        super::controls::switch(ui, &mut self.share, "Usually share what I ask Openfall to remember", "");
                         ui.horizontal(|ui| {
                             if ui.button("Continue").clicked() {
                                 let setup = json!({"address":self.address.trim(),"access":self.access.trim(),"share":self.share});
@@ -249,7 +249,7 @@ impl Linked {
             }
             if let Some((action,id)) = grant { self.run(ctx, action, id); }
             if let Some(id) = remove { self.run(ctx, "remove-ui", id); }
-            if !linked { ui.checkbox(&mut self.share, "Usually share what I ask Openfall to remember"); }
+            if !linked { super::controls::switch(ui, &mut self.share, "Usually share what I ask Openfall to remember", ""); }
             if (!linked || admin) && ui.button("Link a device").clicked() {
                 let setup = if linked { "{}".into() } else { json!({"share":self.share}).to_string() };
                 self.run(ctx, "pair-ui", setup);
@@ -330,7 +330,7 @@ impl Bar {
                 let job = self.tasks.running.last().unwrap().id.clone();
                 self.linked.phone = Some((job.clone(),id.into(),msg["name"].as_str().unwrap_or("Phone").into()));
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350.,160.)));
+                ctx.request_repaint();
                 self.apply_cmds(commands);
                 if !self.procs.contains_key(&job) { self.linked.finish(&job,&End::Nothing); }
             } else if let Some((job,..)) = self.linked.phone.as_ref().filter(|(_,phone,_)| phone == id) {

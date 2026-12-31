@@ -65,6 +65,21 @@ fn pictures_of_all_states() {
     all.push(("answer", Shown { ..states().remove(0).1 }, ""));
     all.push(("question", Shown { ..states().remove(5).1 }, ""));
     all.push(("first", Shown { ..states().remove(1).1 }, ""));
+    for (i, name) in ["hello", "ai", "there"].into_iter().enumerate() {
+        page(&dir, name, font.clone(), &mut |ui| super::super::controls::scene(ui.painter(), Rect::from_min_size(pos2(20., 10.), vec2(360., 340.)), i, "Alt-Space", Some(3.3)));
+    }
+    page(&dir, "controls", font.clone(), &mut |ui| {
+        use super::super::controls::{self as c, Sign};
+        egui::Frame::new().fill(Color32::from_rgb(20, 20, 19)).inner_margin(12.).show(ui, |ui| ui.horizontal_top(|ui| {
+            ui.vertical(|ui| { ui.set_width(140.); for (i, (s, n)) in [(Sign::Bars, "Activity"), (Sign::Mind, "Agent"), (Sign::Voice, "Voice"), (Sign::Keys, "Shortcut"), (Sign::List, "Tasks"), (Sign::Book, "Memory"), (Sign::Plug, "Connections"), (Sign::Gear, "Updates")].into_iter().enumerate() { c::tab(ui, i == 1, s, n); } });
+            ui.vertical(|ui| { ui.set_width(250.); c::card().show(ui, |ui| {
+                c::switch(ui, &mut true, "Auto mode", "Never ask, just do it");
+                c::switch(ui, &mut false, "Learn by watching", "Say “watch me”, show it once, and it can do it again");
+                c::row(ui, true, "Codex", "With your own sign-in"); c::row(ui, false, "OpenAI", "Your API key");
+                ui.horizontal(|ui| { let mut now = 1; for (i, n) in ["Small", "Usual", "Large"].into_iter().enumerate() { c::chip(ui, &mut now, i, n); } });
+            }); });
+        }));
+    });
     for (name, s, draft) in all {
         let ctx = egui::Context::default();
         dress(&ctx, font.clone());
@@ -83,6 +98,20 @@ fn pictures_of_all_states() {
         }
         paper.write(&dir.join(format!("{name}.ppm")));
     }
+}
+
+fn page(dir: &std::path::Path, name: &str, font: Option<Vec<u8>>, add: &mut dyn FnMut(&mut Ui)) {
+    let ctx = egui::Context::default();
+    dress(&ctx, font);
+    ctx.set_pixels_per_point(2.);
+    let (mut paper, mut sheet) = (Paper::new(920, 720), Sheet::default());
+    for t in 0..3 {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460., 360.))), time: Some(1. + t as f64), ..Default::default() };
+        let out = ctx.run(input, |ctx| { egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(6.)).show(ctx, |ui| add(ui)); });
+        sheet.take(&out.textures_delta);
+        if t == 2 { for part in ctx.tessellate(out.shapes, 2.) { paper.draw(&part, &sheet, 2.); } }
+    }
+    paper.write(&dir.join(format!("{name}.ppm")));
 }
 
 /// The letters, as egui hands them out.

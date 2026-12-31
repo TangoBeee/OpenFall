@@ -30,9 +30,9 @@ def interact(pid):
         window.wait("visible", timeout=15)
         time.sleep(0.5)
         window.set_focus()
-        window.click_input(coords=(45, 16))
+        window.click_input(coords=(100, 32))
         time.sleep(1)
-        if window.rectangle().height() < 200 or not window.has_focus():
+        if window.rectangle().height() < 100 or not window.has_focus():
             raise RuntimeError("review did not expand")
         send_keys("{TAB}{TAB}{SPACE}", pause=0.25)
     else:
@@ -44,8 +44,9 @@ def interact(pid):
         window = xdo("search", "--sync", "--all", "--onlyvisible", "--pid", str(pid), "--name", "^Openfall$")
         time.sleep(0.5)
         xdo("windowfocus", "--sync", window)
-        xdo("mousemove", "--window", window, "45", "16", "click", "1")
+        xdo("mousemove", "--window", window, "100", "32", "click", "1")
         time.sleep(1)
-        if "380x260" not in xdo("getwindowgeometry", window) or xdo("getwindowfocus") != window:
+        high = int(xdo("getwindowgeometry", "--shell", window).split("HEIGHT=")[1].split()[0])
+        if high < 100 or xdo("getwindowfocus") != window:
             raise RuntimeError("review did not expand")
         xdo("key", "--delay", "250", "Tab", "Tab", "space")

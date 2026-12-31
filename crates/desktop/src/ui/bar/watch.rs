@@ -767,8 +767,7 @@ impl WatchUi {
         start_task: &mut Option<String>,
     ) {
         let mut on = self.enabled;
-        if ui
-            .checkbox(&mut on, "Learn by watching")
+        if super::controls::switch(ui, &mut on, "Learn by watching", "Say “watch me”, show it once, and it can do it again")
             .on_hover_text("Off by default. When on, say “watch me” to teach Openfall a routine.")
             .changed()
         {

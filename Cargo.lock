@@ -2921,6 +2921,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "openfall-link",
  "pdf-extract",
+ "raw-window-handle",
  "ring",
  "rquickjs",
  "rten",

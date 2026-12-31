@@ -31,6 +31,34 @@ pub(super) fn exclude_window(title: &str) -> bool {
     hwnd != 0 && unsafe { SetWindowDisplayAffinity(hwnd, 0x11) != 0 }
 }
 
+/// Leaves of a window only these places: left, top, right, bottom, and how round.
+#[cfg(windows)]
+pub(super) fn cut_window(hwnd: isize, parts: &[[i32; 5]]) -> bool {
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> isize;
+        fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> isize;
+        fn CombineRgn(to: isize, a: isize, b: isize, how: i32) -> i32;
+        fn DeleteObject(what: isize) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowRgn(hwnd: isize, region: isize, redraw: i32) -> i32;
+    }
+    unsafe {
+        let all = CreateRectRgn(0, 0, 0, 0);
+        for [l, t, r, b, round] in parts {
+            let part = CreateRoundRectRgn(*l, *t, *r + 1, *b + 1, *round, *round);
+            CombineRgn(all, all, part, 2);
+            DeleteObject(part);
+        }
+        // From here on the region belongs to the window.
+        let done = SetWindowRgn(hwnd, all, 1) != 0;
+        if !done { DeleteObject(all); }
+        done
+    }
+}
+
 struct Step {
     id: u64,
     text: String,

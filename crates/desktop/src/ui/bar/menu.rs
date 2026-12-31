@@ -82,7 +82,7 @@ impl MenuExtras {
     pub(super) fn draw_memory(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
         part(ui, "Memory", |ui| {
             let mut on = self.memory_on;
-            if ui.checkbox(&mut on, "Remember between tasks").changed() {
+            if super::controls::switch(ui, &mut on, "Remember between tasks", "").changed() {
                 let mut mem = Memory::load();
                 mem.turn(on);
                 if !on {
@@ -99,9 +99,9 @@ impl MenuExtras {
     pub(super) fn draw_preview_mode(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
         part(ui, "On a request, Openfall", |ui| {
             let before = self.run_mode;
-            ui.selectable_value(&mut self.run_mode, Mode::Run, "Does it");
-            ui.selectable_value(&mut self.run_mode, Mode::DryRun, "Only says what it would do");
-            ui.selectable_value(&mut self.run_mode, Mode::Guide, "Shows me how");
+            for (mode, name) in [(Mode::Run, "Does it"), (Mode::DryRun, "Only says what it would do"), (Mode::Guide, "Shows me how")] {
+                if super::controls::row(ui, self.run_mode == mode, name, "").clicked() { self.run_mode = mode; }
+            }
             if self.run_mode != before {
                 if cli_mem::save_bar_mode(self.run_mode).is_err() {
                     self.run_mode = before;
@@ -151,7 +151,7 @@ impl MenuExtras {
     pub(super) fn draw_external_tools(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
         part(ui, "Tools from others (MCP)", |ui| {
             let mut on = self.tools.enabled;
-            if ui.checkbox(&mut on, "Enable external tools").changed() {
+            if super::controls::switch(ui, &mut on, "Enable external tools", "").changed() {
                 if let Some(path) = config_path() {
                     match set_tools_enabled_in(&path, on) {
                         Ok(cfg) => {
@@ -207,14 +207,14 @@ impl MenuExtras {
             ui.separator();
             ui.small("Add external tool");
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tool_https, false, "Local (stdio)");
-                ui.selectable_value(&mut self.tool_https, true, "Remote (https://)");
+                super::controls::chip(ui, &mut self.tool_https, false, "Local (stdio)");
+                super::controls::chip(ui, &mut self.tool_https, true, "Remote (https://)");
             });
             ui.add(egui::TextEdit::singleline(&mut self.tool_name).desired_width(210.).hint_text("Name (e.g. calendar)"));
             let hint = if self.tool_https { "https://..." } else { "Command path" };
             ui.add(egui::TextEdit::singleline(&mut self.tool_target).desired_width(210.).hint_text(hint));
             ui.add(egui::TextEdit::singleline(&mut self.tool_secret_env).desired_width(210.).hint_text("Secret env var (optional)"));
-            ui.checkbox(&mut self.tool_readonly, "Read-only");
+            super::controls::switch(ui, &mut self.tool_readonly, "Read-only", "It may look, but change nothing");
             if ui.button("Add").clicked() {
                 if let Some(path) = config_path() {
                     match add_tool_in(&path, &self.tool_name, self.tool_https, &self.tool_target, &self.tool_secret_env, self.tool_readonly) {

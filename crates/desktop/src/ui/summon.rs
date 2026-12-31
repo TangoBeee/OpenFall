@@ -164,26 +164,33 @@ mod worker {
         let first = setup.min_keycode;
         let keys = c.get_keyboard_mapping(first, setup.max_keycode - first + 1).map_err(|_| BUSY.to_owned())?.reply().map_err(|_| BUSY.to_owned())?;
         let space = keys.keysyms.chunks(keys.keysyms_per_keycode.max(1) as usize).position(|row| row[0] == 32).ok_or_else(|| BUSY.to_owned())? as u8 + first;
+        let root = setup.roots[i].root;
         for lock in [0, 2, 16, 18] {
-            c.grab_key(false, setup.roots[i].root, ModMask::from(mods | lock), space, GrabMode::ASYNC, GrabMode::ASYNC)
+            c.grab_key(false, root, ModMask::from(mods | lock), space, GrabMode::ASYNC, GrabMode::ASYNC)
                 .map_err(|_| BUSY.to_owned())?.check().map_err(|_| BUSY.to_owned())?;
         }
         let mut down = false;
         Ok((Box::new(move || {
+            if down {
+                let keys = c.query_keymap().map_err(|_| ())?.reply().map_err(|_| ())?.keys;
+                if keys[space as usize / 8] & (1 << (space % 8)) != 0 { return Ok(None); }
+                down = false;
+                for lock in [0, 2, 16, 18] {
+                    c.grab_key(false, root, ModMask::from(mods | lock), space, GrabMode::ASYNC, GrabMode::ASYNC).map_err(|_| ())?.check().map_err(|_| ())?;
+                }
+                while c.poll_for_event().map_err(|_| ())?.is_some() {}
+                return Ok(Some(false));
+            }
             while let Some(event) = c.poll_for_event().map_err(|_| ())? {
-                match event {
-                    Event::KeyPress(e) if e.detail == space && !down => {
-                        down = true;
-                        return Ok(Some(true));
+                if matches!(event, Event::KeyPress(e) if e.detail == space) {
+                    // As long as the key is ours the field in the app has no focus, and nothing can be typed into it by voice.
+                    // The key that repeats would take it again.
+                    for lock in [0, 2, 16, 18] {
+                        c.ungrab_key(space, root, ModMask::from(mods | lock)).map_err(|_| ())?;
                     }
-                    Event::KeyRelease(e) if e.detail == space && down => {
-                        let keys = c.query_keymap().map_err(|_| ())?.reply().map_err(|_| ())?.keys;
-                        if keys[space as usize / 8] & (1 << (space % 8)) == 0 {
-                            down = false;
-                            return Ok(Some(false));
-                        }
-                    }
-                    _ => {}
+                    c.ungrab_keyboard(x11rb::CURRENT_TIME).map_err(|_| ())?.check().map_err(|_| ())?;
+                    down = true;
+                    return Ok(Some(true));
                 }
             }
             Ok(None)

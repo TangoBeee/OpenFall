@@ -501,6 +501,20 @@ fn listen(last: std::sync::Weak<Mutex<Theirs>>) -> std::result::Result<(), Box<d
     Ok(())
 }
 
+/// Words that are typed while Ctrl or Alt is held for typing by voice would be shortcuts.
+pub(super) fn hands_off() {
+    use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
+    let Ok((c, screen)) = x11rb::connect(None) else { return };
+    let root = c.setup().roots[screen].root;
+    let began = std::time::Instant::now();
+    // Control, Alt and Super.
+    while began.elapsed().as_secs() < 120
+        && c.query_pointer(root).ok().and_then(|q| q.reply().ok()).is_some_and(|p| u16::from(p.mask) & (4 | 8 | 64) != 0)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 pub fn pointer_position() -> Option<(i32, i32)> {
     let (c, screen) = x11rb::connect(None).ok()?;
     let p = c.query_pointer(c.setup().roots[screen].root).ok()?.reply().ok()?;

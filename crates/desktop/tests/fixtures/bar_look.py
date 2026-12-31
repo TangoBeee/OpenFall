@@ -75,6 +75,18 @@ def forward(title):
         time.sleep(0.8)
 
 
+def aside(title):
+    """The test window beside the island: a card of it over the field would take the click."""
+    if WINDOWS:
+        window = win32gui.FindWindow(None, title)
+        left, top, right, bottom = win32gui.GetWindowRect(window)
+        win32gui.MoveWindow(window, 10, 360, right - left, bottom - top, True)
+    else:
+        for window in tool("search", "--onlyvisible", "--name", f"^{title}$").split():
+            tool("windowmove", window, 10, 360)
+    time.sleep(0.8)
+
+
 def write(text):
     if WINDOWS:
         keyboard.send_keys(text, with_spaces=True, pause=0.02)
@@ -315,6 +327,7 @@ def run(program, look):
         try:
             if not look.until("no window", place, 30):
                 return
+            aside(title)
             inside = place(title, True) or place(title, False)
             window = (inside[0] + 60, inside[1] + 11) if inside else (300, 500)
             for step in (welcome, everyday, settings, recording, lambda l: watching(l, state, window, title), lambda l: speaking(l, state, window, title)):

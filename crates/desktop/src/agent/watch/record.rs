@@ -257,6 +257,13 @@ impl<'a> Recorder<'a> {
             ) if a1 == a2 && u1 == u2 => {
                 return;
             }
+            // An app that was only passed on the way to the next one is no step.
+            (
+                Some(RawEvent::SwitchApp { app: a1, url: None, .. }),
+                RawEvent::SwitchApp { app: a2, .. },
+            ) if a1 != a2 => {
+                self.events.pop();
+            }
             // Consecutive AskMeHere with the same reason coalesce.
             (
                 Some(RawEvent::AskMeHere { reason: r1, .. }),
@@ -738,6 +745,16 @@ mod sensitivity_tests {
             assert!(looks_like_secret("1234", sens), "{sens} should trigger code check");
         }
     }
+}
+
+#[test]
+fn an_app_that_is_only_passed_is_no_step() {
+    let rules = Rules::default();
+    let mut all = Recorder::start(&rules);
+    for app in ["Explorer", "Notes"] {
+        all.push(RawEvent::SwitchApp { app: app.into(), window_kind: WindowKind::Normal, url: None, private_window: false });
+    }
+    assert!(matches!(all.events(), [RawEvent::SwitchApp { app, .. }] if app == "Notes"));
 }
 
 #[test]

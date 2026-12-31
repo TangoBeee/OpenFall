@@ -312,6 +312,7 @@ impl Desktop for Native {
         self.bring_into_view(want, nth)
     }
     fn dictation_keys(&mut self, field: Option<usize>, words: &str, erase: usize) -> Result<usize> {
+        if field.is_some() && !crate::platform::wayland() { x11::hands_off(); }
         let _turn = crate::engine::acting_lock::focus(false)?;
         self.confirm_identity()?;
         let id = self.voice_field().ok_or("Typing unavailable")?;
@@ -342,6 +343,7 @@ impl Desktop for Native {
         self.format_at(field, range)
     }
     fn replace_selection(&mut self, field: &crate::engine::session::FocusedText, with: &str, method: crate::engine::session::Replacement) -> Result<bool> {
+        if method == crate::engine::session::Replacement::Dictation && !crate::platform::wayland() { x11::hands_off(); }
         let _turn = crate::engine::acting_lock::focus(false)?;
         self.confirm_identity()?;
         if self.focused_text_state().as_ref() != Some(field) {

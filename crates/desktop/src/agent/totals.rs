@@ -21,6 +21,22 @@ fn asks(request: &str) -> bool {
     r.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "total" | "totals" | "sum" | "sums" | "add" | "most" | "least" | "highest" | "lowest" | "biggest" | "smallest" | "largest" | "best" | "worst" | "top" | "overall" | "altogether" | "average" | "spent" | "spend" | "earned" | "much" | "per" | "by"))
 }
 
+/// A count that only ever goes up from one day to the next, such as a meter: what lies between two rows is what
+/// was used, and a sum over it says nothing.
+fn steps(head: &[String], rows: &[Vec<String>], s: usize) -> Option<String> {
+    let day = |t: &str| t.len() > 5 && t.chars().filter(|c| c.is_ascii_digit()).count() > 3 && t.chars().all(|c| c.is_ascii_digit() || "-./: T".contains(c));
+    let g = (0..head.len()).find(|g| *g != s && rows.iter().all(|r| day(&r[*g])))?;
+    let all: Vec<f64> = rows.iter().map(|r| number(&r[s])).collect::<Option<_>>()?;
+    // Small numbers may go up by chance; a count that runs is large beside its steps.
+    let most = all.windows(2).map(|w| w[1] - w[0]).fold(0., f64::max);
+    if all.windows(2).any(|w| w[1] < w[0]) || most <= 0. || most * 3. > all[0] { return None; }
+    let mut each: Vec<(usize, f64)> = all.windows(2).map(|w| w[1] - w[0]).enumerate().collect();
+    if each.len() > 24 { each.sort_by(|a, b| b.1.total_cmp(&a.1)); each.truncate(8); }
+    let top = each.iter().fold(each[0], |a, b| if b.1 > a.1 { *b } else { a });
+    let say = |(i, n): (usize, f64)| format!("from {} to {}: {}", rows[i][g], rows[i + 1][g], plain(n));
+    Some(format!("{} only goes up, so it is a running count, and what came in between is the difference to the next row: {}; the most {}; in all {}", head[s], each.iter().map(|e| say(*e)).collect::<Vec<_>>().join(", "), say(top), plain(all[all.len() - 1] - all[0])))
+}
+
 /// The sums of a table, for each group that stands in more than one row, and over all.
 pub fn told(request: &str, text: &str) -> Option<String> {
     if !asks(request) { return None; }
@@ -35,6 +51,7 @@ pub fn told(request: &str, text: &str) -> Option<String> {
     let mut out = vec![];
     for s in sums {
         let of = |r: &Vec<String>| number(&r[s]).unwrap_or(0.);
+        if let Some(said) = steps(&head, &rows, s) { out.push(said); continue; }
         out.push(format!("{} over all {} rows: {}", head[s], rows.len(), plain(rows.iter().map(of).sum())));
         for g in (0..head.len()).filter(|g| *g != s && !rows.iter().all(|r| number(&r[*g]).is_some())).take(3) {
             let mut all: Vec<(&str, f64, usize)> = vec![];
@@ -48,6 +65,15 @@ pub fn told(request: &str, text: &str) -> Option<String> {
         }
     }
     (!out.is_empty()).then(|| format!("(Counted by code from this table: {}. Use these sums; one row may be only a part of a total.)", out.join("; ")))
+}
+
+#[test]
+fn a_running_count_is_told_by_its_steps() {
+    let t = "day,km\n2026-03-01,48210\n2026-04-01,48950\n2026-05-01,49105\n2026-06-01,50012\n";
+    let s = told("in which month did i drive the most?", t).unwrap();
+    assert!(s.contains("from 2026-03-01 to 2026-04-01: 740") && s.contains("the most from 2026-05-01 to 2026-06-01: 907") && s.contains("in all 1802") && !s.contains("over all"), "{s}");
+    // Sales that happen to rise are still added up.
+    assert!(told("the total?", "day,sales\n2026-03-01,10\n2026-04-01,20\n2026-05-01,35\n").unwrap().contains("over all 3 rows: 65"));
 }
 
 #[test]

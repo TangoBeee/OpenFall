@@ -144,6 +144,12 @@ impl Node {
         let t = text.trim().to_lowercase();
         !t.is_empty() && (told(&self.name.to_lowercase(), &t) || told(&self.value.to_lowercase(), &t))
     }
+    /// Is this a row or a cell without words of its own, and is the next thing in it?
+    pub fn only_holds(&self, next: &Node) -> bool {
+        matches!(self.role.as_str(), "row" | "cell" | "group") && self.name.trim().is_empty() && self.value.trim().is_empty()
+            && !(self.edit || self.focused || self.selected) && self.layer == next.layer
+            && self.rect.zip(next.rect).is_some_and(|(a, b)| b[0] >= a[0] - 1. && b[1] >= a[1] - 1. && b[0] + b[2] <= a[0] + a[2] + 1. && b[1] + b[3] <= a[1] + a[3] + 1.)
+    }
     fn same_view(&self, o: &Node) -> bool {
         self.same_contents(o) && self.focused == o.focused && self.selected == o.selected
     }
@@ -1961,6 +1967,10 @@ impl Session {
         let spelled = spelled(&self.nodes);
         let (squares, board) = self.board_row(&self.nodes).unzip();
         let shown: Vec<usize> = (0..self.nodes.len()).filter(|i| !Self::hidden(page, &self.nodes[*i]) && !spelled.get(i).is_some_and(Option::is_none) && !squares.as_ref().is_some_and(|s| s.contains(i))).collect();
+        // A long page: rows and cells that say nothing themselves only take the place of what is in them.
+        let shown = if shown.len() <= most { shown } else {
+            shown.into_iter().filter(|&i| !self.nodes.get(i + 1).is_some_and(|next| self.nodes[i].only_holds(next))).collect()
+        };
         let keep = worth(&shown.iter().map(|&i| &self.nodes[i]).collect::<Vec<_>>(), most);
         let near = follow::owners(&self.nodes);
         let tell = |&k: &usize| { let i = shown[k]; self.told_as(self.node_ids[i], &self.nodes[i], &near[i], spelled.get(&i)) };

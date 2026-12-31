@@ -63,7 +63,11 @@ impl Session {
     fn search_web(&mut self, what: &str, deep: bool, prefer_pages: bool, gate: &dyn Gate) -> Result<(String, Vec<String>)> {
         self.may_go_out(what)?;
         self.ask_to_look_up(what, gate)?;
-        let got = self.pages(&[search::address(what)], SEARCH, 1, gate)?.pop();
+        // They said where: a number of another site is not the one they asked for.
+        let on = navigation::looked_up_on(&self.user_request).filter(|_| !what.contains("site:"));
+        let there = |h: &Hit| on.as_ref().is_none_or(|on| search::site(&h.url) == on || search::site(&h.url).ends_with(&format!(".{on}")));
+        let words = on.as_ref().map_or_else(|| what.to_string(), |on| format!("{what} site:{on}"));
+        let got = self.pages(&[search::address(&words)], SEARCH, 1, gate)?.pop();
         let mut why = "It found nothing.".to_string();
         let mut source = String::new();
         let mut hits = match got {
@@ -75,6 +79,8 @@ impl Session {
             let got = self.pages(&[search::articles_address(what)], SEARCH, 1, gate)?.pop();
             if let Some(Ok(page)) = got { source = page.url; hits = search::articles(&page.body); }
         }
+        hits.retain(&there);
+        if let (true, Some(on)) = (hits.is_empty(), &on) { return Err(format!("Nothing was found on {on}, where they want it from. Open that page in the browser and read it there.")); }
         if hits.is_empty() { return Err(format!("Nothing came from the web: {why}")); }
         let mut out = search::told(&hits);
         let mut sites = vec![];
@@ -86,10 +92,11 @@ impl Session {
             let latin = |t: &str| t.chars().filter(|c| c.is_alphabetic() && *c < '\u{250}').count() * 2 >= t.chars().filter(|c| c.is_alphabetic()).count();
             let mut first: Vec<usize> = vec![];
             for (i, h) in self.found.hits.iter().enumerate().take(search::MOST) {
-                if first.len() < 3 && search::readable(&h.url) && first.iter().all(|j| search::site(&self.found.hits[*j].url) != search::site(&h.url)) && latin(what) == latin(&format!("{} {}", h.title, h.says)) { first.push(i); }
+                if first.len() < 3 && search::readable(&h.url) && (on.is_some() || first.iter().all(|j| search::site(&self.found.hits[*j].url) != search::site(&h.url))) && latin(what) == latin(&format!("{} {}", h.title, h.says)) { first.push(i); }
             }
             let urls: Vec<String> = first.iter().map(|i| self.found.hits[*i].url.clone()).collect();
-            let got = self.pages(&urls, Duration::from_millis(1300), 2, gate)?;
+            // Of one site all are read: its pages are not equally new.
+            let got = if on.is_some() { self.pages(&urls, Duration::from_millis(2200), 3, gate)? } else { self.pages(&urls, Duration::from_millis(1300), 2, gate)? };
             // What is new stands beside its date.
             let words = if crate::agent::guard::changes(what) { format!("{what} {}", chrono::Local::now().format("%b %B %-d %Y")) } else { what.to_string() };
             let read: Vec<_> = got.into_iter().enumerate().filter_map(|(i, g)| {
@@ -173,7 +180,7 @@ impl Session {
                 self.read_found(&picks[..picks.len().min(3)], gate)?
             }
             None if what.chars().all(|c| c.is_ascii_digit()) => return Err("There is no such number. First look for it with web \"a few words\".".into()),
-            None => self.site(&what, gate).unwrap_or_else(|| self.look_up(&what, false, gate))?,
+            None => self.site(&what, gate).unwrap_or_else(|| self.look_up(&what, navigation::looked_up_on(&self.user_request).is_some(), gate))?,
         };
         gate.check()?;
         Ok(json!({"verified": true, "output": crate::providers::redact::scrub(self.disclosure.mask(&out))}))

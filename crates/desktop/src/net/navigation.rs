@@ -269,10 +269,24 @@ pub fn named(text: &str) -> Vec<String> {
     (1..=3).flat_map(|n| words.windows(n).filter_map(|w| known(&w.concat())).collect::<Vec<_>>()).collect()
 }
 
+/// The site something is to be looked up on: "find it on Wikipedia", and not "the news on Tesla".
+pub fn looked_up_on(request: &str) -> Option<String> {
+    let text = request.to_ascii_lowercase();
+    let words: Vec<&str> = text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    (1..words.len()).filter(|i| matches!(words[i - 1], "on" | "from"))
+        .filter(|i| *i < 2 || !matches!(words[i - 2], "news" | "info" | "information" | "update" | "updates" | "latest" | "opinion" | "opinions" | "review" | "reviews" | "report" | "facts" | "data" | "article" | "articles" | "video" | "videos"))
+        .find_map(|i| (1..=3).rev().filter_map(|n| words.get(i..i + n)).find_map(|w| known(&w.concat())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_site_to_look_on() {
+        for r in ["look up the population of Malta on Wikipedia and write it down", "get it from wikipedia"] { assert_eq!(looked_up_on(r).as_deref(), Some("wikipedia.org"), "{r}"); }
+        for r in ["what is the news on Netflix", "how much is Netflix", "write it on the page", "wikipedia"] { assert_eq!(looked_up_on(r), None, "{r}"); }
+    }
     #[test]
     fn urls() {
         let u = normalize_url("https://Rust-Lang.org/learn?x=1#a").unwrap();

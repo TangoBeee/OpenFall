@@ -243,7 +243,7 @@ fn goes_on(rest: &str, here: &Here) -> bool {
 /// the last clause may be unfinished ("open swig…"), so it is never taken.
 pub fn split(text: &str, whole: bool, names: &dyn Names) -> Split {
     let show = super::guard::show_only(text);
-    if show || super::guard::wants_preview(text) || !whole && text.to_lowercase().contains("show me ") {
+    if show || super::guard::wants_preview(text) || whole && super::guard::gathers(text) || !whole && text.to_lowercase().contains("show me ") {
         return Split { done: vec![], rest: text.trim().to_string() };
     }
     // Speech so far ends at a word: "open chrome and" has said its separator already.

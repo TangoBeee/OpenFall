@@ -526,6 +526,13 @@ impl Session {
             if self.desk.attach(Some(browser)).is_err() { return Ok(None); }
             self.on_attached(gate)?;
         }
+        // They are in another app, and the last window of the browser is a private one. Nobody asked for that
+        // one: the page is opened as usual, and the browser takes a window that is not private.
+        if !here && !self.placed() && super::place::private_controls(&self.desk.read()?) {
+            self.let_go();
+            self.attached = false;
+            return Ok(None);
+        }
         let nodes = self.peek(gate)?;
         self.adopt(nodes);
         if self.private_place() {

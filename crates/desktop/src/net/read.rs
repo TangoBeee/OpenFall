@@ -128,6 +128,22 @@ fn hidden(tag: &str) -> bool {
         || ["display:none", "visibility:hidden", "opacity:0;", "font-size:0"].iter().any(|k| style.contains(k)) || style.ends_with("opacity:0")
 }
 
+/// A rating that is only drawn: `class="star-rating Five"`, or stars with a label for those who don't see them.
+fn stars(tag: &str) -> Option<String> {
+    if find(tag, "star").is_none() && find(tag, "rating").is_none() { return None; }
+    let low = |k: &str| attribute(tag, k).unwrap_or_default().to_lowercase();
+    let label = ["aria-label", "title", "alt"].iter().map(|k| low(k)).find(|l| l.contains("star") && l.contains(|c: char| c.is_ascii_digit()) && l.len() < 40);
+    if label.is_some() { return label; }
+    let class = low("class");
+    let words: Vec<&str> = class.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if !words.iter().any(|w| matches!(*w, "star" | "stars" | "rating" | "ratings")) { return None; }
+    let n = words.iter().find_map(|w| ["zero", "one", "two", "three", "four", "five"].iter().position(|k| k == w).map(|n| n.to_string()))
+        .or_else(|| words.windows(2).find(|p| matches!(p[0], "star" | "stars" | "rating") && p[1].len() == 1 && ("0"..="5").contains(&p[1])).map(|p| p[1].to_string()))?;
+    let half = words.windows(2).any(|p| p[0] == n && p[1] == "5");
+    let half = half && n != "5";
+    Some(format!("{n}{} star{}", if half { ".5" } else { "" }, if n == "1" && !half { "" } else { "s" }))
+}
+
 #[derive(Default)]
 struct Writer { lines: Vec<(bool, String, bool)>, line: String, space: bool, seam: bool, main: usize, link: usize, own: bool }
 impl Writer {
@@ -187,6 +203,8 @@ pub fn page(html: &str) -> Page {
     // The tag that is left out, and how many of its kind stand open in it.
     let mut skip: Option<(String, usize)> = None;
     let mut last = (String::new(), "");
+    // In a row that has a name of its own, a box within a cell begins no new line.
+    let mut row = false;
     for piece in pieces(html) {
         if let Some((name, open)) = &mut skip {
             match &piece {
@@ -207,19 +225,23 @@ pub fn page(html: &str) -> Page {
                 match n {
                     "meta" if about.is_empty() && attribute(tag, "name").or_else(|| attribute(tag, "property")).is_some_and(|k| matches!(k.as_str(), "description" | "og:description")) => about = attribute(tag, "content").unwrap_or_default(),
                     "main" | "article" => { w.end(); w.main += 1; }
-                    "td" | "th" => if !w.line.is_empty() { w.line.push_str(" | "); (w.space, w.seam) = (false, false); },
+                    "div" | "p" | "br" if row && w.line.len() < 120 => w.space = true,
+                    "td" | "th" => { row |= n == "th"; if !w.line.is_empty() { w.line.push_str(" | "); (w.space, w.seam) = (false, false); } },
                     "sup" => if w.line.ends_with(|c: char| c.is_ascii_digit()) { w.line.push('^'); },
                     "b" | "strong" | "i" | "em" | "a" | "sub" | "u" | "mark" | "font" | "wbr" | "bdi" | "code" | "s" | "script" | "style" | "noscript" | "iframe" | "title" | "textarea" => (),
                     "span" | "label" | "small" | "time" | "data" | "abbr" | "img" | "input" => w.seam = true,
-                    _ => w.end(),
+                    _ => { if matches!(n, "tr" | "table") { row = false; } w.end() }
                 }
+                if let Some(told) = stars(tag).filter(|t| !w.line.ends_with(t.as_str())) { w.space = true; w.add(&told); w.seam = true; }
                 last = (name, tag);
             }
             Piece::Close(name) => {
                 if name == "a" { w.link = 0; }
+                if matches!(name.as_str(), "tr" | "table") { row = false; }
                 match name.as_str() {
                     "main" | "article" => { w.end(); w.main = w.main.saturating_sub(1); }
                     "td" | "th" | "b" | "strong" | "i" | "em" | "a" | "sup" | "sub" | "u" | "mark" | "font" | "bdi" | "code" | "s" | "script" | "style" | "noscript" | "iframe" | "title" | "textarea" => (),
+                    "div" | "p" if row && w.line.len() < 120 => w.space = true,
                     "span" | "label" | "small" | "time" | "data" | "abbr" => w.seam = true,
                     _ => w.end(),
                 }
@@ -240,6 +262,12 @@ pub fn page(html: &str) -> Page {
     let mut lines: Vec<String> = all.into_iter().filter(|(main, _)| own < 400 || *main).map(|(_, l)| l).collect();
     let about = about.split_whitespace().collect::<Vec<_>>().join(" ");
     if about.len() > 20 && !lines.iter().any(|l| l.contains(&about)) { lines.insert(0, about); }
+    // "Population" and below it "• 2025 census | 588,254": the row alone does not say what it counts.
+    let mut over: Option<(usize, String)> = None;
+    for (i, l) in lines.iter_mut().enumerate() {
+        if l.starts_with('•') && l.contains(" | ") { if let Some((_, head)) = over.as_ref().filter(|(at, _)| i - at < 9) { *l = format!("{head} {l}"); } }
+        else { over = (!l.contains(" | ") && l.split_whitespace().count() < 6).then(|| (i, l.clone())); }
+    }
     lines.splice(0..0, told);
     Page { title, lines }
 }
@@ -289,7 +317,11 @@ pub fn fitting(lines: &[String], words: &str, most: usize) -> String {
     // A word that stands everywhere says little about where to look.
     let low: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
     let keys: Vec<(String, f64)> = keys(words).into_iter().map(|k| { let n = low.iter().filter(|l| l.contains(&k)).count(); (k, (1. + lines.len() as f64 / n.max(1) as f64).ln()) }).collect();
-    let mut best: Vec<(usize, f64)> = low.iter().enumerate().map(|(i, l)| (i, keys.iter().filter(|(k, _)| l.contains(k)).map(|(_, w)| w).sum::<f64>())).filter(|(_, s)| *s > 0.).collect();
+    let mut best: Vec<(usize, f64)> = low.iter().enumerate().map(|(i, l)| {
+        // A row of a table that is called so, with a number in it, is the answer more often than a sentence.
+        let row = l.split_once(" | ").filter(|(name, v)| name.len() < 60 && v.len() < 90 && v.contains(|c: char| c.is_ascii_digit())).map_or(0., |(name, _)| keys.iter().filter(|(k, _)| name.contains(k)).map(|(k, w)| w * 2. + if name.trim_start_matches('•').trim_start().starts_with(k.as_str()) { 12. } else { 0. }).fold(0., f64::max));
+        (i, keys.iter().filter(|(k, _)| l.contains(k)).map(|(_, w)| w).sum::<f64>() + row)
+    }).filter(|(_, s)| *s > 0.).collect();
     best.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     for (i, _) in best { for at in [Some(i), Some(i + 1), i.checked_sub(1), Some(i + 2)].into_iter().flatten().filter(|at| *at < lines.len()) { add(at, &mut left); } if left < 40 { break; } }
     let mut out = String::new();
@@ -319,6 +351,26 @@ mod tests {
         // Broken pages end, and lose as little as they can.
         for html in ["", "<", "<p", "text only", "<p>a<div hidden>b", "<a href='x>y</a>", "</p></div>z", "<!-- open", "<script>never closed", "<p a=\"<b>\">ok"] { let _ = page(html); }
         assert_eq!(page("<p a=\"<b>\">ok").lines, ["ok"]);
+    }
+    #[test]
+    #[ignore = "reads a page that was saved: PAGE and WORDS"]
+    fn a_saved_page_is_told() {
+        let html = std::fs::read_to_string(std::env::var("PAGE").unwrap()).unwrap();
+        println!("{}", fitting(&page(&html).lines, &std::env::var("WORDS").unwrap(), 1300));
+    }
+    #[test]
+    fn drawn_stars_are_told() {
+        let p = page(r#"<ol><li><p class="star-rating Five"><i class="icon-star"></i><i class="icon-star"></i></p><h3><a href="x">The Silkworm</a></h3><p>£23.05</p></li>
+            <li><h3>Pen</h3><span role="img" aria-label="4.5 out of 5 stars"></span></li><li><h3>Cup</h3><i class="a-star-3-5"></i></li><li class="start one">Go</li></ol>"#);
+        assert_eq!(p.lines, ["5 stars", "The Silkworm", "£23.05", "Pen", "4.5 out of 5 stars", "Cup", "3.5 stars", "Go"]);
+    }
+    #[test]
+    fn a_box_of_facts_says_what_its_rows_count() {
+        let html = format!("<table><tr><th colspan=2>Population</th></tr><tr><th><div>•<span>&nbsp;</span>2025<span> </span>census</div></th><td><span>588,254</span></td></tr><tr><th>• Density</th><td>1,860/km2</td></tr><tr><th>Capital</th><td>Valletta</td></tr></table>{}", "<p>The population of Malta grew, and people of Malta say the population of Malta will grow again next year as well.</p><p>More.</p>".repeat(40));
+        let p = page(&html);
+        assert_eq!(p.lines[1..4], ["Population • 2025 census | 588,254", "Population • Density | 1,860/km2", "Capital | Valletta"]);
+        let many: Vec<String> = std::iter::repeat_n("Something else that is long enough to fill the beginning of it all.".to_string(), 12).chain(p.lines).collect();
+        for words in ["population of Malta", "what is the population of Malta, from Wikipedia? Dec 31 2026"] { assert!(fitting(&many, words, 500).contains("588,254"), "{words}"); }
     }
     #[test]
     fn the_page_itself_counts_and_not_what_is_around_it() {

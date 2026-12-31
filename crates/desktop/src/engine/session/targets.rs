@@ -85,6 +85,10 @@ impl Session {
         let browser = crate::platform::is_browser(&self.app_name());
         self.nodes.iter().any(|n| n.edit && n.focused && !(browser && n.toolbar))
     }
+    /// Is the cursor in a text of its own app that something is written in already?
+    pub fn focused_holds_text(&self) -> bool {
+        self.writing() && !crate::platform::is_browser(&self.app_name()) && self.nodes.iter().any(|n| n.edit && n.focused && matches!(n.role.as_str(), "textarea" | "textbox" | "document") && !n.value.trim().is_empty())
+    }
     /// Text and selection range of the focused non-password field, when readable.
     pub fn focused_text(&mut self) -> Option<FocusedText> {
         if self.nodes.iter().any(|n| n.focused && n.role == "securefield") { return None; }

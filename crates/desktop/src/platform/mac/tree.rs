@@ -423,7 +423,10 @@ impl Native {
         for (_, web, n) in items.iter_mut() {
             n.toolbar = own_bar(browser, *web);
         }
-        let ranks: Vec<Rank> = items.iter().map(|(_, _, n)| Rank { layer: n.layer.is_some(), actionable: n.click || n.edit, enabled: n.enabled }).collect();
+        let ranks: Vec<Rank> = items.iter().enumerate().map(|(i, (_, _, n))| Rank {
+            layer: n.layer.is_some(), actionable: n.click || n.edit, enabled: n.enabled,
+            holder: items.get(i + 1).is_some_and(|(_, _, next)| n.only_holds(next)),
+        }).collect();
         let keep = select(&ranks, limit);
         if keep.len() < items.len() {
             info.truncated = true;

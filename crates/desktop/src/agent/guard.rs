@@ -192,6 +192,9 @@ pub fn each(request: &str) -> (Wants, bool) {
     let any = |k: &[&str]| k.iter().any(|k| r.contains(&format!(" {k} ")));
     let clearly = any(&["each", "every", "all of", "all the", "both", "sab", "saare", "sabhi", "सब", "सभी", "सारे"]);
     let several = clearly || any(&["all", "these", "those", "them", "everything", "the rest", "the others", "one by one", "links", "urls", "pages", "websites", "sites"]) || any(THINGS) || super::which::ids(request).len() > 1;
+    // "Look up this and that, and write both into a document": those two are what was found, not things that stand here.
+    let found = ["write", "put", "type", "note", "enter", "list", "paste", "copy", "save", "add"].iter().any(|v| ["both", "them", "all", "each", "everything"].iter().any(|t| ["down", "in", "into", "to", "on", "together"].iter().any(|i| r.contains(&format!(" {v} {t} {i} ")))));
+    if found && from_reading(request) && !any(THINGS) && !any(&["link", "links", "urls", "pages", "sites", "websites", "tabs", "these", "those"]) { return (Wants::No, false); }
     if !several || !clearly && any(&["any of", "any one", "one of", "cheapest", "best", "top", "compare", "find some", "find me some", "some good", "a few", "couple of"]) { return (Wants::No, false); }
     // "Look through these and tell me which one is about the login": each is read for that.
     if !clearly && any(&["which"]) && !any(&["read", "review", "check", "look at", "look through", "go through", "look into"]) { return (Wants::No, false); }
@@ -2019,6 +2022,58 @@ pub fn wants_new(request: &str) -> bool {
 pub fn opens_new(line: &str) -> bool {
     matches!(line.trim().to_lowercase().replace(' ', "").as_str(), "keycmd+n" | "keyctrl+n" | "keycommand+n" | "keycontrol+n")
 }
+/// A step that makes something new: that key, a menu command or a button that says so.
+pub fn makes_new(line: &str) -> bool {
+    let low = line.trim().to_lowercase();
+    opens_new(line) || (low.starts_with("menu") || low.starts_with("click")) && words(&low).any(|w| matches!(w, "new" | "blank" | "compose" | "create"))
+}
+/// Is something to be looked up, so that what is known by heart will not do?
+pub fn from_reading(request: &str) -> bool {
+    let low = format!(" {} ", words(&request.to_lowercase()).collect::<Vec<_>>().join(" "));
+    [" look up ", " look it up ", " look them up ", " looked up ", " find out ", " research ", " google "].iter().any(|k| low.contains(k)) || crate::net::navigation::looked_up_on(request).is_some()
+}
+/// Are facts looked up only to be written down somewhere else? Then no page has to be opened for them.
+pub fn gathers(request: &str) -> bool {
+    let low = format!(" {} ", words(&request.to_lowercase()).collect::<Vec<_>>().join(" "));
+    let any = |k: &[&str]| k.iter().any(|k| low.contains(&format!(" {k} ")));
+    from_reading(request) && any(&["write", "put", "note", "type", "make", "create", "save", "list"]) && any(&["document", "doc", "note", "notes", "file", "textedit", "notepad", "table", "sheet", "list", "word", "pages"]) && !any(&["open", "go to", "visit", "show", "screenshot", "copy"])
+}
+/// The numbers of a text that are too exact to be said by heart, and stand nowhere in what was read.
+pub fn by_heart(text: &str, read: &std::collections::HashSet<String>, request: &str) -> Vec<String> {
+    let asked = crate::net::read::numbers(request);
+    crate::net::read::numbers(text).into_iter().filter(|n| n.len() > 2 && !read.contains(n) && !asked.contains(n) && !n.parse::<u32>().is_ok_and(|y| (1900..2100).contains(&y))).collect()
+}
+/// Are figures to be read off a page or a window, and told? Sums and the like stand nowhere.
+pub fn reads_off(request: &str) -> bool {
+    let low = format!(" {} ", words(&request.to_lowercase()).collect::<Vec<_>>().join(" "));
+    let any = |k: &[&str]| k.iter().any(|k| low.contains(&format!(" {k} ")));
+    any(&["here", "this page", "this site", "this list", "this window", "on screen", "on the screen", "open", "go to", "visit"])
+        && any(&["points", "price", "prices", "cost", "costs", "votes", "stars", "comments", "views", "score", "scores", "how many", "how much", "downloads", "likes", "rating", "ratings", "reviews", "number", "numbers"])
+        && !any(&["total", "sum", "average", "altogether", "together", "in all", "difference", "convert", "percent", "count", "add", "more than", "calculate", "words"])
+}
+/// Is it asked for that something is kept in a file?
+pub fn keeps(request: &str) -> bool {
+    words(&request.to_lowercase()).any(|w| ["save", "saving", "export", "store", "keep", "file", "folder", "call", "name", "desktop", "documents", "pdf", "docx", "txt", "csv"].contains(&w) || w.starts_with("saved") || w.starts_with("called") || w.starts_with("named"))
+}
+/// A step that saves what stands in front.
+pub fn saves(line: &str) -> bool {
+    let low = line.trim().to_lowercase();
+    matches!(low.replace(' ', "").as_str(), "keycmd+s" | "keyctrl+s" | "keycommand+s" | "keycontrol+s") || low.starts_with("menu") && low.trim_end_matches(['"', '…', '.']).rsplit('>').next().is_some_and(|l| matches!(l.trim(), "save" | "save as"))
+}
+#[test]
+fn what_is_known_by_heart_is_not_looked_up() {
+    assert_eq!(each("look up the population of Iceland and of Malta on Wikipedia and write both into a new TextEdit document").0, Wants::No);
+    assert_ne!(each("look up the links in Ana's message and write them down").0, Wants::No);
+    let read = crate::net::read::numbers("Population 394,324 in 2026, area 103125").into_iter().collect();
+    assert!(gathers("look up the population of Malta on Wikipedia and write it into a new document") && !gathers("open Wikipedia and look up Malta") && !gathers("look up a pen on Amazon"));
+    assert!(from_reading("look up the population of Iceland") && from_reading("get it from wikipedia") && !from_reading("write a list of three fruits"));
+    assert_eq!(by_heart("Iceland: about 395,000 (2026)", &read, "look it up"), ["395000"]);
+    assert!(by_heart("Iceland: 394,324 (2026), 12 towns, 250 g", &read, "250 g").is_empty());
+    assert!(reads_off("open Hacker News and tell me the title and points of the top three stories") && reads_off("how many comments does the third story here have"));
+    assert!(!reads_off("what is the total price of the things here") && !reads_off("how many people live in Malta") && !reads_off("open the calculator"));
+    assert!(saves("key cmd+s") && saves("menu \"File > Save…\"") && !saves("menu \"File > New\"") && !saves("click \"Save\""));
+    assert!(keeps("write a list and save it") && keeps("in a new file called plan") && !keeps("make a small table in a new TextEdit document"));
+}
 /// Text for where the cursor is.
 pub fn types_on(line: &crate::engine::lines::Line) -> bool {
     matches!(line, crate::engine::lines::Line::Act { verb, target: None, .. } if verb == "type")
@@ -2027,6 +2082,7 @@ pub fn types_on(line: &crate::engine::lines::Line) -> bool {
 fn a_new_document_is_not_the_one_that_is_open() {
     for r in ["open textedit, make a new document and write a list", "create a new google doc about cats", "start a new blank page", "new note: buy milk"] { assert!(wants_new(r), "{r}"); }
     for r in ["write in the new document", "what is new in this file", "open a new tab", "add milk to the note"] { assert!(!wants_new(r), "{r}"); }
+    assert!(makes_new("menu \"File > New\"") && makes_new("click \"New note\"") && makes_new("key cmd+n") && !makes_new("type \"new\"") && !makes_new("open \"TextEdit\""));
     assert!(opens_new("key cmd+n") && opens_new("key Ctrl+N") && !opens_new("key cmd+t"));
 }
 /// A form that wants a resume, not just an address.
@@ -2480,6 +2536,17 @@ pub fn to_the_end(request: &str) -> bool {
     }
     plays && all && !several_games(request) && !enough_of_it(request)
 }
+/// How many moves of a game they want, where they say so: "about 15 moves".
+pub fn moves_asked(request: &str) -> Option<usize> {
+    let r = request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " ");
+    let w: Vec<&str> = r.split_whitespace().filter(|w| !matches!(*w, "more" | "other" | "further" | "quick")).collect();
+    let n = |s: &str| s.parse().ok().or_else(|| ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"].iter().position(|k| *k == s).map(|i| i + 1)).or((s == "twenty").then_some(20));
+    w.windows(2).filter(|p| matches!(p[1], "move" | "moves" | "swipe" | "swipes")).find_map(|p| n(p[0])).filter(|n| (1..1000).contains(n))
+}
+/// One move of a game that is played with keys.
+pub fn key_move(line: &str) -> bool {
+    line.trim().to_lowercase().strip_prefix("key ").is_some_and(|k| matches!(k.trim(), "left" | "right" | "up" | "down" | "w" | "a" | "s" | "d" | "space"))
+}
 /// Does it name a part of a game: one move, ten minutes?
 fn some_of_it(request: &str) -> bool {
     let r = request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " ");
@@ -2507,6 +2574,12 @@ pub fn shows_the_end(text: &str) -> bool {
      "вы выиграли", "вы проиграли", "ничья", "шах и мат", "जीत गए", "हार गए", "शह और मात", "チェックメイト", "체크메이트", "将死", "將死"].iter().any(|k| t.contains(k))
 }
 
+#[test]
+fn as_many_moves_as_they_say() {
+    assert_eq!(moves_asked("open 2048 and play for a bit, about 15 moves"), Some(15));
+    assert_eq!((moves_asked("make three more moves"), moves_asked("play one move"), moves_asked("play 2048"), moves_asked("play 2048 and win"), moves_asked("play for 5 minutes")), (Some(3), Some(1), None, None, None));
+    assert!(key_move("key left") && key_move("key W") && !key_move("key cmd+w") && !key_move("key enter") && !key_move("click 4"));
+}
 #[test]
 fn played_until_somebody_has_won() {
     for r in ["play a chess game with a bot", "Play with a bot on chess", "Keep playing.", "You play whatever?", "Open chess.com and play with it.", "play tic tac toe and win"] { assert!(to_the_end(r), "{r}"); }

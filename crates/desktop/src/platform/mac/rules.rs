@@ -168,19 +168,26 @@ pub(super) struct Rank {
     pub layer: bool,
     pub actionable: bool,
     pub enabled: bool,
+    /// Only holds the things that come after it, as the row of a table does.
+    pub holder: bool,
 }
 /// Which items survive the row cap, in output order. Dialog and menu items are
 /// never dropped for page content: layer, then enabled actionable, then disabled,
-/// then text. Layer items come out first; the rest keep reading order.
+/// then text, then what only holds other things. How the page begins is kept whole, text and all:
+/// the points of a story are as much asked for as its link. Layer items come out first; the rest
+/// keep reading order.
 pub(super) fn select(items: &[Rank], limit: usize) -> Vec<usize> {
-    let class = |r: &Rank| match (r.layer, r.actionable, r.enabled) {
+    let begins = items.iter().enumerate().filter(|(_, r)| !r.layer && !r.holder).map(|(i, _)| i).nth(limit / 3).unwrap_or(items.len());
+    let class = |i: usize| match (items[i].layer, items[i].holder, items[i].actionable, items[i].enabled) {
         (true, ..) => 0,
-        (_, true, true) => 1,
-        (_, true, false) => 2,
-        _ => 3,
+        (_, true, ..) => 5,
+        _ if i < begins => 1,
+        (_, _, true, true) => 2,
+        (_, _, true, false) => 3,
+        _ => 4,
     };
     let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by_key(|&i| (class(&items[i]), i));
+    order.sort_by_key(|&i| (class(i), i));
     order.truncate(limit);
     order.sort_by_key(|&i| (!items[i].layer, i));
     order
@@ -288,17 +295,22 @@ mod tests {
 
     #[test]
     fn cap_keeps_dialogs_then_enabled_then_disabled_then_text() {
-        let r = |layer, actionable, enabled| Rank { layer, actionable, enabled };
+        let r = |layer, actionable, enabled| Rank { layer, actionable, enabled, holder: false };
         let items = [
-            r(false, false, true), // 0 text
-            r(false, true, false), // 1 disabled
-            r(false, true, true),  // 2 enabled
-            r(true, false, true),  // 3 dialog text
-            r(false, true, true),  // 4 enabled
+            r(false, true, true),  // 0 how it begins
+            r(false, false, true), // 1 text
+            r(false, true, false), // 2 disabled
+            r(false, true, true),  // 3 enabled
+            r(true, false, true),  // 4 dialog text
+            r(false, true, true),  // 5 enabled
         ];
-        assert_eq!(select(&items, 3), [3, 2, 4]);
-        assert_eq!(select(&items, 4), [3, 1, 2, 4]);
-        assert_eq!(select(&items, 10), [3, 0, 1, 2, 4]);
+        assert_eq!(select(&items, 4), [4, 0, 3, 5]);
+        assert_eq!(select(&items, 5), [4, 0, 2, 3, 5]);
+        assert_eq!(select(&items, 10), [4, 0, 1, 2, 3, 5]);
+        // A long table: a row, its cell, a link and its text, again and again.
+        let table: Vec<Rank> = (0..400).map(|i| Rank { holder: i % 4 < 2, ..r(false, i % 4 != 3, true) }).collect();
+        let kept = select(&table, 90);
+        assert!(kept.iter().all(|i| i % 4 > 1) && (0..15).all(|k| kept.contains(&(4 * k + 3))), "{kept:?}");
     }
 
     #[test]

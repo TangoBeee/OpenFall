@@ -1068,6 +1068,18 @@ mod window_place {
     }
 
     #[test]
+    fn a_private_window_behind_is_left_alone() {
+        // In another app, and the last window of the browser is a private one: nobody asked for that one.
+        let (mut s,d) = setup();
+        d.borrow_mut().marked = true;
+        s.nodes.clear();
+        s.attached = false;
+        s.begin_place("open leaf.example and tell me what is new");
+        let _ = s.run(&Step::Goto { url:"https://leaf.example/".into(), app:Some("Leaf".into()) },&Allow);
+        assert_eq!((d.borrow().system, d.borrow().sent.len()),(1,0));
+    }
+
+    #[test]
     fn last_tab_then_private() {
         let (mut s,d) = setup();
         let request = "close this tab and open a new incognito window";

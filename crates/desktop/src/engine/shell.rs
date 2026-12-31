@@ -25,7 +25,7 @@ fn never(name: &str) -> Option<&'static str> {
     Some(match name {
         "sudo" | "su" | "doas" | "login" | "passwd" => "Nothing is run as the administrator.",
         "rm" | "srm" | "unlink" | "shred" => "Nothing is deleted for good. Use trash instead of rm: that can be taken back.",
-        "curl" | "wget" | "ssh" | "scp" | "sftp" | "nc" | "ftp" | "telnet" | "ping" | "dig" | "nslookup" | "host" | "whois" | "traceroute" => "Commands have no internet here. Use goto and the browser.",
+        "curl" | "wget" | "ssh" | "scp" | "sftp" | "nc" | "ftp" | "telnet" | "ping" | "dig" | "nslookup" | "host" | "whois" | "traceroute" => "Commands have no internet here. Open it with goto, or read what a page says, also what it only draws, with web and its address: web \"example.com/page\".",
         "kill" | "killall" | "pkill" | "ps" | "top" => "Commands do not see other programs. quit \"Name\" ends an app, and open \"Name\" starts it or brings it to the front.",
         "mount" => "ls /Volumes shows what is mounted.",
         "defaults" => "Read a value with plutil -extract <key> raw <file.plist>. Settings are changed in the app or with open \"… settings\".",

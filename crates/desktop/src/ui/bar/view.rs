@@ -5,9 +5,6 @@ impl eframe::App for Bar {
         if self.request.is_none() { ctx.request_repaint_after(Duration::from_millis(500)); }
         #[cfg(windows)]
         if self.place_bar && std::env::var_os("OPENFALL_SHOWN").is_none() { crate::ui::overlay::exclude_window("Openfall"); }
-        if std::env::var_os("OPENFALL_BAR_LOG").is_some() {
-            ctx.input(|i| eprintln!("{:.2} focused {} pointer {:?} events {} locked {} typing {} open {}", i.time, i.focused, i.pointer.latest_pos(), i.events.len(), self.screen_locked, self.typing, self.window.open));
-        }
         self.poll_lock(ctx);
         self.poll(ctx);
         if self.screen_locked {

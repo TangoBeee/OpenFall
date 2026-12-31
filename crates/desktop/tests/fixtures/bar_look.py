@@ -57,9 +57,22 @@ def here():
 
 def click(x, y):
     if WINDOWS:
+        # A hand comes over other places. A pointer that is suddenly back on the same dot is not noticed by the window.
+        for off in (6, 3, 0):
+            mouse.move(coords=(int(x) + off, int(y)))
+            time.sleep(0.03)
         mouse.click(coords=(int(x), int(y)))
     else:
         tool("mousemove", int(x), int(y), "click", 1)
+
+
+def forward(title):
+    """The test window in front of all others but the island."""
+    if WINDOWS:
+        window = win32gui.FindWindow(None, title)
+        win32gui.ShowWindow(window, win32con.SW_MINIMIZE)
+        win32gui.ShowWindow(window, win32con.SW_RESTORE)
+        time.sleep(0.8)
 
 
 def write(text):
@@ -115,7 +128,6 @@ class Look:
             time.sleep(0.1)
         self.wrong.append(f"{what}: {place()}")
         self.picture("wrong-" + what.replace(" ", "-"))
-        self.input(what)
         self.stacks()
         return False
 
@@ -126,21 +138,6 @@ class Look:
         if WINDOWS and self.app and tool_path.exists() and not said.exists():
             with open(said, "w") as out:
                 subprocess.run([tool_path, "-pv", "-p", str(self.app), "-c", "~*k 40;q"], stdout=out, stderr=out, timeout=90)
-
-    def input(self, name):
-        """Which window gets the mouse and the keys."""
-        if not WINDOWS or not (at := place()):
-            return
-        import win32api
-        import win32process
-        under = win32gui.WindowFromPoint((int(at[0] + at[2] / 2), at[1] + 22))
-        front = win32gui.GetForegroundWindow()
-        with open(self.folder / "input.txt", "a", encoding="utf-8") as out:
-            for what, window in (("under the pointer", under), ("in front", front)):
-                thread, process = win32process.GetWindowThreadProcessId(window) if window else (0, 0)
-                print(name, what, window, repr(win32gui.GetWindowText(window)), win32gui.GetClassName(window) if window else "", process, self.app,
-                      win32gui.GetGUIThreadInfo(thread) if thread and hasattr(win32gui, "GetGUIThreadInfo") else "", file=out)
-            print(name, "alt", win32api.GetAsyncKeyState(0x12), "button", win32api.GetAsyncKeyState(1), "at", win32api.GetCursorPos(), time.time(), file=out)
 
     def picture(self, name, wait=0.6):
         time.sleep(wait)
@@ -241,7 +238,6 @@ def settings(look):
     else:
         tool("key", "alt+F4")
     look.until("settings do not close", lambda: not place("Openfall", False))
-    look.input("settings closed")
 
 
 def recording(look):
@@ -256,7 +252,8 @@ def recording(look):
         look.island("recorded")
 
 
-def watching(look, state, window):
+def watching(look, state, window, title):
+    forward(title)
     ask("watch me")
     look.island("watches")
     click(*window)
@@ -269,8 +266,14 @@ def watching(look, state, window):
     look.island("learned")
 
 
-def speaking(look, state, window):
+def speaking(look, state, window, title):
+    forward(title)
     microphone()
+    if not hears():
+        look.until("says nothing about the missing microphone", lambda: place()[3] > 70)
+        look.island("no-microphone")
+        print("NOT TRIED: hearing and typing by voice, this computer has no microphone")
+        return
     look.until("no question about the speech model", lambda: place()[3] > 90)
     look.island("speech-model")
     at = here()
@@ -279,9 +282,6 @@ def speaking(look, state, window):
     look.until("speech model does not come", lambda: any(p.stat().st_size > 50_000_000 for p in look.home.rglob("*.bin")), 240)
     time.sleep(3)
     look.island("listens")
-    if not hears():
-        print("NOT TRIED: hearing and typing by voice, this computer has no microphone")
-        return
     before = here()[3]
     say("Openfall. What is twelve times nine?")
     look.until("does not hear", lambda: place()[3] > before + 20, 40)
@@ -305,7 +305,7 @@ def speaking(look, state, window):
 def run(program, look):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home, fixture() as (title, state, _):
         env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
-        env |= {"OPENFALL_HOME": home, "OPENFALL_SHOWN": "1", "OPENFALL_OVERLAY_IN_CAPTURES": "1", "OPENFALL_BAR_LOG": "1"}
+        env |= {"OPENFALL_HOME": home, "OPENFALL_SHOWN": "1", "OPENFALL_OVERLAY_IN_CAPTURES": "1"}
         (Path(home) / "learn-by-watching").touch()
         print(subprocess.run([program, "agents"], env=env, capture_output=True, text=True, timeout=60).stdout[:6000])
         with open(look.folder / "said.txt", "w") as said:
@@ -316,7 +316,7 @@ def run(program, look):
                 return
             inside = place(title, True) or place(title, False)
             window = (inside[0] + 60, inside[1] + 11) if inside else (300, 500)
-            for step in (welcome, everyday, settings, recording, lambda l: watching(l, state, window), lambda l: speaking(l, state, window)):
+            for step in (welcome, everyday, settings, recording, lambda l: watching(l, state, window, title), lambda l: speaking(l, state, window, title)):
                 try:
                     step(look)
                 except Exception as error:  # The next step is to be seen as well.

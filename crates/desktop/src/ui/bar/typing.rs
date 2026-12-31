@@ -17,7 +17,7 @@ fn identity(desk: &dyn Desktop) -> Option<u64> {
 pub(in crate::ui) fn typing_target() -> Option<u64> {
     let mut desk = crate::platform::Native::default();
     desk.attach(None).ok()?;
-    if !desk.in_front() || !crate::link::awake() { return None; }
+    if !desk.in_front() || super::screen_locked() { return None; }
     identity(&desk)
 }
 
@@ -51,18 +51,18 @@ impl Dictation {
                 let rules = crate::keep_out::current();
                 let mut desk = crate::keep_out::guarded(Box::<crate::platform::Native>::default(), &rules);
                 desk.attach(None)?;
-                if launch.is_some_and(|(_,target)| identity(&desk) != Some(target)) || !crate::link::awake() {
+                if launch.is_some_and(|(_,target)| identity(&desk) != Some(target)) || super::screen_locked() {
                     return Err("Typing unavailable".into());
                 }
                 let mut writer = Writer::capture(&mut desk)?;
                 for words in pieces {
                     if stopped.load(Ordering::Acquire) { break; }
-                    if !crate::link::awake() { return Err("Typing unavailable".into()); }
+                    if super::screen_locked() { return Err("Typing unavailable".into()); }
                     let words = if words.split_whitespace().nth(40).is_some() && tidy_enabled() {
                         if desk.focused_text().is_some_and(|f| f.secure) { return Err("Focus changed".into()); }
                         if desk.in_front() {
                             let cleaned = crate::voice::tidy::tidy(&words,key.0.clone(),key.1.clone());
-                            if !crate::link::awake() { return Err("Typing unavailable".into()); }
+                            if super::screen_locked() { return Err("Typing unavailable".into()); }
                             cleaned.unwrap_or(words)
                         } else { words }
                     } else { words };

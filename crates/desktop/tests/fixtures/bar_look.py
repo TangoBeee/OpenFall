@@ -287,6 +287,9 @@ def speaking(look, state, window):
     look.until("does not hear", lambda: place()[3] > before + 20, 40)
     look.island("heard")
     microphone()
+    middle()
+    press("Escape")  # What it says does not hide the window.
+    time.sleep(0.5)
     click(*window)
     time.sleep(1)
     hold(True)

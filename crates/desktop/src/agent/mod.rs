@@ -552,6 +552,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     // They say how many moves of a game they want, and how many keys were pressed for it.
     let (moves_asked, mut moves_made) = (guard::moves_asked(request).filter(|_| session.mode == Mode::Run), 0);
     let (moves_told, mut all_moved) = (std::cell::Cell::new(false), false);
+    // It wanted to save what nobody asked to be saved: "not saved" is no part left undone then.
+    let unasked = std::cell::Cell::new(false);
     // They want a new document, and whether it was made in this task.
     let (fresh_one, mut made_new) = (session.mode == Mode::Run && guard::wants_new(request), false);
     // The numbers it has read so far, where something is to be looked up.
@@ -920,7 +922,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     }
                     // Asked for as a new document, and left open: a file that nobody asked for is in the way.
                     if fresh_one && guard::saves(line) && !guard::keeps(&session.user_request) {
-                        feedback.push("(not saved: they did not ask for a file. Leave it open as it is; when all else is done, say done.)".into());
+                        feedback.push("(not saved: they did not ask for a file. Leave it open as it is. When all else is done, say done, without a word about saving.)".into());
+                        unasked.set(true);
                         halted = true;
                         return Ok(());
                     }
@@ -2140,7 +2143,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 fewer = true;
                 feedback.push(format!("(before this counts: {:?} found nothing. Search here once more with one plain word of it. Is there nothing that fits either, end with done and say so.)", clip(&session.emptied[0], 60)));
             // Played it, and "left it there without saving the score": that was all of it.
-            } else if done && !halted && !(nothing && !session.emptied.is_empty() && session.deeds == deeds) && session.mode == Mode::Run && !each.settled() && !(unverified == 0 && guard::enough_of_it(&session.user_request)) && !(session.playing && guard::only_plays(request)) && (left < 2 && (!question && [guard::undone, guard::pending].iter().any(|f| f(&guard::unheld(&guard::spared(&text), request))) || guard::next_step(&text)) || left < 1 && session.deeds == deeds && !drew && guard::untouched(&text, request)) {
+            } else if done && !halted && !(nothing && !session.emptied.is_empty() && session.deeds == deeds) && session.mode == Mode::Run && !each.settled() && !(unverified == 0 && guard::enough_of_it(&session.user_request)) && !(session.playing && guard::only_plays(request)) && !(unasked.get() && text.to_lowercase().contains("save")) && (left < 2 && (!question && [guard::undone, guard::pending].iter().any(|f| f(&guard::unheld(&guard::spared(&text), request))) || guard::next_step(&text)) || left < 1 && session.deeds == deeds && !drew && guard::untouched(&text, request)) {
                 left += 1;
                 feedback.push(if question && guard::of_the_computer(request) { "(done ignored: that is no answer yet. Find it out on the computer now, with run. Then call done with the answer.)" }
                 else if question && guard::next_step(&text) {

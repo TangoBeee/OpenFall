@@ -2083,7 +2083,7 @@ pub fn keeps(request: &str) -> bool {
 /// A step that saves what stands in front.
 pub fn saves(line: &str) -> bool {
     let low = line.trim().to_lowercase();
-    matches!(low.replace(' ', "").as_str(), "keycmd+s" | "keyctrl+s" | "keycommand+s" | "keycontrol+s") || low.starts_with("menu") && low.trim_end_matches(['"', '…', '.']).rsplit('>').next().is_some_and(|l| matches!(l.trim(), "save" | "save as"))
+    matches!(low.replace([' ', '"', '\''], "").as_str(), "keycmd+s" | "keyctrl+s" | "keycommand+s" | "keycontrol+s") || low.starts_with("menu") && low.trim_end_matches(['"', '…', '.']).rsplit('>').next().is_some_and(|l| matches!(l.trim(), "save" | "save as"))
 }
 #[test]
 fn what_is_known_by_heart_is_not_looked_up() {
@@ -2102,7 +2102,8 @@ fn what_is_known_by_heart_is_not_looked_up() {
     for r in ["who won the last race", "read my last email", "open the last link here", "what was the last word of the king", "what is the oldest city in Europe", "play the last game here"] { assert_eq!(reaches(r), None, "{r}"); }
     assert!(reads_off("open Hacker News and tell me the title and points of the top three stories") && reads_off("how many comments does the third story here have"));
     assert!(!reads_off("what is the total price of the things here") && !reads_off("how many people live in Malta") && !reads_off("open the calculator"));
-    assert!(saves("key cmd+s") && saves("menu \"File > Save…\"") && !saves("menu \"File > New\"") && !saves("click \"Save\""));
+    assert!(missing_from_result("make a small table with both in a new document", &[], "Made the table.", None, true).is_empty());
+    assert!(saves("key \"cmd+s\"") && saves("key cmd+s") && saves("menu \"File > Save…\"") && !saves("menu \"File > New\"") && !saves("click \"Save\""));
     assert!(keeps("write a list and save it") && keeps("in a new file called plan") && !keeps("make a small table in a new TextEdit document"));
 }
 /// Text for where the cursor is.
@@ -2795,7 +2796,7 @@ pub fn missing_from_result(request: &str, did: &[String], done_text: &str, bound
             let cut = after_with.split(['.', '!', '?', ';', '\n']).next().unwrap_or(after_with);
             let cut = [" that ", " which ", " in ", " on ", " to ", " for ", " from ", " using ", " about "]
                 .iter().filter_map(|sep| cut.find(sep)).min().map_or(cut, |i| &cut[..i]);
-            let stop_words = ["it", "me", "them", "my", "this", "that", "you", "your", "our", "their", "a", "an", "the", "some", "any", "nothing", "no"];
+            let stop_words = ["it", "both", "all", "each", "these", "those", "two", "three", "one", "everything", "me", "them", "my", "this", "that", "you", "your", "our", "their", "a", "an", "the", "some", "any", "nothing", "no"];
             for raw in cut.split(',').flat_map(|p| p.split(" and ")) {
                 let mut item = raw.trim();
                 for art in ["a ", "an ", "the ", "some ", "good ", "nice ", "cool "] {

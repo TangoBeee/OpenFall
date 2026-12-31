@@ -476,12 +476,12 @@ pub(crate) fn told_of(path: &Path) -> String { load(path).unwrap().unwrap().piec
 /// Kept while a piece runs, for the case that the computer goes off: then it goes on after that time.
 pub const LEASE: i64 = 900;
 pub(crate) fn running() -> bool { crate::engine::acting_lock::acquire_named("job-run.lock").is_err() }
-/// One piece at a time. Whoever only asks whether one is `running` holds this for an instant: that is waited for.
+/// One piece at a time. Whoever only asks whether one is `running` holds this for an instant, and so does a program that just starts: up to a second is waited for.
 fn only_one() -> std::io::Result<std::fs::File> {
     let mut tries = 0;
     loop {
         match crate::engine::acting_lock::acquire_named("job-run.lock") {
-            Err(_) if tries < 20 => { tries += 1; std::thread::sleep(std::time::Duration::from_millis(5)); }
+            Err(_) if tries < 200 => { tries += 1; std::thread::sleep(std::time::Duration::from_millis(5)); }
             got => return got,
         }
     }

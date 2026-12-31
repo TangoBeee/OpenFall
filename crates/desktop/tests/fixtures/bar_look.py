@@ -5,6 +5,7 @@ the microphone, records the screen and downloads the speech model.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,9 +39,10 @@ def place(title="Openfall", small=True):
         win32gui.EnumWindows(look, None)
     else:
         for window in tool("search", "--onlyvisible", "--name", f"^{title}$").split():
-            lines = dict(line.split("=") for line in tool("getwindowgeometry", "--shell", window).split() if "=" in line)
-            if "HEIGHT" in lines:
-                found.append(tuple(int(lines[k]) for k in ("X", "Y", "WIDTH", "HEIGHT")))
+            says = subprocess.run(["xwininfo", "-id", window], capture_output=True, text=True, timeout=10).stdout
+            at = [re.search(rf"{key}:\s+(-?\d+)", says) for key in ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height")]
+            if all(at):
+                found.append(tuple(int(m[1]) for m in at))
     return next((f for f in found if (f[2] < 600) == small), None)
 
 
@@ -90,7 +92,7 @@ def say(text):
 
 class Look:
     def __init__(self, folder):
-        self.folder, self.wrong, self.count = Path(folder), [], 0
+        self.folder, self.wrong, self.count, self.app = Path(folder), [], 0, None
         self.folder.mkdir(parents=True, exist_ok=True)
 
     def until(self, what, check, seconds=15):
@@ -101,7 +103,16 @@ class Look:
             time.sleep(0.1)
         self.wrong.append(f"{what}: {place()}")
         self.picture("wrong-" + what.replace(" ", "-"))
+        self.stacks()
         return False
+
+    def stacks(self):
+        """What every thread of the app does in this moment, the first time something goes wrong."""
+        tool_path = Path(r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe")
+        said = self.folder / "stacks.txt"
+        if WINDOWS and self.app and tool_path.exists() and not said.exists():
+            with open(said, "w") as out:
+                subprocess.run([tool_path, "-pv", "-p", str(self.app), "-c", "~*k 40;q"], stdout=out, stderr=out, timeout=90)
 
     def picture(self, name, wait=0.6):
         time.sleep(wait)
@@ -133,17 +144,25 @@ def hears():
     return True
 
 
+def middle():
+    """Into the field: the first click opens it when it is closed."""
+    for _ in range(2):
+        left, top, wide, _ = place()
+        click(left + wide / 2, top + 22)
+        time.sleep(0.8)
+
+
+def microphone():
+    """The button at the right end of the small island."""
+    left, top, wide, _ = place()
+    click(left + wide / 2 + 22, top + 22)
+
+
 def ask(text):
     """Opens the field and writes it there."""
-    left, top, wide, _ = place()
-    if wide < 300:
-        click(left + wide / 2, top + 22)
-        time.sleep(0.6)
-        left, top, wide, _ = place()
-    click(left + wide / 2, top + 22)
-    time.sleep(0.2)
+    middle()
     write(text)
-    time.sleep(0.2)
+    time.sleep(0.5)
     press("Return")
 
 
@@ -165,8 +184,7 @@ def welcome(look):
 
 
 def everyday(look):
-    left, top, wide, _ = place()
-    click(left + wide / 2, top + 22)
+    middle()
     write("what is 12 times 9")
     look.island("typed")
     press("Return")
@@ -213,15 +231,13 @@ def watching(look, state, window):
     click(*window)
     write("violet sky")
     look.picture("watched")
-    left, top, wide, _ = place()
     ask("stop watching")
     look.until("nothing learned", lambda: place()[3] > 110, 30)
     look.island("learned")
 
 
 def speaking(look, state, window):
-    left, top, wide, _ = place()
-    click(left + wide - 22, top + 22)
+    microphone()
     look.until("no question about the speech model", lambda: place()[3] > 90)
     look.island("speech-model")
     at = place()
@@ -236,8 +252,7 @@ def speaking(look, state, window):
     say("Openfall. What is twelve times nine?")
     look.until("does not hear", lambda: place()[3] > 70, 40)
     look.island("heard")
-    left, top, wide, _ = place()
-    click(left + wide - 22, top + 22)
+    microphone()
     click(*window)
     time.sleep(1)
     hold(True)
@@ -253,11 +268,12 @@ def speaking(look, state, window):
 def run(program, look):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home, fixture() as (title, state, _):
         env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
-        env |= {"OPENFALL_HOME": home, "OPENFALL_SHOWN": "1"}
+        env |= {"OPENFALL_HOME": home, "OPENFALL_SHOWN": "1", "OPENFALL_OVERLAY_IN_CAPTURES": "1"}
         (Path(home) / "learn-by-watching").touch()
         print(subprocess.run([program, "agents"], env=env, capture_output=True, text=True, timeout=60).stdout[:6000])
         with open(look.folder / "said.txt", "w") as said:
             process = subprocess.Popen([program], env=env, stdout=said, stderr=said)
+        look.app = process.pid
         try:
             if not look.until("no window", place, 30):
                 return

@@ -141,7 +141,9 @@ impl OpenAi {
         let mut body = json!({"model":self.model,"stream":true,"messages":self.history});
         if self.hosted() || self.router() { body["stream_options"] = json!({"include_usage":true}); }
         // The hosted OpenAI models reject or ignore `temperature`; other servers keep it.
-        if !self.hosted() { body["temperature"] = json!(0); }
+        // Always the likeliest word is right for steps. In the many numbers of a picture small models then
+        // go round in circles.
+        if !self.hosted() { body["temperature"] = if self.history.last().is_some_and(|m| m["content"].to_string().contains(&crate::agent::craft::DRAWING[..40])) { json!(0.5) } else { json!(0) }; }
         if self.router() {
             let id = self.model.to_ascii_lowercase();
             if id.starts_with("anthropic/claude-") {

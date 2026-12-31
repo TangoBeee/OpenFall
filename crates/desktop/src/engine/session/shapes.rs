@@ -31,6 +31,22 @@ impl Piece {
     pub fn outline(&self) -> Option<&Vec<Point>> { self.lines.iter().find(|l| closed(l)).filter(|_| !self.dot) }
 }
 
+/// A picture whose parts run out of its box, made smaller as a whole until it fits: at the edge of the
+/// paper they would be cut off. And no part of it twice.
+pub(super) fn fitted(all: Vec<Piece>) -> Vec<Piece> {
+    let mut out: Vec<Piece> = vec![];
+    for p in all { if p.dot || !out.contains(&p) { out.push(p); } }
+    if out.iter().filter(|p| !p.dot).count() < 6 { return out; }
+    let ends = |k: fn(&Point) -> f64| out.iter().filter(|p| !p.dot).flat_map(|p| p.lines.iter().flatten()).map(k).fold((0f64, 100f64), |(a, b), v| (a.min(v), b.max(v)));
+    let ((l, r), (t, b)) = (ends(|p| p.0), ends(|p| p.1));
+    let (wide, high) = (r - l, b - t);
+    if wide.max(high) <= 102. || wide.max(high) > 290. { return out; }
+    let k = 100. / wide.max(high);
+    let (x, y) = ((100. - wide * k) / 2., (100. - high * k) / 2.);
+    for p in out.iter_mut().filter(|p| !p.dot).flat_map(|p| p.lines.iter_mut().flatten()) { *p = (x + (p.0 - l) * k, y + (p.1 - t) * k); }
+    out
+}
+
 const HOW: &str = "Shapes are line, poly, rect, circle, ellipse, triangle, back, or a path like M 0 50 Q 50 0 100 50, separated by ;";
 const KINDS: [&str; 19] = ["line", "poly", "polyline", "polygon", "triangle", "rect", "rectangle", "box", "square", "circle", "ellipse", "oval", "dot", "point", "tap", "click", "back", "background", "path"];
 /// Paint for the area, and for the line, that is there at a point.
@@ -176,7 +192,10 @@ pub(super) fn pieces(shapes: &str, w: f64, h: f64) -> Result<(Vec<Piece>, Option
     if out.is_empty() { return Err(wrong.unwrap_or(format!("There is nothing to draw. {HOW}"))); }
     // One that is far out of the box is a slip. Many are another way to count.
     let (many, far) = (out.len(), |p: &Piece| p.lines.iter().flatten().any(|p| p.0.max(p.1) > 160. || p.0.min(p.1) < -60.));
-    out.retain(|p| !far(p));
+    // A picture that simply grew over the edge is made smaller as a whole (see fitted).
+    let grew = many > 5 && out.iter().filter(|p| far(p)).count() > 2 && out.iter().filter(|p| !far(p)).count() * 3 > many
+        && out.iter().flat_map(|p| p.lines.iter().flatten()).all(|p| p.0.max(p.1) <= 230. && p.0.min(p.1) >= -60.);
+    out.retain(|p| grew || !far(p));
     if out.len() < many { wrong.get_or_insert(format!("{} of the shapes reach far out of the box, where everything is from 0 to 100", many - out.len())); }
     if out.len() * 2 <= many {
         return Err("Inside the box everything is from 0 to 100: 0 0 is its top left, 100 100 its bottom right. Give the shapes on that grid, not in pixels.".into());
@@ -317,6 +336,22 @@ pub(super) fn path(line: &[Point]) -> Vec<(Point, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_picture_that_runs_out_of_its_box_is_made_smaller() {
+        let read = |s: &str| fitted(pieces(s, 100., 100.).unwrap().0);
+        let cat = "circle 50 0 20 orange; rect 20 20 60 60 orange; line 10 30 40 30; line 60 30 90 30; circle 45 0 3 black; circle 55 0 3 black";
+        let all = read(cat);
+        assert_eq!(all.len(), 6);
+        assert!(all.iter().flat_map(|p| p.lines.iter().flatten()).all(|p| p.1 >= -0.1 && p.1 <= 100.1), "{all:?}");
+        assert_eq!(read(&format!("{cat}; circle 55 0 3 black; circle 55 0 3 black")).len(), 6);
+        // Counted up to 200 for once: nothing of it is lost.
+        let dog = "rect 20 30 160 70 brown; circle 95 45 32 brown; rect 40 92 15 48 brown; rect 130 92 15 48 brown; rect 150 92 15 53 brown; circle 78 40 5 black; circle 112 40 5 black; line 165 55 200 30 brown";
+        let (all, wrong) = pieces(dog, 100., 100.).unwrap();
+        assert!(wrong.is_none() && all.len() == 8, "{wrong:?}");
+        assert!(fitted(all).iter().flat_map(|p| p.lines.iter().flatten()).all(|p| p.0 >= -0.1 && p.0 <= 100.1));
+        // What fits stays where it was put, and so do a few plain shapes.
+        assert_eq!(read("circle 50 0 20 red"), pieces("circle 50 0 20 red", 100., 100.).unwrap().0);
+    }
     #[test]
     fn shapes_are_read_however_they_are_written() {
         let all = pieces("rect 10 40 80 60; fill circle(50, 50, 20)\ntriangle 0 40 50 0 100 40 | dot 5 6; path M 0 0 Q 50 50 100 0", 200., 100.).unwrap().0;
@@ -459,5 +494,56 @@ mod tests {
         assert!(covered(&trunk, &crown, &[rect(30., 20., 40., 25.)], 3., &|_| true).is_empty() && covered(&trunk, &crown, &[], 3., &|p| p.0 > 90.).is_empty());
         // A door on the lower edge of its wall is in it, and a trunk under a crown is not.
         assert!(within(&door, &trunk) && !within(&trunk, &crown) && !within(&crown, &door));
+    }
+}
+
+/// What a real model plans for some pictures, drawn as pen and paint would leave it: one page to look at.
+/// `BENCH=openrouter BENCH_MODEL=… PICTURES="a cat|a house" LOOK=page.html cargo test pictures_by_a_model -- --ignored`.
+/// `HOW` names a file with other instructions to try.
+#[cfg(test)]
+mod look {
+    struct Yes;
+    impl super::super::Gate for Yes { fn check(&self) -> Result<()> { Ok(()) } fn ask(&self, _: &str, _: &str) -> Result<()> { Ok(()) } }
+    use super::*;
+    #[test]
+    #[ignore]
+    fn pictures_by_a_model() {
+        let var = |k: &str| std::env::var(k).unwrap_or_default();
+        let how = std::fs::read_to_string(var("HOW")).unwrap_or_else(|_| crate::agent::craft::DRAWING.into());
+        let all: Vec<String> = var("PICTURES").split('|').map(str::to_owned).collect();
+        let cells: Vec<String> = std::thread::scope(|s| {
+            let jobs: Vec<_> = all.iter().map(|what| { let how = &how; s.spawn(move || {
+                let begun = std::time::Instant::now();
+                let mut m = crate::providers::connect(&std::env::var("BENCH").unwrap(), &std::env::var("BENCH_MODEL").unwrap_or_default(), &crate::agent::SYSTEM, &Yes).unwrap();
+                let mut said = String::new();
+                let ask = format!("Request: draw {what} here on this page\n\nApp in front: Browser, \"Drawing pad\"\n#1 image \"Drawing area\"\n\n{how}\nThe largest free area of the screenshot now, as x y w h: 38 134 872 472");
+                m.turn(&ask, &Yes, &mut |t| { said.push_str(t); true }).unwrap();
+                let secs = begun.elapsed().as_secs_f64();
+                let (mut pen, mut paint, mut n) = (String::new(), String::new(), 0);
+                for line in said.lines().filter_map(|l| l.trim().strip_prefix("sketch ")) {
+                    let Some((at, shapes)) = line.split_once('"') else { continue };
+                    let b: Vec<f64> = at.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                    if b.len() < 4 { continue; }
+                    let Ok((all, _)) = pieces(shapes.trim_end_matches('"'), b[2], b[3]) else { continue };
+                    let all: Vec<Piece> = fitted(all).into_iter().map(|p| Piece { lines: p.lines.iter().map(|l| l.iter().map(|q| (b[0] + q.0 / 100. * b[2] - 24., b[1] + q.1 / 100. * b[3] - 120.)).collect()).collect(), ..p }).collect();
+                    let solid: Vec<Option<&Vec<Point>>> = all.iter().map(|p| p.colour.and_then(|_| p.outline())).collect();
+                    for (i, p) in all.iter().enumerate().filter(|(_, p)| !p.dot) {
+                        n += 1;
+                        let front: Vec<&[Point]> = (i + 1..all.len()).filter_map(|k| solid[k]).filter(|s| !p.lines.iter().all(|l| within(l, s))).map(|s| s.as_slice()).collect();
+                        let list = |l: &[Point]| l.iter().map(|q| format!("{:.1},{:.1}", q.0, q.1)).collect::<Vec<_>>().join(" ");
+                        let c = p.colour.map_or("#111".into(), |c| format!("rgb({},{},{})", c[0], c[1], c[2]));
+                        for l in &p.lines {
+                            for part in visible(l, &front) { pen.push_str(&format!("<polyline points='{}' fill='none' stroke='#111' stroke-width='2'/>", list(&part))); }
+                            let shut = p.outline().is_some();
+                            paint.push_str(&format!("<polyline points='{}' fill='{}' stroke='{}' stroke-width='2'/>", list(l), if shut { &c } else { "none" }, if shut { "#111" } else { &c }));
+                        }
+                    }
+                }
+                println!("PICTURE {what}: {secs:.1} s, {n} shapes\n{said}\n");
+                format!("<div><p>{what} {secs:.1}s {n}</p><svg viewBox='0 0 900 500'>{pen}</svg><svg viewBox='0 0 900 500'>{paint}</svg></div>")
+            }) }).collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| "<div>failed</div>".into())).collect()
+        });
+        std::fs::write(var("LOOK"), format!("<style>body{{margin:8px;font:12px sans-serif;display:grid;grid-template-columns:repeat(3,1fr);gap:8px}}svg{{width:49%;border:1px solid #ccc}}p{{margin:0}}</style>{}", cells.concat())).unwrap();
     }
 }

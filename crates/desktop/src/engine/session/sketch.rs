@@ -5,7 +5,7 @@
 use super::{
     paint::{alike, apart, bare, colour, deepest, differ, differs, ground, leaks, missed, mostly, nearest, open, plain, poured, shown_in, sides, slivers, spilled, stripe, things, Part},
     palette::{closest, near, says, tell_apart, word, Swatch},
-    shapes::{beside, by_tool, closed, covered, edges, inner, inside, length, on_grid, path, pieces, said, size, visible, within, Old, Piece, STEP},
+    shapes::{beside, by_tool, closed, covered, edges, fitted, inner, inside, length, on_grid, path, pieces, said, size, visible, within, Old, Piece, STEP},
     *,
 };
 use crate::{capture::shot::Rgb, engine::live::sketch, platform::Mouse};
@@ -369,6 +369,7 @@ impl Session {
             Err(e) => on_grid(shapes, [x, y, w, h]).and_then(|s| pieces(&s, bw, bh).ok()).ok_or(e)?,
             Ok(all) => all,
         };
+        let all = fitted(all);
         self.show.aim([left, top, bw, bh], &text);
         let before = self.read(gate)?;
         self.adopt(before.clone());

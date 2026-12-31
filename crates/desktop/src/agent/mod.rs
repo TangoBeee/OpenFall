@@ -330,6 +330,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if session.mode == Mode::Run && session.wants_program() { prompt.push_str(INSTALLS); }
     if session.mode == Mode::Run && guard::fills_form(request) && (!session.for_job || guard::fills_form(&own)) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); let told = guard::tells_enough(request); let resume = guard::wants_resume(if session.for_job { &own } else { request }); if resume || !told { prompt.push_str(&session.about_them(resume, gate)); } if told { prompt.push_str("\n(The request itself says what goes into it: fill it in from that. Leave this page only if the form asks for a file.)"); } }
     if session.mode == Mode::Run && guard::wants_new(request) { prompt.push_str("\n\n(They want a new one. What stands open is from before, also where it says the same: make the new one first, and leave the old one as it is.)"); }
+    if session.mode == Mode::Run && session.number_keys() { prompt.push_str("\n\n(This window has keys for numbers. Never click them one by one: write all of it in one line, such as `type \"12.5*(3+4)=\"`, after `key escape` if something old stands there. Then read the result.)"); }
     if session.mode == Mode::Run && session.wants_gone() { prompt.push_str(UNINSTALLS); }
     // Optional external MCP tools: zero cost when off or unrelated; one-line summaries only when fitting.
     if session.mode == Mode::Run && !crate::agent::is_private() && !session.private_task {

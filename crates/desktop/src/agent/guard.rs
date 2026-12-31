@@ -2585,7 +2585,15 @@ fn some_of_it(request: &str) -> bool {
     let w: Vec<&str> = r.split_whitespace().filter(|w| !matches!(*w, "more" | "other" | "further" | "quick")).collect();
     let some = |s: &str| s.bytes().all(|b| b.is_ascii_digit()) || matches!(s, "one" | "two" | "three" | "four" | "five" | "six" | "ten" | "few" | "some" | "a" | "an" | "single" | "first" | "next" | "another" | "best" | "this" | "that" | "my" | "half" | "couple" | "of");
     let part = |s: &str| matches!(s, "move" | "moves" | "turn" | "turns" | "minute" | "minutes" | "min" | "mins" | "second" | "seconds" | "hour" | "hours" | "round" | "rounds" | "while" | "bit");
-    w.windows(2).any(|p| some(p[0]) && part(p[1])) || w.contains(&"once")
+    w.windows(2).any(|p| some(p[0]) && part(p[1])) || w.contains(&"once") || names_moves(request)
+}
+/// Moves of chess that they say themselves, and no more than those: "play e4, then e5", "knight to f3".
+fn names_moves(request: &str) -> bool {
+    let square = |b: &[u8]| b.len() == 2 && (b'a'..=b'h').contains(&b[0]) && (b'1'..=b'8').contains(&b[1]);
+    let r = request.to_lowercase();
+    let w: Vec<&str> = r.split(|c: char| !c.is_alphanumeric()).collect();
+    let more = |w: &&str| matches!(*w, "win" | "wins" | "beat" | "keep" | "until" | "till" | "finish" | "end" | "game" | "games" | "against" | "bot" | "computer" | "start" | "begin" | "opening" | "first" | "continue" | "rest");
+    !w.iter().any(more) && w.iter().map(|w| w.as_bytes()).any(|b| square(b) || b.len() == 3 && b"nbrqk".contains(&b[0]) && square(&b[1..]))
 }
 /// What stands on a page when a test or a round is through: one may begin again, or keep the result.
 pub fn offers_another(text: &str) -> bool {
@@ -2615,7 +2623,8 @@ fn as_many_moves_as_they_say() {
 #[test]
 fn played_until_somebody_has_won() {
     for r in ["play a chess game with a bot", "Play with a bot on chess", "Keep playing.", "You play whatever?", "Open chess.com and play with it.", "play tic tac toe and win"] { assert!(to_the_end(r), "{r}"); }
-    for r in ["play one move in the chess game", "make the best move", "play for 5 minutes", "play the chess game for a while", "play a round of the game", "open chess.com"] { assert!(!to_the_end(r), "{r}"); }
+    for r in ["play one move in the chess game", "make the best move", "play for 5 minutes", "play the chess game for a while", "play a round of the game", "open chess.com", "open lichess.org/analysis and play e4 for white, then e5 for black", "play knight to f3", "open chess and play e4"] { assert!(!to_the_end(r), "{r}"); }
+    for r in ["play chess against the computer, start with e4", "play chess and win, e4 first", "play é4 €"] { assert!(!names_moves(r), "{r}"); }
     assert!(by_turns("Play Chess vs Computer") && by_turns("play tic-tac-toe") && by_turns("make the best move") && by_turns("Play with a bot"));
     assert!(surely_by_turns("Play Chess vs Computer") && surely_by_turns("play tic-tac-toe") && surely_by_turns("शतरंज खेलो") && surely_by_turns("solve the sudoku") && !surely_by_turns("Play with a bot") && !surely_by_turns("solve the puzzle") && !surely_by_turns("have patience"));
     assert!(against("play chess on chess.com") && against("Checkers | Play it online") && against("play against a bot") && !against("solve the sudoku") && !against("play minesweeper"));

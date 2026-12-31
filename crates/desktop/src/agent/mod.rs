@@ -1812,6 +1812,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             session.finish(&msg);
             return Ok(Outcome { message: msg, ok: true });
         }
+        if crafts.0 && !halted && session.mode == Mode::Run && matches!(&ending, Some((true, _))) && !gate.waiting() { session.draw_ground(gate)?; }
         // All of a new picture is there, each part in its colour, and by its own word nothing is missing. A
         // second look has never made such a one better: it was done again, or drawn twice.
         let all_there = drew && pure && !partial && !looked_over && !halted && unverified == 0 && !gate.waiting() && matches!(&ending, Some((true, text)) if !guard::unfinished(text) && !guard::gave_up(text) && !guard::next_step(text)) && session.unpainted().is_empty();

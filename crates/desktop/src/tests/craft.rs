@@ -680,6 +680,24 @@ fn what_lies_beyond_the_paper_is_left_alone() {
     let ink = |xs: std::ops::Range<usize>| xs.into_iter().any(|x| w.at(x, 205)[0] < 60);
     assert!(ink(100..200) && ink(200..300) && w.at(200, 200) == PAPER);
 }
+/// Only a pen: the ground is a line around what stands on it, and nothing runs through the house.
+#[test]
+fn the_ground_is_a_line_where_there_is_only_a_pen() {
+    let scene = "sketch 30 10 360 240 \"rect 0 0 100 100 #cfe9f7; rect 0 70 100 30 green\"\nsketch 30 10 360 240 \"rect 30 40 30 50 yellow; triangle 26 40 45 15 64 40 red\"\ndone \"A house\"";
+    for (request, crossed) in [("draw a house on the grass", false), ("draw a flag of three stripes", true)] {
+        let (w, mut s) = world("Paint", request, vec![button("Pencil", [104., 60., 20., 20.])], vec![]);
+        s.run(&Step::Look, &Allow).unwrap();
+        let prompts = Rc::new(RefCell::new(vec![]));
+        let mut model = Seeing(Script { replies: vec![scene, "done \"A house\"", "done \"A house\""], prompts: prompts.clone() });
+        let out = crate::agent::run(&mut s, &Allow, request, &mut model).unwrap();
+        let w = w.lock().unwrap();
+        // The edge of the ground is at y = 10 + 0.7 * 240 = 178, the wall from x = 138 to 246.
+        let ink = |xs: std::ops::Range<usize>| xs.into_iter().filter(|x| (175..=181).any(|y| w.at(*x, y)[0] < 60)).count();
+        assert!(out.ok && ink(50..125) > 60 && ink(260..370) > 90 && (ink(150..235) > 40) == crossed, "{request}: {} {} {} {}", out.message, ink(50..125), ink(150..235), ink(260..370));
+        // No side of a box down to the end of the picture.
+        if !crossed { assert!((190..240).all(|y| (26..42).all(|x| w.at(x, y) == PAPER)), "a side of the ground"); }
+    }
+}
 #[test]
 fn without_a_fill_tool_it_is_shaded_by_hand() {
     let (w, mut s) = colours("draw a box", &["Pencil", "Eraser"]);

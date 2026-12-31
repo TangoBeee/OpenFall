@@ -236,6 +236,11 @@ pub(super) fn backdrop(piece: &Piece, [l, t, w, h]: [f64; 4]) -> bool {
         e[0] < l + w * 0.03 && e[1] < t + h * 0.03 && e[2] > l + w * 0.97 && e[3] > t + h * 0.97 && size(o) > w * h * 0.9
     })
 }
+/// Is this the ground or the sea: a shape with a colour from side to side, down to the end of the picture? Its upper edge, then.
+pub(super) fn earth(piece: &Piece, [l, t, w, h]: [f64; 4]) -> Option<f64> {
+    let e = edges(piece.outline().filter(|_| piece.colour.is_some())?);
+    (e[0] < l + w * 0.03 && e[2] > l + w * 0.97 && e[3] > t + h * 0.97 && e[1] > t + h * 0.15 && size(piece.outline()?) > (e[2] - e[0]) * (e[3] - e[1]) * 0.9).then_some(e[1])
+}
 pub(super) fn length(l: &[Point]) -> f64 { l.windows(2).map(|p| (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1)).sum() }
 pub(super) fn size(l: &[Point]) -> f64 { l.windows(2).map(|p| p[0].0 * p[1].1 - p[1].0 * p[0].1).sum::<f64>().abs() / 2. }
 pub(super) fn closed(l: &[Point]) -> bool { l.len() > 3 && l.first() == l.last() }
@@ -347,6 +352,7 @@ mod tests {
     fn the_sky_is_told_from_what_stands_in_it() {
         let all = pieces("rect 0 0 100 100 #bfe3f5; rect 0 68 100 32 #2f7fb5; rect 0 0 100 100; circle 50 50 50 red", 300., 200.).unwrap().0;
         assert_eq!(all.iter().map(|p| backdrop(p, [0., 0., 100., 100.])).collect::<Vec<_>>(), [true, false, false, false]);
+        assert_eq!(all.iter().map(|p| earth(p, [0., 0., 100., 100.])).collect::<Vec<_>>(), [None, Some(68.), None, None]);
     }
     #[test]
     fn a_picture_that_runs_out_of_its_box_is_made_smaller() {

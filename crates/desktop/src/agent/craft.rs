@@ -79,6 +79,9 @@ pub fn at_a_thing(request: &str) -> bool {
 
 /// Parts of a picture that is there already are to get another colour: "make the roof red", "fill the
 /// circle with yellow". Not where something new is to be drawn.
+pub fn in_bands(request: &str) -> bool {
+    request.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| ["flag", "flags", "stripe", "stripes", "striped", "band", "bands", "rectangle", "rectangles", "box", "boxes", "chart", "table", "grid", "plan", "map", "diagram"].contains(&w))
+}
 pub fn recolours(request: &str) -> bool {
     let r = words(request);
     let new = any(&r, &["draw", "sketch", "add", "doodle", "create", "drawing", "put", "write", "paint a", "paint an", "paint me", "make a", "make an"]);

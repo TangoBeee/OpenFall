@@ -116,7 +116,25 @@ class Server:
             if not result["isError"] and title in view["app"] and view["untrusted_elements"]:
                 return view
             time.sleep(0.1)
-        raise RuntimeError("fixture unavailable, check desktop accessibility")
+        raise RuntimeError(f"fixture unavailable, check desktop accessibility\nlast answer: {json.dumps(result)[:1500]}\n{known(title)}")
+
+
+def known(title):
+    """Whether the window is there at all, and whether the system tells other programs about it."""
+    if sys.platform == "win32":
+        import ctypes
+        return f"window: {ctypes.windll.user32.FindWindowW(None, title)}"
+    see = ("import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi; d = Atspi.get_desktop(0); "
+           "print([(a.get_name(), [a.get_child_at_index(k).get_name() for k in range(a.get_child_count())]) "
+           "for a in (d.get_child_at_index(i) for i in range(d.get_child_count())) if a])")
+    said = []
+    for command in (["xdotool", "search", "--onlyvisible", "--name", title], [sys.executable, "-c", see]):
+        try:
+            ran = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            said.append(f"{command[0]}: {ran.stdout.strip()} {ran.stderr.strip()[-400:]}")
+        except (OSError, subprocess.TimeoutExpired) as error:
+            said.append(repr(error))
+    return "\n".join(said)
 
 
 @contextmanager

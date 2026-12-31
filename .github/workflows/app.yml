@@ -247,7 +247,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends openbox xdg-user-dirs gsettings-desktop-schemas picom hsetroot x11-utils espeak-ng pulseaudio libasound2-plugins libasound2-dev pkg-config gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly python3-pil pulseaudio-utils xdotool x11-xserver-utils python3-psutil xvfb xauth dbus-x11 at-spi2-core python3-gi gir1.2-gtk-3.0 libatk-adaptor libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev libx11-dev
+          sudo apt-get install -y --no-install-recommends openbox xdg-user-dirs gsettings-desktop-schemas picom hsetroot x11-utils espeak-ng pulseaudio libasound2-plugins libasound2-dev pkg-config gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly python3-pil pulseaudio-utils xdotool x11-xserver-utils python3-psutil xvfb xauth dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 libatk-adaptor libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev libx11-dev
           # shellcheck disable=SC2016
           xvfb-run -a dbus-run-session -- bash -ec '
             export PATH=/usr/bin:$PATH NO_AT_BRIDGE=0 GTK_MODULES=gail:atk-bridge

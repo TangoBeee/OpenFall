@@ -48,8 +48,55 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "This build is **$version**" >> "$GITHUB_STEP_SUMMARY"
 
+  test:
+    name: Test (${{ matrix.name }})
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Mac, os: macos-26 }
+          - { name: Windows, os: windows-2025 }
+          - { name: Linux, os: ubuntu-22.04 }
+          # What has to happen at the right moment: one at a time, for these computers are small. Those of the
+          # Mac and of Windows are too uneven to measure it.
+          - { name: 'Linux, by the clock', os: ubuntu-22.04, timed: true }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      # The tests that watch the clock.
+      TIMED: >-
+        engine::live tests::board tests::craft turns::speed a_picture_that_moves_by_itself
+        the_model_starts_when_the_results_are_there a_page_is_used_as_soon_as_it_is_there
+        a_press_comes_together_with_the_pointer in_a_picture_a_click_is_judged_in_time
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev libasound2-dev pkg-config
+      # Also after a failure: the libraries are the same next time.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          cache-on-failure: true
+          save-if: ${{ !matrix.timed }}
+      - if: ${{ !matrix.timed }}
+        name: Test
+        shell: bash
+        run: |
+          skip=()
+          for test in $TIMED; do skip+=(--skip "$test"); done
+          cargo test --locked --workspace --no-fail-fast -- "${skip[@]}"
+      - if: matrix.timed
+        name: Test what is a matter of time
+        shell: bash
+        run: |
+          read -ra timed <<< "$TIMED"
+          cargo test --locked --workspace --bin openfall -- --test-threads=1 "${timed[@]}"
+
   build:
-    name: Test and build (${{ matrix.name }})
+    name: Build (${{ matrix.name }})
     needs: version
     strategy:
       fail-fast: false
@@ -67,11 +114,10 @@ jobs:
       OPENFALL_REPOSITORY: ${{ github.repository }}
       # The public half of the key that updates are signed with. Without it the app only links to a new version.
       OPENFALL_UPDATE_KEY: ${{ vars.OPENFALL_UPDATE_KEY }}
-      # The tests that watch the clock.
-      TIMED: >-
-        engine::live tests::board tests::craft turns::speed a_picture_that_moves_by_itself
-        the_model_starts_when_the_results_are_there a_page_is_used_as_soon_as_it_is_there
-        a_press_comes_together_with_the_pointer in_a_picture_a_click_is_judged_in_time
+      # What is published is made small and for every Mac, and that takes long. In a pull request it only has to work.
+      CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'pull_request' && 'thin' || 'fat' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
+      MAC_ARCHS: ${{ github.event_name == 'pull_request' && 'arm64' || 'arm64 x86_64' }}
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
@@ -79,24 +125,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev libasound2-dev pkg-config desktop-file-utils
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Set the version
         shell: bash
         run: $(command -v python3 || command -v python) scripts/version.py set "$VERSION"
-      - name: Test
-        shell: bash
-        run: |
-          skip=()
-          for test in $TIMED; do skip+=(--skip "$test"); done
-          cargo test --locked --workspace --no-fail-fast -- "${skip[@]}"
-      # What has to happen at the right moment: one at a time, for these computers are small. The Mac and
-      # Windows ones are too uneven to measure it, so there it is only reported. On Linux it has to pass.
-      - name: Test what is a matter of time
-        continue-on-error: ${{ runner.os != 'Linux' }}
-        timeout-minutes: 20
-        shell: bash
-        run: |
-          read -ra timed <<< "$TIMED"
-          cargo test --locked -p openfall --bin openfall -- --test-threads=1 "${timed[@]}"
 
       - if: runner.os == 'macOS'
         name: Build the disk image
@@ -189,6 +222,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - if: runner.os == 'Windows'
         uses: ssciwr/setup-mesa-dist-win@v2
       - if: runner.os == 'Windows'
@@ -234,6 +269,8 @@ jobs:
           if [ -n "$KEYSTORE" ] && [ -n "$PASSWORD" ]; then echo "has=true" >> "$GITHUB_OUTPUT"; else echo "has=false" >> "$GITHUB_OUTPUT"; fi
       - if: steps.key.outputs.has == 'true'
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - if: steps.key.outputs.has == 'true'
         name: Build the app
         env:
@@ -260,7 +297,7 @@ jobs:
 
   publish:
     name: Publish the new version
-    needs: [version, build, desktop, android]
+    needs: [version, test, build, desktop, android]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:

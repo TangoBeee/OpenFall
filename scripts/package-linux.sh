@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 # Slower to build and a sixth smaller; only packages need that.
-export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-fat}" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
 cargo build --workspace --release --locked
 mkdir -p build dist
 stage=$(mktemp -d "$PWD/build/linux.XXXXXX")

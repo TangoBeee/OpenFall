@@ -181,9 +181,10 @@ pub(crate) static PATIENCE: std::sync::Mutex<Patience> = std::sync::Mutex::new(P
 impl Patience {
     pub(crate) fn with(&self, body: &Value) -> Duration {
         let long = Duration::from_secs(20);
-        if thinks(body) { return long; }
-        // One that has always been quick has lost it sooner.
-        let first = if self.replies >= 6 && self.slowest < Duration::from_millis(2600) { 4 } else { 8 };
+        // One that has always been quick has lost it sooner. Little thought is heard as it is thought.
+        let quick = self.replies >= 6 && self.slowest < Duration::from_millis(2600);
+        if thinks(body) { return if quick && self.lost == 0 && body["reasoning"]["effort"] == "low" { Duration::from_secs(8) } else { long }; }
+        let first = if quick { 4 } else { 8 };
         Duration::from_secs([first, 12, 20][self.lost.min(2)]).max(self.slowest * 3 / 2).min(long)
     }
     /// Something came after this much silence.
@@ -199,6 +200,8 @@ fn silence_is_given_up_early_only_where_it_means_something() {
     let mut quick = Patience::default();
     for _ in 0..6 { quick.heard(Duration::from_millis(900)); }
     assert_eq!((quick.with(&plain), quick.with(&thinks)), (s(4), s(20)));
+    let little = json!({"reasoning":{"effort":"low"}});
+    assert_eq!((quick.with(&little), p.with(&little)), (s(8), s(20)));
     p.lost();
     assert_eq!(p.with(&plain), s(12));
     p.lost();

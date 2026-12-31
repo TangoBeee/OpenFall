@@ -462,7 +462,8 @@ impl Session {
                 self.again_now(gate)?;
                 if self.still(n).is_some_and(|i| shows(&self.nodes[i])) {
                     self.last_act = Some(Instant::now());
-                    self.run(&Step::Key { keys: "enter".into() }, gate)?;
+                    // Not Return: where no list stands open, that sends the whole form off.
+                    self.run(&Step::Key { keys: "tab".into() }, gate)?;
                     let ok = self.still(n).is_some_and(|i| shows(&self.nodes[i]));
                     return Ok(self.outcome(&before, ok, None));
                 }

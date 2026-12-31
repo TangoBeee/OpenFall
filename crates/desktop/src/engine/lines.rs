@@ -367,6 +367,10 @@ fn parse_tokens(line: &str) -> Result<Line, String> {
             };
             Ok(Line::Act { verb, target: t, text, expect: None, extra: vec![] })
         }
+        // By position, as it is written for a click: "drag 100 200 to 200 200".
+        "drag" if args.iter().filter(|t| matches!(t, Tok::Word(w) if !w.starts_with('#') && w.trim_matches([',', '(', ')']).split(',').all(|n| n.parse::<f64>().is_ok()))).count() >= 2
+            && args.iter().filter(|t| matches!(t, Tok::Word(w) if w != "to")).flat_map(|t| if let Tok::Word(w) = t { w.trim_matches([',', '(', ')']).split(',').collect::<Vec<_>>() } else { vec![] }).count() == 4 =>
+            parse_tokens(&line.trim_start().replacen(char::is_whitespace, "_at ", 1)),
         "drag" => {
             let [a, Tok::Word(w), b] = args else { return Err("Use: drag #12 to #30".into()) };
             let (Some(start @ Target::Id(_)), "to", Some(Target::Id(end))) = (target(a), w.as_str(), target(b))
@@ -657,6 +661,8 @@ impl Line {
 pub struct Splitter {
     buf: String,
 }
+/// The call of a tool, in words, that says nothing which could be done.
+pub fn unreadable(text: &str) -> bool { matches!(calls::read(text, true), Some(Some(all)) if all.iter().any(|l| l.starts_with("invalid_call"))) }
 /// Does the text of this `done "…`, `ask "…`, `say "…`, `fill 4 "…` or `type "…` go on in the next line?
 fn goes_on(line: &str) -> bool {
     let line = line.trim_start_matches(['-', '*', '>', ' ']);
@@ -675,7 +681,8 @@ fn goes_on(line: &str) -> bool {
 /// Some models write their commands as the call of a tool, in words: act(commands=["click 3", "play"]), or as a piece of
 /// JSON, or between tags. The commands that are in such a line; None for a line that is none of that.
 pub fn unwrapped(line: &str) -> Option<Vec<String>> {
-    let t = line.trim();
+    let plain = line.replace("｜DSML｜ ", "").replace("｜DSML｜", "");
+    let t = plain.trim();
     let low = t.to_lowercase();
     let bare = low.trim_matches(|c: char| "()[]{},:=\"' ".contains(c));
     if t.is_empty() || matches!(parse_line(t), Parsed::Line(Ok(_))) { return None; }
@@ -684,7 +691,7 @@ pub fn unwrapped(line: &str) -> Option<Vec<String>> {
     if t.starts_with('<') {
         let Some(end) = t.find('>') else { return None };
         let name = low[1..end].trim_start_matches('/');
-        if !["param", "function", "invoke", "tool", "antml", "commands", "act", "json"].iter().any(|k| name.starts_with(k)) { return None; }
+        if !["param", "function", "invoke", "tool", "calls", "antml", "commands", "act", "json"].iter().any(|k| name.starts_with(k)) { return None; }
         let rest = t[end + 1..].trim();
         let rest = rest.rfind("</").map_or(rest, |i| rest[..i].trim());
         return Some(if rest.is_empty() { vec![] } else { unwrapped(rest).unwrap_or_else(|| vec![rest.into()]) });
@@ -877,6 +884,17 @@ mod tests {
         assert_eq!(step("fill 4 \"see [1] below]\""), Step::Fill { id: 4, text: "see [1] below]".into() });
         assert_eq!(step("click [12]"), Step::Click { id: 12, expect: None });
         assert!(matches!(parse_line("GOTO a.com"), Parsed::Line(Ok(_))));
+    }
+    #[test]
+    fn what_small_models_write_is_understood() {
+        let at = |x, y, tx, ty| parse(&format!("drag_at {x} {y} to {tx} {ty}")).unwrap().unwrap();
+        for line in ["drag 100 200 to 200 220", "drag (100, 200) to (200, 220)", "drag 100,200 to 200,220"] { assert_eq!(parse(line).unwrap().unwrap(), at(100, 200, 200, 220), "{line}"); }
+        assert!(matches!(parse("drag #12 to #30").unwrap().unwrap(), Line::Act { verb, .. } if verb == "drag") && matches!(parse("drag 12 to 30").unwrap().unwrap(), Line::Act { verb, .. } if verb == "drag"));
+        // Pieces of the marks around a call, after commands that are whole.
+        let mut s = Splitter::default();
+        assert_eq!(s.push("click 3\nfind \"invented\"</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n"), ["click 3", "find \"invented\"</｜DSML｜ parameter>"]);
+        assert!(matches!(parse("find \"invented\"</｜DSML｜ parameter>").unwrap().unwrap(), Line::Act { text: Some(t), .. } if t == "invented"));
+        assert!(unreadable(r#"{"tool_calls":[{"arguments":"{}","name":"click"}]}"#) && !unreadable(r#"{"tool_calls":[{"arguments":"{\"id\":5}","name":"click"}]}"#));
     }
     #[test]
     fn splitter() {

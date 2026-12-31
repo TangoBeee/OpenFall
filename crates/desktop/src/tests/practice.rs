@@ -844,7 +844,7 @@ fn batch_replay_quiet() {
 fn batch_replay_empty() {
     let (request, start, _) = tasks().remove(8);
     let (_, _, p) = replay(request, start, vec!["", "click 5", "open \"Calendar\"", "fill 19 \"Dinner\"\nfill 20 \"2027-01-03\"\nfill 21 \"20:00\"\nclick 22", "done \"Added dinner to calendar\""]);
-    assert_eq!(p[0], p[1]);
+    assert!(p[1].starts_with(&p[0]) && p[1].contains("Your last reply was empty"));
 }
 
 #[test]
@@ -883,10 +883,10 @@ fn batch_replay_timed() {
 }
 
 #[test]
-fn an_empty_reply_gets_one_retry() {
+fn an_empty_reply_is_asked_again() {
     let request = "is the picnic on Friday?";
-    let (_, out, prompts) = scripted(request, world(2), vec!["", " "]);
-    assert!(!out.ok && out.message.contains("empty reply") && prompts.len() == 2);
+    let (_, out, prompts) = scripted(request, world(2), vec!["", " ", ""]);
+    assert!(!out.ok && out.message.contains("empty reply") && prompts.len() == 3);
     let (_, out, prompts) = scripted(request, world(2), vec!["", "done \"It is on Sunday.\""]);
     assert!(out.ok && prompts.len() == 2);
 }

@@ -182,6 +182,10 @@ impl Desktop for Stage {
         let there = self.page.js(&format!("(() => {{ const e = [...document.querySelectorAll('*')].find(e => e.__key === {}); e?.scrollIntoView({{block: 'center'}}); return !!e }})()", json!(n.key)));
         Ok(Some(there == true))
     }
+    fn every(&mut self, want: &dyn Fn(&Node) -> bool, most: usize) -> Result<(Vec<Node>, bool)> {
+        let v = self.page.js(&READER.replace("})(false)", "})(true)"));
+        Ok((Self::list(&v).into_iter().filter(|n| want(n)).take(most).collect(), true))
+    }
     fn perform(&mut self, i: Option<usize>, op: &Op) -> Result<()> {
         match op {
             Op::Click => { let at = self.at(i.unwrap()); self.click(at, "left", 1) }

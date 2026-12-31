@@ -328,7 +328,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
     if cells { prompt.push_str(CELLS); }
     if session.mode == Mode::Run && session.alone() { prompt.push_str(ALONE); }
     if session.mode == Mode::Run && session.wants_program() { prompt.push_str(INSTALLS); }
-    if session.mode == Mode::Run && guard::fills_form(request) && (!session.for_job || guard::fills_form(&own)) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(guard::wants_resume(if session.for_job { &own } else { request }), gate)); }
+    if session.mode == Mode::Run && guard::fills_form(request) && (!session.for_job || guard::fills_form(&own)) { session.show.status("Looking for your resume"); prompt.push_str(FORMS); prompt.push_str(&session.about_them(guard::wants_resume(if session.for_job { &own } else { request }), gate)); if guard::tells_enough(request) { prompt.push_str("\n(The request itself says what goes into it: fill it in from that. Leave this page only if the form asks for a file.)"); } }
     if session.mode == Mode::Run && session.wants_gone() { prompt.push_str(UNINSTALLS); }
     // Optional external MCP tools: zero cost when off or unrelated; one-line summaries only when fitting.
     if session.mode == Mode::Run && !crate::agent::is_private() && !session.private_task {
@@ -699,7 +699,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         let mut followed = false;
         // A step aimed at the screenshot changed the screen: the next one needs a new screenshot.
         // So does a press whose effect the list does not tell.
-        let (mut aimed, mut untold_press) = (false, false);
+        let (mut aimed, mut untold_press, mut look_next) = (false, false, false);
         let mut did = false;
         // It has asked for a picture itself.
         let mut looked_now = false;
@@ -880,6 +880,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         // It looks for the words itself, and waits for them.
                         || matches!(&act, Line::Act { verb, .. } if verb == "copytype");
                     if changed && !kept && line == last_line { return Ok(()); }
+                    // The page went on while it waited, and a look is what it wants anyway: the next turn has
+                    // the new elements and a new picture. No turn is lost with asking for them again.
+                    if changed && act.verb() == "look" { look_next = true; return Ok(()); }
                     if changed && !kept && !guard::safe_after_change(&act) {
                         feedback.push(format!("(not run, the screen changed first: {:?}. Plan it from the new elements.)", clip(line, 60)));
                         halted = true;
@@ -1002,6 +1005,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         return Ok(());
                     }
                     // A fixed pause is the same guess. The loop itself waits until a page holds still.
+                    // What does not go by itself soon has to be sent away: that needs a look, not a long wait.
+                    if let crate::engine::session::Step::Wait { absent: true, secs, .. } = &mut step { if !guard::wants_wait(request) { *secs = secs.min(5.); } }
                     let pause = matches!(step, crate::engine::session::Step::Pause { .. });
                     // Asked for in one reply after the other though nothing moves: something is only shown for a
                     // while. Then it is waited for, until it goes.
@@ -1012,6 +1017,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         loading |= !pause || ran == 0 || session.on_the_way();
                         owed = Some(step);
                         followed |= !pause || ran == 0;
+                        // It waits to see what comes: the next turn shows it, without being asked for a look.
+                        look_next |= ran == 0;
                         return Ok(());
                     }
                     let label = step.describe(&|id| session.label(id));
@@ -1486,12 +1493,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             let mut asked = Instant::now();
             let mut notified = false;
             let _stretch = crate::ui::show::thinking(turn == 0);
-            let mut retried_empty = false;
+            let (mut empty, mut again) = (0, None::<String>);
             let (reply, began, mut row) = loop {
                 let mut row = crate::engine::session::KeyRow::default();
                 attempt += 1;
                 let mut got_line = false;
-                let r = model.turn_steps(&prompt, gate, &mut |chunk, mut live| {
+                let r = model.turn_steps(again.as_deref().unwrap_or(&prompt), gate, &mut |chunk, mut live| {
                     if failure.is_some() || stop_early {
                         return false;
                     }
@@ -1524,12 +1531,14 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     true
                 });
                 if !got_line && failure.is_none() && !stop_early && r.as_ref().is_ok_and(|s| s.trim().is_empty()) {
-                    if retried_empty {
-                        let message = format!("{} returned an empty reply twice.", model.label());
+                    if empty == 2 {
+                        let message = format!("{} returned an empty reply three times.", model.label());
                         session.finish(&message);
                         return Ok(Outcome { message, ok: false });
                     }
-                    retried_empty = true;
+                    empty += 1;
+                    trace(started, "an empty reply: asked again");
+                    again = Some(format!("{prompt}\n(Your last reply was empty. Reply with plain command lines, or with done \"what you say\".)"));
                     gate.check()?;
                     stream = Default::default();
                     continue;
@@ -1988,7 +1997,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                 return Ok(Outcome { message: text, ok: true });
             } else if done && big && !halted && !(by_code && proof) && !over {
                 feedback.push("(done ignored: the screen changed after your steps. Check the new elements below; finish with done only if the request is complete.)".into());
-            } else if done && !halted && !all_there && !over && !(unverified == 0 && ran > 0 && gone_home(session)) && session.mode == Mode::Run && (followed || new_place && ran > 0 && !over || counted == Some(turn) || ran > 0 && (guard::unfinished(&text) || items > 0 && !proof || guard::many(request) || guard::finds_out(request)
+            } else if done && !halted && !all_there && !over && !(marked && !did && guard::asks_where(request)) && !(unverified == 0 && ran > 0 && gone_home(session)) && session.mode == Mode::Run && (followed || new_place && ran > 0 && !over || counted == Some(turn) || ran > 0 && (guard::unfinished(&text) || items > 0 && !proof || guard::many(request) || guard::finds_out(request)
                 || opened && guard::parts(request) > 1 || useful == 0)) {
                 feedback.push(format!("(done ignored: you have not seen what the last step showed. The request was: {request:?}. If the elements now show all of it is done, call done with no steps; otherwise do the rest.)"));
             // What lay under a notice when it was to be pressed is there again, and was forgotten.
@@ -2018,7 +2027,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             } else if done && !halted && !audited && unverified > 0 && turn > 0
                 // A verified step worked after the failure, or it was already found nowhere on the page.
                 // With several parts, the step that worked may have been for another one.
-                && !(guard::parts(request) < 2 && !guard::many(request) && (did && failed < turn || ran == 0 && verified > 0 && worked.0 > failed)) && !(session.nowhere && ran == 0 && (nothing || guard::no_button(&text))) && !(searched > 0 && nothing) && session.mode == Mode::Run {
+                && !(guard::parts(request) < 2 && !guard::many(request) && (did && failed < turn || ran == 0 && verified > 0 && worked.0 > failed)) && !(guard::plays(request) && guard::ended(&text) && ran == 0 && worked.0 > failed) && !(session.nowhere && ran == 0 && (nothing || guard::no_button(&text))) && !(searched > 0 && nothing) && session.mode == Mode::Run {
                 // Runs with failed steps are where a wrong "done" comes from: check it once.
                 audited = true;
                 feedback.push(format!("(before this counts: some steps failed. The request was: {request:?}. If the elements below show that all of it is done, call done again with no steps; otherwise do the rest.)"));
@@ -2074,10 +2083,10 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                     return Ok(Outcome { message: msg, ok: false });
                 }
                 feedback.push("(done ignored: nothing was marked on screen yet. Use point or draw on the target, or say plainly in done that it is not visible.)".into());
-            } else if done && !halted && !show_only && !guard::wants_draw(request) && !guard::wants_preview(request) && marked && !did && !only_pointed && session.mode == Mode::Run && !guard::asks(request) {
+            } else if done && !halted && !show_only && !guard::wants_draw(request) && !guard::wants_preview(request) && marked && !did && !only_pointed && session.mode == Mode::Run && !guard::asks(request) && !guard::asks_where(request) {
                 only_pointed = true;
                 feedback.push(format!("(done ignored: pointing does not do the request ({request:?}). Perform the action now, or say why it cannot be done.)"));
-            } else if let Some(lead) = Some(session.leads_on()).filter(|lead| done && !halted && !show_only && session.mode == Mode::Run && !each.settled() && (lead.is_some() || !each.one_by_one() && !session.nowhere)
+            } else if let Some(lead) = Some(session.leads_on()).filter(|lead| done && !halted && !show_only && !(verified > 0 && guard::fills_form(request) && !guard::finds_out(request)) && session.mode == Mode::Run && !each.settled() && (lead.is_some() || !each.one_by_one() && !session.nowhere)
                 // A search here with one plain word that found nothing has looked already.
                 && (searched == 0 && guard::gave_up(&text) && !(lead.is_none() && session.emptied.iter().any(|q| !q.trim().contains(' '))) || searched < 3 && lead.is_some() && looked != Some(useful) && (guard::gave_up(&text) || guard::none(&text)))) {
                 (searched, looked, looked_for) = (searched + 1, Some(useful), false);
@@ -2285,7 +2294,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
         aimed |= session.editor.is_some() && ran > 0;
         // What it aimed at did not work, or no step came: it would only ask for a picture now.
         aimed |= by_place > 0 && !did && !looked_now && !halted && !ends && next.is_none();
-        aimed |= sketched || untold_press || crafts.0 && opened;
+        aimed |= look_next || sketched || untold_press || crafts.0 && opened;
         // An end that does not count: the same words again would bring the same answer. It gets a fresh look.
         let again = ends && argued > 0 && next.is_none() && certain.is_none();
         aimed |= again;
@@ -2293,7 +2302,8 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
             feedback.push("(That was no step again. Look at the screen as it is now: something on it leads on. Choose one yourself and press it, with click_at where it is in no list. If there is truly no way from here, call done and say in a few words what is missing.)".into());
         }
         if aimed && session.mode == Mode::Run && model.sees() && !gate.waiting() {
-            session.hold_still(long, gate)?;
+            // An answer of the other side is waited for only after a step that could bring one.
+            session.hold_still(long && ran > 0 && !look_next && !ends && !sketched, gate)?;
             if session.run(&crate::engine::session::Step::Look, gate).is_ok_and(|v| v["screenshot"] != "unavailable") {
                 feedback.push("(A new screenshot of the window as it is now is attached. Aim the next step at it; no look needed.)".into());
                 if let Some(told) = session.dropped().filter(|_| !crafts.0) { feedback.push(told); }

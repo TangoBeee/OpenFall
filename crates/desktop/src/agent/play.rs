@@ -963,7 +963,7 @@ fn answered(session: &mut Session, live: &Live, gate: &dyn Gate, mut after: Afte
         if done.is_none() && r.left <= 0.02 && !r.busy { done = Some(Instant::now()); if after.acted { other.moved = done; super::trace(Instant::now(), "own move done"); } }
         let (news, rest, stir) = r.table.filter(|_| table.is_some()).unwrap_or((r.news, r.rest, r.stir));
         let came = news > after.news;
-        if let Some(since) = done.map(|d| d.elapsed().as_secs_f64()) {
+        if let Some(since) = done.map(|d| d.elapsed().as_secs_f64() + if r.waited { 0.6 } else { 0. }) {
             // What the last click brings is drawn a moment after it. The mark that the first one left on the
             // piece came before that: taken for all of the move, the move itself would be one of the other side.
             let drawn = came && rest >= 0.2 && (rest <= since + 0.09 || since >= 0.6);

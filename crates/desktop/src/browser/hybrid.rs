@@ -285,6 +285,8 @@ impl Desktop for Hybrid {
     fn running(&self, name: &str) -> Option<String> { self.native.running(name) }
     fn quit(&mut self, name: &str, asked: &str, stop: &dyn Fn() -> bool) -> Result<bool> { self.native.quit(name, asked, stop) }
     fn resolve(&self, name: &str) -> Result<String> {
+        // The name this browser was told under is itself, and no program to look for.
+        if self.background && name.trim().eq_ignore_ascii_case("background browser") { return Ok(name.trim().into()); }
         self.native.resolve(name)
     }
     fn open_url(&mut self, url: &str, app: Option<&str>) -> Result<()> {

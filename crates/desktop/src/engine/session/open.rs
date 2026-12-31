@@ -725,27 +725,64 @@ impl Session {
                 let nodes = self.read(gate)?;
                 self.adopt(nodes);
                 // A name that was told in part has dots where it was cut.
-                let needle = needle.trim().trim_end_matches("...");
-                let hits = self.desk.find(needle)?;
+                let whole = needle.trim().trim_end_matches("...");
+                let (mut needle, mut hits) = (whole, self.desk.find(whole)?);
+                // Nobody writes it just so: the word that says most is looked for at once, not in another turn.
+                if hits.is_empty() {
+                    if let Some(w) = whole.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).filter(|w| w.len() < whole.len() && w.chars().count() > 3).max_by_key(|w| w.chars().count()) {
+                        hits = self.desk.find(w)?;
+                        if !hits.is_empty() { needle = w; }
+                    }
+                }
                 // Read again, so that what is in view has a live id. The first one is brought there
                 // when none is: the name of a tab says the same and is not it.
                 let nodes = self.read(gate)?;
                 self.adopt(nodes);
                 let bars = crate::platform::is_browser(&self.app_name());
                 if !hits.is_empty() { self.bring(&|n| n.has(needle) && !(bars && n.toolbar), gate)?; }
-                let rows: Vec<String> = hits.iter().take(20).map(|h| match self.nodes.iter().position(|n| n.key == h.key) {
-                    Some(i) => self.row(i),
-                    None => format!("(off screen) {} {:?}", h.role, clip(&self.disclosure.mask(&h.name), 80)),
+                // What is written there is what they want to know: the words around it, not only its beginning.
+                let mut left = 5;
+                let rows: Vec<String> = hits.iter().take(20).map(|h| {
+                    let long = !h.click && !h.edit && h.name.chars().count() > 110 && left > 0;
+                    if long { left -= 1; }
+                    let says = |most: usize| if long { passage(&self.disclosure.mask(&h.name), needle, 420) } else { clip(&self.disclosure.mask(&h.name), most) };
+                    match self.nodes.iter().position(|n| n.key == h.key) {
+                        Some(i) if long => format!("#{} {} {:?}", self.node_ids[i], h.role, says(0)),
+                        Some(i) => self.row(i),
+                        None => format!("(off screen) {} {:?}", h.role, says(80)),
+                    }
                 }).collect();
                 let mut v = json!({"verified":true,"matches":rows,"count":hits.len()});
                 if hits.is_empty() {
                     v["note"] = json!("No match on this screen. Scroll or look, or try other words.");
-                }
+                } else if needle != whole { v["note"] = json!(format!("Not in these words; this is where {needle:?} stands.")); }
                 Ok(v)
             }
             _ => Err("Not a web step".into()),
         }
     }
+}
+
+/// So much of a longer text as stands around these words.
+fn passage(text: &str, needle: &str, most: usize) -> String {
+    let all: Vec<char> = text.chars().collect();
+    if all.len() <= most { return text.into(); }
+    let low: String = text.to_lowercase();
+    let at = low.find(&needle.to_lowercase()).map_or(0, |i| low[..i].chars().count()).min(all.len());
+    let from = at.saturating_sub(most / 3).min(all.len() - most);
+    // Whole words at both ends.
+    let from = if from == 0 { 0 } else { (from..at).find(|&i| all[i - 1].is_whitespace()).unwrap_or(from) };
+    let to = (from + most).min(all.len());
+    let to = if to == all.len() { to } else { (at.max(from + 1)..to).rev().find(|&i| all[i].is_whitespace()).unwrap_or(to) };
+    format!("{}{}{}", if from > 0 { "…" } else { "" }, all[from..to].iter().collect::<String>(), if to < all.len() { "…" } else { "" })
+}
+#[test]
+fn the_words_around_what_was_found() {
+    let text = format!("{} Karl von Drais invented the first one in 1817. {}", "Some words before it. ".repeat(30), "Many more after it. ".repeat(30));
+    let got = passage(&text, "drais", 420);
+    assert!(got.contains("Karl von Drais invented the first one in 1817.") && got.starts_with('…') && got.ends_with('…') && got.chars().count() <= 422, "{got}");
+    assert_eq!(passage("short", "x", 420), "short");
+    assert!(passage(&"ä".repeat(900), "zz", 420).chars().count() <= 422);
 }
 
 #[cfg(test)]

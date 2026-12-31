@@ -1483,6 +1483,13 @@ pub fn asks(request: &str) -> bool {
 }
 
 #[test]
+fn a_question_for_a_place_and_a_form_that_is_told() {
+    for yes in ["can you tell me where is search box here", "where's the export button", "tell me where I can change the font"] { assert!(asks_where(yes), "{yes}"); }
+    for no in ["open the settings where the font is", "find where it says total and click it", "where is the cart and add the milk to it", "play this game"] { assert!(!asks_where(no), "{no}"); }
+    assert!(tells_enough("fill this form for me: Asha Rao, developer in Pune, 4 years") && !tells_enough("fill this form for me") && !tells_enough("fill the form at https://a.com, please"));
+}
+
+#[test]
 fn what_was_asked_is_counted() {
     assert_eq!(parts("open amazon and add a cable under 500 to the cart"), 2);
     assert_eq!(parts("open notes"), 1);
@@ -1627,6 +1634,15 @@ pub fn show_only(request: &str) -> bool {
         return true;
     }
     has_ui(rest)
+}
+
+/// "Can you tell me where the search box is": to point at it answers that.
+pub fn asks_where(request: &str) -> bool {
+    let r = request.to_lowercase();
+    let w: Vec<&str> = words(&r).collect();
+    let at = w.iter().position(|w| matches!(*w, "where" | "where's" | "wheres"));
+    at.is_some_and(|i| i < 7 && !w[..i].iter().any(|w| matches!(*w, "open" | "go" | "click" | "press" | "fill" | "type" | "write" | "add" | "delete" | "find" | "search" | "send" | "and" | "then"))
+        && !w[i..].iter().any(|w| matches!(*w, "and" | "then")))
 }
 
 /// Does it name something to press, and not a game to play: "click Play Demo World"?
@@ -1987,6 +2003,10 @@ pub fn fills_form(request: &str) -> bool {
     any(&["form", "forms", "application", "applications"]) && any(&["fill", "complete", "finish", "apply", "submit"])
         || any(&["apply"]) && any(&["job", "jobs", "role", "roles", "position", "internship"])
         || any(&["resume", "cv"]) && any(&["attach", "upload", "submit"])
+}
+/// Do they say themselves what is to stand in the form: "fill this in: Asha Rao, Pune, 4 years"?
+pub fn tells_enough(request: &str) -> bool {
+    request.split_once(':').is_some_and(|(_, told)| !told.starts_with("//") && told.split([',', ';', '\n']).filter(|p| !p.trim().is_empty()).count() >= 2)
 }
 /// A form that wants a resume, not just an address.
 pub fn wants_resume(request: &str) -> bool {

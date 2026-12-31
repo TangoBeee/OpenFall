@@ -16,11 +16,19 @@ impl Calls {
         }
     }
 
+    /// Is there nothing in it that could be carried out?
+    fn lost(&self) -> bool {
+        let text = Self { parts: self.parts.clone(), invalid: self.invalid }.written();
+        self.invalid || crate::engine::lines::unreadable(&text)
+    }
     fn written(self) -> String {
         let calls: Vec<_> = self.parts.into_iter().map(|(name, arguments)| json!({"name":name, "arguments":arguments})).collect();
         json!({"tool_calls":calls}).to_string()
     }
 }
+
+/// There are no tools to call here: every command is a line of text.
+const PLAINLY: &str = "(That was the call of a tool, and it arrived empty. There are no tools. Write the command itself as a plain line of text, such as: click 3)";
 
 pub struct OpenAi {
     url: String,
@@ -286,12 +294,14 @@ impl Model for OpenAi {
         let mut unnamed = false;
         let mut calls = Calls::default();
         let mut complete = false;
+        let mut plainly = false;
         // Thoughts without an end help nobody: after a while it is asked to answer right away.
         let mut enough = !self.router() || super::requested_effort().is_some();
         let result = loop {
             let effort = self.effort();
             let hurried = enough && self.router() && super::requested_effort().is_none();
-            let body = self.body(if hurried { Some(if self.must_think { "low" } else { "none" }.into()) } else { effort });
+            let mut body = self.body(if hurried { Some(if self.must_think { "low" } else { "none" }.into()) } else { effort });
+            if plainly { if let Some(all) = body["messages"].as_array_mut() { all.push(json!({"role":"user","content":PLAINLY})); } }
             let asked = std::time::Instant::now();
             let result = post_stream(&self.url, &self.headers, &body, gate, &mut |line| {
                 let Some(data) = line.strip_prefix("data:") else { return Ok(()) };
@@ -331,6 +341,14 @@ impl Model for OpenAi {
                 }
                 Ok(())
             });
+            // It wrote its command as the call of a tool, and what arrived of that cannot be used. Nothing was
+            // done yet: the same question once more, in plain lines.
+            if result.is_ok() && !plainly && !cut && deltas.text.trim().is_empty() && !calls.parts.is_empty() && calls.lost() {
+                (plainly, complete) = (true, false);
+                calls = Calls::default();
+                super::extra();
+                continue;
+            }
             match &result {
                 Err(e) if e == ENOUGH => { enough = true; cut = false; super::extra(); }
                 Err(e) if !BRIEF.get() && deltas.text.is_empty() && self.adapt(&body, e) => {}

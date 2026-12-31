@@ -125,6 +125,8 @@ pub struct Report {
     pub gone: Option<String>,
     /// Seconds until what was asked for is done.
     pub left: f64,
+    /// The last thing it did was to wait: what came before that has long been drawn.
+    pub waited: bool,
     /// On its way through a world, or breaking something: that takes as long as it takes.
     pub busy: bool,
     /// It walks: for so many seconds, and whether it surely sees where to. To point at that again
@@ -281,6 +283,8 @@ struct Loop {
     /// The queue goes on then.
     /// Since when a long wait is on, and what had happened until then.
     waits: Option<(Instant, usize)>,
+    /// How often something had changed before the last press.
+    pressed: Option<usize>,
     pause: Option<Instant>,
     /// Pictures still to be looked at before the facts are told.
     facts: usize,
@@ -294,7 +298,7 @@ struct Loop {
 
 impl Loop {
     fn new(body: Body, shared: Arc<Shared>) -> Self {
-        Self { body, shared, scene: Scene::default(), pilot: None, read: Default::default(), begun: Instant::now(), still: Still { since: None, vain: None, last: None }, program: None, queue: VecDeque::new(), pause: None, waits: None, facts: 0, round: None, alone: None, moves: false }
+        Self { pressed: None, body, shared, scene: Scene::default(), pilot: None, read: Default::default(), begun: Instant::now(), still: Still { since: None, vain: None, last: None }, program: None, queue: VecDeque::new(), pause: None, waits: None, facts: 0, round: None, alone: None, moves: false }
     }
     fn wired<'a>(&'a mut self, tells: &'a mut Vec<String>, version: u64, since: Instant) -> Wired<'a> {
         Wired { scene: &mut self.scene, body: &mut self.body, pilot: &mut self.pilot, tells, shared: &self.shared, version, begun: self.begun, since, still: &mut self.still, read: &mut self.read, rested: false, gone: None }
@@ -416,7 +420,8 @@ impl Loop {
     /// What was asked for directly, one after the other. Only a wait makes the next one wait.
     fn queue(&mut self) -> Result<()> {
         if let Some(p) = self.pointed() { self.shared.asked.fetch_add(1, SeqCst); self.queue.push_back(p); }
-        if self.waits.is_some_and(|(since, news)| since.elapsed().as_secs_f64() > 1.2 && self.scene.calm.times > news) {
+        // Where all has come to rest again it is over sooner than where something still moves.
+        if self.waits.is_some_and(|(since, news)| self.scene.calm.times > news && { let t = since.elapsed().as_secs_f64(); t > 1.2 || t > 0.3 && self.scene.calm.rest() >= 0.3 }) {
             self.pause = None;
             // Several waits one below the other are one: there is something to see now.
             while matches!(self.queue.front(), Some((Act::Wait(_), _))) { self.queue.pop_front(); self.shared.asked.fetch_sub(1, SeqCst); }
@@ -428,6 +433,11 @@ impl Loop {
             let version = self.shared.version.load(SeqCst);
             let mut tells = vec![];
             let body = &mut self.body;
+            // What a wait is for may come at once, before it has begun.
+            let waits = matches!(act, Act::Wait(_));
+            let news = if waits { self.pressed.take().unwrap_or(self.scene.calm.times) } else { self.scene.calm.times };
+            if !waits { self.pressed = Some(news); }
+            self.shared.with(|r| r.waited = waits);
             let done = match act {
                 Act::Hold(k, secs) => body.press(&k, secs),
                 Act::Tap(k) => { let r = body.tap(&k); self.pause = Some(Instant::now() + Duration::from_millis(90)); r }
@@ -468,7 +478,7 @@ impl Loop {
                     r
                 }
                 // A long one is for something to happen. When it does, it is over.
-                Act::Wait(secs) if secs >= 4. => { self.pause = Some(Instant::now() + Duration::from_secs_f64(secs.min(60.))); self.waits = Some((Instant::now(), self.scene.calm.times)); Ok(()) }
+                Act::Wait(secs) if secs >= 0.8 => { self.pause = Some(Instant::now() + Duration::from_secs_f64(secs.min(60.))); self.waits = Some((Instant::now(), news)); Ok(()) }
                 Act::Wait(secs) => { self.pause = Some(Instant::now() + Duration::from_secs_f64(secs.clamp(0., 60.))); Ok(()) }
             };
             if let Err(e) = done { self.shared.with(|r| r.tells.push(e)); }

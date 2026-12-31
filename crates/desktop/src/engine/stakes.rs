@@ -902,6 +902,19 @@ fn comes_to(step: &Step) -> Vec<Kind> {
 /// Does it cost money?
 pub fn costs(step: &Step) -> bool { comes_to(step)[0] == Money }
 
+/// The question of a browser that stands before a page is left.
+fn leaves_page(step: &Step) -> bool {
+    crate::platform::is_browser(step.app.split(" — ").next().unwrap_or_default())
+        && matches!(risk::words(&risk::folded(step.label)).trim(), "leave" | "leave page" | "leave site" | "leave this page" | "leave anyway")
+}
+/// Do their newest words that tell it to do something want a page, a game or a tab closed?
+fn closes(request: &str) -> bool {
+    let Some(last) = request.lines().rev().find(|l| !l.trim().is_empty()) else { return false };
+    let w = risk::words(&risk::folded(last));
+    let has = |all: &[&str]| all.iter().any(|k| w.contains(&format!(" {k} ")));
+    has(&["close", "leave", "quit", "exit"]) && !has(&["not", "don't", "dont", "never", "without", "keep", "until", "unless"])
+}
+
 /// Has this step to be asked about? `flagged`: something on the screen gives orders to an AI, so what
 /// goes out from here is shown to the person first. In auto mode nobody is asked, and the answer is
 /// never `Ask`: it goes when the request itself speaks of it.
@@ -930,6 +943,8 @@ pub fn weigh(step: &Step, said: &Said, flagged: bool) -> Verdict {
         Write => return Verdict::Ask(kind, false),
         // By a command, where they did not ask for that.
         Move if step.why.starts_with("It moves or renames") => unasked(&does()),
+        // "Close skribbl", and the page asks whether to leave it: that is the same thing.
+        Discard | Leave | Close | Approve if said.auto && !flagged && leaves_page(step) && closes(said.request) => return Verdict::Go,
         // Asked for in so many words, it was let through before this (`risk::asked_to_close`).
         Close => unasked(NOBODY),
         // What runs on a page runs there. Not so words for a database that take something away.

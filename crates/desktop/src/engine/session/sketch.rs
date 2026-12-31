@@ -5,7 +5,7 @@
 use super::{
     paint::{alike, apart, bare, colour, deepest, differ, differs, ground, leaks, missed, mostly, nearest, open, plain, poured, shown_in, sides, slivers, spilled, stripe, things, Part},
     palette::{closest, near, says, tell_apart, word, Swatch},
-    shapes::{beside, by_tool, closed, covered, edges, fitted, inner, inside, length, on_grid, path, pieces, said, size, visible, within, Old, Piece, STEP},
+    shapes::{backdrop, beside, by_tool, closed, covered, edges, fitted, inner, inside, length, on_grid, path, pieces, said, size, visible, within, Old, Piece, STEP},
     *,
 };
 use crate::{capture::shot::Rgb, engine::live::sketch, platform::Mouse};
@@ -436,6 +436,10 @@ impl Session {
 
         // Its tools and colours are chosen here, when a shape says its colour or that was so before.
         let mut kit = (coloured || self.sketched.took || all.iter().any(|p| p.old.is_some())).then(|| self.kit(&was, place));
+        // One pen and no paint: the sky would only be a frame around everything.
+        if all.len() > 1 && kit.as_ref().is_some_and(|k| k.paints.is_empty()) {
+            for p in all.iter_mut().filter(|p| backdrop(p, [left, top, bw, bh])) { (p.colour, p.fill) = (None, false); p.lines.clear(); }
+        }
         let paints = |c: Paint| kit.as_ref().and_then(|k| closest(&k.paints, c)).map(|s| s.colour);
         let mut got: Vec<Option<Paint>> = all.iter().map(|p| p.colour.and_then(paints)).collect();
         if let Some(kit) = &kit { for i in 1..all.len() {

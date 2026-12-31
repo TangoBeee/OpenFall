@@ -229,6 +229,13 @@ pub(super) fn on_grid(shapes: &str, [x, y, w, h]: [f64; 4]) -> Option<String> {
     (!out.is_empty()).then(|| out.join("; "))
 }
 
+/// Is this the sky behind it all: a shape with a colour that is as large as the whole picture?
+pub(super) fn backdrop(piece: &Piece, [l, t, w, h]: [f64; 4]) -> bool {
+    piece.colour.is_some() && piece.outline().is_some_and(|o| {
+        let e = edges(o);
+        e[0] < l + w * 0.03 && e[1] < t + h * 0.03 && e[2] > l + w * 0.97 && e[3] > t + h * 0.97 && size(o) > w * h * 0.9
+    })
+}
 pub(super) fn length(l: &[Point]) -> f64 { l.windows(2).map(|p| (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1)).sum() }
 pub(super) fn size(l: &[Point]) -> f64 { l.windows(2).map(|p| p[0].0 * p[1].1 - p[1].0 * p[0].1).sum::<f64>().abs() / 2. }
 pub(super) fn closed(l: &[Point]) -> bool { l.len() > 3 && l.first() == l.last() }
@@ -336,6 +343,11 @@ pub(super) fn path(line: &[Point]) -> Vec<(Point, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_sky_is_told_from_what_stands_in_it() {
+        let all = pieces("rect 0 0 100 100 #bfe3f5; rect 0 68 100 32 #2f7fb5; rect 0 0 100 100; circle 50 50 50 red", 300., 200.).unwrap().0;
+        assert_eq!(all.iter().map(|p| backdrop(p, [0., 0., 100., 100.])).collect::<Vec<_>>(), [true, false, false, false]);
+    }
     #[test]
     fn a_picture_that_runs_out_of_its_box_is_made_smaller() {
         let read = |s: &str| fitted(pieces(s, 100., 100.).unwrap().0);

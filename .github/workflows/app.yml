@@ -97,7 +97,8 @@ jobs:
           PART: ${{ matrix.timed }}
         run: |
           if [ "$PART" = boards ]; then timed=(tests::board); else read -ra timed <<< "$TIMED --skip tests::board"; fi
-          cargo test --locked --workspace --bin openfall -- --test-threads=1 "${timed[@]}"
+          # As fast as it can be: these tests are about that.
+          cargo test --locked --workspace --bin openfall --config profile.test.package.openfall.opt-level=1 -- --test-threads=1 "${timed[@]}"
 
   build:
     name: Build (${{ matrix.name }})

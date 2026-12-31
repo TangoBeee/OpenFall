@@ -102,6 +102,12 @@ enum TaskEvent {
     Done(End, bool, Option<String>),
 }
 
+/// So many seconds ago. A computer that has only just started has no such moment yet: then it is now.
+fn ago(secs: u64) -> Instant {
+    let now = Instant::now();
+    now.checked_sub(Duration::from_secs(secs)).unwrap_or(now)
+}
+
 struct TaskProc {
     tx: mpsc::Sender<Tell>,
     rx: mpsc::Receiver<TaskEvent>,
@@ -573,7 +579,7 @@ impl Bar {
         self.signals = crate::ui::later::Signals::default();
         self.drop_warm();
         self.refresh_waiting();
-        self.last_later_poll = Instant::now() - Duration::from_secs(2);
+        self.last_later_poll = ago(2);
     }
     fn automatic_mode(&mut self, ui: &mut egui::Ui) {
         if self.offers_automatic {
@@ -1473,7 +1479,7 @@ impl Bar {
                     TaskEvent::Confirm(c) => self.tasks.on_confirm(&id, c),
                     TaskEvent::Settled(n) => self.tasks.on_settled(&id, n),
                     TaskEvent::Timer => {
-                        self.last_later_poll = Instant::now() - Duration::from_secs(2);
+                        self.last_later_poll = ago(2);
                     }
                     TaskEvent::Automatic => {
                         self.enable_automatic_from_task();
@@ -1578,7 +1584,7 @@ impl Bar {
             if gap > Duration::from_secs(8) {
                 self.lock_seen = None;
                 self.locked(true, ctx);
-                self.last_lock_poll = Instant::now() - Duration::from_secs(2);
+                self.last_lock_poll = ago(2);
             }
         }
         if let Some(answer) = &self.lock_seen {
@@ -1810,7 +1816,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 screen_locked: false,
                 repaint: cc.egui_ctx.clone(),
                 last_frame: std::time::SystemTime::now(),
-                last_lock_poll: Instant::now() - Duration::from_secs(2),
+                last_lock_poll: ago(2),
                 lock_seen: None,
                 resume_after_lock: false,
                 focus_input: false,
@@ -1831,7 +1837,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 offers_automatic: false,
                 signals: crate::ui::later::Signals::default(),
                 later_probe: crate::ui::later::NativeProbe,
-                last_later_poll: Instant::now() - Duration::from_secs(2),
+                last_later_poll: ago(2),
                 waiting_tasks: Vec::new(),
                 window_watches: HashMap::new(),
                 window_watch_retries: HashMap::new(),

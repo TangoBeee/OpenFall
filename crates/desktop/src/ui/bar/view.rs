@@ -103,7 +103,7 @@ impl eframe::App for Bar {
                     }
                     if enable_auto { self.enable_automatic_from_task(); }
                     if refresh {
-                        self.last_later_poll = Instant::now() - Duration::from_secs(2);
+                        self.last_later_poll = super::ago(2);
                         self.refresh_waiting();
                     }
                     if ended {

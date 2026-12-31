@@ -881,7 +881,7 @@ fn long_task_progress() {
     let line = answer_status("progress").unwrap();
     assert!(line.contains("40 of 120") && !line.contains("min left"));
     let task = crate::agent::private_flag();
-    task.live.lock().unwrap().items.as_mut().unwrap().2 -= Duration::from_secs(900);
+    task.live.lock().unwrap().items.as_mut().unwrap().2 -= Duration::from_secs(100); // more than that a computer that has just started may not know
     assert!(answer_status("progress").unwrap().contains("min left"));
     reset_live();
     assert!(!answer_status("How far are you?").unwrap().contains("1 step"));

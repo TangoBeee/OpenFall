@@ -190,6 +190,8 @@ impl Body {
     /// Go where something will be pressed, as somebody does who is watched: the pointer is there when it happens.
     pub fn approach(&mut self, to: (f64, f64)) -> Result<()> {
         if !to.0.is_finite() || !to.1.is_finite() { return Ok(()); }
+        // The press before is over first. Let go on the way, it would call the pointer back to where it was.
+        if let Some((_, Some(over))) = self.button { self.sleep(over)?; }
         let spot = self.global((to.0.clamp(0., self.size.0 - 1.), to.1.clamp(0., self.size.1 - 1.)));
         let wait = self.pointer.fly(spot).saturating_sub(HOVER);
         self.sleep(Instant::now() + wait)?;

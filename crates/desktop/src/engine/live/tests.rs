@@ -286,6 +286,21 @@ fn the_pointer_is_there_when_the_button_goes_down() {
     let way: Vec<(f64, bool)> = told.iter().filter(|e| e.1["ev"] == "at").map(|e| (e.1["x"].as_f64().unwrap(), e.1["down"] == true)).collect();
     assert!(way.len() > 15 && way.iter().filter(|w| w.1).count() + 1 >= way.len() && way.windows(2).all(|w| w[1].0 <= w[0].0), "{way:?}");
 }
+/// A slow computer comes to the second click when the first one should have been let go long ago.
+#[test]
+fn a_late_click_does_not_call_the_pointer_back() {
+    let s = stage(Kind::Still);
+    let told = Arc::new(Mutex::new(vec![]));
+    let mut body = Body::new(Box::new(s.clone()), vec![], true);
+    body.pointer = crate::ui::show::Pointer::logged(told.clone());
+    body.size = (480., 300.);
+    for (at, late) in [((50., 60.), 0.07), ((400., 250.), 0.), ((90., 200.), 0.07)] {
+        body.approach(at).and_then(|_| body.click(None, false)).unwrap();
+        nap(late);
+    }
+    let evs: Vec<_> = told.lock().unwrap().iter().filter(|e| e.1["ev"] != "aim").map(|e| e.1["ev"].clone()).collect();
+    assert_eq!(evs, ["click"; 3], "the pointer went somewhere else in between");
+}
 /// An answer goes into its field and is handed in, wherever the cursor is; nowhere when no field is for that.
 #[test]
 fn a_guess_is_written_and_handed_in() {

@@ -458,7 +458,7 @@ fn run_watch_loop<F: FnMut() -> Rules>(
 
     let mut desk = crate::cli::desktop(false);
     let ui = UIAutomation::new().ok();
-    let mut last_focus_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_focus_poll = super::ago(1);
     let mut last_focused: Option<ControlSnap> = None;
 
     while !stop.load(Relaxed) {
@@ -551,7 +551,7 @@ fn run_watch_loop<F: FnMut() -> Rules>(
 ) {
     let mut probe = crate::platform::WatchProbe::new();
     let x11_buttons = probe.has_x11_pointer();
-    let mut last_focus_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_focus_poll = super::ago(1);
     let mut last_focused: Option<ControlSnap> = None;
 
     while !stop.load(Relaxed) {

@@ -14,8 +14,10 @@ mod place;
 mod controls;
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub(crate) mod overlay;
-#[cfg(any(windows, test))]
-mod outline;
+#[cfg(any(windows, all(test, not(target_os = "android"))))]
+mod paper;
+#[cfg(windows)]
+mod soft;
 pub mod look;
 pub(crate) mod show;
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
@@ -98,9 +100,14 @@ fn x11_beside_wayland() -> bool {
 #[cfg(target_os = "linux")]
 pub(crate) fn kept_in_place() -> bool { crate::platform::wayland() && !x11_beside_wayland() }
 #[cfg(target_os = "linux")]
-pub(crate) fn event_loop() -> Option<eframe::EventLoopBuilderHook> {
+fn event_loop() -> Option<eframe::EventLoopBuilderHook> {
     if !x11_beside_wayland() { return None; }
     Some(Box::new(|b| { winit::platform::x11::EventLoopBuilderExtX11::with_x11(b); }))
 }
+/// Opens the first window of this program and runs until it is closed.
 #[cfg(windows)]
-pub(crate) fn event_loop() -> Option<eframe::EventLoopBuilderHook> { None }
+fn open(title: &'static str, viewport: eframe::egui::ViewportBuilder, make: eframe::AppCreator<'static>) -> Result<(), String> { soft::run(title, viewport, make) }
+#[cfg(target_os = "linux")]
+fn open(title: &'static str, viewport: eframe::egui::ViewportBuilder, make: eframe::AppCreator<'static>) -> Result<(), String> {
+    eframe::run_native(title, eframe::NativeOptions { viewport, event_loop_builder: event_loop(), ..Default::default() }, make).map_err(|e| e.to_string())
+}

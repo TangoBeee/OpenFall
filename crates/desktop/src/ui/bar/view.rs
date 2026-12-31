@@ -1,7 +1,7 @@
 use super::*;
 
 impl eframe::App for Bar {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if self.request.is_none() { ctx.request_repaint_after(Duration::from_millis(500)); }
         #[cfg(windows)]
         if self.place_bar && std::env::var_os("OPENFALL_SHOWN").is_none() { crate::ui::overlay::exclude_window("Openfall"); }
@@ -16,7 +16,6 @@ impl eframe::App for Bar {
         if self.updating {
             egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(place::EDGE)).show(ctx, |ui| self.island(ui));
             self.fit(ctx, island::HIGH);
-            self.cut(ctx, frame);
             return;
         }
         self.poll_phone(ctx);
@@ -61,7 +60,6 @@ impl eframe::App for Bar {
             }).response.rect;
             self.fit(ctx, used.height());
         });
-        self.cut(ctx, frame);
         self.linked.show(ctx);
         self.show_window(ctx);
         self.show_tour(ctx);
@@ -110,24 +108,6 @@ impl Bar {
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         ctx.request_repaint();
     }
-
-    /// Some graphics drivers paint what is transparent black. Windows cuts it off then, and clicks beside the island go through.
-    #[cfg(windows)]
-    fn cut(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle::Win32};
-        let k = ctx.pixels_per_point();
-        let parts: Vec<[i32; 5]> = island::covered(ctx).iter().map(|(r, round)| {
-            let r = *r * k;
-            // One more on each side: the soft edge stays where transparency works.
-            [r.left().floor() as i32 - 1, r.top().floor() as i32 - 1, r.right().ceil() as i32 + 1, r.bottom().ceil() as i32 + 1, (2. * round * k) as i32]
-        }).collect();
-        if parts.is_empty() || parts == self.cut { return; }
-        if let Ok(Win32(window)) = frame.window_handle().map(|h| h.as_raw()) {
-            if crate::ui::overlay::cut_window(window.hwnd.get(), &parts) { self.cut = parts; }
-        }
-    }
-    #[cfg(not(windows))]
-    fn cut(&mut self, ctx: &egui::Context, _: &eframe::Frame) { island::covered(ctx); }
 
     fn enrolling(&self) -> bool {
         #[cfg(feature = "mic")]

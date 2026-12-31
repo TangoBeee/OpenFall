@@ -99,22 +99,8 @@ pub(crate) fn bubble<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::In
     let place = Rect::from_min_size(pos2(all.center().x - wide / 2., all.top()), vec2(wide, all.height()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(place).layout(egui::Layout::top_down(egui::Align::LEFT)), |ui| {
         let got = frame().show(ui, |ui| { ui.set_width(ui.available_width()); add(ui) });
-        covers(ui.ctx(), got.response.rect, 18.);
         got
     }).inner
-}
-/// What the window shows in this moment: these places with their round corners, and nothing else.
-fn covers(ctx: &egui::Context, place: Rect, round: f32) {
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<(Rect, f32)>>(Id::new("covered")).push((place, round)));
-}
-/// All of it since the last time, with the menus and hints that lie on top.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn covered(ctx: &egui::Context) -> Vec<(Rect, f32)> {
-    let mut all = ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Vec<(Rect, f32)>>(Id::new("covered"))));
-    ctx.memory(|m| for layer in m.areas().visible_layer_ids() {
-        if layer.order != egui::Order::Background { all.extend(m.area_rect(layer.id).map(|r| (r, 12.))); }
-    });
-    all
 }
 /// The one button of a bubble that goes on: light, where the others are dark.
 pub(crate) fn main_button(ui: &mut Ui, text: &str) -> Response {
@@ -153,7 +139,6 @@ impl Island {
         (self.ticked, self.works) = (s.ticked, s.mood == Mood::Works);
 
         let body = Rect::from_center_size(area.center(), vec2(self.now(now), HIGH - 1.));
-        covers(ui.ctx(), body, body.height() / 2.);
         let painter = ui.painter().clone();
         let edge = if s.auto { faint(AMBER, 0.9) } else { faint(IVORY, 0.45) };
         painter.rect(body, body.height() / 2., NIGHT, Stroke::new(1., edge), StrokeKind::Inside);
@@ -230,7 +215,6 @@ impl Island {
         // The small way out is there while the pointer is over the island.
         if near {
             let shut = Rect::from_min_size(body.min + vec2(-1., -0.5), Vec2::splat(15.));
-            covers(ui.ctx(), shut, 7.5);
             let on = press(ui, shut, "island close", "Close Openfall");
             painter.circle(shut.center(), 7.5, if on.hovered() { EMBER } else { Color32::from_rgb(70, 70, 66) }, Stroke::new(1., NIGHT));
             for (a, b) in [(-2.4, -2.4), (-2.4, 2.4)] { painter.line_segment([shut.center() + vec2(a, b), shut.center() - vec2(a, b)], Stroke::new(1.4, IVORY)); }

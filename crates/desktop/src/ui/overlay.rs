@@ -31,61 +31,6 @@ pub(super) fn exclude_window(title: &str) -> bool {
     hwnd != 0 && unsafe { SetWindowDisplayAffinity(hwnd, 0x11) != 0 }
 }
 
-/// Leaves of a window only these places: left, top, right, bottom, and how round.
-#[cfg(windows)]
-pub(super) fn cut_window(hwnd: isize, parts: &[[i32; 5]]) -> bool {
-    #[link(name = "gdi32")]
-    extern "system" {
-        fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> isize;
-        fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> isize;
-        fn CombineRgn(to: isize, a: isize, b: isize, how: i32) -> i32;
-        fn DeleteObject(what: isize) -> i32;
-    }
-    #[link(name = "user32")]
-    extern "system" {
-        fn SetWindowRgn(hwnd: isize, region: isize, redraw: i32) -> i32;
-    }
-    unsafe {
-        let all = CreateRectRgn(0, 0, 0, 0);
-        for [l, t, r, b, round] in parts {
-            let part = CreateRoundRectRgn(*l, *t, *r + 1, *b + 1, *round, *round);
-            CombineRgn(all, all, part, 2);
-            DeleteObject(part);
-        }
-        // From here on the region belongs to the window.
-        let done = SetWindowRgn(hwnd, all, 1) != 0;
-        if !done { DeleteObject(all); }
-        done
-    }
-}
-
-/// Leaves of a window only what lies inside these outlines.
-#[cfg(windows)]
-fn cut_out(hwnd: isize, parts: &[Vec<[i32; 2]>]) -> bool {
-    #[link(name = "gdi32")]
-    extern "system" {
-        fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> isize;
-        fn CreatePolygonRgn(points: *const [i32; 2], count: i32, fill: i32) -> isize;
-        fn CombineRgn(to: isize, a: isize, b: isize, how: i32) -> i32;
-        fn DeleteObject(what: isize) -> i32;
-    }
-    #[link(name = "user32")]
-    extern "system" {
-        fn SetWindowRgn(hwnd: isize, region: isize, redraw: i32) -> i32;
-    }
-    unsafe {
-        // Never quite empty: a window without any place is not asked to draw any more.
-        let all = CreateRectRgn(0, 0, 1, 1);
-        for points in parts {
-            let part = CreatePolygonRgn(points.as_ptr(), points.len() as i32, 2);
-            if part != 0 { CombineRgn(all, all, part, 2); DeleteObject(part); }
-        }
-        let done = SetWindowRgn(hwnd, all, 1) != 0;
-        if !done { DeleteObject(all); }
-        done
-    }
-}
-
 struct Step {
     id: u64,
     text: String,
@@ -127,9 +72,6 @@ struct Overlay {
     x11_esc: Option<(x11rb::rust_connection::RustConnection, u8)>,
     #[cfg(windows)]
     hidden: bool,
-    /// The places the window is cut to.
-    #[cfg(windows)]
-    cut: Option<Vec<Vec<[i32; 2]>>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -223,8 +165,6 @@ impl Overlay {
             x11_esc: init_x11_escape(),
             #[cfg(windows)]
             hidden: false,
-            #[cfg(windows)]
-            cut: None,
         }
     }
     fn accent(&self) -> Color32 {
@@ -371,19 +311,6 @@ impl Overlay {
             _ => {}
         }
     }
-    /// Only what is drawn is there of the window.
-    #[cfg(windows)]
-    fn cut(&mut self, ctx: &egui::Context, frame: &eframe::Frame, layer: egui::LayerId) {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle::Win32};
-        let mut parts = Vec::new();
-        ctx.graphics(|g| if let Some(all) = g.get(layer) { for s in all.all_entries() { super::outline::outline(&s.shape, &mut parts); } });
-        let k = ctx.pixels_per_point();
-        let parts: Vec<Vec<[i32; 2]>> = parts.iter().map(|p| p.iter().map(|p| [(p.x * k).round() as i32, (p.y * k).round() as i32]).collect()).collect();
-        if self.cut.as_ref() == Some(&parts) { return; }
-        if let Ok(Win32(window)) = frame.window_handle().map(|h| h.as_raw()) {
-            if cut_out(window.hwnd.get(), &parts) { self.cut = Some(parts); }
-        }
-    }
     fn place(&mut self, ctx: &egui::Context) {
         let scale = ctx.pixels_per_point();
         self.placed = Instant::now();
@@ -517,7 +444,7 @@ impl eframe::App for Overlay {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0., 0., 0., 0.]
     }
-    fn update(&mut self, ctx: &egui::Context, #[cfg_attr(not(windows), allow(unused_variables))] frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         #[cfg(windows)]
         if !self.hidden {
             self.hidden = std::env::var("OPENFALL_OVERLAY_IN_CAPTURES").as_deref() == Ok("1") || exclude_window(TITLE);
@@ -631,8 +558,6 @@ impl eframe::App for Overlay {
                 }
             }
         }
-        #[cfg(windows)]
-        self.cut(ctx, frame, layer);
         if let Some(wait) = self.next_repaint(Instant::now()) {
             ctx.request_repaint_after(wait);
         }
@@ -670,9 +595,9 @@ pub fn run() -> Result<(), String> {
         .with_resizable(false)
         .with_position([0., 0.])
         .with_inner_size([1280., 800.]);
-    eframe::run_native(
+    super::open(
         TITLE,
-        eframe::NativeOptions { viewport, event_loop_builder: super::event_loop(), ..Default::default() },
+        viewport,
         Box::new(move |cc| {
             #[cfg(target_os = "linux")]
             leave_alone(cc);
@@ -692,7 +617,6 @@ pub fn run() -> Result<(), String> {
             Ok(Box::new(Overlay::with_look(rx, Duration::from_millis(pace.max(120)), crate::ui::look::Look::load())))
         }),
     )
-    .map_err(|e| e.to_string())
 }
 
 fn parse_color(v: &Value, default: Color32) -> Color32 {

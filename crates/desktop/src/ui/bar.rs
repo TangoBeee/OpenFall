@@ -195,9 +195,6 @@ struct Bar {
     result: String,
     /// Since when the tick is there that says it is done.
     ticked: Option<Instant>,
-    /// The parts of its window that are seen.
-    #[cfg(windows)]
-    cut: Vec<[i32; 5]>,
     tasks: Tasks,
     cards: crate::ui::cards::CardDeck,
     minis: mini::MiniWindows,
@@ -1789,13 +1786,9 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
     if review { viewport = viewport.with_position([32., 110.]); }
     let icon = std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("bar/icon.png")).unwrap_or_default());
     viewport = viewport.with_icon(icon.clone());
-    eframe::run_native(
+    super::open(
         "Openfall",
-        eframe::NativeOptions {
-            viewport,
-            event_loop_builder: super::event_loop(),
-            ..Default::default()
-        },
+        viewport,
         Box::new(move |cc| {
             island::dress(&cc.egui_ctx, place::letters());
             let (send, events) = mpsc::channel();
@@ -1905,8 +1898,6 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                     if !review { e.run_mode = crate::cli::memory::load_bar_mode(); }
                     e
                 },
-                #[cfg(windows)]
-                cut: vec![],
                 watch: watch::WatchUi::load(!review && dir.as_ref().is_some_and(|d| d.join("learn-by-watching").exists())),
                 #[cfg(feature = "mic")]
                 voice_print: if review { None } else { dir.as_deref().and_then(crate::voice::print::load) },
@@ -1919,7 +1910,6 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
             }))
         }),
     )
-    .map_err(|e| e.to_string())
 }
 
 /// Whether the screen is currently locked or inactive. Returns false when unknown.

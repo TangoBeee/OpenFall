@@ -1,5 +1,6 @@
 //! Draws the island without any screen. With OPENFALL_LOOK=<folder> each state is also written there as a picture.
 use super::*;
+use crate::ui::paper::{Paper, Sheets};
 
 /// Every state it can be in, by name.
 fn states() -> Vec<(&'static str, Shown<'static>, &'static str)> {
@@ -84,7 +85,7 @@ fn pictures_of_all_states() {
         let ctx = egui::Context::default();
         dress(&ctx, font.clone());
         ctx.set_pixels_per_point(2.);
-        let (mut island, mut paper, mut sheet) = (Island::default(), Paper::new(920, 720), Sheet::default());
+        let (mut island, mut paper, mut sheet) = (Island::default(), Page::new(920, 720), Sheets::default());
         let pointer = (name == "open").then_some(pos2(200., 20.));
         for t in [1., 1.05, 2.3] {
             let out = look(&ctx, &mut island, &s, draft, t, pointer, &mut |ui| match name {
@@ -94,7 +95,7 @@ fn pictures_of_all_states() {
                 _ => {}
             });
             sheet.take(&out.textures_delta);
-            if t > 2. { for part in ctx.tessellate(out.shapes, 2.) { paper.draw(&part, &sheet, 2.); } }
+            if t > 2. { paper.draw(&ctx.tessellate(out.shapes, 2.), &sheet); }
         }
         paper.write(&dir.join(format!("{name}.ppm")));
     }
@@ -104,70 +105,26 @@ fn page(dir: &std::path::Path, name: &str, font: Option<Vec<u8>>, add: &mut dyn 
     let ctx = egui::Context::default();
     dress(&ctx, font);
     ctx.set_pixels_per_point(2.);
-    let (mut paper, mut sheet) = (Paper::new(920, 720), Sheet::default());
+    let (mut paper, mut sheet) = (Page::new(920, 720), Sheets::default());
     for t in 0..3 {
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460., 360.))), time: Some(1. + t as f64), ..Default::default() };
         let out = ctx.run(input, |ctx| { egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(6.)).show(ctx, |ui| add(ui)); });
         sheet.take(&out.textures_delta);
-        if t == 2 { for part in ctx.tessellate(out.shapes, 2.) { paper.draw(&part, &sheet, 2.); } }
+        if t == 2 { paper.draw(&ctx.tessellate(out.shapes, 2.), &sheet); }
     }
     paper.write(&dir.join(format!("{name}.ppm")));
 }
 
-/// The letters, as egui hands them out.
-#[derive(Default)]
-struct Sheet { wide: usize, high: usize, ink: Vec<f32> }
-impl Sheet {
-    fn take(&mut self, delta: &egui::TexturesDelta) {
-        for (_, d) in &delta.set {
-            let egui::ImageData::Font(f) = &d.image else { continue };
-            let [w, h] = f.size;
-            if d.pos.is_none() { (self.wide, self.high, self.ink) = (w, h, vec![0.; w * h]); }
-            let [x0, y0] = d.pos.unwrap_or_default();
-            for y in 0..h { for x in 0..w { self.ink[(y + y0) * self.wide + x + x0] = f.pixels[y * w + x]; } }
-        }
-    }
-    fn at(&self, u: f32, v: f32) -> f32 {
-        let (x, y) = ((u * self.wide as f32 - 0.5).max(0.), (v * self.high as f32 - 0.5).max(0.));
-        let get = |x: usize, y: usize| self.ink.get(y.min(self.high - 1) * self.wide + x.min(self.wide - 1)).copied().unwrap_or(0.);
-        let (i, j, a, b) = (x as usize, y as usize, x.fract(), y.fract());
-        (get(i, j) * (1. - a) + get(i + 1, j) * a) * (1. - b) + (get(i, j + 1) * (1. - a) + get(i + 1, j + 1) * a) * b
-    }
-}
-struct Paper { wide: usize, high: usize, dots: Vec<[f32; 3]> }
-impl Paper {
-    /// A light window with a dark lower half, as it may lie under the island.
+struct Page { wide: usize, high: usize, dots: Vec<[u8; 4]> }
+impl Page {
+    /// A light window with a dark upper edge, as it may lie under the island.
     fn new(wide: usize, high: usize) -> Self {
-        Self { wide, high, dots: (0..wide * high).map(|i| if i / wide < 26 { [70., 90., 120.] } else { [236., 238., 241.] }).collect() }
+        Self { wide, high, dots: (0..wide * high).map(|i| if i / wide < 26 { [120, 90, 70, 255] } else { [241, 238, 236, 255] }).collect() }
     }
-    fn draw(&mut self, part: &egui::ClippedPrimitive, sheet: &Sheet, k: f32) {
-        let egui::epaint::Primitive::Mesh(m) = &part.primitive else { return };
-        let clip = part.clip_rect * k;
-        for t in m.indices.chunks(3) {
-            let v = [0, 1, 2].map(|i| m.vertices[t[i] as usize]);
-            let p = v.map(|v| pos2(v.pos.x * k, v.pos.y * k));
-            let whole = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[1].y - p[0].y) * (p[2].x - p[0].x);
-            if whole.abs() < 1e-6 { continue; }
-            let least = |f: fn(&Pos2) -> f32| p.iter().map(f).fold(f32::MAX, f32::min);
-            let most = |f: fn(&Pos2) -> f32| p.iter().map(f).fold(f32::MIN, f32::max);
-            let (x0, x1) = (least(|p| p.x).max(clip.left()).max(0.) as usize, (most(|p| p.x).min(clip.right()).max(0.).ceil() as usize).min(self.wide));
-            let (y0, y1) = (least(|p| p.y).max(clip.top()).max(0.) as usize, (most(|p| p.y).min(clip.bottom()).max(0.).ceil() as usize).min(self.high));
-            for y in y0..y1 { for x in x0..x1 {
-                let q = pos2(x as f32 + 0.5, y as f32 + 0.5);
-                let side = |a: Pos2, b: Pos2| ((b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x)) / whole;
-                let w = [side(p[1], p[2]), side(p[2], p[0]), side(p[0], p[1])];
-                if w.iter().any(|w| *w < 0.) { continue; }
-                let mix = |f: &dyn Fn(usize) -> f32| (0..3).map(|i| w[i] * f(i)).sum::<f32>();
-                let ink = sheet.at(mix(&|i| v[i].uv.x), mix(&|i| v[i].uv.y));
-                let cover = mix(&|i| v[i].color.a() as f32) / 255. * ink;
-                let dot = &mut self.dots[y * self.wide + x];
-                for c in 0..3 { dot[c] = dot[c] * (1. - cover) + mix(&|i| v[i].color.to_array()[c] as f32) * ink; }
-            } }
-        }
-    }
+    fn draw(&mut self, parts: &[egui::ClippedPrimitive], sheets: &Sheets) { Paper { dots: &mut self.dots, row: self.wide, wide: self.wide, high: self.high, from: [0, 0] }.draw(parts, sheets, 2.); }
     fn write(&self, to: &std::path::Path) {
         let mut out = format!("P6 {} {} 255\n", self.wide, self.high).into_bytes();
-        out.extend(self.dots.iter().flatten().map(|c| c.clamp(0., 255.) as u8));
+        out.extend(self.dots.iter().flat_map(|d| [d[2], d[1], d[0]]));
         std::fs::write(to, out).unwrap();
     }
 }

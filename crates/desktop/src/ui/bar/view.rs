@@ -352,7 +352,7 @@ impl Bar {
         }
         if self.watch.is_recording() {
             let mut stop = false;
-            island::bubble(ui, |ui| ui.horizontal(|ui| { ui.colored_label(island::EMBER, "●"); ui.label("Watching what you do"); stop = ui.button("Done").clicked(); }));
+            island::bubble(ui, |ui| ui.horizontal(|ui| { ui.colored_label(island::EMBER, "●"); ui.label("Watching"); stop = ui.button("Done").clicked(); }));
             if stop { self.watch.stop(false, &mut self.result, self.send.clone(), ctx.clone()); }
         }
         if self.watch.pending.is_some() { island::bubble(ui, |ui| self.watch.draw_save_prompt(ui, &mut self.result, &self.send, ctx)); }

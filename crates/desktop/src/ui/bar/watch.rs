@@ -719,7 +719,7 @@ impl WatchUi {
             return;
         }
         self.recorder = Some(ActiveRecorder::start(send, ctx));
-        *result = "● Watching… Do the task, then say “finish recording”.".into();
+        result.clear();
     }
 
     pub(super) fn stop_with_saved_ctx(&mut self, auto_stopped: bool, result: &mut String, send: mpsc::Sender<Event>) {

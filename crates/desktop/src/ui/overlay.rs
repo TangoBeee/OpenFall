@@ -546,7 +546,9 @@ impl eframe::App for Overlay {
         let w = 300.;
         let rows = self.steps.len() as f32;
         let card = Rect::from_min_size(pos2(screen.right() - w - 18., 18.), vec2(w, 64. + rows * 20.));
-        if a > 0. && (!self.status.is_empty() || !self.steps.is_empty()) {
+        // A task of the island shows its steps there.
+        let island = std::env::var_os("OPENFALL_RUNNER_PID").is_some();
+        if !island && a > 0. && (!self.status.is_empty() || !self.steps.is_empty()) {
             painter.rect_filled(card, 12., fade(Color32::from_rgb(24, 23, 21), 0.9));
             painter.rect_stroke(card, 12., Stroke::new(1., fade(Color32::from_gray(80), 1.)), egui::StrokeKind::Inside);
             painter.text(card.min + vec2(14., 12.), Align2::LEFT_TOP, "Openfall", FontId::proportional(13.), fade(accent, 1.));

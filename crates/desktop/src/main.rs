@@ -55,7 +55,26 @@ const USAGE: &str = concat!("Openfall ", env!("CARGO_PKG_VERSION"), " — let yo
   openfall link                           pair devices and manage shared memory
   openfall agents                        list agents and models found on this computer");
 
+/// On Windows every program one starts would also get the pipes one talks through, and hold them open
+/// after the end. What is given on purpose is copied for that and still arrives.
+#[cfg(windows)]
+fn keep_pipes() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> isize;
+        fn SetHandleInformation(handle: isize, mask: u32, flags: u32) -> i32;
+    }
+    for which in [-10i32, -11, -12] {
+        unsafe {
+            let handle = GetStdHandle(which as u32);
+            if handle != 0 && handle != -1 { SetHandleInformation(handle, 1, 0); }
+        }
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    keep_pipes();
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
     if env::args_os().nth(1).is_some_and(|a| a == "mini-js") && env::args_os().nth(2).is_none() {
         ui::serve_mini_js();

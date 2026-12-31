@@ -2461,13 +2461,27 @@ pub fn by_turns(text: &str) -> bool {
     let t = text.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " ");
     let w: Vec<&str> = t.split_whitespace().collect();
     w.iter().any(|w| matches!(*w, "chess" | "schach" | "ajedrez" | "échecs" | "scacchi" | "xadrez" | "шахматы" | "शतरंज" | "checkers" | "draughts" | "reversi" | "othello" | "backgammon" | "sudoku" | "wordle" | "crossword" | "minesweeper" | "solitaire" | "patience" | "freecell" | "mahjong"
-        | "2048" | "nonogram" | "hangman" | "battleship" | "battleships" | "ludo" | "uno" | "poker" | "blackjack" | "rummy" | "cards" | "puzzle" | "puzzles" | "quiz" | "gomoku" | "tictactoe" | "xiangqi" | "shogi" | "bot"))
+        | "2048" | "nonogram" | "hangman" | "battleship" | "battleships" | "ludo" | "uno" | "poker" | "blackjack" | "rummy" | "cards" | "puzzle" | "puzzles" | "quiz" | "gomoku" | "connect4" | "tictactoe" | "xiangqi" | "shogi" | "bot"))
         || [["tic", "tac"], ["connect", "four"], ["connect", "4"], ["board", "game"], ["card", "game"], ["noughts", "and"], ["memory", "game"], ["my", "move"], ["best", "move"], ["next", "move"], ["one", "move"]].iter().any(|p| w.windows(2).any(|q| q == p))
+        || w.windows(4).any(|q| matches!(q, ["4" | "four" | "5" | "five", "in", "a", "row" | "line"]))
 }
 /// Whether it is surely one, whatever else moves on the page: snow that falls, an advert, a talking face.
 pub fn surely_by_turns(text: &str) -> bool {
     let t = text.to_lowercase().replace(|c: char| !c.is_alphanumeric() && !('\u{900}'..='\u{97f}').contains(&c), " ");
     t.split_whitespace().any(|w| !matches!(w, "patience" | "cards" | "puzzle" | "puzzles" | "quiz" | "bot" | "uno") && by_turns(w)) || ["tic tac", "connect four", "connect 4", "board game", "noughts and"].iter().any(|p| t.split_whitespace().collect::<Vec<_>>().join(" ").contains(p))
+}
+/// Words at the end of a game that name who won by a colour or a name: "Red wins!" does not say whether that was
+/// oneself, as "You win" does.
+pub fn names_a_winner(text: &str) -> bool {
+    let t = format!(" {} ", text.to_lowercase().replace('’', "'").replace(|c: char| !c.is_alphanumeric() && c != '\'', " ").split_whitespace().collect::<Vec<_>>().join(" "));
+    [" wins ", " won ", " has won ", " is the winner "].iter().any(|k| t.contains(k)) && ![" you win ", " you won ", " you lost ", " you lose ", " you have won ", " you've won ", " your win "].iter().any(|k| t.contains(k))
+}
+#[test]
+fn who_has_won_is_not_always_oneself() {
+    for t in ["Red wins!", "BLUE WON", "The winner: White has won", "Computer wins"] { assert!(names_a_winner(t), "{t}"); }
+    for t in ["You win!", "You lost. Red wins", "Game over", "Your turn", "It's a draw"] { assert!(!names_a_winner(t), "{t}"); }
+    for t in ["play connect4.html", "Play 4 In A Line!", "five in a row"] { assert!(by_turns(t), "{t}"); }
+    assert!(!by_turns("play level 4 in this game"));
 }
 /// Whether it is one with another side that moves after every own move, on a board of eight by eight.
 pub fn against(text: &str) -> bool {

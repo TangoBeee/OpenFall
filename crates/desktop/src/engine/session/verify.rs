@@ -465,6 +465,8 @@ impl Session {
     /// say something new.
     pub(super) fn until_back(&mut self, gate: &dyn Gate) -> Result<Vec<Node>> {
         let (begun, mut looked, mut told) = (Instant::now(), Instant::now(), false);
+        // Opened by a step just now: then it is wanted in view, and it is nobody's choice that it is not.
+        let mut brought = self.opened_at.take().filter(|t| self.mode == Mode::Run && t.elapsed() < Duration::from_secs(6)).map(|_| false);
         while self.desk.elsewhere() {
             if gate.waiting() { return self.peek(gate); }
             if looked.elapsed() > Duration::from_millis(700) {
@@ -477,6 +479,13 @@ impl Session {
                 told = true;
                 self.show.status(&format!("Waiting — {} is on another desktop", self.app_name()));
                 self.show.state("loading");
+            }
+            if brought == Some(false) && begun.elapsed() > Duration::from_millis(2500) {
+                brought = Some(true);
+                self.desk.open(&self.app_name())?;
+            }
+            if brought.is_some() && begun.elapsed() >= self.away_for.min(Duration::from_secs(8)) {
+                return Err(format!("{} is open, but on another desktop, and its page cannot be read there. Do what can be done without it, or say so.", self.app_name()));
             }
             if begun.elapsed() >= self.away_for {
                 return Err(format!("Paused: {} stayed on another desktop, so Openfall stopped. Ask again to continue.", self.app_name()));

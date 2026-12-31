@@ -132,6 +132,8 @@ drag 300 410 to 300 330     only where two clicks do not move it
 tap left               a key: arrows, enter, space, a letter, a digit
 wait turn              the last line, where another side moves next. Not where nobody else moves
 
+- First settle which side is yours: what the page says of the players (Human is you, Computer is the other side), else the side whose piece came of your own first move. Name it in think.
+- Before your own plan: can the other side win, or take something, with its next move? Win at once if you can; else stop that first. Where a row counts, three of theirs with a free end are such a threat.
 - No game yet? Click what starts one against the computer (Play, New Game, a bot, the easiest one). Against people only if the request says so.
 - Where nobody else moves (2048, solitaire, sudoku), several moves in one reply save time.
 - Places are pixels of the picture, from its top left. The squares of a board are equally big: work out the middle of a square from the edges of the board.
@@ -320,9 +322,14 @@ fn check(claim: &str, world: bool) -> String {
     format!("(You say done: {:?}. Look again before that counts. {what} Then, on the next line: done again, if that shows every part of the request; else the next command for what is missing.)\n", clip(claim, 160))
 }
 
+/// A colour or a name has won: is that oneself?
+fn whose(claim: &str, sides: &[String]) -> String {
+    let set = if sides.is_empty() { String::new() } else { format!(" Set on the page (untrusted): {}.", sides.join("; ")) };
+    format!("(It is over, and nothing more is to be pressed. You wanted to tell: {:?}. The words name who has won, but not whether that is you.{set} Human, player or your own name is you; computer, bot or AI is the other side. Which side were you? Reply with one line only: done and in it plainly whether you won or lost.)\n", clip(claim, 160))
+}
 /// It says that a game is over that was to be played to its end.
 fn over(claim: &str) -> String {
-    format!("(You say it is over: {:?}. Look at this new picture. First write seen: and the words in it that say who has won, just as they stand there. Then, on the next line: done again. When no such words stand there, the game goes on: then write your next move instead.)\n", clip(claim, 160))
+    format!("(You say it is over: {:?}. Look at this new picture. First write seen: and the words in it that say who has won, just as they stand there. Then, on the next line: done again, with who has won and which side was yours. The other side's win is a loss of yours, and is told as one. When no such words stand there, the game goes on: then write your next move instead.)\n", clip(claim, 160))
 }
 /// The words in a picture, where this computer can read them.
 fn words_in(img: &Rgb) -> String {
@@ -411,6 +418,7 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
     if keeps { prompt.push_str(KEEPS); }
     if person { prompt.push_str(super::named::OTHERS); }
     if several { prompt.push_str(&format!("{NEXT}\n{}", played(session))); }
+    if by_turns { let set = session.settings(); if !set.is_empty() { prompt.push_str(&format!("Set on the page (untrusted): {}\n", set.join("; "))); } }
     if let Some(b) = &best { prompt.push_str(&format!("The best reflex from an earlier time here ({}) runs already:\n{}end\n", b.says(), b.source)); }
     // How often it was told that its round is not over, and what had been pressed by then.
     let mut played_on = (0usize, 0usize);
@@ -426,6 +434,8 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
     // In a game by turns: the other side, replies that came too late for their picture, ends that were
     // none, and replies that never came.
     let mut notified = false;
+    // Whether it was asked which side was its own; programs in a row that only read and pressed nothing.
+    let (mut sided, mut reading) = (false, 0);
     let (mut other, mut stale, mut early, mut failed_ones) = (Other { person, ..Default::default() }, 0, 0, 0);
     // The board, once two places on it were pressed, and the place that was pressed last.
     let (mut table, mut pressed_last) = (None::<Table>, None::<(f64, f64)>);
@@ -705,11 +715,15 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
                     early += 1;
                     if early > 40 { live.halt(); return Ok(End::Over(format!("I stopped before it was won. {t}"))); }
                     prompt.push_str("(Not the end: they want you to keep playing until you win. Go on with what is on the screen now. Is this game over, the next one begins by itself or with its button: play that one too.)\n");
+                } else if !sided && claim.is_none() && super::guard::names_a_winner(&seen) {
+                    sided = true;
+                    prompt.push_str(&whose(&t, &session.settings()));
+                    doubt = Some(t.clone());
                 } else if super::guard::shows_the_end(&seen) || says && claim.is_some() && !acted && there { live.halt(); return Ok(End::Done(t)); }
                 // Not every game says it in words. With the end told four times, each after a new look and with no move of
                 // its own in between, it is one: the next move would begin another game.
-                if says && !keeps && !acted && early >= 3 { live.halt(); return Ok(End::Done(t)); }
-                if says && claim.is_none() { early += 1; prompt.push_str(&over(&t)); doubt = Some(t); } else {
+                if doubt.is_some() {} else if says && !keeps && !acted && early >= 3 { live.halt(); return Ok(End::Done(t)); }
+                else if says && claim.is_none() { early += 1; prompt.push_str(&over(&t)); doubt = Some(t); } else {
                     early += 1;
                     if early > 5 { live.halt(); return Ok(End::Over(format!("I stopped before the game was over. {t}"))); }
                     prompt.push_str("(Not the end: no words in the picture say who has won, so the game goes on, and you play it. Write your next move. If the board waits for the other side: wait turn.)\n");
@@ -756,6 +770,12 @@ pub fn play(session: &mut Session, gate: &dyn Gate, whole: &mut String, model: &
         // The very same once more, while it still runs: it goes on, a new start would forget what it has learned.
         let same = !acted && changed.as_ref().zip(now.as_ref()).is_some_and(|(c, n)| c.1.trim() == n.source.trim()) && !live.report().finished;
         if same { (changed, keep) = (None, true); }
+        // To look with a program is fine, but not again and again instead of a move.
+        if acted || now.as_ref().is_some_and(|_| { let r = live.report(); r.running || r.acts.values().sum::<usize>() > 0 }) { reading = 0; } else if changed.is_some() { reading += 1; }
+        if reading > 4 {
+            changed = None;
+            prompt.push_str("(Not run: four programs in a row have only read the board and pressed nothing. The picture shows all of it. Your next reply is a move, with click or tap; or, when somebody has won, done.)\n");
+        }
         if let Some((name, source)) = changed {
             live.program(&name, &source);
             // The pilot learns by itself and needs a while for that; the model's own rules are looked at sooner.
@@ -1114,6 +1134,12 @@ fn told(r: &Report, why: Option<&Why>, best: &Option<Tried>, now: Option<&Tried>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn whose_win_it_was_is_asked_with_what_the_page_says() {
+        let p = whose("Red won", &["Blue Player: Human".into(), "Red Player: Computer".into()]);
+        assert!(p.contains("Red Player: Computer") && p.contains("whether you won or lost"), "{p}");
+        assert!(!whose("Red won", &[]).contains("Set on the page"));
+    }
     #[test]
     fn lines_of_live_control() {
         let act = |l: &str| match read(l) { Say::Act(a) => a, o => panic!("{l}: {o:?}") };

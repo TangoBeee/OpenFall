@@ -928,6 +928,8 @@ pub struct Session {
     pub give_way_for: Duration,
     /// How long to wait for a browser that the person left on another desktop.
     pub away_for: Duration,
+    /// When an app was last opened by a step of its own: that one is to be seen.
+    pub opened_at: Option<Instant>,
     /// How long a site may take to answer a link or a search.
     pub load_for: Duration,
     /// How long an app may take to show its first window after being opened.
@@ -1209,7 +1211,8 @@ impl Session {
             nowhere: false,
             emptied: vec![],
             give_way_for: Duration::from_secs(20),
-            away_for: Duration::from_secs(30 * 60),
+            away_for: Duration::from_secs(180),
+            opened_at: None,
             load_for: Duration::from_secs(8),
             startup_wait: Duration::from_secs(20),
             stall_after: Duration::from_secs(20),
@@ -1620,6 +1623,24 @@ impl Session {
     }
     pub fn watch_shot(&mut self, window_id: u64) -> Option<crate::capture::shot::Shot> {
         self.desk.watch_shot(window_id)
+    }
+    /// What is chosen in the menus of the page, such as "Red Player: Computer", as it stands now.
+    pub fn settings(&mut self) -> Vec<String> {
+        let (mut out, mut above) = (vec![], String::new());
+        for n in self.desk.read().unwrap_or_default().iter().filter(|n| !n.toolbar) {
+            match n.role.as_str() {
+                "text" | "label" => above = n.name.clone(),
+                "popup" | "combobox" => {
+                    let what = if n.name.trim().is_empty() { &above } else { &n.name };
+                    if !what.trim().is_empty() && !n.value.trim().is_empty() && what.chars().count() < 40 && n.value.chars().count() < 40 {
+                        out.push(self.disclosure.mask(&format!("{}: {}", what.trim().trim_end_matches(':'), n.value.trim())));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.truncate(12);
+        out
     }
     pub fn watch_rows(&mut self) -> Result<Vec<Node>> {
         self.desk.read()

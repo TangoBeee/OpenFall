@@ -135,6 +135,7 @@ impl Element {
         let names: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(out) };
         names.iter().any(|n| *n == "AXPress")
     }
+    pub(super) fn is(&self, name: &str) -> bool { self.get(name).and_then(|v| v.downcast::<core_foundation::boolean::CFBoolean>()).is_some_and(bool::from) }
     pub(super) fn settable(&self, name: &str) -> bool {
         let mut set = 0;
         let key = CFString::new(name);

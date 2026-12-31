@@ -305,6 +305,7 @@ impl Session {
         // Their files are needed for what they asked: in auto mode the computer's question for the folder is answered.
         let _folders = (matches!(step, Step::Open { .. } | Step::Run { .. }) && self.mode == Mode::Run && self.alone()).then(|| self.desk.allow_folders()).flatten();
         if let Step::Open { app } = step {
+            self.opened_at = Some(Instant::now());
             return self.open_any(app, text, gate);
         }
         if let Step::Quit { app } = step { return self.quit(app, text, gate); }

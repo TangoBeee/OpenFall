@@ -196,7 +196,7 @@ impl Session {
             v["note"] = json!("Sandbox sees only selected files and folders. Use run files to keep changes.");
         } else if shell::searches_home(line, &home) { v["note"] = json!("Home searches have a 5 second limit. Use run files {\"find\":[\"~\",\"latest report pdf\"]} then open the full path."); }
         else if ran.late { v["note"] = json!("It took too long and was stopped. Ask for less at once, such as one folder."); }
-        else if !ok && String::from_utf8_lossy(&ran.err).contains("not permitted") { v["note"] = json!("It was not allowed that: a command changes nothing that is there, and reads only what the request names. Say it another way, or do it by hand."); }
+        else if !ok && String::from_utf8_lossy(&ran.err).contains("not permitted") { v["note"] = json!("It was not allowed that: a command changes nothing that is there, and reads only what the request names. To change a text file that is there: open \"its full path\", fill its text with the whole new text, key cmd+s. It is not to be looked for in the app in front."); }
         else if ran.out.is_empty() && ran.err.is_empty() { v["note"] = json!(if nothing { "It found nothing." } else { "Done. It said nothing, which is how such commands say that all went well." }); }
         Ok(v)
     }

@@ -56,9 +56,13 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
     for (i, target) in planned {
         let win = &wins[i];
         if crate::keep_out::rules().app(&win.name).is_err() { return Some(Err(crate::keep_out::BLOCKED.into())); }
-        let mut matches = Element::app(win.pid)?.elements("AXWindows").into_iter().filter(|e| e.rect().is_some_and(|r| near(r, win.rect)));
-        let e = matches.next()?;
-        if matches.next().is_some() || e.string("AXSubrole")? != "AXStandardWindow" || !e.settable("AXPosition") { return None; }
+        let mut matches: Vec<_> = Element::app(win.pid)?.elements("AXWindows").into_iter().filter(|e| e.rect().is_some_and(|r| near(r, win.rect))).collect();
+        // Another one of its windows may stand just there on another desktop: the main one is meant.
+        if matches.len() > 1 { matches.retain(|e| e.is("AXMain")); }
+        if matches.len() != 1 { return None; }
+        let e = matches.remove(0);
+        if e.is("AXFullScreen") { return None; }
+        if e.string("AXSubrole")? != "AXStandardWindow" || !e.settable("AXPosition") { return None; }
         // One that has a single size, as a calculator has, is only moved.
         let sized = e.settable("AXSize");
         if !sized && planned_count == 1 { return None; }

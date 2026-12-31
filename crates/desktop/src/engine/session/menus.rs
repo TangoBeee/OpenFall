@@ -159,6 +159,27 @@ const COMMON: &[&str] = &["a", "an", "the", "to", "of", "in", "on", "as", "for",
 const WEAK: &[&str] = &["new", "show", "view", "open", "file", "files", "window", "go", "get", "make", "set", "use", "add", "text", "page", "name", "date", "size", "kind", "other", "more", "start", "next", "last", "first", "up", "down",
     "left", "right", "home", "back", "tab", "document", "image", "item", "items", "find", "search", "close", "hide", "help", "select", "move", "edit", "format", "insert", "tools", "check", "play", "list", "type", "table", "app", "email", "mail", "message", "web", "work"];
 
+/// "Window > Full-Screen Tile > Left of Screen": the half of the screen that such a command is for. It makes a
+/// desktop of its own for the window, and what should stand beside it stays behind on the other one.
+fn splits(name: &str) -> Option<crate::agent::early_arrange::Place> {
+    use crate::agent::early_arrange::Place;
+    let said = words(name);
+    if !said.iter().any(|w| matches!(w.as_str(), "tile" | "split")) { return None; }
+    Place::parse(name.rsplit(['>', '→', '›', '▸', '»']).next()?).filter(|p| matches!(p, Place::Left | Place::Right))
+}
+/// Do they ask for just that?
+fn wants_split(request: &str) -> bool {
+    let r = request.to_lowercase().replace('-', " ");
+    ["split view", "split screen", "full screen", "fullscreen"].iter().any(|k| r.contains(k))
+}
+#[test]
+fn halves_of_the_screen_are_no_desktop_of_their_own() {
+    use crate::agent::early_arrange::Place;
+    for (name, place) in [("Window > Full-Screen Tile > Left of Screen", Some(Place::Left)), ("Window > Full Screen Tile > Right of Screen", Some(Place::Right)), ("Tile Window to Left of Screen", Some(Place::Left)),
+        ("Window > Move & Resize > Left", None), ("Tools > Rotate Left", None), ("Align Left", None), ("Tile", None)] { assert_eq!(splits(name), place, "{name}"); }
+    assert!(wants_split("put both in split view") && wants_split("make them full-screen side by side") && !wants_split("put notes on the left half of the screen"));
+}
+
 /// Read while the app was not in front, or not quite there yet: then nearly all of them are grey, and
 /// that says nothing.
 fn dim(all: &[Command]) -> bool { all.iter().filter(|c| !c.enabled).count() * 2 > all.len() }
@@ -215,6 +236,15 @@ impl Session {
 
     /// `menu "Export as PDF"`: choose that command of the app, whatever is on screen.
     pub(super) fn command(&mut self, name: &str, text: &str, gate: &dyn Gate) -> Result<Value> {
+        if let Some(place) = splits(name).filter(|_| self.mode == Mode::Run && !wants_split(&self.user_request)) {
+            self.show.status(text);
+            let app = self.app_name();
+            return match self.arrange(&place.command(&app.to_lowercase()), gate) {
+                Some(Ok(_)) => Ok(json!({"verified": true, "note": format!("{app} fills the {} half now, on the same desktop as the rest.", place.label())})),
+                Some(Err(e)) if gate.check().is_err() => Err(e),
+                _ => Err(format!("That command would give {app} a desktop of its own, where nothing else can be seen. It could not be placed another way: go on without it.")),
+            };
+        }
         self.leave_menu(&Step::Menu { id: None, name: name.into() }, gate)?;
         let app_before = self.desk.app();
         let unread = "The menus of this app cannot be read here. Use a listed control or a shortcut.";

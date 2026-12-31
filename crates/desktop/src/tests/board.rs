@@ -119,7 +119,7 @@ impl Desktop for Table {
     fn hands(&mut self) -> Result<Box<dyn Hands>> { Ok(Box::new(self.clone())) }
     fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
     fn app(&self) -> String { "Board".into() }
-    fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+    fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![Node::new("a", "text", "Red Player: ", ""), Node::new("b", "popup", "", "Computer"), Node::new("c", "popup", "Level", "")]) }
     fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
     fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
 }
@@ -174,7 +174,7 @@ fn a_game_by_turns_is_played_to_its_end() {
     let g = g.lock().unwrap();
     assert_eq!((g.made, g.clicks), (3, 6));
     let p = &m.prompts;
-    assert!(p[1].contains("The other side has moved: it is your turn."), "{}", p[1]);
+    assert!(p[0].contains("Set on the page (untrusted): Red Player: Computer\n") && p[1].contains("The other side has moved: it is your turn."), "{}", p[..2].join("\n---\n"));
     assert!(p[2].contains("Not the end") && p[3].contains("yours to settle") && p[4].contains("your turn") && p[5].contains("your turn"), "{}", p[2..].join("\n---\n"));
     assert!(p[6].contains("First write seen:"), "{}", p[6]);
     assert!(m.deep.iter().all(|d| *d));
@@ -286,6 +286,16 @@ fn nobody_waits_for_a_move_that_was_made() {
     let begun = Instant::now();
     let (_, m, _) = play_it("play a game with the bot", 700, &[(0, "click 60 260\nclick 60 180\n"), (0, "wait turn\n"), (0, "leave \"enough\"\n")]);
     assert!(m.prompts[1].contains("The other side has moved") && m.prompts[2].contains("so it is your turn") && begun.elapsed().as_secs_f64() < 4.5, "{} {:?}", m.prompts[1..].join("\n---\n"), begun.elapsed());
+}
+
+/// A board is looked at with a program, and not again and again instead of a move.
+#[test]
+fn programs_that_only_read_are_no_moves() {
+    let look: (u64, &'static str) = (0, "reflex \"look\"\ntell(\"a\");\nend\n");
+    let more: (u64, &'static str) = (0, "reflex \"look more\"\ntell(\"b\");\nend\n");
+    let (end, m, _) = play_it("play this until it is over", 100, &[look, more, look, more, look, (0, "leave \"enough\"\n"), (0, "leave \"enough\"\n")]);
+    assert!(matches!(end, Ok(End::Leave(_))), "{}", m.prompts.join("\n---\n"));
+    assert!(m.prompts[5].contains("Your next reply is a move") && !m.prompts[4].contains("Your next reply is a move"), "{}", m.prompts[1..].join("\n---\n"));
 }
 
 /// A click that does nothing is told at once, and one reply that never comes does not end the game.

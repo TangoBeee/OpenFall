@@ -4,6 +4,7 @@ use eframe::egui;
 use egui::{pos2, Pos2, Rect, Vec2};
 
 /// Room around the island inside its window: the small × stands out a little.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) const EDGE: f32 = 4.;
 
 /// The middle of its upper edge, or of its lower one where it grows upward.
@@ -20,6 +21,7 @@ impl Hook {
     pub(crate) fn at(self, size: Vec2) -> Pos2 { pos2((self.mid - size.x / 2.).round(), if self.up { self.y - size.y } else { self.y }) }
 }
 /// Windows makes no window narrower than this.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn least() -> f32 { if cfg!(windows) { 140. } else { 60. } }
 
 /// The letters of the system itself, where there are some.

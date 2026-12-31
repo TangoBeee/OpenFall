@@ -4,7 +4,7 @@ impl eframe::App for Bar {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if self.request.is_none() { ctx.request_repaint_after(Duration::from_millis(500)); }
         #[cfg(windows)]
-        if self.place_bar { crate::ui::overlay::exclude_window("Openfall"); }
+        if self.place_bar && std::env::var_os("OPENFALL_SHOWN").is_none() { crate::ui::overlay::exclude_window("Openfall"); }
         self.poll_lock(ctx);
         self.poll(ctx);
         if self.screen_locked {

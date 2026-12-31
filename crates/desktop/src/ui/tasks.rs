@@ -527,6 +527,7 @@ impl Tasks {
         format!("t{:03}", self.next_id)
     }
 
+    #[cfg(test)]
     pub fn active_count(&self) -> usize {
         self.running.iter().filter(|w| !w.cancelled).count()
     }
@@ -900,8 +901,8 @@ mod tests {
     #[test]
     fn run_now_keeps_scheduled_text_out_of_answers() {
         let view = include_str!("bar/view.rs");
-        let run_now = view.split_once("\"Run now\"").unwrap().1.split_once('}').unwrap().0;
-        assert!(run_now.contains("start_due"));
+        let late = view.split_once("self.late_question.clone()").unwrap().1.split_once("self.late_question = None").unwrap().0;
+        assert!(late.contains("\"Run now\"") && late.contains("run && self.start_due(text") && !late.contains("submit") && !late.contains("answer"));
         let mut tasks = Tasks::default();
         tasks.route("open notes", false);
         tasks.on_confirm("t001", Confirm { n: 1, question: "Send?".into(), about: String::new() });

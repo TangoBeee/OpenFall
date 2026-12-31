@@ -18,11 +18,6 @@ impl Picture {
     pub(super) fn clear(&mut self) { *self = Self::default(); }
     pub(super) fn of(&self, words: &str) -> bool { !self.is_empty() && self.words == words }
     fn is_empty(&self) -> bool { self.pages.is_empty() }
-    /// How high the highest page gets in this width.
-    pub(super) fn height(&self, width: f32) -> f32 {
-        if self.is_empty() { return 0.; }
-        self.pages.iter().map(|p| p["h"].as_f64().unwrap_or(0.) as f32).fold(0., f32::max) * width / self.wide + if self.pages.len() > 1 { 22. } else { 8. }
-    }
     pub(super) fn turn(&mut self, by: isize) -> bool {
         let Some(to) = self.page.checked_add_signed(by).filter(|p| *p < self.pages.len()) else { return false };
         (self.page, self.since) = (to, Some(Instant::now()));
@@ -130,7 +125,7 @@ mod tests {
         let b = crate::agent::picture::read(r#"picture sketch "Two" "circle 20 20 10 blue Earth; arrow 40 20 60 20 a long label that needs room""#).unwrap().unwrap();
         p.set(&crate::agent::picture::scene(&[a, b]).unwrap().to_string(), "Yes");
         assert!(p.of("Yes") && !p.of("No"));
-        assert!(p.height(330.) > 60. && !p.turn(-1));
+        assert!(!p.turn(-1));
         let ctx = egui::Context::default();
         for _ in 0..2 {
             let out = ctx.run(egui::RawInput::default(), |ctx| { egui::CentralPanel::default().show(ctx, |ui| p.show(ui)); });
@@ -138,6 +133,6 @@ mod tests {
         }
         assert!(p.turn(1) && !p.turn(1));
         p.clear();
-        assert!(p.is_empty() && p.height(330.) == 0.);
+        assert!(p.is_empty());
     }
 }

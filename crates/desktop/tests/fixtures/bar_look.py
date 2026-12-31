@@ -147,6 +147,8 @@ class Look:
         self.count += 1
         image = ImageGrab.grab().convert("RGB")
         image.save(self.folder / f"{self.count:02}-{name}.png")
+        if max(high for _, high in image.resize((32, 32)).getextrema()) < 40:
+            self.wrong.append(f"{name}: the whole screen is black")
         return image
 
     def island(self, name):

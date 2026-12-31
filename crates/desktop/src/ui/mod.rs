@@ -14,6 +14,8 @@ mod place;
 mod controls;
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub(crate) mod overlay;
+#[cfg(any(windows, test))]
+mod outline;
 pub mod look;
 pub(crate) mod show;
 #[cfg(not(any(target_os = "macos", target_os = "android")))]

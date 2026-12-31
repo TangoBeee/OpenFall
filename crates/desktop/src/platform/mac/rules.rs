@@ -13,6 +13,12 @@ pub(super) fn layer_of(role: &str, subrole: Option<&str>) -> Option<&'static str
     }
 }
 
+/// A browser's notice across the window ("Set as default", "Download ..."). It calls itself an open
+/// dialog, and the page below it works all the same.
+pub(super) fn notice_bar(role: &str, rect: Option<[f64; 4]>, window: Option<[f64; 4]>) -> bool {
+    role == "AXGroup" && rect.zip(window).is_some_and(|(r, w)| r[3] <= 80. && r[2] >= w[2] * 0.8)
+}
+
 /// Is this one of a browser's own bars? What stands outside of a web page in any other app is the
 /// app itself, with all its buttons.
 pub(super) fn own_bar(browser: bool, web: bool) -> bool { browser && !web }
@@ -265,6 +271,10 @@ mod tests {
         assert_eq!(layer_of("AXMenu", None), Some("menu"));
         assert_eq!(layer_of("AXWindow", Some("AXSystemDialog")), Some("dialog"));
         assert_eq!(layer_of("AXWindow", Some("AXStandardWindow")), None);
+        let window = Some([0., 0., 1200., 800.]);
+        assert!(notice_bar("AXGroup", Some([0., 90., 1200., 40.]), window));
+        // A question about a permission is a small box, and a sheet is a sheet.
+        assert!(!notice_bar("AXGroup", Some([80., 90., 320., 180.]), window) && !notice_bar("AXSheet", Some([0., 90., 1200., 40.]), window));
     }
 
     #[test]

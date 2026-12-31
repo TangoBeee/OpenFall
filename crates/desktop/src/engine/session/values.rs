@@ -571,7 +571,7 @@ impl Session {
             self.hurried = false;
             let mut v = v?;
             changed = doubtful && self.shows_day(n, day);
-            if changed && self.shows_day(n, day) {
+            if changed {
                 self.deliver(None, &Op::Key("tab".into()))?;
                 gate.sleep(Duration::from_millis(150))?;
                 self.again_now(gate)?;
@@ -598,12 +598,13 @@ impl Session {
             while !ready(self) && !self.shows_day(n, day) && begun.elapsed() < Duration::from_millis(900) { gate.sleep(Duration::from_millis(50))?; self.again_now(gate)?; }
             if !ready(self) && self.shows_day(n, day) { return Ok(self.outcome(&before, true, None)); }
         }
+        let unread = if changed { "The page made another date of it, so it is empty now. Write it in the page's own way, such as 03/31/2027 or 31.03.2027." } else { "No calendar came that can be read. Look at the window." };
         let said = day.format("%-d %B %Y").to_string();
         let (mut turns, mut brought) = (0, 0);
         // What it opened may hang over the end of the window: a few of its days are enough now.
         let open = |s: &Self| months(&s.nodes, today, if ready(s) { CALENDAR } else { 1 });
         if !ready(self) && turner(&self.nodes, &open(self), true).is_none() {
-            return Ok(self.outcome(&before, false, Some("No calendar came that can be read. Look at the window.".into())));
+            return Ok(self.outcome(&before, false, Some(unread.into())));
         }
         loop {
             let shown = open(self);
@@ -615,7 +616,7 @@ impl Session {
             }
             let want = day.year() * 12 + day.month0() as i32;
             let Some((first, last)) = shown.first().map(|m| m.which).zip(shown.last().map(|m| m.which)) else {
-                return Ok(self.outcome(&before, false, Some("No calendar came that can be read. Look at the window.".into())));
+                return Ok(self.outcome(&before, false, Some(unread.into())));
             };
             // The month is there, and this day of it out of view.
             if (first..=last).contains(&want) && brought < 4 {

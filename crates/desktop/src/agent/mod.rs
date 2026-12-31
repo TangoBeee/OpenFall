@@ -906,8 +906,12 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         // It may have come since the last look, or come with the page that is loading.
                         changed |= session.catch_up(session.on_the_way(), gate)?.moved;
                         loading = false;
-                        feedback.extend(session.clear_way(gate)?);
-                        session.glance(gate)?;
+                        // Its window may close or open just now: then it is looked at once more.
+                        match session.clear_way(gate).and_then(|way| session.glance(gate).map(|_| way)) {
+                            Ok(way) => feedback.extend(way),
+                            Err(e) if e.contains("Attach again.") => { gate.check()?; changed |= session.catch_up(false, gate)?.moved; }
+                            Err(e) => return Err(e),
+                        }
                         step = resolve(session, changed);
                         // A dialog can appear just after its parent stops changing.
                         let until = Instant::now() + Duration::from_millis(2500);
@@ -925,6 +929,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                         }
                         trace(started, "control checked");
                     }
+                    let tabs = session.window_tabs().len();
                     let mut step = match step {
                         Ok(s) => s,
                         Err(e) => {
@@ -1369,6 +1374,9 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                     big = true;
                                     changed = true;
                                     feedback.push("(screen changed a lot: later lines continue only on controls that are still there; the elements below are current)".into());
+                                    if matches!(step, Step::Click { .. }) && session.window_tabs().len() == tabs + 1 {
+                                        feedback.push("(it opened in a new tab. If this is not what the request needs, close it with cmd+w or ctrl+w: the page from before is behind it.)".into());
+                                    }
                                 }
                             // The tool or colour that is chosen in a drawing app often shows only in the picture.
                             } else if field || v["quiet"] == true || crafts.0 && matches!(step, Step::Click { .. } | Step::ClickAt { .. } | Step::Key { .. }) || matches!(&step, Step::Key { keys } if crate::platform::keys::quiet(keys)) {

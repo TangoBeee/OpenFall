@@ -276,6 +276,7 @@ impl Native {
         let wpos: CGPoint = axvalue(&wv[5], kAXValueTypeCGPoint).unwrap_or_default();
         let wsize: CGPoint = axvalue(&wv[6], kAXValueTypeCGSize).unwrap_or_default();
         let bounds = [wpos.x, wpos.y, wpos.x + wsize.x.max(1.), wpos.y + wsize.y.max(1.)];
+        let browser = crate::platform::is_browser(&self.name);
         let window_layer = layer_of(&text(&wv[0]).unwrap_or_default(), text(&wv[1]).as_deref());
 
         // Popped last-in first: dialogs, sheets and menus are read before page content.
@@ -335,6 +336,7 @@ impl Native {
                 info.loading = el.get("AXLoadingProgress").and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_f64()).map(|part| part < 1.);
             }
             let web = cx.web || raw.role == "AXWebArea";
+            if browser && !web && notice_bar(&raw.role, raw.rect, Some([bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]])) { raw.layer = None; }
             let layer = cx.layer.or(raw.layer);
             let mut view = within.view;
             if raw.role == "AXWebArea" {
@@ -418,7 +420,6 @@ impl Native {
         }
 
         // Outside any web page: in a browser these are the browser's own bars (see Session::filtered).
-        let browser = crate::platform::is_browser(&self.name);
         for (_, web, n) in items.iter_mut() {
             n.toolbar = own_bar(browser, *web);
         }
@@ -457,6 +458,7 @@ impl Native {
         let mut stack: Vec<(Element, Ctx, usize)> = window.children().into_iter().rev().map(|c| (c, Ctx { web: false, layer: None }, 0)).collect();
         stack.extend(app.children().into_iter().filter(|c| c.string("AXRole").as_deref() == Some("AXMenu")).map(|c| (c, Ctx { web: false, layer: Some("menu") }, 0)));
         let browser = crate::platform::is_browser(&self.name);
+        let frame = window.rect();
         let started = Instant::now();
         let (mut visited, mut lookups, mut boxes) = (0, 0, vec![]);
         while let Some((el, cx, depth)) = stack.pop() {
@@ -467,6 +469,7 @@ impl Native {
             if raw.secure {
                 continue;
             }
+            if browser && !cx.web && notice_bar(&raw.role, raw.rect, frame) { raw.layer = None; }
             let cx = Ctx { web: cx.web || raw.role == "AXWebArea", layer: cx.layer.or(raw.layer) };
             if !raw.leaf() || cx.web && raw.kind == "datefield" {
                 let kids = el.children();

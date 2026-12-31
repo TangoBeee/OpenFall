@@ -235,10 +235,11 @@ impl Desktop for Native {
             None => None,
         };
         match (op, target) {
-            (Op::Click, Some((el, _))) => {
-                let el = el.clone();
-                // What a page calls a plain box may answer to a real press only.
-                if let Some([x, y, w, h]) = el.rect().filter(|_| el.string("AXRole").as_deref() == Some("AXGroup")) {
+            (Op::Click, Some((el, web))) => {
+                let (el, web) = (el.clone(), *web);
+                // What a page calls a plain box may answer to a real press only. And a browser that has not
+                // built all of it for others to use says yes to a press it does not offer, and does nothing.
+                if let Some([x, y, w, h]) = el.rect().filter(|_| el.string("AXRole").as_deref() == Some("AXGroup") || web && !el.writes() && !el.presses()) {
                     if self.click_at(x + w / 2., y + h / 2., false).is_ok() { return Ok(()); }
                 }
                 let (writes, had) = if el.writes() { (true, self.cursor_in()) } else { (false, None) };

@@ -55,9 +55,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: Mac, os: macos-26 }
-          - { name: Windows, os: windows-2025 }
-          - { name: Linux, os: ubuntu-22.04 }
+          - { name: Mac, os: macos-26, together: 6 }
+          - { name: Windows, os: windows-2025, together: 8 }
+          - { name: Linux, os: ubuntu-22.04, together: 8 }
           # What has to happen at the right moment: one at a time, for these computers are small. Those of the
           # Mac and of Windows are too uneven to measure it.
           - { name: 'Linux, by the clock', os: ubuntu-22.04, timed: rest }
@@ -70,7 +70,7 @@ jobs:
         engine::live tests::board tests::craft turns::speed a_picture_that_moves_by_itself
         the_model_starts_when_the_results_are_there a_page_is_used_as_soon_as_it_is_there
         a_press_comes_together_with_the_pointer in_a_picture_a_click_is_judged_in_time
-        continuous_input_yields
+        continuous_input_yields small_answers_to_a_click_are_seen_at_once
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
@@ -89,7 +89,8 @@ jobs:
         run: |
           skip=()
           for test in $TIMED; do skip+=(--skip "$test"); done
-          cargo test --locked --workspace --no-fail-fast -- "${skip[@]}"
+          # Twice as many at once as there are processors: most of the time a test only waits.
+          cargo test --locked --workspace --no-fail-fast -- --test-threads=${{ matrix.together }} "${skip[@]}"
       - if: matrix.timed
         name: Test what is a matter of time
         shell: bash

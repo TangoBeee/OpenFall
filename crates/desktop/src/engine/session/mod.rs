@@ -593,6 +593,8 @@ pub trait Desktop {
     fn set_text_range(&mut self, _before: &crate::engine::session::FocusedText, _range: std::ops::Range<usize>) -> Result<()> {
         Err("Text range selection unavailable".into())
     }
+    /// Selects everything in an old kind of field that knows no key for it. True: all of it is selected now.
+    fn select_everything(&mut self) -> bool { false }
     fn text_format(&mut self, _field: &FocusedText, _range: std::ops::Range<usize>) -> Result<TextFormat> {
         Err("Cannot check formatting.".into())
     }

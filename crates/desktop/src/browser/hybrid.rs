@@ -460,6 +460,7 @@ impl Desktop for Hybrid {
         if self.on_web { return self.page().ok_or("Page gone")?.select_range(before,range); }
         self.native.set_text_range(before, range)
     }
+    fn select_everything(&mut self) -> bool { !self.on_ext && !self.on_web && self.native.select_everything() }
     fn text_format(&mut self, field: &FocusedText, range: std::ops::Range<usize>) -> Result<TextFormat> {
         if self.on_ext { return Err("Text formatting unavailable in extension tab".into()); }
         if !self.on_web { return self.native.text_format(field,range); }

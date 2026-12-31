@@ -327,6 +327,10 @@ impl Desktop for Native {
         self.confirm_identity()?;
         self.select_range(before, range)
     }
+    fn select_everything(&mut self) -> bool {
+        let Ok(_turn) = crate::engine::acting_lock::focus(false) else { return false };
+        self.confirm_identity().is_ok() && self.in_front() && super::input::select_old_field(self.hwnd)
+    }
     fn text_format(&mut self, field: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<crate::engine::session::TextFormat> {
         self.confirm_identity()?;
         self.format_at(field, range)

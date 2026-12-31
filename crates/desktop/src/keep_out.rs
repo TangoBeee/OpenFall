@@ -246,6 +246,7 @@ impl Desktop for Guard<'_> {
     }
     fn focused_text(&mut self) -> Option<FocusedText> { self.here().ok()?; self.inner.focused_text() }
     fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> { self.here()?; self.inner.set_text_range(before, range) }
+    fn select_everything(&mut self) -> bool { self.here().is_ok() && self.inner.select_everything() }
     fn text_format(&mut self, field: &FocusedText, range: std::ops::Range<usize>) -> Result<crate::engine::session::TextFormat> { self.here()?; self.inner.text_format(field, range) }
     fn replace_selection(&mut self, field: &FocusedText, with: &str, method: crate::engine::session::Replacement) -> Result<bool> { self.here()?; self.inner.replace_selection(field, with, method) }
     fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> { self.here()?; self.inner.replace_text_range(before, range, with) }

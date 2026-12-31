@@ -187,3 +187,35 @@ impl Native {
         if style.is_empty() { Ok(TextFormat::Unavailable) } else { Ok(TextFormat::Style(style.join(";"))) }
     }
 }
+
+/// The text fields that Windows has had from the start take a message for "select everything", and most of
+/// them no key. The one with the cursor in this window is told, never one for a password.
+pub(super) fn select_old_field(window: isize) -> bool {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Threads { size: u32, flags: u32, active: isize, focus: isize, capture: isize, menu: isize, moving: isize, caret: isize, at: [i32; 4] }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetGUIThreadInfo(thread: u32, info: *mut Threads) -> i32;
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+        fn SendMessageTimeoutW(hwnd: isize, message: u32, w: usize, l: isize, flags: u32, ms: u32, out: *mut usize) -> isize;
+    }
+    let mut info = Threads { size: std::mem::size_of::<Threads>() as u32, ..Default::default() };
+    // SAFETY: the structure has the size that it names, and none of the messages carries a pointer.
+    unsafe {
+        let thread = GetWindowThreadProcessId(window, std::ptr::null_mut());
+        if thread == 0 || GetGUIThreadInfo(thread, &mut info) == 0 || info.focus == 0 { return false; }
+        let field = info.focus;
+        const PASSWORD: i32 = 0x20;
+        if !super::class(field).to_lowercase().contains("edit") || GetWindowLongW(field, -16) & PASSWORD != 0 { return false; }
+        // An app that hangs does not hold up everything else.
+        let tell = |message, w, l| { let mut out = 0; (SendMessageTimeoutW(field, message, w, l, 2, 500, &mut out) != 0).then_some(out) };
+        let (length_of, selected, select) = (0x0e, 0xb0, 0xb1);
+        let Some(length) = tell(length_of, 0, 0).filter(|n| *n > 0) else { return false };
+        if tell(select, 0, -1).is_none() { return false; }
+        let Some(now) = tell(selected, 0, 0) else { return false };
+        // Both ends in one number. It has no room for a long text, and then says so.
+        now as u32 == u32::MAX || now & 0xffff == 0 && (now >> 16) & 0xffff >= length
+    }
+}

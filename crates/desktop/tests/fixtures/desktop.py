@@ -289,6 +289,28 @@ def request(binary, home, words, spoken, log):
     return "".join(answer).strip()
 
 
+def field_facts():
+    """What Windows tells of the field with the cursor, for when a request about its text fails."""
+    facts = {}
+    try:
+        from pywinauto.uia_defines import IUIA
+        api = IUIA()
+        element = api.iuia.GetFocusedElement()
+        facts.update(kind=element.CurrentControlType, class_name=element.CurrentClassName,
+                     pid=element.CurrentProcessId)
+        pattern = element.GetCurrentPattern(10014)
+        facts["text_pattern"] = bool(pattern)
+        if pattern:
+            text = pattern.QueryInterface(api.UIA_dll.IUIAutomationTextPattern)
+            whole = text.DocumentRange
+            facts.update(text=whole.GetText(-1), read_only=str(whole.GetAttributeValue(40015)))
+            chosen = text.GetSelection()
+            facts["selections"] = [chosen.GetElement(n).GetText(-1) for n in range(chosen.Length)]
+    except Exception as error:
+        facts["error"] = repr(error)
+    return facts
+
+
 class Suite:
     def __init__(self, binary):
         self.binary = binary
@@ -362,6 +384,8 @@ class Suite:
             lambda: state(lambda d: d["active"], "restore"))
         run("type " + text, lambda *_: state(lambda d: d["text"] == text),
             lambda: state(lambda d: d["active"], "field"))
+        if sys.platform == "win32" and isolated():
+            print("Field with the cursor:", field_facts(), flush=True)
         run("select all", lambda *_: state(lambda d: d["selected"] == [0, len(text)]))
         run("copy", lambda *_: state(lambda d: d["copied"] and d["text"] == text, "read"))
         run("paste", lambda *_: state(lambda d: d["text"] == text * 2),

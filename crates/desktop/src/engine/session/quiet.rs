@@ -36,13 +36,18 @@ impl Session {
         let Some((key, was)) = was else { return };
         if key == 'a' {
             // What is selected changes no name and no value: the field itself has to say it, whatever else moved.
-            let Some(field) = self.desk.focused_text() else { return };
+            let all = |field: &Option<FocusedText>| field.as_ref().is_some_and(all_selected);
+            let field = self.desk.focused_text();
+            let mut done = all(&field);
             // The oldest text fields of Windows know no such key: there the text itself is told. In a terminal
             // the key goes to the start of the line, and that is what was meant.
-            let done = all_selected(&field) || !field.secure && !field.text.trim_end().is_empty() && !risk::is_terminal(&self.app_name().to_lowercase()) && {
-                let _ = self.desk.set_text_range(&field, 0..field.text.len());
-                self.desk.focused_text().is_some_and(|now| now.field == field.field && now.text == field.text && all_selected(&now))
-            };
+            if !done && !risk::is_terminal(&self.app_name().to_lowercase()) {
+                if let Some(field) = field.as_ref().filter(|f| !f.secure && !f.text.trim_end().is_empty()) {
+                    let _ = self.desk.set_text_range(field, 0..field.text.len());
+                    done = self.desk.focused_text().is_some_and(|now| now.field == field.field && now.text == field.text && all_selected(&now));
+                }
+                done = done || !field.as_ref().is_some_and(|f| f.secure) && self.desk.select_everything();
+            }
             if done {
                 v["verified"] = json!(true);
                 v["note"] = json!("All of its text is selected.");

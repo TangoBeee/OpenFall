@@ -77,6 +77,22 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev libasound2-dev pkg-config
+      # Spoken sentences and the real speech program: a test listens to them and looks at the clock.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP\hear"; New-Item -ItemType Directory $dir | Out-Null
+          Add-Type -AssemblyName System.Speech
+          $kind = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+          $i = 0
+          foreach ($text in "Stop.", "Open the calculator.", "What is the capital of France?", "Open the calculator and add twenty five and seventeen.", "Find three laptops under nine hundred dollars and put them in a table with the name, the price and the size of the screen.") {
+            $voice = New-Object System.Speech.Synthesis.SpeechSynthesizer
+            $voice.SetOutputToWaveFile("$dir\$i.wav", $kind); $voice.Speak($text); $voice.Dispose(); $i++
+          }
+          curl.exe -sSfL --retry 3 -o "$dir\speech.zip" https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip
+          curl.exe -sSfL --retry 3 -o "$dir\ggml-base.bin" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
+          Expand-Archive "$dir\speech.zip" $dir
+          "OPENFALL_HEAR=$dir" >> $env:GITHUB_ENV
       # Also after a failure: the libraries are the same next time.
       - uses: Swatinem/rust-cache@v2
         with:
@@ -232,8 +248,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - if: runner.os == 'Windows'
-        uses: ssciwr/setup-mesa-dist-win@v2
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |

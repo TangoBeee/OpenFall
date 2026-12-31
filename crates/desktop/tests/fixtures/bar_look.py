@@ -316,6 +316,99 @@ def speaking(look, state, window, title):
     look.picture("typed-by-voice")
 
 
+def drivers(pid):
+    """The graphics drivers a program has loaded. Real ones turn see-through windows black, so there must be none."""
+    import psutil
+    names = {Path(m.path).name.lower() for m in psutil.Process(pid).memory_maps()}
+    return sorted(n for n in names if n.startswith(("opengl32", "libgallium", "d3d11", "d3d12", "vulkan")))
+
+
+def widest(pid):
+    """The largest window of a program, as a part of the screen."""
+    import win32process
+    most, screen = [0], ImageGrab.grab().size
+    def see(window, _):
+        if win32gui.IsWindowVisible(window) and win32process.GetWindowThreadProcessId(window)[1] == pid:
+            left, top, right, bottom = win32gui.GetWindowRect(window)
+            most.append((right - left) * (bottom - top) / (screen[0] * screen[1]))
+    win32gui.EnumWindows(see, None)
+    return max(most)
+
+
+def quick(seconds):
+    """Pictures as fast as they come."""
+    end = time.time() + seconds
+    while time.time() < end:
+        yield ImageGrab.grab().convert("RGB")
+
+
+def switching(look, title):
+    """Other windows come and go: the island stays as it is."""
+    if not WINDOWS:
+        return
+    click(ImageGrab.grab().size[0] * 0.05, ImageGrab.grab().size[1] * 0.9)
+    look.until("does not rest", lambda: place()[2] < 160, 25)
+    time.sleep(1.5)
+    left, top, wide, high = here()
+    part = (left + wide // 2 - 30, top + 6, left + wide // 2 + 30, top + 38)
+    before = ImageGrab.grab().convert("RGB").crop(part).tobytes()
+    window, worst, count = win32gui.FindWindow(None, title), 0, 0
+    for turn in range(6):
+        win32gui.ShowWindow(window, win32con.SW_MINIMIZE if turn % 2 == 0 else win32con.SW_RESTORE)
+        for image in quick(0.7):
+            now, count = image.crop(part).tobytes(), count + 1
+            worst = max(worst, sum(abs(a - b) > 40 for a, b in zip(before, now)) / len(before))
+    print(f"windows switched: {count} pictures, at most {worst:.1%} of the island changed")
+    if worst > 0.03:
+        look.wrong.append(f"the island flickers when windows change: {worst:.1%}")
+    if found := drivers(look.app):
+        look.wrong.append(f"the island uses a graphics driver: {found}")
+    look.island("switched")
+
+
+def pointing(look, program, env):
+    """What it draws over the screen while it works lies there alone: the rest of the screen stays as it is."""
+    if not WINDOWS:
+        return
+    before = ImageGrab.grab().convert("RGB")
+    wide, high = before.size
+    helper = subprocess.Popen([program, "--overlay"], env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+    def tell(**what):
+        helper.stdin.write(json.dumps(what) + "\n")
+        helper.stdin.flush()
+    worst, most, count, seen, found = 0, 0, 0, 0, []
+    small = before.resize((160, 100))
+    try:
+        time.sleep(1)
+        for turn in range(5):
+            tell(ev="aim", text="Opening the page", rect=[wide * (0.2 + 0.12 * turn), high * (0.3 + 0.08 * turn), 120, 40])
+            for image in quick(0.8):
+                now, count = image.resize((160, 100)), count + 1
+                other = sum(max(abs(a - b) for a, b in zip(p, q)) > 40 for p, q in zip(small.getdata(), now.getdata())) / 16000
+                worst, seen, most = max(worst, other), seen + (other > 0.001), max(most, widest(helper.pid))
+            if turn == 2:
+                look.picture("points", 0)
+                found = drivers(helper.pid)
+        helper.stdin.close()
+        for image in quick(4.5):
+            now, count = image.resize((160, 100)), count + 1
+            worst = max(worst, sum(max(abs(a - b) for a, b in zip(p, q)) > 40 for p, q in zip(small.getdata(), now.getdata())) / 16000)
+    finally:
+        try:
+            helper.wait(6)
+        except subprocess.TimeoutExpired:
+            look.wrong.append("what it draws over the screen stays there")
+            helper.kill()
+    print(f"pointed: {count} pictures, at most {worst:.1%} of the screen changed, the largest window {most:.1%} of it")
+    if not seen:
+        look.wrong.append("nothing is seen of the pointer")
+    if worst > 0.08 or most > 0.5:
+        look.wrong.append(f"it covers the screen while it points: {worst:.1%} changed, a window of {most:.1%}")
+    if found:
+        look.wrong.append(f"the pointer uses a graphics driver: {found}")
+    look.picture("pointed")
+
+
 def run(program, look):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home, fixture() as (title, state, _):
         env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
@@ -331,7 +424,7 @@ def run(program, look):
             aside(title)
             inside = place(title, True) or place(title, False)
             window = (inside[0] + 60, inside[1] + 11) if inside else (300, 500)
-            for step in (welcome, everyday, settings, recording, lambda l: watching(l, state, window, title), lambda l: speaking(l, state, window, title)):
+            for step in (welcome, everyday, lambda l: switching(l, title), lambda l: pointing(l, program, env), settings, recording, lambda l: watching(l, state, window, title), lambda l: speaking(l, state, window, title)):
                 try:
                     step(look)
                 except Exception as error:  # The next step is to be seen as well.

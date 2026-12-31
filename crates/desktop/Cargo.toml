@@ -72,6 +72,8 @@ pdf-extract = "0.10"
 rquickjs = { version = "0.15", default-features = false }
 
 [target.'cfg(target_os="macos")'.dev-dependencies]
+# Already part of eframe: the island of Windows and Linux is drawn and looked at here too.
+egui = "=0.31.1"
 rten = { version = "=0.28.0", features = ["contrib"] }
 rten-tensor = "=0.28.0"
 

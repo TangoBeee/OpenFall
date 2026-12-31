@@ -873,7 +873,6 @@ impl WatchUi {
         ctx: &egui::Context,
     ) {
         let Some(p) = self.pending.as_mut() else { return };
-        ui.separator();
         ui.strong(if p.auto_stopped { "Stopped watching (15-minute limit)" } else { "Save learned routine?" });
         ui.small(&p.preview);
         let mut save = false;

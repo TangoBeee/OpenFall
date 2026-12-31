@@ -171,7 +171,18 @@ struct Bar {
     model: String,
     request: Option<serde_json::Value>,
     expanded: bool,
-    last_height: f32,
+    island: island::Island,
+    /// The field is open; and it has had the keyboard since.
+    typing: bool,
+    had_keyboard: bool,
+    /// Nothing was asked yet: a few words of welcome stand under the field.
+    welcome: bool,
+    /// Where the island hangs, and the size and place its window has got.
+    home: Option<place::Hook>,
+    hook: Option<place::Hook>,
+    fitted: Option<(egui::Vec2, Option<place::Hook>)>,
+    /// Since when these words are shown.
+    said: Option<(String, Instant)>,
     keys: keys::Keys,
     started: Instant,
     draft: String,
@@ -463,7 +474,7 @@ impl Bar {
                 Event::WatchReady { json, preview, auto_stopped } => {
                     self.watch.pending = Some(watch::WatchPending { json, preview, name: String::new(), auto_stopped });
                     self.result.clear();
-                    self.sync_height(ctx);
+                    ctx.request_repaint();
                 }
                 Event::Detected(names) => self.servers = Some(names),
                 Event::Progress(n) => self.setup = format!("Downloading · {n}%"),
@@ -497,23 +508,29 @@ impl Bar {
         #[cfg(target_os = "linux")]
         if super::kept_in_place() { return; }
         match crate::ui::overlay::bar_monitor(&dir.join("bar-monitor"), selection) {
-            Ok([x,y,_,_]) => {
-                let scale = ctx.pixels_per_point();
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x as f32 / scale + 32., y as f32 / scale + 36.)));
+            Ok([x, y, w, h]) => {
+                self.home = Some(place::Hook::top([x, y, w, h], ctx.pixels_per_point()));
+                self.hook = self.home;
             }
             Err(e) if selection.is_some() => self.setup = e,
-            Err(_) => (),
+            Err(_) => {
+                // None was chosen: the first one there is.
+                self.home = crate::platform::displays().first().map(|(_, r)| place::Hook::top(*r, ctx.pixels_per_point()));
+                self.hook = self.home;
+            }
         }
     }
 
-    fn back_on_screen(&self, ctx: &egui::Context) {
+    fn back_on_screen(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "linux")]
         if super::kept_in_place() { return; }
         let Some(r) = ctx.input(|i| i.viewport().outer_rect) else { return };
         let scale = ctx.pixels_per_point();
         let bar = [r.left(), r.top(), r.width(), r.height()].map(|n| f64::from(n * scale));
-        if let Some([x, y]) = super::overlay::stranded(bar, &crate::platform::displays()) {
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x as f32 / scale + 32., y as f32 / scale + 36.)));
+        let screens = crate::platform::displays();
+        if super::overlay::stranded(bar, &screens).is_some() {
+            self.home = screens.first().map(|(_, r)| place::Hook::top(*r, scale));
+            self.hook = self.home;
         }
     }
 
@@ -649,7 +666,7 @@ impl Bar {
                         let _ = later.cancel(id);
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                         self.result = msg;
-                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                        ctx.request_repaint();
                     }
                 }
             }
@@ -703,16 +720,16 @@ impl Bar {
             crate::ui::later::BeginAction::Remind(msg) => {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 self.result = msg;
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                ctx.request_repaint();
             }
             crate::ui::later::BeginAction::Refuse(msg) => {
                 self.result = msg;
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                ctx.request_repaint();
             }
             crate::ui::later::BeginAction::AskLate { text, question } => {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 self.late_question = Some((text, question));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                ctx.request_repaint();
             }
             crate::ui::later::BeginAction::Run { text, place, file_event } => {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -721,7 +738,7 @@ impl Bar {
                 if !self.start_due_with(text, place, file_event, of_job) {
                     self.result = "Could not start the scheduled task.".into();
                 }
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                ctx.request_repaint();
             }
         }
         self.refresh_waiting();
@@ -978,18 +995,18 @@ impl Bar {
         #[cfg(feature = "mic")]
         if !super::shortcut::mic_available() {
             self.result = "No microphone found. Plug one in or allow microphone access, then try again.".into();
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+            ctx.request_repaint();
             return;
         }
         #[cfg(feature = "mic")]
         match crate::voice::whisper::model_status() {
             crate::voice::whisper::ModelStatus::MissingCli => {
                 self.result = "Local speech is not available for this system. Type your request instead.".into();
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                ctx.request_repaint();
             }
             crate::voice::whisper::ModelStatus::NeedsConsent => {
                 self.voice_consent = true;
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                ctx.request_repaint();
             }
             crate::voice::whisper::ModelStatus::Ready => {
                 let (Some(cli), Some(model)) = (crate::voice::whisper::find_cli(), crate::voice::whisper::find_model()) else {
@@ -1051,7 +1068,7 @@ impl Bar {
                 Ok(()) => self.start_listening(ctx),
                 Err(e) => {
                     self.result = e;
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                    ctx.request_repaint();
                 }
             }
         }
@@ -1135,11 +1152,7 @@ impl Bar {
                 BarVoiceAction::Submit { text, spoken, doubtful, doubtful_ago } => {
                     let doubt = doubtful.then_some(doubtful_ago);
                     self.submit_text_with(text, spoken, doubt);
-                    let tall = self.expanded || self.offers || !self.result.is_empty()
-                        || !self.tasks.running.is_empty() || self.tasks.asking.is_some();
-                    if tall {
-                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., if self.expanded { 260. } else { 160. })));
-                    }
+                    ctx.request_repaint();
                 }
                 BarVoiceAction::Steer { id, line, perhaps } => {
                     if !perhaps && self.movie_request(&line, true) { continue; }
@@ -1160,7 +1173,7 @@ impl Bar {
                 }
                 BarVoiceAction::AskAgain(msg) => {
                     self.result = msg;
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                    ctx.request_repaint();
                 }
                 BarVoiceAction::Status(_) => {}
                 BarVoiceAction::Sleep => {
@@ -1459,7 +1472,7 @@ impl Bar {
                         if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
                             let bar = [r.left(),r.top(),r.width(),r.height()].map(f64::from);
                             if let Some([x,y]) = super::show::clear_point(bar,point,ctx.pixels_per_point().into(),crate::platform::displays) {
-                                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x as f32,y as f32)));
+                                self.hook = Some(place::Hook::beside([x as f32, y as f32], r));
                             }
                         }
                     }
@@ -1542,7 +1555,7 @@ impl Bar {
                 if let Some(again) = needs_ai.filter(|_| self.procs.is_empty()) {
                     self.keys.trouble(again);
                     self.expanded = true;
-                    self.sync_height(ctx);
+                    ctx.request_repaint();
                 }
                 self.result = text;
                 self.picture.clear();
@@ -1638,6 +1651,7 @@ impl Bar {
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         self.back_on_screen(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        (self.typing, self.had_keyboard, self.focus_input) = (true, false, true);
         if self.ear.active {
             self.stop_listening();
             return;
@@ -1646,7 +1660,7 @@ impl Bar {
         if !use_live && crate::voice::whisper::model_status() == crate::voice::whisper::ModelStatus::NeedsConsent
         {
             self.voice_consent = true;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+            ctx.request_repaint();
             return;
         }
         let voice_ready = use_live || super::shortcut::whisper_ready();
@@ -1664,12 +1678,12 @@ impl Bar {
                             Ok(live) => {
                                 self.live = Some(live);
                                 self.result = "Listening…".into();
-                                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                                ctx.request_repaint();
                             }
                             Err(_) => {
                                 self.focus_input = true;
                                 self.result = "Could not start live voice.".into();
-                                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., 160.)));
+                                ctx.request_repaint();
                             }
                         }
                     }
@@ -1680,7 +1694,7 @@ impl Bar {
             super::shortcut::SummonMode::Type { reason } => {
                 self.focus_input = true;
                 self.result = reason.into();
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(350., if self.expanded { 260. } else { 160. })));
+                ctx.request_repaint();
             }
         }
     }
@@ -1710,6 +1724,8 @@ fn drawable(ctx: &egui::Context, text: &str) -> String {
 }
 
 mod view;
+mod island;
+mod place;
 mod movie;
 mod picture;
 mod keys;
@@ -1769,13 +1785,18 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
     let automatic = !review && dir.as_ref().is_some_and(|d| d.join("automatic-tasks").exists());
     let resident = !review && dir.as_ref().is_some_and(|d| d.join("shortcut-after-quit").exists());
     let updates = !review && dir.as_ref().is_some_and(|d| !d.join("updates-off").exists());
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("Openfall")
+        .with_app_id("openfall")
         .with_decorations(false)
-        .with_active(false)
+        .with_transparent(true)
+        .with_resizable(false)
+        // Who has just started it wants to write.
+        .with_active(!review)
         .with_always_on_top()
-        .with_position([32., if review { 110. } else { 36. }])
-        .with_inner_size([if review { 220. } else { 350. }, if first { 260. } else { 46. }]);
+        .with_inner_size([island::WIDE + 2. * place::EDGE, island::HIGH + 2. * place::EDGE]);
+    if review { viewport = viewport.with_position([32., 110.]); }
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("bar/icon.png")) { viewport = viewport.with_icon(icon); }
     eframe::run_native(
         "Openfall",
         eframe::NativeOptions {
@@ -1784,6 +1805,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
             ..Default::default()
         },
         Box::new(move |cc| {
+            island::dress(&cc.egui_ctx, place::letters());
             let (send, events) = mpsc::channel();
             if updates { check_update(send.clone(), cc.egui_ctx.clone()); }
             let agents = if review { serde_json::Value::Null } else { crate::providers::models::catalog() };
@@ -1819,7 +1841,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 last_lock_poll: ago(2),
                 lock_seen: None,
                 resume_after_lock: false,
-                focus_input: false,
+                focus_input: !review,
                 _bar_lock: bar_lock,
                 save_failed: false,
                 linked: { let mut linked = linked::Linked::default(); if !review { linked.ready(&cc.egui_ctx); } linked },
@@ -1828,9 +1850,16 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 provider,
                 model: String::new(),
                 request,
-                expanded: first,
-                last_height: if first { 260. } else { 46. },
-                practice: first.then_some(0),
+                expanded: false,
+                island: Default::default(),
+                typing: !review && !summoned,
+                had_keyboard: false,
+                welcome: first,
+                home: None,
+                hook: None,
+                fitted: None,
+                said: None,
+                practice: None,
                 send, events, updates, auto,
                 offers: false,
                 automatic,

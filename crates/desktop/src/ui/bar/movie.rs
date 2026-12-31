@@ -139,18 +139,8 @@ impl Movie {
             let _ = active.worker.join();
         }
     }
-    pub(super) fn mark(&mut self, ui: &mut egui::Ui) -> bool {
-        let Some(a) = self.active.as_ref() else { return false };
-        let seconds = a.since.map_or(0, |t| t.elapsed().as_secs());
-        if ui
-            .button(egui::RichText::new(format!("● {seconds}s")).color(Color32::LIGHT_RED))
-            .on_hover_text("Stop recording")
-            .clicked()
-        {
-            self.stop();
-        }
-        true
-    }
+    /// For so long it records already.
+    pub(super) fn seconds(&self) -> Option<u64> { self.active.as_ref().map(|a| a.since.map_or(0, |t| t.elapsed().as_secs())) }
     pub(super) fn show(&self, ui: &mut egui::Ui, result: &str) {
         if !result.ends_with(SAVED) {
             return;
@@ -249,7 +239,7 @@ impl Bar {
                     }
                     Err(e) => self.result = e,
                 }
-                self.sync_height(ctx);
+                ctx.request_repaint();
             }
         }
         let Some(a) = self.movie.active.as_mut() else { return };
@@ -271,7 +261,7 @@ impl Bar {
                 Ok(Err(s)) => s,
                 Err(_) => "Recording interrupted.".into(),
             };
-            self.sync_height(ctx);
+            ctx.request_repaint();
             return;
         }
         if let Some(id) = &a.job {
@@ -303,7 +293,7 @@ impl Bar {
             }
             Ok(Event::Notice(msg)) => {
                 self.result = msg.into();
-                self.sync_height(ctx);
+                ctx.request_repaint();
             }
             _ => (),
         }

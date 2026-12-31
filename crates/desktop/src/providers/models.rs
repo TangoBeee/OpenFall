@@ -127,6 +127,11 @@ pub fn locate(name: &str) -> Option<PathBuf> {
     }
     dirs.into_iter().filter(|d| d.is_absolute()).map(|d| d.join(&file)).find(|p| executable(p))
 }
+/// Its sign-in leaves a folder. Another well-known program, for building Java, is called ant too.
+fn signed_in_with_ant() -> bool {
+    [("HOME", ".config/anthropic"), ("USERPROFILE", ".config/anthropic"), ("XDG_CONFIG_HOME", "anthropic"), ("APPDATA", "anthropic")]
+        .iter().any(|(root, dir)| env::var_os(root).is_some_and(|r| PathBuf::from(r).join(dir).is_dir()))
+}
 fn installed(name: &str) -> bool {
     locate(name).is_some()
 }
@@ -151,7 +156,7 @@ fn everyone_can_see_what_default_means() {
     assert!(all.as_array().unwrap().iter().find(|a| a["id"] == "codex").unwrap()["usual"].is_null());
 }
 fn entries((codex, made): (Vec<String>, Option<String>), ollama: Vec<String>, lmstudio: Vec<String>, own: Vec<(String, Server)>) -> Value {
-    let ant = crate::providers::has_key("anthropic") || installed("ant");
+    let ant = crate::providers::has_key("anthropic") || installed("ant") && signed_in_with_ant();
     let mut all = vec![];
     // First: who has a licence pays for it already.
     if crate::providers::plan::address().is_some() {

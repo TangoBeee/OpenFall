@@ -325,6 +325,9 @@ impl Desktop for Native {
         }
         Ok(id)
     }
+    fn evidence(&self, copy: bool) -> crate::engine::session::Evidence {
+        crate::engine::session::Evidence { count: if copy { x11::copied_at() } else { None }, ..Default::default() }
+    }
     fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
         self.confirm_identity().ok()?;
         self.focused_text_state()

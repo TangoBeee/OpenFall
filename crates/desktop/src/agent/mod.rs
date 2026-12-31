@@ -51,6 +51,8 @@ pub(crate) mod which;
 pub use history::{with_history, Conversation, Marked};
 pub(crate) mod times;
 pub use prompt::SYSTEM;
+#[cfg(test)]
+pub(crate) use prompt::PHONE;
 pub use shortcuts::{local, sure};
 
 #[derive(Default)]

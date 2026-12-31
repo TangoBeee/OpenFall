@@ -473,6 +473,8 @@ mod tests {
         assert!(!wayland_hint(Path::new("/bin/openfall")).contains("portal"));
         assert_eq!(windows_run_value(Path::new(r"C:\openfall.exe")), r#""C:\openfall.exe" --shortcut-agent"#);
         assert_eq!(wayland_socket(Some("wayland-0".into()), Some("/run/user/7".into())), Some(PathBuf::from("/run/user/7/wayland-0")));
+        // Only a whole path where Wayland is.
+        #[cfg(unix)]
         assert_eq!(wayland_socket(Some("/tmp/w".into()), None), Some(PathBuf::from("/tmp/w")));
         assert_eq!(wayland_socket(None, Some("/run/user/7".into())), None);
         assert!(alsa_capture_running("state: RUNNING\nowner_pid : 42\n"));

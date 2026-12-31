@@ -981,7 +981,7 @@ mod tests {
 
     #[test]
     fn observer_whole_word_sensitivity_and_kept_out_apps() {
-        let rules = Rules::default();
+        let rules = Rules::parse("1Password");
         let mut obs = Observer::default();
         // "Shipping address", "Opinion", "Typing" contain "pin" as substring and must NOT be blocked.
         for (label, text) in [

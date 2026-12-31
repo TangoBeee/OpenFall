@@ -53,6 +53,8 @@ impl Desktop for WebEditor {
         Ok(())
     }
     fn open(&mut self, app: &str) -> Result<()> { self.app = app.into(); Ok(()) }
+    // Not the apps of the computer that runs the test.
+    fn resolve(&self, name: &str) -> Result<String> { Ok(name.into()) }
     fn command_line(&mut self, job: &crate::engine::shell::Job, _: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> {
         self.shell_runs.borrow_mut().push(job.line.clone());
         Ok(crate::platform::command::Ran { out: b"ok".to_vec(), code: Some(0), ..Default::default() })

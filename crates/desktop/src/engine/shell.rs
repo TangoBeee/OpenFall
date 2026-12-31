@@ -328,18 +328,17 @@ pub fn plan(line: &str) -> Result<Plan, String> {
 /// other letters ("*") is kept apart.
 pub fn located(place: &str, home: &Path) -> (PathBuf, Option<String>) {
     let written = if place == "~" { home.to_path_buf() } else if let Some(rest) = place.strip_prefix("~/") { home.join(rest) } else { home.join(place) };
-    let mut path = PathBuf::new();
+    let (mut path, mut rest) = (PathBuf::new(), Vec::<String>::new());
+    // By its parts, not by its letters: a whole path on Windows starts with "\\?\", and that is no sign for others.
     for part in written.components() {
-        match part { std::path::Component::CurDir => {} std::path::Component::ParentDir => { path.pop(); } part => path.push(part) }
-    }
-    let text = path.to_string_lossy().into_owned();
-    match text.split('/').position(|c| c.contains(['*', '?', '['])) {
-        None => (path, None),
-        Some(at) => {
-            let all: Vec<&str> = text.split('/').collect();
-            (PathBuf::from(all[..at].join("/")), Some(all[at..].join("/")))
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => { if rest.pop().is_none() { path.pop(); } }
+            std::path::Component::Normal(name) if !rest.is_empty() || name.to_string_lossy().contains(['*', '?', '[']) => rest.push(name.to_string_lossy().into_owned()),
+            part => path.push(part),
         }
     }
+    (path, (!rest.is_empty()).then(|| rest.join("/")))
 }
 
 const SMALL: &[&str] = &["the", "and", "file", "files", "folder", "folders", "all", "new", "from", "with", "into", "for", "that", "this", "them", "are", "how", "what", "users", "copy"];
@@ -492,6 +491,15 @@ mod tests {
         for (place, said) in [("~/Documents/secret.txt", "summarize this page"), ("~", "how much space is on my mac"), ("/etc/hosts", "show the hosts"), ("~/files/x", "count the files")] { assert_eq!(part(place, said), None, "{place}"); }
         assert_eq!(located("~/Pictures/*/a?.png", home), ("/home/me/Pictures".into(), Some("*/a?.png".into())));
         assert_eq!(located("~/Desktop/./../Documents/", home), ("/home/me/Documents".into(), None));
+        assert_eq!(located("~/Pictures/*/../b", home), ("/home/me/Pictures/b".into(), None));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_whole_path_on_windows_holds_no_signs_for_others() {
+        for home in [r"\\?\C:\Users\me", r"C:\Users\me"].map(Path::new) {
+            assert_eq!(located("Pictures/a.png", home), (home.join("Pictures").join("a.png"), None));
+            assert_eq!(located(r"Pictures\*.png", home), (home.join("Pictures"), Some("*.png".into())));
+        }
     }
     #[test]
     fn what_it_is_about() {

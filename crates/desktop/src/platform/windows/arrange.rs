@@ -65,7 +65,7 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
     let words = words.trim().trim_end_matches('.').to_lowercase();
     let layout = if adjust.is_some() { Layout::Full } else { request(&words)? };
     let ui = api().ok()?;
-    let wins: Vec<(Win, Rect)> = windows(&ui, false).into_iter().filter_map(|w| {
+    let mut wins: Vec<(Win, Rect)> = windows(&ui, false).into_iter().filter_map(|w| {
         if matches!(layout, Layout::Pair(..)) && !ordinary(&w) { return None; }
         let rect = visible_frame_of(w.hwnd)?;
         (rect[2] > 0. && rect[3] > 0.).then_some((w, rect))
@@ -73,6 +73,8 @@ pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(P
     if wins.is_empty() { return None; }
     if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. } | Layout::Away(None)) && adjust.is_none() {
         let fg = unsafe { GetForegroundWindow() };
+        // One that is pinned on top of all others is listed before the one they work in.
+        if let Some(at) = wins.iter().position(|(w, _)| w.hwnd == fg) { wins[..=at].rotate_right(1); }
         if fg != wins[0].0.hwnd && !is_openfall_hwnd(fg) { return None; }
         if desk.hwnd != 0 {
             desk.confirm_identity().ok()?;

@@ -271,8 +271,11 @@ fn every_documented_verb_is_in_the_prompt_and_parses() {
         "click_at", "say", "done", "ask", "goto", "open_url", "find", "zoom", "point", "hold", "release"] {
         assert!(crate::agent::SYSTEM.contains(verb), "prompt lacks {verb}");
     }
-    // Only where they work.
-    for verb in ["\nmenu \"", "\nrun \""] { assert_eq!(crate::agent::SYSTEM.contains(verb), cfg!(target_os = "macos"), "{verb}"); }
+    // Both work on every computer; on a phone neither does.
+    for verb in ["menu \"", "\nrun \""] {
+        assert!(crate::agent::SYSTEM.contains(verb), "prompt lacks {verb}");
+        assert!(!crate::agent::PHONE.contains(verb), "{verb}");
+    }
 }
 
 /// A results page: Enter shows a spinner at once and the results a second later. A right-click

@@ -21,22 +21,44 @@ impl Evidence {
 }
 
 impl Session {
-    pub(super) fn evidence(&self, op: &Op) -> Option<(bool, Evidence)> {
+    pub(super) fn evidence(&self, op: &Op) -> Option<(char, Evidence)> {
         use crate::platform::keys::{parse, Key};
         let Op::Key(k) = op else { return None };
         let c = parse(k).ok()?;
         if c.mods.alt || c.mods.shift || c.mods.cmd == c.mods.ctrl { return None; }
-        let copy = match c.key { Key::Char('c') => true, Key::Char('s') => false, _ => return None };
-        Some((copy, self.desk.evidence(copy)))
+        match c.key {
+            Key::Char('a') if c.mods.cmd == cfg!(target_os = "macos") => Some(('a', Evidence::default())),
+            Key::Char(k @ ('c' | 's')) => Some((k, self.desk.evidence(k == 'c'))),
+            _ => None,
+        }
     }
-    pub(super) fn check_key(&self, was: Option<(bool, Evidence)>, v: &mut Value) {
-        let Some((copy, was)) = was else { return };
-        let proof = was.change(&self.desk.evidence(copy));
+    pub(super) fn check_key(&mut self, was: Option<(char, Evidence)>, v: &mut Value) {
+        let Some((key, was)) = was else { return };
+        if key == 'a' {
+            // What is selected changes no name and no value: the field itself has to say it.
+            if v["verified"] != true && self.desk.focused_text().is_some_and(|f| all_selected(&f)) {
+                v["verified"] = json!(true);
+                v["note"] = json!("All of its text is selected.");
+            }
+            return;
+        }
+        let proof = was.change(&self.desk.evidence(key == 'c'));
         if proof.is_none() && v["verified"] == true { return; }
         v["verified"] = json!(proof.is_some());
         v["note"] = json!(proof.unwrap_or("Sent, but I could not verify the effect."));
         if proof.is_none() { v["quiet"] = json!(true); v["uncertain"] = json!(true); }
     }
+}
+
+/// Some fields end with a line break that is never part of a selection.
+fn all_selected(f: &FocusedText) -> bool {
+    !f.secure && !f.text.trim_end().is_empty() && f.range.start == 0 && f.range.end >= f.text.trim_end().len()
+}
+#[test]
+fn only_a_whole_text_is_all_selected() {
+    let f = |text: &str, range, secure| FocusedText { field: 1, text: text.into(), range, secure, plain_edit: false };
+    assert!(all_selected(&f("violet sky", 0..10, false)) && all_selected(&f("violet sky\r", 0..10, false)));
+    assert!(!all_selected(&f("violet sky", 0..6, false)) && !all_selected(&f("violet sky", 10..10, false)) && !all_selected(&f("", 0..0, false)) && !all_selected(&f("x", 0..1, true)));
 }
 
 #[test]

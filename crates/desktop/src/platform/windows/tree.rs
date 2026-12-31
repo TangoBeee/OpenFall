@@ -19,7 +19,7 @@ pub(super) struct Win {
 
 pub(super) fn ordinary(w: &Win) -> bool { belongs_to(w.hwnd) == 0 && class(w.hwnd) != "#32770" }
 
-/// Top-level windows in z-order, front first. Minimized ones only when they are asked for: there is
+/// Top-level windows in z-order, front first, without the taskbar, which lies over all of them. Minimized ones only when they are asked for: there is
 /// nothing to read in them.
 pub(super) fn windows(ui: &UIAutomation, minimized: bool) -> Vec<Win> {
     let (Ok(root), Ok(walker)) = (ui.get_root_element(), ui.get_control_view_walker()) else {
@@ -34,7 +34,7 @@ pub(super) fn windows(ui: &UIAutomation, minimized: bool) -> Vec<Win> {
         let pid = w.get_process_id().unwrap_or(0);
         let title = clean(&w.get_name().unwrap_or_default());
         let hwnd: isize = w.get_native_window_handle().map(|h| h.into()).unwrap_or(0);
-        if pid == 0 || pid == me || hwnd == 0 || title.is_empty() {
+        if pid == 0 || pid == me || hwnd == 0 || title.is_empty() || matches!(class(hwnd).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
             continue;
         }
         if w.is_offscreen().unwrap_or(true) && !(minimized && unsafe { IsIconic(hwnd) } != 0) {

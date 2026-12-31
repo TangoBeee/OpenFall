@@ -311,6 +311,13 @@ impl Desktop for Native {
         }
         Ok(id)
     }
+    fn evidence(&self, copy: bool) -> crate::engine::session::Evidence {
+        // Only how often it changed, never what is in it.
+        #[link(name = "user32")]
+        extern "system" { fn GetClipboardSequenceNumber() -> u32; }
+        let count = if copy { unsafe { GetClipboardSequenceNumber() } } else { 0 };
+        crate::engine::session::Evidence { count: (count != 0).then_some(count as isize), ..Default::default() }
+    }
     fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
         self.confirm_identity().ok()?;
         self.focused_text_state()

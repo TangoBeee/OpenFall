@@ -242,7 +242,7 @@ jobs:
         run: |
           python3 scripts/version.py set "$VERSION"
           rustup target add aarch64-linux-android
-          cargo fetch --locked --target aarch64-linux-android
+          cargo fetch --locked
           umask 077
           trap 'rm -f "$RUNNER_TEMP/android.p12" "$RUNNER_TEMP/android.password"' EXIT
           printf '%s' "$KEYSTORE" | tr -d ' \t\r\n' | base64 -d > "$RUNNER_TEMP/android.p12"

@@ -436,9 +436,24 @@ fn a_key_is_pressed_when_nothing_else_can_be_meant() {
         ("press the enter key", "key enter", ""), ("hit tab twice", "key tab, key tab", ""), ("undo the last change", &undo, ""), ("go to the bottom of the page", &end, ""),
     ]);
     left_to_the_model(&["scroll down to the comments", "scroll until you see the price", "go back to the home page", "right click on sign in", "redo it",
-        "close all tabs", "close the window", "copy the first paragraph", "save this as a pdf", "new note"]);
+        "close all tabs", "copy the first paragraph", "save this as a pdf", "new note"]);
+    // The keys that Windows and Linux have for it; on a Mac it is in the menu.
+    if cfg!(target_os = "macos") { left_to_the_model(&["close the window", "zoom in"]); }
+    else { check(&[("close the window", "key alt+f4", ""), ("zoom in", "key ctrl+=", "")]); }
     // Those keys mean something else in an app that is no browser, and the other way around.
     check_in("Notes", &[("save", &save, ""), ("reload", "", "reload"), ("new tab", "", "new tab"), ("open notes and save it", &format!("app Notes, {save}"), "")]);
+}
+
+/// The keys that close a window on Windows and Linux go out when that is what was asked, and only then.
+#[test]
+fn a_window_is_closed_by_its_keys_when_that_was_asked() {
+    for (said, closes) in [("close the window", true), ("close this tab", false), ("make a note of this", false)] {
+        let mut c = Command::new();
+        (c.session.user_request, c.session.mode) = (said.into(), crate::engine::session::Mode::Run);
+        c.session.observe(None, &Allow).unwrap();
+        let _ = c.session.run(&Step::Key { keys: "alt+f4".into() }, &Allow);
+        assert_eq!(c.did().contains("alt+f4"), closes, "{said}: {}", c.did());
+    }
 }
 
 #[test]
@@ -587,7 +602,7 @@ fn the_rest_is_for_the_model() {
     left_to_the_model(&["play some music", "play the next song", "pause", "pause the video", "stop the video", "paste it in notes", "search for cheap flights to delhi",
         "find this on amazon", "find a cheap cable", "find my order from last week", "read this page to me", "summarize this page",
         "what is on my screen", "what does this error mean", "take a screenshot", "turn on dark mode", "turn off wifi", "turn the volume down", "mute", "send hi to sam",
-        "reply to ana that I'm on my way", "book a cab to the airport", "buy a pen", "delete this email", "archive all newsletters", "rename this file to budget", "zoom in",
+        "reply to ana that I'm on my way", "book a cab to the airport", "buy a pen", "delete this email", "archive all newsletters", "rename this file to budget",
         "make the text bigger", "translate this to hindi", "Can you see a red button?"]);
 }
 

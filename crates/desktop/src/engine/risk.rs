@@ -538,6 +538,8 @@ pub fn asked_to_close(keys: &str, app: &str, request: &str) -> bool {
     match k.as_str() {
         "cmd+w" | "command+w" | "ctrl+w" => true,
         "cmd+q" | "command+q" | "ctrl+q" => has("quit") || has("exit") || !has("tab") && !has("window"),
+        // On Windows and Linux: the whole window with all that is in it.
+        "alt+f4" => !["tab", "tabs", "page"].iter().any(|s| has(s)),
         _ => false,
     }
 }
@@ -1415,6 +1417,8 @@ mod tests {
         assert!(ok("cmd+w", "close this tab") && ok("cmd+q", "quit Slack") && ok("cmd+q", "close Slack"));
         assert!(!ok("cmd+q", "close this tab") && !ok("cmd+w", "open a new tab") && !ok("cmd+delete", "close it"));
         assert!(!asked_to_close("cmd+w", "Terminal — zsh", "close this tab"));
+        assert!(ok("alt+f4", "close the window") && ok("alt+f4", "quit Slack"));
+        assert!(!ok("alt+f4", "close this tab") && !ok("alt+f4", "close the popup") && !ok("alt+f4", "don't close the window") && !ok("alt+f4", "open a new window"));
     }
     fn at(role: &str, name: &str, rect: [f64; 4]) -> Node {
         let mut n = Node::new(format!("{name}{rect:?}"), role, name, "");

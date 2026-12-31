@@ -26,6 +26,29 @@ pub fn keycode(sym: u32) -> Option<i32> {
         .position(|row| row[0] == sym).map(|i| first as i32 + i as i32)
 }
 
+/// When something was last copied, by the clock of the display, and nothing of what it was.
+pub fn copied_at() -> Option<isize> {
+    use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let atom = |name: &[u8]| Some(c.intern_atom(false, name).ok()?.reply().ok()?.atom);
+    let (clipboard, stamp, here) = (atom(b"CLIPBOARD")?, atom(b"TIMESTAMP")?, atom(b"OPENFALL_COPIED")?);
+    let id = c.generate_id().ok()?;
+    c.create_window(0, id, c.setup().roots[screen].root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new()).ok()?;
+    if c.get_selection_owner(clipboard).ok()?.reply().ok()?.owner == 0 { return Some(0); }
+    c.convert_selection(id, clipboard, stamp, here, x11rb::CURRENT_TIME).ok()?;
+    c.flush().ok()?;
+    let end = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < end {
+        match c.poll_for_event().ok()? {
+            Some(Event::SelectionNotify(e)) if e.property == 0 => return None,
+            Some(Event::SelectionNotify(_)) => return c.get_property(true, id, here, AtomEnum::ANY, 0, 1).ok()?.reply().ok()?.value32()?.next().map(|t| t as isize),
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    None
+}
+
 /// The picture of a window, and where on the screen it is: without the frame around it, which the app
 /// may count in `rect`.
 pub fn capture(pid: u32, title: &str, rect: [f64; 4]) -> Result<(Rgb, [f64; 4])> {

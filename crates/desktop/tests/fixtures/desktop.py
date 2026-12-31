@@ -30,11 +30,14 @@ def child(command, **kwargs):
 
 @contextmanager
 def fixture():
-    with tempfile.TemporaryDirectory() as directory:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         state = Path(directory) / "state"
         title = "Fixture" + secrets.token_hex(6)
         if sys.platform == "win32":
-            command = ["powershell.exe", "-NoProfile", "-STA", "-File",
+            # Under its own name the window would be a terminal, where Ctrl+C stops what runs.
+            program = Path(directory) / f"{title}.exe"
+            shutil.copy(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe", program)
+            command = [program, "-NoProfile", "-STA", "-File",
                        Path(__file__).with_name("window.ps1")]
         else:
             command = [sys.executable, Path(__file__).with_name("gtk.py")]
@@ -366,7 +369,7 @@ class Suite:
         run("scroll down", lambda *_: state(lambda d: d["top"] > 0),
             lambda: state(lambda d: d["top"] == 0, "list"))
         run("what is 15% of 80", lambda _, answer:
-            re.fullmatch(rf"15% of 80 = {15 * 80 // 100}(?: 🧮)?", answer))
+            re.fullmatch(rf"15% of 80 = {15 * 80 // 100}(?: 🧮)?(?: · \d+\.\ds)?", answer))
         later = Path(home) / "later.json"
         run("set a timer for 5 minutes", lambda now, _: timer(later, now), time.time, spoken=True)
         run("cancel the timer", lambda had, _: had and json.loads(later.read_text()) == [],
@@ -388,6 +391,7 @@ class Suite:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if sys.platform == "win32":
         import ctypes
         ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)

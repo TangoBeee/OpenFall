@@ -315,7 +315,7 @@ mod tests {
             let lines = crate::agent::sure(&mut s,&Deny,&request).unwrap();
             let out = crate::agent::act(&mut s,&Deny,&lines,&mut Default::default()).unwrap();
             assert!(out.ok && out.message.starts_with("ok"),"{}",out.message);
-            assert_eq!(jobs.borrow()[0].review,if shell.confined() { Review::Confined } else { Review::None });
+            assert_eq!(jobs.borrow()[0].review,Review::None); // Simple reads run as they are, also where there is a sandbox.
             let line = format!("echo {} > report.txt","a".repeat(350));
             let step = Step::Run { line:line.clone() };
             assert!(consent::left_out(&s.run(&step,&Deny).unwrap_err()));

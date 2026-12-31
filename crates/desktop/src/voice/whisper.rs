@@ -108,7 +108,12 @@ pub fn install_verified(
     let part = dest.with_extension("bin.part");
     let lock = File::options().write(true).create(true).truncate(false).open(dest.with_extension("download.lock"))
         .map_err(|_| "Cannot save local speech.")?;
-    lock.try_lock().map_err(|_| "Local speech is already downloading.")?;
+    // A program that starts in this very moment holds the lock too, until it runs.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while lock.try_lock().is_err() {
+        if std::time::Instant::now() >= until { return Err("Local speech is already downloading.".into()); }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     if part.is_symlink() { return Err("Cannot save local speech.".into()); }
     if !part.is_file() || verify_sha256(&part, expected_sha256).is_err() {
         fetch(&part)?;

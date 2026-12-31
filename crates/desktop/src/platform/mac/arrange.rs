@@ -31,11 +31,33 @@ pub(super) fn has_window(app: &str) -> bool {
         a.elements("AXWindows").iter().any(|e| e.string("AXSubrole").as_deref() == Some("AXStandardWindow"))))
 }
 
+/// A window in full screen has a desktop of its own and no halves: it comes back from there first.
+fn leave_full_screen(app: &str, gate: &dyn Gate) -> Result<()> {
+    let Some((pid, owner)) = apps::open_now(app) else { return Ok(()) };
+    let Some(win) = Element::app(pid).and_then(|a| Element::from(a.get("AXMainWindow").or_else(|| a.get("AXFocusedWindow"))?)) else { return Ok(()) };
+    if !win.is("AXFullScreen") { return Ok(()); }
+    crate::keep_out::rules().app(&owner)?;
+    gate.check()?;
+    win.set("AXFullScreen", &core_foundation::boolean::CFBoolean::false_value().as_CFType());
+    // It shrinks and slides over: there when it stands still among the others.
+    let (begun, mut before) = (std::time::Instant::now(), None);
+    while begun.elapsed().as_millis() < 3000 {
+        gate.sleep(std::time::Duration::from_millis(120))?;
+        let now = win.rect().filter(|r| !win.is("AXFullScreen") && window_list().iter().any(|w| w.pid == pid && w.layer == 0 && near(w.rect, *r)));
+        if now.is_some() && now == before { break; }
+        before = now;
+    }
+    Ok(())
+}
+
 pub(super) fn run(desk: &Native, words: &str, gate: &dyn Gate, adjust: Option<(Placement, f64)>) -> Option<Result<(String, Option<Placement>)>> {
     let words = words.trim().trim_end_matches('.').to_lowercase();
     let layout = if adjust.is_some() { Layout::Full } else { request(&words)? };
     // The app's own menu does it.
     if matches!(layout, Layout::Away(_)) { return None; }
+    if let (None, Layout::Pair(..) | Layout::Single { app: Some(_), place: crate::agent::early_arrange::Place::Left | crate::agent::early_arrange::Place::Right }) = (&adjust, &layout) {
+        for app in crate::platform::arrange::named_apps(&words) { if let Err(e) = leave_full_screen(app, gate) { return Some(Err(e)); } }
+    }
     let wins: Vec<_> = window_list().into_iter().filter(|w| w.layer == 0 && w.pid != std::process::id() as i32 && w.rect[2] > 0. && w.rect[3] > 0.).collect();
     if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. } | Layout::Away(None)) && adjust.is_none() && frontmost()? != wins.first()?.pid { return None; }
     if matches!(layout, Layout::Full | Layout::Other(_) | Layout::Single { app: None, .. } | Layout::Away(None)) && adjust.is_none() && desk.app.is_some() {

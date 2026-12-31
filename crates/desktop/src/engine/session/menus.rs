@@ -159,13 +159,16 @@ const COMMON: &[&str] = &["a", "an", "the", "to", "of", "in", "on", "as", "for",
 const WEAK: &[&str] = &["new", "show", "view", "open", "file", "files", "window", "go", "get", "make", "set", "use", "add", "text", "page", "name", "date", "size", "kind", "other", "more", "start", "next", "last", "first", "up", "down",
     "left", "right", "home", "back", "tab", "document", "image", "item", "items", "find", "search", "close", "hide", "help", "select", "move", "edit", "format", "insert", "tools", "check", "play", "list", "type", "table", "app", "email", "mail", "message", "web", "work"];
 
-/// "Window > Full-Screen Tile > Left of Screen": the half of the screen that such a command is for. It makes a
-/// desktop of its own for the window, and what should stand beside it stays behind on the other one.
+/// "Window > Full-Screen Tile > Left of Screen": the half of the screen that such a command is for. That one makes
+/// a desktop of its own for the window, and what should stand beside it stays behind on the other one; others are
+/// grey for a window in full screen.
 fn splits(name: &str) -> Option<crate::agent::early_arrange::Place> {
     use crate::agent::early_arrange::Place;
-    let said = words(name);
-    if !said.iter().any(|w| matches!(w.as_str(), "tile" | "split")) { return None; }
-    Place::parse(name.rsplit(['>', '→', '›', '▸', '»']).next()?).filter(|p| matches!(p, Place::Left | Place::Right))
+    let (said, last) = (words(name), words(name.rsplit(['>', '→', '›', '▸', '»']).next()?));
+    let has = |w: &str| said.iter().any(|s| s == w);
+    if !(has("tile") || has("split") || has("move") && has("resize")) || last.iter().any(|w| matches!(w.as_str(), "top" | "bottom" | "quarters" | "return" | "remove")) { return None; }
+    // "Left & Right" is for two windows: the one in front takes the first of them.
+    last.iter().find_map(|w| match w.as_str() { "left" => Some(Place::Left), "right" => Some(Place::Right), _ => None })
 }
 /// Do they ask for just that?
 fn wants_split(request: &str) -> bool {
@@ -176,7 +179,8 @@ fn wants_split(request: &str) -> bool {
 fn halves_of_the_screen_are_no_desktop_of_their_own() {
     use crate::agent::early_arrange::Place;
     for (name, place) in [("Window > Full-Screen Tile > Left of Screen", Some(Place::Left)), ("Window > Full Screen Tile > Right of Screen", Some(Place::Right)), ("Tile Window to Left of Screen", Some(Place::Left)),
-        ("Window > Move & Resize > Left", None), ("Tools > Rotate Left", None), ("Align Left", None), ("Tile", None)] { assert_eq!(splits(name), place, "{name}"); }
+        ("Window > Move & Resize > Left", Some(Place::Left)), ("Window > Move & Resize > Right & Left", Some(Place::Right)),
+        ("Window > Move & Resize > Top Left", None), ("Window > Move & Resize > Return to Previous Size", None), ("Tools > Rotate Left", None), ("Align Left", None), ("Tile", None)] { assert_eq!(splits(name), place, "{name}"); }
     assert!(wants_split("put both in split view") && wants_split("make them full-screen side by side") && !wants_split("put notes on the left half of the screen"));
 }
 
@@ -239,7 +243,15 @@ impl Session {
         if let Some(place) = splits(name).filter(|_| self.mode == Mode::Run && !wants_split(&self.user_request)) {
             self.show.status(text);
             let app = self.app_name();
-            return match self.arrange(&place.command(&app.to_lowercase()), gate) {
+            let words = place.command(&app.to_lowercase());
+            let mut done = self.arrange(&words, gate);
+            // Opened just now, it may still be on its way into view.
+            for _ in 0..if cfg!(test) { 1 } else { 15 } {
+                if done.is_some() { break; }
+                gate.sleep(Duration::from_millis(120))?;
+                done = self.arrange(&words, gate);
+            }
+            return match done {
                 Some(Ok(_)) => Ok(json!({"verified": true, "note": format!("{app} fills the {} half now, on the same desktop as the rest.", place.label())})),
                 Some(Err(e)) if gate.check().is_err() => Err(e),
                 _ => Err(format!("That command would give {app} a desktop of its own, where nothing else can be seen. It could not be placed another way: go on without it.")),

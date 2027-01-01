@@ -475,7 +475,14 @@ pub(crate) fn told_of(path: &Path) -> String { load(path).unwrap().unwrap().piec
 
 /// Kept while a piece runs, for the case that the computer goes off: then it goes on after that time.
 pub const LEASE: i64 = 900;
-pub(crate) fn running() -> bool { crate::engine::acting_lock::acquire_named("job-run.lock").is_err() }
+/// A piece that runs holds it all the time. Whoever only asks too holds it for an instant, and is no piece.
+pub(crate) fn running() -> bool { held("job-run.lock") }
+fn held(lock: &str) -> bool {
+    (0..5).all(|n| {
+        if n > 0 { std::thread::sleep(std::time::Duration::from_millis(3)); }
+        crate::engine::acting_lock::acquire_named(lock).is_err()
+    })
+}
 /// One piece at a time. Whoever only asks whether one is `running` holds this for an instant, and so does a program that just starts: up to a second is waited for.
 fn only_one() -> std::io::Result<std::fs::File> {
     let mut tries = 0;
@@ -1112,6 +1119,20 @@ mod tests {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             assert!(got.into_iter().all(|ok| ok));
         });
+    }
+    #[test]
+    fn another_one_who_asks_is_no_job() {
+        let name = "job-run-asked.lock";
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let wrong = std::thread::scope(|all| {
+            all.spawn(|| while !stop.load(std::sync::atomic::Ordering::Relaxed) { drop(crate::engine::acting_lock::acquire_named(name)); std::thread::sleep(std::time::Duration::from_micros(200)); });
+            let wrong = (0..200).filter(|_| held(name)).count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            wrong
+        });
+        assert_eq!(wrong, 0);
+        let _piece = crate::engine::acting_lock::acquire_named(name).unwrap();
+        assert!(held(name));
     }
     #[test]
     fn a_whole_working_day_and_night_simulation() {

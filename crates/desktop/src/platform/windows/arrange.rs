@@ -29,7 +29,14 @@ fn visible_frame_of(hwnd: isize) -> Option<Rect> {
     dwm_frame_of(hwnd).or_else(|| frame_of(hwnd))
 }
 
-fn is_openfall_hwnd(hwnd: isize) -> bool {
+/// Windows keeps some windows of closed apps and of other desktops, and only does not show them.
+pub(super) fn is_cloaked(hwnd: isize) -> bool {
+    let mut r = super::Rect::default();
+    // DWMWA_CLOAKED fills only the first number.
+    unsafe { DwmGetWindowAttribute(hwnd, 14, &mut r, 4) >= 0 && r.left != 0 }
+}
+
+pub(super) fn is_openfall_hwnd(hwnd: isize) -> bool {
     if hwnd == 0 { return false; }
     let pid = owner(hwnd);
     if pid == 0 { return false; }

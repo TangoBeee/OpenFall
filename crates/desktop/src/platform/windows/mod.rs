@@ -308,6 +308,30 @@ mod tests {
     }
 }
 
+/// The window in front that is not ours.
+pub(crate) fn front_frame() -> Option<[f64; 4]> {
+    let mut w = unsafe { GetForegroundWindow() };
+    for _ in 0..300 {
+        if w == 0 { return None; }
+        if unsafe { IsWindowVisible(w) != 0 && IsIconic(w) == 0 && w != GetShellWindow() } && !arrange::is_openfall_hwnd(w) && !arrange::is_cloaked(w) {
+            if let Some(r) = frame_of(w).filter(|r| r[2] >= 200. && r[3] >= 150.) { return Some(r); }
+        }
+        w = unsafe { GetWindow(w, 2) }; // GW_HWNDNEXT
+    }
+    None
+}
+pub(crate) fn pointer_at() -> Option<[f64; 2]> {
+    let _px = PhysicalPixels::new();
+    let mut at = Pt::default();
+    (unsafe { GetCursorPos(&mut at) } != 0).then(|| [at.x.into(), at.y.into()])
+}
+/// How long nobody has touched the mouse or a key.
+pub(crate) fn untouched() -> Option<std::time::Duration> {
+    let mut info = LastInput { size: std::mem::size_of::<LastInput>() as u32, time: 0 };
+    if unsafe { GetLastInputInfo(&mut info) } == 0 { return None; }
+    Some(std::time::Duration::from_millis(unsafe { GetTickCount() }.wrapping_sub(info.time) as u64))
+}
+
 pub fn displays() -> Vec<(String, [f64; 4])> {
     use ::windows::{core::BOOL, Win32::{Foundation::{LPARAM, RECT}, Graphics::Gdi::*}};
     unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {

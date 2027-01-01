@@ -11,6 +11,10 @@ struct Entry {
     name: String,
     generic: String,
     exec: String,
+    /// It runs in a terminal window.
+    terminal: bool,
+    /// It is opened by a message on the session bus.
+    over_bus: bool,
 }
 
 fn entries() -> Vec<Entry> {
@@ -28,9 +32,11 @@ fn entries() -> Vec<Entry> {
                 continue;
             }
             let exec = field("Exec=").split_whitespace().next().unwrap_or_default().rsplit('/').next().unwrap_or_default().to_owned();
-            out.push(Entry { id: id.to_owned(), path: f.path(), name: field("Name="), generic: field("GenericName="), exec });
+            out.push(Entry { id: id.to_owned(), path: f.path(), name: field("Name="), generic: field("GenericName="), exec, terminal: field("Terminal=") == "true", over_bus: field("DBusActivatable=") == "true" });
         }
     }
+    // Several can be a "Text Editor": the one with a window of its own is meant.
+    out.sort_by_key(|e| e.terminal);
     out
 }
 
@@ -53,7 +59,15 @@ fn pick(want: &str, list: &[Entry], how: fn(&str, &[String]) -> Pick) -> Pick {
 
 fn entry<'a>(list: &'a [Entry], key: &str) -> Option<&'a Entry> {
     let k = key.to_lowercase();
-    list.iter().find(|e| [&e.name, &e.generic, &e.exec].iter().any(|f| f.to_lowercase() == k))
+    // Its own name comes before what kind of app another one is.
+    [(|e: &Entry| &e.name) as fn(&Entry) -> &String, |e| &e.generic, |e| &e.exec].iter().find_map(|f| list.iter().find(|e| f(e).to_lowercase() == k))
+}
+
+#[test]
+fn the_app_with_this_name_comes_before_one_of_this_kind() {
+    let app = |id: &str, name: &str, generic: &str| Entry { id: id.into(), path: Default::default(), name: name.into(), generic: generic.into(), exec: id.into(), terminal: false, over_bus: false };
+    let list = [app("vim", "Vim", "Text Editor"), app("gnome-text-editor", "Text Editor", "Text Editor"), app("firefox", "Firefox", "Web Browser")];
+    for (said, id) in [("Text Editor", "gnome-text-editor"), ("vim", "vim"), ("web browser", "firefox")] { assert_eq!(entry(&list, said).map(|e| e.id.as_str()), Some(id)); }
 }
 
 /// Is a window open that says it is this program's?
@@ -108,6 +122,10 @@ pub(super) fn launch(name: &str) -> Result<()> {
         list.app(&e.name)?;
         if !e.exec.is_empty() { list.app(&e.exec)?; }
         // One takes the id, the other only the file.
+        // The app gets the keyboard only with the word that it was asked for.
+        if let Some(ticket) = super::x11::starting(&e.path) {
+            if e.over_bus && awake(&e.id, &ticket) || !e.over_bus && quiet(ticketed(Command::new("gio").arg("launch").arg(&e.path), &ticket)) { return Ok(()); }
+        }
         if quiet(Command::new("gtk-launch").arg(&e.id)) || quiet(Command::new("gio").arg("launch").arg(&e.path)) {
             return Ok(());
         }
@@ -118,6 +136,15 @@ pub(super) fn launch(name: &str) -> Result<()> {
         return Ok(());
     }
     Err(format!("No app called {name:?} is installed"))
+}
+fn ticketed<'a>(cmd: &'a mut Command, ticket: &str) -> &'a mut Command { cmd.env("DESKTOP_STARTUP_ID", ticket).env("XDG_ACTIVATION_TOKEN", ticket) }
+/// Some apps are opened by a message, and then nothing of our surroundings reaches them.
+fn awake(id: &str, ticket: &str) -> bool {
+    let name = id.trim_end_matches(".desktop");
+    let path = format!("/{}", name.replace('.', "/").replace('-', "_"));
+    Command::new("gdbus").args(["call", "--session", "--timeout", "5", "--dest", name, "--object-path", &path, "--method", "org.freedesktop.Application.Activate"])
+        .arg(format!("{{'activation-token': <'{ticket}'>, 'desktop-startup-id': <'{ticket}'>}}"))
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 fn in_path(bin: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
@@ -136,9 +163,13 @@ pub fn open_url_os(url: &str, app: Option<&str>) -> Result<()> { launch_url(url,
 pub(super) fn open_url_without_activation(url: &str, app: Option<&str>) -> Result<()> { launch_url(url, app, true) }
 
 fn launch_url(url: &str, app: Option<&str>, behind: bool) -> Result<()> {
+    let ticket = if behind { None } else { opener(app).and_then(|p| super::x11::starting(&p)) };
     let launcher = |name| {
         let mut cmd = Command::new(name);
-        if behind { cmd.env_remove("DESKTOP_STARTUP_ID").env_remove("XDG_ACTIVATION_TOKEN"); }
+        match (behind, &ticket) {
+            (false, Some(ticket)) => { ticketed(&mut cmd, ticket); }
+            _ => { cmd.env_remove("DESKTOP_STARTUP_ID").env_remove("XDG_ACTIVATION_TOKEN"); }
+        }
         cmd
     };
     let Some(app) = app else {
@@ -151,18 +182,39 @@ fn launch_url(url: &str, app: Option<&str>, behind: bool) -> Result<()> {
     ok.then_some(()).ok_or_else(|| format!("{name} did not open the page"))
 }
 
+/// The desktop file of the app with this name, or of the usual browser.
+fn opener(app: Option<&str>) -> Option<std::path::PathBuf> {
+    let name = match app { Some(app) => resolve_name(app).ok()?, None => default_browser_os()? };
+    entry(&entries(), &name).map(|e| e.path.clone())
+}
+/// `xdg-open` for a file or a folder. What opens it comes to the front.
+fn open_path(what: &std::ffi::OsStr) -> bool {
+    let ask = |args: &[&std::ffi::OsStr]| {
+        let out = Command::new("xdg-mime").arg("query").args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        String::from_utf8(out.stdout).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    };
+    let ticket = std::path::Path::new(what).exists().then(|| {
+        let kind = if std::path::Path::new(what).is_dir() { "inode/directory".into() } else { ask(&["filetype".as_ref(), what])? };
+        let id = ask(&["default".as_ref(), kind.as_ref()])?;
+        entries().into_iter().find(|e| e.path.file_name().is_some_and(|f| f == id.as_str())).and_then(|e| super::x11::starting(&e.path))
+    }).flatten();
+    let mut cmd = Command::new("xdg-open");
+    if let Some(ticket) = &ticket { ticketed(&mut cmd, ticket); }
+    quiet(cmd.arg(what))
+}
+
 /// Open a file, a folder or a page of the settings ("gnome-control-center wifi").
 pub(super) fn show(what: &str) -> Result<()> {
     if let Some(page) = what.strip_prefix("gnome-control-center ") {
         return Command::new("gnome-control-center").arg(page).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ())
             .map_err(|_| "The settings of this system cannot be opened from here".into());
     }
-    quiet(Command::new("xdg-open").arg(what)).then_some(()).ok_or_else(|| "Nothing on this computer opened it".into())
+    open_path(what.as_ref()).then_some(()).ok_or_else(|| "Nothing on this computer opened it".into())
 }
 
 pub fn open_folder_os(folder: &str) -> Result<()> {
     let path = crate::platform::folder_path(folder).filter(|p| p.is_dir()).ok_or("Folder not found")?;
-    quiet(Command::new("xdg-open").arg(path)).then_some(()).ok_or_else(|| "The folder did not open".into())
+    open_path(path.as_os_str()).then_some(()).ok_or_else(|| "The folder did not open".into())
 }
 
 /// Is an app installed under this very name, or the short one everybody uses for it? What kind

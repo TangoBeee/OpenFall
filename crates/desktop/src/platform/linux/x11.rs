@@ -10,7 +10,7 @@ use x11rb::{
         screensaver,
         xfixes::ConnectionExt as _,
         xinput::{ConnectionExt as _, EventMask, KeyEventFlags, XIEventMask},
-        xproto::{AtomEnum, ButtonPressEvent, ButtonReleaseEvent, ClientMessageEvent, ConnectionExt as _, EventMask as Mask, ImageFormat, ImageOrder, KeyButMask, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT},
+        xproto::{AtomEnum, CreateWindowAux, PropMode, WindowClass, ButtonPressEvent, ButtonReleaseEvent, ClientMessageEvent, ConnectionExt as _, EventMask as Mask, ImageFormat, ImageOrder, KeyButMask, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT},
         xtest::ConnectionExt as _,
         Event,
     },
@@ -242,6 +242,136 @@ pub fn close_pid(pid: u32) -> Option<usize> {
     (sent > 0).then_some(sent)
 }
 
+pub fn untouched() -> Option<Duration> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let info = screensaver::query_info(&c, c.setup().roots[screen].root).ok()?.reply().ok()?;
+    Some(Duration::from_millis(info.ms_since_user_input.into()))
+}
+pub fn only_clicks(id: u32, [x, y, w, h]: [i16; 4]) -> Option<()> {
+    use x11rb::protocol::{shape::SK, xfixes::ConnectionExt as _};
+    let (c, _) = x11rb::connect(None).ok()?;
+    c.xfixes_query_version(5, 0).ok()?.reply().ok()?;
+    let part = c.generate_id().ok()?;
+    c.xfixes_create_region(part, &[x11rb::protocol::xproto::Rectangle { x, y, width: w.max(1) as u16, height: h.max(1) as u16 }]).ok()?;
+    let done = c.xfixes_set_window_shape_region(id, SK::INPUT, 0, 0, part).ok()?.check();
+    done.ok()
+}
+/// Says before a window is seen that it floats above the others and is no app of its own. Asked later, GNOME has already
+/// put it behind the window in front and tells the person about it.
+pub fn floats(id: u32) -> Option<()> {
+    let (c, _) = x11rb::connect(None).ok()?;
+    let atom = |name: &[u8]| Some(c.intern_atom(false, name).ok()?.reply().ok()?.atom);
+    let is = [atom(b"_NET_WM_STATE_ABOVE")?, atom(b"_NET_WM_STATE_SKIP_TASKBAR")?, atom(b"_NET_WM_STATE_SKIP_PAGER")?];
+    let said = x11rb::wrapper::ConnectionExt::change_property32(&c, PropMode::REPLACE, id, atom(b"_NET_WM_STATE")?, AtomEnum::ATOM, &is).ok()?.check();
+    said.ok()
+}
+/// The window of the island, which may be that of another process.
+pub fn island() -> Option<u32> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let atom = |name: &[u8]| Some(c.intern_atom(false, name).ok()?.reply().ok()?.atom);
+    let (state, above) = (atom(b"_NET_WM_STATE")?, atom(b"_NET_WM_STATE_ABOVE")?);
+    let get = |id: u32, name: u32| c.get_property(false, id, name, AtomEnum::ANY, 0, 1024).ok()?.reply().ok();
+    let all: Vec<u32> = get(c.setup().roots[screen].root, atom(b"_NET_CLIENT_LIST")?)?.value32()?.collect();
+    all.into_iter().find(|&id| get(id, AtomEnum::WM_NAME.into()).is_some_and(|n| n.value == b"Openfall")
+        && get(id, state).and_then(|s| Some(s.value32()?.any(|a| a == above))).unwrap_or(false))
+}
+/// Gives the keyboard from our window `own` back to the window that had it before. True once it is there.
+pub fn give_back(own: u32) -> Option<bool> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let root = c.setup().roots[screen].root;
+    let atom = |name: &[u8]| Some(c.intern_atom(false, name).ok()?.reply().ok()?.atom);
+    let active = atom(b"_NET_ACTIVE_WINDOW")?;
+    let front = || Some(c.get_property(false, root, active, AtomEnum::ANY, 0, 1).ok()?.reply().ok()?.value32()?.next().unwrap_or(0));
+    if front()? != own { return Some(true); }
+    let until = |done: &dyn Fn(u32) -> bool| {
+        let end = Instant::now() + Duration::from_millis(150);
+        loop {
+            if front().is_some_and(done) { return true; }
+            if Instant::now() > end { return false; }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    if !super::wayland() {
+        let before = arrange_windows()?.1.first()?.0;
+        request_front(&c, root, active, before)?;
+        c.flush().ok()?;
+        return Some(until(&|w| w == before));
+    }
+    // Beside Wayland most windows are not known here, but the desktop knows who was last. It asks itself that when
+    // the window with the keyboard goes away: one that nobody sees takes it and goes, while ours says that they want none:
+    // all that float above the others. The settings are a window like any other.
+    let (state, above, mask) = (atom(b"_NET_WM_STATE")?, atom(b"_NET_WM_STATE_ABOVE")?, !c.setup().resource_id_mask);
+    let list = |id: u32, name: u32| Some(c.get_property(false, id, name, AtomEnum::ANY, 0, 1024).ok()?.reply().ok()?.value32()?.collect::<Vec<_>>());
+    let ours: Vec<u32> = list(root, atom(b"_NET_CLIENT_LIST")?)?.into_iter()
+        .filter(|&id| id == own || id & mask == own & mask && list(id, state).is_some_and(|s| s.contains(&above))).collect();
+    let wants = |yes: u32| ours.iter().all(|&id| x11rb::wrapper::ConnectionExt::change_property32(&c, PropMode::REPLACE, id, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, &[1, yes, 0, 0, 0, 0, 0, 0, 0]).is_ok());
+    let small = c.generate_id().ok()?;
+    c.create_window(0, small, root, -20, -20, 1, 1, 0, WindowClass::COPY_FROM_PARENT, 0, &CreateWindowAux::new()).ok()?;
+    for (name, kind, words) in [
+        (atom(b"_NET_WM_WINDOW_TYPE")?, AtomEnum::ATOM.into(), vec![atom(b"_NET_WM_WINDOW_TYPE_UTILITY")?]),
+        (atom(b"_NET_WM_WINDOW_OPACITY")?, AtomEnum::CARDINAL.into(), vec![0]),
+        (atom(b"_MOTIF_WM_HINTS")?, atom(b"_MOTIF_WM_HINTS")?, vec![2, 0, 0, 0, 0]),
+        (state, AtomEnum::ATOM.into(), vec![atom(b"_NET_WM_STATE_SKIP_TASKBAR")?, atom(b"_NET_WM_STATE_SKIP_PAGER")?]),
+        (AtomEnum::WM_HINTS.into(), AtomEnum::WM_HINTS.into(), vec![1, 1, 0, 0, 0, 0, 0, 0, 0]),
+    ] {
+        let kind: u32 = kind;
+        x11rb::wrapper::ConnectionExt::change_property32(&c, PropMode::REPLACE, small, name, kind, &words).ok()?;
+    }
+    if !wants(0) { return None; }
+    let _ = c.map_window(small);
+    let _ = request_front(&c, root, active, small);
+    let _ = c.flush();
+    let taken = until(&|w| w == small);
+    let _ = c.destroy_window(small);
+    let _ = c.flush();
+    let gone = taken && until(&|w| w != small && w != own);
+    wants(1);
+    c.get_input_focus().ok()?.reply().ok()?;
+    Some(gone)
+}
+/// Tells the desktop that an app is being started now because the person asked for it. An app that is started with
+/// the name this gives comes to the front with the keyboard. Without it GNOME leaves it behind and only says that it is ready.
+/// https://specifications.freedesktop.org/startup-notification-spec/latest/
+pub fn starting(app: &std::path::Path) -> Option<String> {
+    // GNOME acts only on one that says which app it is, by its desktop file.
+    let app = app.to_str().filter(|a| a.ends_with(".desktop") && !a.contains(['"', '\\', '\n']))?;
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let root = c.setup().roots[screen].root;
+    let own = c.generate_id().ok()?;
+    let look = CreateWindowAux::new().override_redirect(1).event_mask(Mask::PROPERTY_CHANGE);
+    c.create_window(0, own, root, -100, -100, 1, 1, 0, WindowClass::COPY_FROM_PARENT, 0, &look).ok()?;
+    // The time of the X server: each change of a property tells it.
+    x11rb::wrapper::ConnectionExt::change_property8(&c, PropMode::APPEND, own, AtomEnum::WM_NAME, AtomEnum::STRING, b"o").ok()?;
+    c.flush().ok()?;
+    let end = Instant::now() + Duration::from_millis(300);
+    let time = loop {
+        match c.poll_for_event().ok()? {
+            Some(Event::PropertyNotify(e)) => break e.time,
+            Some(_) => {}
+            None if Instant::now() > end => return None,
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    };
+    let id = format!("openfall-{}-{}_TIME{time}", std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let first = c.intern_atom(false, b"_NET_STARTUP_INFO_BEGIN").ok()?.reply().ok()?.atom;
+    let rest = c.intern_atom(false, b"_NET_STARTUP_INFO").ok()?.reply().ok()?.atom;
+    let words = format!("new: ID=\"{id}\" NAME=\"App\" SCREEN=\"{screen}\" DESCRIPTION=\"Starting\" APPLICATION_ID=\"{app}\"\0");
+    for (n, part) in words.as_bytes().chunks(20).enumerate() {
+        let mut data = [0u8; 20];
+        data[..part.len()].copy_from_slice(part);
+        c.send_event(false, root, Mask::PROPERTY_CHANGE, ClientMessageEvent::new(8, own, if n == 0 { first } else { rest }, data)).ok()?;
+    }
+    // All of it has to be there before the window goes away.
+    c.get_input_focus().ok()?.reply().ok()?;
+    Some(id)
+}
+pub fn pointer_at() -> Option<[f64; 2]> {
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let p = c.query_pointer(c.setup().roots[screen].root).ok()?.reply().ok()?;
+    p.same_screen.then_some([p.root_x.into(), p.root_y.into()])
+}
+
 pub fn work_area() -> Option<[f64; 4]> {
     let (c, screen) = x11rb::connect(None).ok()?;
     let area = c.intern_atom(true, b"_NET_WORKAREA").ok()?.reply().ok()?.atom;
@@ -446,9 +576,7 @@ impl Monitor {
             return self.last.lock().ok()?.any.map(|last| last.elapsed());
         }
         // Also works on older servers without XI2.
-        let (c, screen) = x11rb::connect(None).ok()?;
-        let info = screensaver::query_info(&c, c.setup().roots[screen].root).ok()?.reply().ok()?;
-        Some(Duration::from_millis(info.ms_since_user_input.into()))
+        untouched()
     }
     /// Tells whether they pressed something after a moment. None where the X server does not say whose
     /// key it was.

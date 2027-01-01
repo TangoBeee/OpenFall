@@ -13,7 +13,7 @@ impl Native {
         let mask = (c.mods.shift as u32) | (c.mods.ctrl as u32) << 2 | (c.mods.alt as u32) << 3 | (c.mods.cmd as u32) << 6;
         self.keyboard_target()?;
         if wayland() {
-            return self.remote(self.extents()?)?.keys(mask, sym);
+            return self.key(mask, sym);
         }
         let dec = self.dec()?;
         let gen = |code: i32, s: &str, kind: u32| -> Result<()> { dec.call("GenerateKeyboardEvent", &(code, s, kind)).map_err(e) };

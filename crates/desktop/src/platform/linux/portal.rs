@@ -28,6 +28,9 @@ fn proxy<'a>(bus: &'a Connection, interface: &'static str) -> Result<Proxy<'a>> 
     Proxy::new(bus, SERVICE, PATH, interface).map_err(error)
 }
 
+/// The question of the desktop belongs to the island and stands in front. Without that GNOME opens it behind the other windows.
+fn over() -> String { super::x11::island().map(|id| format!("x11:{id:x}")).unwrap_or_default() }
+
 // Subscribe before sending the method so an immediate denial isn't missed.
 fn request(p: &Proxy, method: &str, args: &(impl serde::Serialize + DynamicType)) -> Result<Props> {
     request_until(p,method,args,&||crate::ui::show::stopped())
@@ -47,7 +50,7 @@ fn what(interface: &str) -> &'static str {
 pub(super) fn screenshot(stop: &dyn Fn() -> bool) -> Result<std::path::PathBuf> {
     let bus = Connection::session().map_err(error)?;
     let p = proxy(&bus, "org.freedesktop.portal.Screenshot")?;
-    let props = request_until(&p, "Screenshot", &("", Options::from([("interactive", Value::from(false))])), stop)?;
+    let props = request_until(&p, "Screenshot", &(over(), Options::from([("interactive", Value::from(false))])), stop)?;
     let uri = props.get("uri").and_then(|v| String::try_from(v.try_clone().ok()?).ok()).ok_or(ERROR)?;
     url::Url::parse(&uri).ok().and_then(|u| u.to_file_path().ok()).filter(|f| f.is_file()).ok_or_else(|| ERROR.into())
 }
@@ -115,7 +118,8 @@ pub struct Remote {
 }
 
 impl Remote {
-    pub fn start() -> Result<Self> {
+    /// `app` is the one whose window is wanted. A yes for it that the person let the desktop remember holds without asking again.
+    pub fn start(app: &str) -> Result<Self> {
         let bus = Connection::session().map_err(error)?;
         let remote = proxy(&bus, REMOTE)?;
         let cast = proxy(&bus, CAST)?;
@@ -124,12 +128,14 @@ impl Remote {
         let controller = if available == 0 { &cast } else { &remote };
         let path = session(controller)?;
         if available != 0 {
-            let devices = Options::from([("types", Value::from(available))]);
+            let mut devices = Options::from([("types", Value::from(available))]);
+            remembered(&remote, &mut devices, app);
             request(&remote, "SelectDevices", &(&path, devices))?;
         }
         let sources = Options::from([("types", Value::from(2u32)), ("multiple", Value::from(false))]);
         request(&cast, "SelectSources", &(&path, sources))?;
-        let mut props = request(controller, "Start", &(&path, "", Options::new()))?;
+        let mut props = request(controller, "Start", &(&path, over(), Options::new()))?;
+        if available != 0 { remember(app, props.remove("restore_token")); }
         let devices = props.remove("devices").and_then(|v| u32::try_from(v).ok()).unwrap_or(0) & available;
         let streams = Vec::<(u32, Props)>::try_from(props.remove("streams").ok_or(ERROR)?).map_err(error)?;
         let (node, size) = window_stream(streams)?;
@@ -177,31 +183,6 @@ impl Remote {
             return Err("Could not capture the window on Wayland. Check that the window is open, then try again.".into());
         }
         Rgb::from_bgra(w as usize, h as usize, &out.stdout).ok_or_else(|| ERROR.into())
-    }
-
-    pub fn keys(&self, mods: u32, sym: i32) -> Result<()> {
-        let p = proxy(&self.bus, REMOTE)?;
-        if self.devices & 1 == 0 {
-            return Err("Wayland portal keyboard access unavailable".into());
-        }
-        let send = |key: i32, state: u32| {
-            p.call::<_, _, ()>("NotifyKeyboardKeysym", &(&self.path, Options::new(), key, state)).map_err(error)
-        };
-        let mut held = vec![];
-        let mut result = Ok(());
-        for (bit, key) in [(1, 0xffe1), (4, 0xffe3), (8, 0xffe9), (64, 0xffeb), (0, sym)] {
-            if bit == 0 || mods & bit != 0 {
-                held.push(key);
-                result = send(key, 1);
-                if result.is_err() {
-                    break;
-                }
-            }
-        }
-        for key in held.into_iter().rev() {
-            result = result.and(send(key, 0));
-        }
-        result
     }
 
     pub fn click(&self, x: f64, y: f64) -> Result<()> {
@@ -265,6 +246,74 @@ impl Remote {
     }
 }
 
+/// What the desktop gave to be let in again without a question. One answers one question, and brings the next.
+fn permits() -> Option<std::path::PathBuf> { crate::providers::config_dir().map(|d| d.join("desktop-permissions.json")) }
+fn change_permits(change: impl FnOnce(&mut HashMap<String, String>)) {
+    let Some(file) = permits() else { return };
+    let mut all: HashMap<String, String> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    change(&mut all);
+    let new = file.with_extension("new");
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let _ = std::fs::remove_file(&new);
+    let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)
+        .and_then(|mut f| f.write_all(serde_json::to_string(&all).unwrap_or_default().as_bytes()));
+    if written.is_ok() { let _ = std::fs::rename(new, file); }
+}
+/// Asks that the answer may be remembered, which the person decides there, and hands in the one from last time.
+fn remembered(remote: &Proxy, options: &mut Options, about: &str) {
+    if remote.get_property::<u32>("version").unwrap_or(1) < 2 { return; }
+    options.insert("persist_mode", Value::from(2u32));
+    let mut last = None;
+    change_permits(|all| last = all.remove(about));
+    if let Some(token) = last { options.insert("restore_token", Value::from(token)); }
+}
+fn remember(about: &str, token: Option<OwnedValue>) {
+    if let Some(token) = token.and_then(|t| String::try_from(t).ok()) { change_permits(|all| { all.insert(about.into(), token); }); }
+}
+pub fn forget(about: &str) { change_permits(|all| { all.remove(about); }); }
+
+/// The keyboard alone, for whatever window has it. It is allowed once, while pictures and clicks are allowed for each window.
+pub struct Keys { bus: Connection, path: OwnedObjectPath }
+impl Keys {
+    pub fn start() -> Result<Self> {
+        let bus = Connection::session().map_err(error)?;
+        let remote = proxy(&bus, REMOTE)?;
+        if remote.get_property::<u32>("AvailableDeviceTypes").unwrap_or(0) & 1 == 0 { return Err(ERROR.into()); }
+        let path = session(&remote)?;
+        let mut options = Options::from([("types", Value::from(1u32))]);
+        remembered(&remote, &mut options, "keyboard");
+        request(&remote, "SelectDevices", &(&path, options))?;
+        let mut props = request(&remote, "Start", &(&path, over(), Options::new()))?;
+        remember("keyboard", props.remove("restore_token"));
+        let given = props.remove("devices").and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+        drop(remote);
+        if given & 1 == 0 { return Err("Typing was not allowed. Switch it on when your desktop asks, then try again.".into()); }
+        Ok(Self { bus, path })
+    }
+    pub fn press(&self, mods: u32, sym: i32) -> Result<()> { keys(&proxy(&self.bus, REMOTE)?, &self.path, mods, sym) }
+}
+impl Drop for Keys {
+    fn drop(&mut self) {
+        if let Ok(p) = Proxy::new(&self.bus, SERVICE, &self.path, "org.freedesktop.portal.Session") { let _ = p.call::<_, _, ()>("Close", &()); }
+    }
+}
+fn keys(p: &Proxy, path: &OwnedObjectPath, mods: u32, sym: i32) -> Result<()> {
+    let send = |key: i32, state: u32| {
+        p.call::<_, _, ()>("NotifyKeyboardKeysym", &(path, Options::new(), key, state)).map_err(error)
+    };
+    let mut held = vec![];
+    let mut result = Ok(());
+    for (bit, key) in [(1, 0xffe1), (4, 0xffe3), (8, 0xffe9), (64, 0xffeb), (0, sym)] {
+        if bit == 0 || mods & bit != 0 {
+            held.push(key);
+            result = send(key, 1);
+            if result.is_err() { break; }
+        }
+    }
+    for key in held.into_iter().rev() { result = result.and(send(key, 0)); }
+    result
+}
+
 pub struct Shortcut(Connection);
 
 impl Shortcut {
@@ -290,7 +339,7 @@ fn listen(bus: &Connection) -> Result<()> {
     let mut signals = p.receive_signal("Activated").map_err(error)?;
     let opts =
         Options::from([("description", Value::from("Stop Openfall")), ("preferred_trigger", Value::from("CTRL+ALT+Escape"))]);
-    request(&p, "BindShortcuts", &(&path, vec![("stop", opts)], "", Options::new()))?;
+    request(&p, "BindShortcuts", &(&path, vec![("stop", opts)], over(), Options::new()))?;
     for msg in &mut signals {
         let (session, id, _, _): (OwnedObjectPath, String, u64, Props) = msg.body().deserialize().map_err(error)?;
         if session == path && id == "stop" {
@@ -375,7 +424,7 @@ pub(crate) fn recording_source(
         options.insert("cursor_mode", Value::from(2u32));
     }
     request_until(&cast, "SelectSources", &(&path, options), stopped)?;
-    let mut props = request_until(&cast, "Start", &(&path, "", Options::new()), stopped)?;
+    let mut props = request_until(&cast, "Start", &(&path, over(), Options::new()), stopped)?;
     let streams = Vec::<(u32, Props)>::try_from(props.remove("streams").ok_or(ERROR)?).map_err(error)?;
     let [(node, mut info)] = <[_; 1]>::try_from(streams).map_err(|_| "Choose one source.")?;
     let actual = info.remove("source_type").and_then(|v| u32::try_from(v).ok());

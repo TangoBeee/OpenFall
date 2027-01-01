@@ -1,6 +1,7 @@
 //! Linux through AT-SPI on the person's accessibility bus. Clicks, fills,
 //! focus and text insertion are accessibility calls. Wayland window
 //! sharing and synthesized input require portal consent.
+pub(crate) mod gnome;
 mod portal;
 mod x11;
 
@@ -37,6 +38,20 @@ const DOCUMENT: &str = "org.a11y.atspi.Document";
 pub(crate) use input::WatchProbe;
 /// The part of the screen that panels and docks leave free.
 pub(crate) fn work_area() -> Option<[f64; 4]> { x11::work_area() }
+/// The window in front that is not ours. Windows that do not run over X11 are not known.
+pub(crate) fn front_frame() -> Option<[f64; 4]> {
+    let (front, all) = x11::arrange_windows()?;
+    all.into_iter().find(|w| Some(w.0) == front).map(|w| w.4).filter(|r| r[2] >= 200. && r[3] >= 150.)
+}
+/// Only this part of one of our windows takes clicks; the rest goes to what lies under it.
+pub(crate) fn only_clicks(id: u32, part: [i16; 4]) { x11::only_clicks(id, part); }
+/// Before it is seen: this window of ours floats above the others.
+pub(crate) fn floats(id: u32) { x11::floats(id); }
+/// Gives the keyboard from our window back to the one that had it before.
+pub(crate) fn give_back(own: u32) { x11::give_back(own); }
+pub(crate) fn pointer_at() -> Option<[f64; 2]> { x11::pointer_at() }
+/// How long nobody has touched the mouse or a key. Beside Wayland the X server hears only a part of it.
+pub(crate) fn untouched() -> Option<std::time::Duration> { if wayland() { None } else { x11::untouched() } }
 /// Waits until Ctrl, Alt and Super are let go. The desktop gives the keyboard back to the field only then.
 pub(crate) fn keys_let_go() { if !crate::platform::wayland() && x11::hands_off() { std::thread::sleep(std::time::Duration::from_millis(80)); } }
 pub(crate) fn whole_screen() -> Option<Rgb> { x11::whole_screen() }
@@ -59,6 +74,7 @@ pub struct Native {
     pressed: std::collections::HashMap<String, i32>,
     pub(super) bound: Option<super::Identity>,
     remote: Option<portal::Remote>,
+    keys: Option<portal::Keys>,
     shortcut: Option<portal::Shortcut>,
     monitor: Option<x11::Monitor>,
     secure: SecureFields,

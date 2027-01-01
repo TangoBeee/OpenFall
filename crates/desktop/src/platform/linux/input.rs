@@ -3,7 +3,13 @@ use super::*;
 impl Native {
     pub(super) fn remote(&mut self, rect: [f64; 4]) -> Result<&portal::Remote> {
         if self.remote.is_none() {
-            let remote = portal::Remote::start()?;
+            let app = self.app.clone();
+            let mut remote = portal::Remote::start(&app)?;
+            if !remote.matches(rect) {
+                // The one remembered for this app was another window of it.
+                portal::forget(&app);
+                remote = portal::Remote::start(&app)?;
+            }
             // The chooser authorizes a window but does not give us an AT-SPI
             // id. Reject known ambiguity before applying this window's masks.
             let bus = self.bus()?;
@@ -29,6 +35,20 @@ impl Native {
             return Err("Stopped".into());
         }
         self.remote.as_ref().ok_or_else(|| "Wayland session ended".into())
+    }
+    /// One key on Wayland, for the window that has the keyboard. The caller has made sure that it is the attached one.
+    pub(super) fn key(&mut self, mods: u32, sym: i32) -> Result<()> {
+        if self.keys.is_none() {
+            self.keys = Some(portal::Keys::start()?);
+            // The question of the desktop had the keyboard. It goes back to the window a moment later.
+            for _ in 0..50 {
+                if self.keyboard_target().is_ok() { break; }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if crate::ui::show::stopped() { return Err("Stopped".into()); }
+        self.keyboard_target()?;
+        self.keys.as_ref().ok_or("Wayland session ended")?.press(mods, sym)
     }
     /// Bring the window to the front, where keys go. Only an X11 desktop lets one app ask for that.
     pub(super) fn front(&self) -> Result<()> {
@@ -59,7 +79,6 @@ impl Native {
 
     pub(super) fn type_text(&mut self, text: &str) -> Result<()> {
         if wayland() {
-            let rect = self.extents()?;
             let (all, mut breaks) = (text.matches('\n').count(), 0);
             for (key, gap) in crate::platform::rhythm::beats(text) {
                 for ch in key.chars() {
@@ -73,7 +92,7 @@ impl Native {
                     c => 0x01000000 | c as i32,
                 };
                 self.keyboard_target()?;
-                self.remote(rect)?.keys(u32::from(shift), sym)?;
+                self.key(u32::from(shift), sym)?;
                 }
                 std::thread::sleep(gap);
             }

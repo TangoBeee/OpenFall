@@ -497,11 +497,7 @@ impl Desktop for Native {
         Err(format!("Started {name}, but no window appeared"))
     }
     fn user_idle(&self) -> Option<Duration> {
-        let mut info = LastInput { size: std::mem::size_of::<LastInput>() as u32, time: 0 };
-        if unsafe { GetLastInputInfo(&mut info) } == 0 {
-            return None;
-        }
-        Some(Duration::from_millis(unsafe { GetTickCount() }.wrapping_sub(info.time) as u64))
+        untouched()
     }
     fn sees(&mut self) -> bool { crate::capture::ocr::available() }
     fn pictured(&mut self) -> bool { true }

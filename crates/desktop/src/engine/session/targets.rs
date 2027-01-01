@@ -12,6 +12,26 @@ fn unkeyed(name: &str) -> &str {
         .or_else(|| name.rsplit_once(' ').filter(|(_, k)| k.contains(['⌘', '⇧', '⌥', '⌃']) && keys(k)).map(|(n, _)| n));
     less.filter(|n| !n.trim().is_empty()).unwrap_or(name)
 }
+/// Which of the controls with the same name is it? A list to choose from and the field in it, both called
+/// "File name:", are one for the person: the field is meant.
+fn meant(hits: &[(&Node, &usize)]) -> Option<usize> {
+    let holds = |a: &Node, b: &Node| a.rect.zip(b.rect).is_some_and(|(a, b)| a != b && b[0] >= a[0] && b[1] >= a[1] && b[0] + b[2] <= a[0] + a[2] && b[1] + b[3] <= a[1] + a[3]);
+    match *hits {
+        [(_, id)] => Some(*id),
+        [(a, _), (b, id)] if a.edit && b.edit && holds(a, b) => Some(*id),
+        [(a, id), (b, _)] if a.edit && b.edit && holds(b, a) => Some(*id),
+        _ => None,
+    }
+}
+#[test]
+fn a_field_in_its_own_list_is_one() {
+    let at = |x: f64, w: f64| Node { edit: true, rect: Some([x, 10., w, 20.]), ..Node::new("n", "field", "File name:", "") };
+    let (list, field, other) = (at(0., 300.), at(2., 270.), at(400., 300.));
+    assert_eq!(meant(&[(&list, &4), (&field, &5)]), Some(5));
+    assert_eq!(meant(&[(&field, &4), (&list, &5)]), Some(4));
+    assert_eq!(meant(&[(&list, &4), (&other, &5)]), None);
+    assert_eq!(meant(&[(&list, &4), (&list, &5)]), None);
+}
 #[test]
 fn keys_behind_a_name_are_no_part_of_it() {
     for (name, bare) in [("Pause (k)", "Pause"), ("Next (SHIFT+n)", "Next"), ("Mute keyboard shortcut m", "Mute"), ("Save ⌘S", "Save"), ("Bold (⌘B)", "Bold"), ("Inbox (3 new)", "Inbox (3 new)"), ("Terms (PDF)", "Terms (PDF)"), ("C++", "C++"), ("Plan B", "Plan B"), ("(k)", "(k)"), ("Google+ (beta)", "Google+ (beta)")] { assert_eq!(unkeyed(name), bare, "{name}"); }
@@ -48,13 +68,12 @@ impl Session {
             _ => true,
         };
         // Count literal names and descriptions together. "Save button" can itself be a label.
-        let mut hits = self.nodes.iter().zip(&self.node_ids).filter(|(n, _)| {
+        let hits: Vec<_> = self.nodes.iter().zip(&self.node_ids).filter(|(n, _)| {
             if !n.enabled || !(n.edit || n.click && !field) { return false; }
             let name = called(&n.name);
             name == full || !bare.is_empty() && name == bare && fits(n)
-        });
-        let (_, id) = hits.next()?;
-        hits.next().is_none().then_some(*id)
+        }).collect();
+        meant(&hits)
     }
     /// The one button, link or tab whose whole name was said and nothing else. "Yes" and "OK" are for a
     /// question that is open.

@@ -73,13 +73,6 @@ pub(super) fn titled(title: &str, want: &str) -> bool {
     title.strip_suffix(want).is_some_and(|before| before.is_empty() || before.ends_with([' ', '-', '—', '–', '|']))
 }
 
-/// Names and ids of apps, from lines that each hold an id, a tab and a name.
-pub(super) fn listed(lines: &str) -> Vec<(String, String)> {
-    lines.lines().filter_map(|l| l.trim_start_matches('\u{feff}').trim_end().split_once('\t'))
-        .filter(|(id, name)| !id.is_empty() && !name.trim().is_empty())
-        .map(|(id, name)| (name.trim().to_owned(), id.to_owned())).collect()
-}
-
 /// Can what has this ARIA description hold several lines?
 pub(super) fn many_lines(properties: &str) -> bool { properties.split(';').any(|p| p.trim() == "multiline=true") }
 
@@ -166,13 +159,6 @@ fn a_title_names_its_app_at_its_end() {
     assert!(titled("report.docx - Word", "word") && titled("Settings", "settings"));
     assert!(titled("Page - Microsoft\u{200b} Edge", "microsoft edge"));
     assert!(!titled("How to use Word - Google Chrome", "word") && !titled("Crossword", "word"));
-}
-
-#[test]
-fn store_apps_come_with_their_ids() {
-    let apps = listed("\u{feff}windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel\tSettings\r\n\r\nno tab here\r\n{1AC14E77}\\calc.exe\tCalculator \r\n");
-    assert_eq!(apps.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["Settings", "Calculator"]);
-    assert_eq!(apps[1].1, "{1AC14E77}\\calc.exe");
 }
 
 #[test]

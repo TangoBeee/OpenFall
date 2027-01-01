@@ -187,10 +187,10 @@ impl Desktop for Native {
     fn attach(&mut self, app: Option<&str>) -> Result<()> {
         let ui = api()?;
         let w = match app {
-            Some(name) => find(&ui, name, false).ok_or_else(|| format!("{name} is not open. Use open first."))?,
+            Some(name) => find(name, false).ok_or_else(|| format!("{name} is not open. Use open first."))?,
             None => {
                 let fg = unsafe { GetForegroundWindow() };
-                let all = windows(&ui, false);
+                let all = windows(false);
                 let pick = all.iter().position(|w| w.hwnd == fg).unwrap_or(0);
                 all.into_iter().nth(pick).ok_or("No app window is open")?
             }
@@ -203,9 +203,8 @@ impl Desktop for Native {
         if self.title.is_empty() || self.title == self.name { self.name.clone() } else { format!("{} — {}", self.name, self.title) }
     }
     fn open_apps(&self) -> Vec<String> {
-        let Ok(ui) = api() else { return vec![] };
         let mut seen = Vec::new();
-        for w in windows(&ui, false) {
+        for w in windows(false) {
             if !w.name.is_empty() && !seen.iter().any(|s: &String| s.eq_ignore_ascii_case(&w.name)) {
                 seen.push(w.name);
             }
@@ -213,8 +212,7 @@ impl Desktop for Native {
         seen
     }
     fn open_windows(&self) -> Vec<(String, String)> {
-        let Ok(ui) = api() else { return vec![] };
-        windows(&ui, false).into_iter().map(|w| {
+        windows(false).into_iter().map(|w| {
             let full = if w.title.is_empty() || w.title == w.name { w.name.clone() } else { format!("{} — {}", w.name, w.title) };
             (w.name, full)
         }).collect()
@@ -236,21 +234,19 @@ impl Desktop for Native {
         crate::engine::session::enter_picker_path(self, path, had, gate, false, false)
     }
     fn open_behind(&mut self, url: &str, app: Option<&str>) -> Result<bool> { apps::open_behind(url, app).map(|_| true) }
-    fn has_window(&self, app: &str) -> bool { api().ok().and_then(|ui| find(&ui, app, false)).is_some_and(|w| ordinary(&w)) }
+    fn has_window(&self, app: &str) -> bool { find(app, false).is_some_and(|w| ordinary(&w)) }
     fn running(&self, name: &str) -> Option<String> {
-        let ui = api().ok()?;
-        find(&ui, name, true).map(|w| w.name)
+        find(name, true).map(|w| w.name)
     }
     fn quit(&mut self, name: &str, asked: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
         const WM_CLOSE: u32 = 0x0010;
-        let ui = api()?;
-        let target = find(&ui, asked, true).filter(|w| w.name == name).ok_or("It is not open")?;
+        let target = find(asked, true).filter(|w| w.name == name).ok_or("It is not open")?;
         crate::keep_out::rules().app(&target.name)?;
         let shared = target.exe.eq_ignore_ascii_case("explorer") || target.exe.eq_ignore_ascii_case("applicationframehost");
         let hwnds: Vec<isize> = if shared {
             vec![target.hwnd]
         } else {
-            let mut list: Vec<isize> = windows(&ui, true).into_iter().filter(|w| w.pid == target.pid).map(|w| w.hwnd).collect();
+            let mut list: Vec<isize> = windows(true).into_iter().filter(|w| w.pid == target.pid).map(|w| w.hwnd).collect();
             if list.is_empty() { list.push(target.hwnd); }
             list
         };
@@ -466,7 +462,7 @@ impl Desktop for Native {
     }
     fn open(&mut self, name: &str) -> Result<()> {
         let ui = api()?;
-        if let Some(w) = find(&ui, name, true) {
+        if let Some(w) = find(name, true) {
             crate::keep_out::rules().app(&w.name)?;
             let _turn = crate::engine::acting_lock::focus(false)?;
             unsafe {
@@ -487,8 +483,8 @@ impl Desktop for Native {
         launch(name)?;
         let end = Instant::now() + Duration::from_secs(10);
         while Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(250));
-            if let Some(w) = find(&ui, name, false) {
+            std::thread::sleep(Duration::from_millis(40));
+            if let Some(w) = find(name, false) {
                 crate::keep_out::rules().app(&w.name)?;
                 self.take(ui, w);
                 return self.bind();

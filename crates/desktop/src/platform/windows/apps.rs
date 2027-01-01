@@ -42,42 +42,75 @@ fn shortcuts() -> Vec<(String, PathBuf)> {
 }
 
 fn running(name: &str) -> bool {
-    api().ok().is_some_and(|ui| find(&ui, name, true).is_some())
+    find(name, true).is_some()
 }
 
-/// Apps without a shortcut file, with their ids: Settings, Calculator, Photos and all that comes
-/// from the Store. Windows takes about a second to list them, so the list is kept for a while.
-/// Without `ask` it is only what is known already.
-fn store_apps(ask: bool) -> Vec<(String, String)> {
+/// Apps without a shortcut file, with their ids: Settings, Paint, Photos and all that comes from the
+/// Store. The shell's own folder of apps is read directly, in a few hundredths of a second.
+fn store_apps() -> Vec<(String, String)> {
     static KNOWN: Mutex<Option<(Instant, Vec<(String, String)>)>> = Mutex::new(None);
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if ask && !known.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
-        use std::os::windows::process::CommandExt;
-        let list = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-StartApps | ForEach-Object { $_.AppID + [char]9 + $_.Name }";
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", list]).creation_flags(0x08000000);
-        let found = crate::platform::command::run(&mut cmd, Duration::from_secs(8), 512 * 1024, &|| false)
-            .ok().filter(|o| o.code == Some(0) && !o.late && !o.cut)
-            .map(|o| listed(&String::from_utf8_lossy(&o.out))).unwrap_or_default();
+    if !known.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
+        // A thread of its own: how this one talks to the shell is not ours to choose.
+        let found = std::thread::spawn(|| unsafe { in_apps_folder() }.unwrap_or_default()).join().unwrap_or_default();
         // A list that did not come is asked for again the next time.
-        if found.is_empty() { return known.as_ref().map(|(_, apps)| apps.clone()).unwrap_or_default(); }
-        *known = Some((Instant::now(), found));
+        if !found.is_empty() { *known = Some((Instant::now(), found)); }
     }
     known.as_ref().map(|(_, apps)| apps.clone()).unwrap_or_default()
+}
+
+unsafe fn in_apps_folder() -> ::windows::core::Result<Vec<(String, String)>> {
+    use ::windows::Win32::{System::Com::*, UI::Shell::*};
+    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    let read = || -> ::windows::core::Result<Vec<(String, String)>> {
+        let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
+        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+        let said = |item: &IShellItem, how| -> Option<String> {
+            let text = item.GetDisplayName(how).ok()?;
+            let own = text.to_string().ok();
+            CoTaskMemFree(Some(text.0 as *const _));
+            own.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+        };
+        let mut out = vec![];
+        loop {
+            let (mut next, mut got) = ([None], 0);
+            if items.Next(&mut next, Some(&mut got)).is_err() || got == 0 { break; }
+            if let Some(item) = &next[0] {
+                if let (Some(name), Some(id)) = (said(item, SIGDN_NORMALDISPLAY), said(item, SIGDN_PARENTRELATIVEPARSING)) { out.push((name, id)); }
+            }
+        }
+        Ok(out)
+    };
+    let out = read();
+    CoUninitialize();
+    out
+}
+
+/// The program App Paths has for an executable.
+fn recorded(exe: &str) -> Option<PathBuf> {
+    use ::windows::{core::PCWSTR, Win32::System::Registry::*};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(&format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}"));
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().find_map(|hive| {
+        let (mut text, mut size) = ([0u16; 1024], 2048u32);
+        // Places like %SystemRoot% in it come back filled in.
+        unsafe { RegGetValueW(hive, PCWSTR(key.as_ptr()), PCWSTR::null(), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut size)) }.ok().ok()?;
+        let text = String::from_utf16_lossy(&text[..text.iter().position(|c| *c == 0)?]);
+        Some(PathBuf::from(text.trim().trim_matches('"'))).filter(|p| !p.as_os_str().is_empty())
+    })
 }
 
 /// Registered under App Paths (chrome, msedge, notepad, winword, ...) or on PATH.
 fn registered(name: &str) -> bool {
     let exe = if name.to_lowercase().ends_with(".exe") { name.to_owned() } else { format!("{name}.exe") };
-    ["HKCU", "HKLM"].iter().any(|hive| {
-        let mut c = Command::new("reg");
-        c.args(["query", &format!(r"{hive}\Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}")]);
-        quiet(c)
-    }) || {
-        let mut c = Command::new("where");
-        c.arg(&exe);
-        quiet(c)
-    }
+    recorded(&exe).is_some() || std::env::var_os("PATH").is_some_and(|all| std::env::split_paths(&all).any(|dir| dir.join(&exe).is_file()))
+}
+
+/// Start a program, or open what it is registered for, through the shell.
+fn started(name: &str) -> bool {
+    use ::windows::{core::PCWSTR, Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL}};
+    let file = name.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    unsafe { ShellExecuteW(None, PCWSTR::null(), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) }.0 as isize > 32
 }
 
 /// The one app a name means: a running window, a Start Menu shortcut, or a registered program.
@@ -91,7 +124,7 @@ pub fn resolve_name(name: &str) -> Result<String> {
         Pick::One(n) => Ok(n),
         Pick::None if running(name) || registered(name) => Ok(name.to_owned()),
         Pick::None => {
-            let store: Vec<String> = store_apps(true).into_iter().map(|a| a.0).collect();
+            let store: Vec<String> = store_apps().into_iter().map(|a| a.0).collect();
             match rank(name, &store) {
                 Pick::One(n) => Ok(n),
                 other => Err(pick_error(name, other, &[names, store].concat())),
@@ -108,17 +141,13 @@ pub(super) fn launch(name: &str) -> Result<()> {
         return Err("That app name has characters Openfall will not pass to Windows".into());
     }
     if let Some((_, path)) = shortcuts().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-        return Command::new("explorer.exe").arg(path).spawn().map(|_| ()).map_err(err);
+        return started(&path.to_string_lossy()).then_some(()).ok_or_else(|| format!("Windows could not open {name}"));
     }
-    if registered(name) {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", name]);
-        if quiet(cmd) {
-            return Ok(());
-        }
+    if registered(name) && started(name) {
+        return Ok(());
     }
-    if let Some((_, id)) = store_apps(true).into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-        return Command::new("explorer.exe").arg(format!(r"shell:AppsFolder\{id}")).spawn().map(|_| ()).map_err(err);
+    if let Some((_, id)) = store_apps().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        return started(&format!(r"shell:AppsFolder\{id}")).then_some(()).ok_or_else(|| format!("Windows could not open {name}"));
     }
     Err(format!("No app called {name:?} is installed"))
 }
@@ -132,19 +161,7 @@ fn browser_exe(name: &str) -> Option<&'static str> {
 }
 
 /// The full path App Paths records for an executable.
-fn app_path(exe: &str) -> Option<PathBuf> {
-    use std::os::windows::process::CommandExt;
-    ["HKCU", "HKLM"].iter().find_map(|hive| {
-        let mut cmd = Command::new("reg");
-        cmd.args(["query", &format!(r"{hive}\Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}"), "/ve"])
-            .creation_flags(0x08000000);
-        let out = crate::platform::command::run(&mut cmd, Duration::from_secs(2), 16384, &|| false).ok()?;
-        if out.code != Some(0) || out.late || out.cut { return None; }
-        let text = String::from_utf8_lossy(&out.out);
-        let value = text.lines().find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim().trim_matches('"').to_owned()))?;
-        Some(PathBuf::from(value)).filter(|p| p.is_file())
-    })
-}
+fn app_path(exe: &str) -> Option<PathBuf> { recorded(exe).filter(|p| p.is_file()) }
 
 /// The browser links open in, by app name.
 pub fn default_browser_os() -> Option<String> {
@@ -231,7 +248,7 @@ pub fn has_app(name: &str) -> bool {
     !bad(name) && match exactly(name, &names) {
         Pick::One(_) => true,
         Pick::None => OWN.contains(&name.to_lowercase().as_str()) || app_path(&format!("{name}.exe")).is_some()
-            || matches!(exactly(name, &store_apps(false).into_iter().map(|a| a.0).collect::<Vec<_>>()), Pick::One(_)),
+            || matches!(exactly(name, &store_apps().into_iter().map(|a| a.0).collect::<Vec<_>>()), Pick::One(_)),
         Pick::Ties(_) => false,
     }
 }

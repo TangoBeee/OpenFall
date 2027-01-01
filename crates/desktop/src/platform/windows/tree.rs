@@ -21,25 +21,25 @@ pub(super) fn ordinary(w: &Win) -> bool { belongs_to(w.hwnd) == 0 && class(w.hwn
 
 /// Top-level windows in z-order, front first, without the taskbar, which lies over all of them. Minimized ones only when they are asked for: there is
 /// nothing to read in them.
-pub(super) fn windows(ui: &UIAutomation, minimized: bool) -> Vec<Win> {
-    let (Ok(root), Ok(walker)) = (ui.get_root_element(), ui.get_control_view_walker()) else {
-        return vec![];
-    };
+///
+/// Windows is asked and not the apps: one that is just starting answers only when it is done with that.
+pub(super) fn windows(minimized: bool) -> Vec<Win> {
+    unsafe extern "system" fn collect(hwnd: isize, data: isize) -> i32 {
+        unsafe { (*(data as *mut Vec<isize>)).push(hwnd) };
+        1
+    }
+    let mut all: Vec<isize> = vec![];
+    unsafe { EnumWindows(collect, &mut all as *mut _ as isize) };
     let me = std::process::id();
+    let seen = |hwnd: isize| unsafe { IsWindowVisible(hwnd) } != 0;
     let mut out: Vec<Win> = vec![];
-    let mut next = walker.get_first_child(&root).ok();
-    for _ in 0..512 {
-        let Some(w) = next else { break };
-        next = walker.get_next_sibling(&w).ok();
-        let pid = w.get_process_id().unwrap_or(0);
-        let title = clean(&w.get_name().unwrap_or_default());
-        let hwnd: isize = w.get_native_window_handle().map(|h| h.into()).unwrap_or(0);
-        if pid == 0 || pid == me || hwnd == 0 || title.is_empty() || matches!(class(hwnd).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
-            continue;
-        }
-        if w.is_offscreen().unwrap_or(true) && !(minimized && unsafe { IsIconic(hwnd) } != 0) {
-            continue;
-        }
+    for hwnd in all {
+        // A dialog comes with the window it belongs to.
+        if !seen(hwnd) || belongs_to(hwnd) != 0 && seen(belongs_to(hwnd)) { continue; }
+        let (pid, title) = (owner(hwnd), clean(&window_title(hwnd)));
+        if pid == 0 || pid == me || title.is_empty() || matches!(class(hwnd).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { continue; }
+        let small = unsafe { IsIconic(hwnd) } != 0;
+        if small && !minimized || arrange::is_cloaked(hwnd) || !small && frame_of(hwnd).is_none_or(|[_, _, w, h]| w < 1. || h < 1.) { continue; }
         let exe = out.iter().find(|o| o.pid == pid).map(|o| o.exe.clone())
             .or_else(|| Some(process(pid).ok()?.1.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
         // Its settings and its questions are for the person alone. A page about it in a browser is something else.
@@ -53,10 +53,10 @@ pub(super) fn windows(ui: &UIAutomation, minimized: bool) -> Vec<Win> {
     out
 }
 
-pub(super) fn find(ui: &UIAutomation, name: &str, minimized: bool) -> Option<Win> {
+pub(super) fn find(name: &str, minimized: bool) -> Option<Win> {
     let want = name.trim().to_lowercase();
     if want.is_empty() { return None; }
-    let all = windows(ui, minimized);
+    let all = windows(minimized);
     let called = |n: &str| all.iter().position(|w| w.name.to_lowercase() == n);
     let names: Vec<String> = all.iter().map(|w| w.name.clone()).collect();
     let pos = all

@@ -282,7 +282,7 @@ impl Native {
         self.menus = Default::default();
         self.hwnd = now;
         if belongs_to(now) == 0 { self.main = now; }
-        self.title = self.root().ok().and_then(|r| r.get_name().ok()).map(|t| clean(&t)).unwrap_or_default();
+        self.title = clean(&window_title(now));
         self.secure = SecureFields::default();
         self.handles.clear();
         self.doc.borrow_mut().take();
@@ -389,7 +389,7 @@ pub fn activate_pid(_pid: i32) {}
 
 pub(crate) fn front_app() -> Option<String> {
     let fg = unsafe { GetForegroundWindow() };
-    windows(&api().ok()?, false).into_iter().find(|w| w.hwnd == fg).map(|w| w.name)
+    windows(false).into_iter().find(|w| w.hwnd == fg).map(|w| w.name)
 }
 
 #[link(name = "user32")]

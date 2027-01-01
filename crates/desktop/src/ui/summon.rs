@@ -124,30 +124,53 @@ mod worker {
 
     #[cfg(windows)]
     fn bind(_name: &str, (mods, _): (u32, u16), _holds: bool) -> Result<(Poll, String), String> {
-        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
+        use windows::Win32::{Foundation::{LPARAM, WPARAM}, System::Threading::GetCurrentThreadId,
+            UI::WindowsAndMessaging::{GetMessageW, PostThreadMessageW, MSG, WM_HOTKEY, WM_QUIT}};
         #[link(name = "user32")]
         extern "system" {
             fn GetAsyncKeyState(key: i32) -> i16;
             fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, key: u32) -> i32;
             fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
+            fn keybd_event(key: u8, scan: u8, flags: u32, extra: usize);
         }
-        struct Held;
-        impl Drop for Held { fn drop(&mut self) { unsafe { UnregisterHotKey(0, 1); } } }
-        if unsafe { RegisterHotKey(0, 1, mods | 0x4000, 0x20) } == 0 { return Err(BUSY.into()); }
-        let held = Held;
+        struct Held(u32, Option<std::thread::JoinHandle<()>>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                unsafe { let _ = PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)); }
+                // The same keys may be asked for right after this.
+                if let Some(t) = self.1.take() { let _ = t.join(); }
+            }
+        }
+        let (say, ready) = mpsc::channel();
+        let (press, pressed) = mpsc::channel();
+        let thread = std::thread::spawn(move || unsafe {
+            if RegisterHotKey(0, 1, mods | 0x4000, 0x20) == 0 { return; }
+            let _ = say.send(GetCurrentThreadId());
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                if message.message != WM_HOTKEY { continue; }
+                // The app in front sees Alt go down and up with nothing between, and would open its menu on that.
+                // A key that no keyboard has comes between, before Alt is let go.
+                keybd_event(0xE8, 0, 0, 0);
+                keybd_event(0xE8, 0, 2, 0);
+                if press.send(()).is_err() { break; }
+            }
+            UnregisterHotKey(0, 1);
+        });
+        let Ok(id) = ready.recv() else { return Err(BUSY.into()) };
+        let held = Held(id, Some(thread));
         let mut down = false;
         Ok((Box::new(move || {
             let _keep = &held;
-            let mut message = MSG::default();
             if down && unsafe { GetAsyncKeyState(0x20) } >= 0 {
                 down = false;
                 return Ok(Some(false));
             }
-            if unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool() {
-                down = true;
-                return Ok(Some(true));
+            match pressed.try_recv() {
+                Ok(()) => { down = true; Ok(Some(true)) }
+                Err(mpsc::TryRecvError::Empty) => Ok(None),
+                Err(_) => Err(()),
             }
-            Ok(None)
         }), "Global shortcut active.".into()))
     }
 

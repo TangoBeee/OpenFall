@@ -112,7 +112,11 @@ impl Session {
     /// The same, but only by its own name or one that everybody uses for it: "the player" is no "QuickTime Player".
     pub fn open_exactly(&self, name: &str) -> Option<(String, String)> {
         // Keep the title that picked this instance. An installed alias needs its resolved name.
-        if let Some(app) = self.desk.running(name) { return Some((app, name.into())); }
+        if let Some(app) = self.desk.running(name) {
+            // On a phone a name picks no window: there the app is called by its own.
+            let target = if cfg!(target_os = "android") { app.clone() } else { name.into() };
+            return Some((app, target));
+        }
         let app = self.has_app(name).then(|| self.open_app(name))??;
         Some((app.clone(), app))
     }

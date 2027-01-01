@@ -734,6 +734,11 @@ public final class Hands extends AccessibilityService {
                 intent = Intent.makeMainActivity(new ComponentName(pkg, r.activityInfo.name));
                 break;
             }
+            case "quit": {
+                String pkg = q.getString("package");
+                if (!launchers().containsKey(pkg) || !allowed(pkg,"",null)) return new JSONObject().put("error","protected");
+                return ok.put("data",Recents.quit(this,pkg,q.getString("label"),homePackage(),() -> blocked(stopped)));
+            }
             case "page": {
                 Uri uri = Uri.parse(q.getString("url"));
                 if (!"https".equals(uri.getScheme()) || uri.getHost() == null) return new JSONObject();

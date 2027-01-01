@@ -83,7 +83,7 @@ The same words work everywhere. Where a system cannot do something, it says so.
 | System settings by voice | yes | yes; opens Settings if denied | yes | some open the settings page, the last tap is yours |
 | Menu commands by name | yes | yes | yes | phone apps have no menu bar |
 | Files and shell lines, with undo | yes | yes | sandbox needs bubblewrap | Android does not allow it |
-| Quit other apps | yes | yes | yes | Android does not allow it |
+| Quit other apps | yes | yes | yes | through the recent apps |
 | Work without your mouse pointer | yes | clicks only; drags share pointer | X11 clicks only | no pointer there |
 | Draw, and play live games | yes | yes | X11 only | yes, with one finger; no 3D games |
 | Read buttons that are only drawn | yes | yes | needs tesseract | by the AI, from the picture |

@@ -263,6 +263,16 @@ impl Desktop for Native {
         gate.check()?;
         call(self.screen.take().ok_or(BLOCK)?.gesture(Some(kind),from,to)?).map(drop)
     }
+    // Android tells nobody what runs. The list of recent apps shows it, and that is looked at when it closes.
+    fn running(&self, name: &str) -> Option<String> { launcher(name).ok().map(|a| a.label) }
+    fn quit(&mut self, name: &str, _: &str, _: &dyn Fn() -> bool) -> Result<bool> {
+        let app = launcher(name)?;
+        match call(json!({"op":"quit","package":app.package,"label":app.label}))?.as_str() {
+            Some("closed") => { self.bound = None; self.screen = None; Ok(true) }
+            Some("absent") => Err(format!("{} is not open.", app.label)),
+            _ => Err(format!("{} stayed open. Push it away in the recent apps.", app.label)),
+        }
+    }
     fn open(&mut self,name:&str) -> Result<()> {
         let app = launcher(name)?;
         call(json!({"op":"open","package":app.package}))?;

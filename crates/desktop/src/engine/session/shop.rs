@@ -111,21 +111,23 @@ impl Session {
     }
 
     /// What all of it costs, as the page has it: "Total ₹699". For the person who is asked.
-    pub(super) fn total(&self) -> Option<String> {
-        const SUMS: [&str; 27] = ["grand total", "order total", "total payable", "amount payable", "amount to pay", "total to pay", "total due", "amount due", "total amount", "to pay", "you pay", "total", "gesamtsumme", "gesamtbetrag", "summe", "total à payer", "montant total",
-            "total a pagar", "importe total", "totale", "totaal", "合計", "总计", "總計", "합계", "कुल", "итого"];
-        let page = || self.nodes.iter().filter(|n| !n.toolbar && !n.click && !n.edit && n.name.chars().count() < 80);
-        SUMS.iter().find_map(|sum| page().rev().find_map(|n| {
-            let name = n.name.trim();
-            let rest = name.to_lowercase();
-            let rest = rest.strip_prefix(sum)?;
-            if rest.starts_with(|c: char| c.is_alphabetic() && c.is_ascii()) || ["saving", "discount", "item"].iter().any(|w| rest.contains(w)) { return None; }
-            if risk::priced(name) { return Some(name.to_string()); }
-            let r = n.rect?;
-            let beside = page().filter(|p| risk::priced(&p.name) && p.rect.is_some_and(|q| q[0] >= r[0] + r[2] - 4. && (q[1] + q[3] / 2. - r[1] - r[3] / 2.).abs() < 14.));
-            beside.min_by(|a, b| a.rect.unwrap()[0].total_cmp(&b.rect.unwrap()[0])).map(|p| format!("{} {}", name.trim_end_matches(':'), p.name.trim()))
-        }))
-    }
+    pub(super) fn total(&self) -> Option<String> { total_of(&self.nodes) }
+}
+
+pub(super) fn total_of(nodes: &[Node]) -> Option<String> {
+    const SUMS: [&str; 27] = ["grand total", "order total", "total payable", "amount payable", "amount to pay", "total to pay", "total due", "amount due", "total amount", "to pay", "you pay", "total", "gesamtsumme", "gesamtbetrag", "summe", "total à payer", "montant total",
+        "total a pagar", "importe total", "totale", "totaal", "合計", "总计", "總計", "합계", "कुल", "итого"];
+    let page = || nodes.iter().filter(|n| !n.toolbar && !n.click && !n.edit && n.name.chars().count() < 80);
+    SUMS.iter().find_map(|sum| page().rev().find_map(|n| {
+        let name = n.name.trim();
+        let rest = name.to_lowercase();
+        let rest = rest.strip_prefix(sum)?;
+        if rest.starts_with(|c: char| c.is_alphabetic() && c.is_ascii()) || ["saving", "discount", "item"].iter().any(|w| rest.contains(w)) { return None; }
+        if risk::priced(name) { return Some(name.to_string()); }
+        let r = n.rect?;
+        let beside = page().filter(|p| risk::priced(&p.name) && p.rect.is_some_and(|q| q[0] >= r[0] + r[2] - 4. && (q[1] + q[3] / 2. - r[1] - r[3] / 2.).abs() < 14.));
+        beside.min_by(|a, b| a.rect.unwrap()[0].total_cmp(&b.rect.unwrap()[0])).map(|p| format!("{} {}", name.trim_end_matches(':'), p.name.trim()))
+    }))
 }
 
 #[cfg(test)]

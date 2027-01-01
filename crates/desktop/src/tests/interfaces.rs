@@ -1,3 +1,4 @@
+#[cfg(feature = "realtime")]
 use super::*;
 
 #[test]

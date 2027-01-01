@@ -26,7 +26,7 @@ pub(super) fn app_name(exe: &str, title: &str) -> String {
         "explorer" => "File Explorer",
         "notepad" => "Notepad",
         "mspaint" => "Paint",
-        "windowsterminal" | "openconsole" => "Windows Terminal",
+        "windowsterminal" | "openconsole" => "Terminal",
         "cmd" | "conhost" => "Command Prompt",
         "powershell" => "Windows PowerShell",
         "taskmgr" => "Task Manager",
@@ -73,15 +73,44 @@ pub(super) fn titled(title: &str, want: &str) -> bool {
     title.strip_suffix(want).is_some_and(|before| before.is_empty() || before.ends_with([' ', '-', '—', '–', '|']))
 }
 
-/// Names and ids of apps, from lines that each hold an id, a tab and a name.
-pub(super) fn listed(lines: &str) -> Vec<(String, String)> {
-    lines.lines().filter_map(|l| l.trim_start_matches('\u{feff}').trim_end().split_once('\t'))
-        .filter(|(id, name)| !id.is_empty() && !name.trim().is_empty())
-        .map(|(id, name)| (name.trim().to_owned(), id.to_owned())).collect()
-}
-
 /// Can what has this ARIA description hold several lines?
 pub(super) fn many_lines(properties: &str) -> bool { properties.split(';').any(|p| p.trim() == "multiline=true") }
+
+/// Invisible resize borders (`[left, top, right, bottom]`) between `GetWindowRect` and
+/// `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`.
+pub(super) fn border_insets(window: [f64; 4], visible: [f64; 4]) -> [f64; 4] {
+    [
+        (visible[0] - window[0]).max(0.),
+        (visible[1] - window[1]).max(0.),
+        ((window[0] + window[2]) - (visible[0] + visible[2])).max(0.),
+        ((window[1] + window[3]) - (visible[1] + visible[3])).max(0.),
+    ]
+}
+
+/// Expand a desired visible frame by `[left, top, right, bottom]` invisible borders
+/// so `SetWindowPos` places the visible frame at `target`.
+pub(super) fn with_border(target: [f64; 4], border: [f64; 4]) -> [f64; 4] {
+    [
+        target[0] - border[0],
+        target[1] - border[1],
+        target[2] + border[0] + border[2],
+        target[3] + border[1] + border[3],
+    ]
+}
+
+#[test]
+fn invisible_border_compensation_fits_visible_frame() {
+    let border = border_insets([93., 100., 814., 607.], [100., 100., 800., 600.]);
+    assert_eq!(border, [7., 0., 7., 7.]);
+    let left = with_border([0., 0., 960., 1040.], border);
+    let right = with_border([960., 0., 960., 1040.], border);
+    assert_eq!(left, [-7., 0., 974., 1047.]);
+    assert_eq!(right, [953., 0., 974., 1047.]);
+    let vis = |r: [f64; 4]| [r[0] + border[0], r[1] + border[1], r[2] - border[0] - border[2], r[3] - border[1] - border[3]];
+    assert_eq!(vis(left), [0., 0., 960., 1040.]);
+    assert_eq!(vis(right), [960., 0., 960., 1040.]);
+    assert_eq!(with_border([0., 0., 960., 1040.], [0.; 4]), [0., 0., 960., 1040.]);
+}
 
 #[test]
 fn an_app_has_the_name_people_use() {
@@ -133,13 +162,6 @@ fn a_title_names_its_app_at_its_end() {
 }
 
 #[test]
-fn store_apps_come_with_their_ids() {
-    let apps = listed("\u{feff}windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel\tSettings\r\n\r\nno tab here\r\n{1AC14E77}\\calc.exe\tCalculator \r\n");
-    assert_eq!(apps.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["Settings", "Calculator"]);
-    assert_eq!(apps[1].1, "{1AC14E77}\\calc.exe");
-}
-
-#[test]
 fn a_field_of_many_lines() {
     assert!(many_lines("readonly=false;multiline=true;required=false"));
     assert!(!many_lines("multiline=false") && !many_lines(""));
@@ -155,4 +177,21 @@ fn risky_keys_are_judged_by_the_app_and_not_by_the_page() {
     };
     assert!(matches!(enter("(3) WhatsApp - Google Chrome"), Risk::Ask(_)));
     assert_eq!(enter("Online headlines - Google Chrome"), Risk::Safe);
+}
+
+/// Pick the monitor matching `wanted` (from `MonitorFromWindow`), falling back to `primary`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn pick_monitor<T>(wanted: Option<isize>, monitors: Vec<(isize, T)>, primary: T) -> T {
+    let Some(wanted) = wanted.filter(|&h| h != 0) else { return primary };
+    monitors.into_iter().find_map(|(h, m)| (h == wanted).then_some(m)).unwrap_or(primary)
+}
+
+#[test]
+fn recording_picks_the_front_windows_monitor() {
+    let list = || vec![(101, "primary"), (202, "second")];
+    assert_eq!(pick_monitor(Some(202), list(), "primary"), "second");
+    assert_eq!(pick_monitor(Some(101), list(), "primary"), "primary");
+    assert_eq!(pick_monitor(None, list(), "primary"), "primary");
+    assert_eq!(pick_monitor(Some(0), list(), "primary"), "primary");
+    assert_eq!(pick_monitor(Some(303), list(), "primary"), "primary");
 }

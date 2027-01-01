@@ -60,7 +60,7 @@ impl Native {
         if unsafe { GetForegroundWindow() } != self.hwnd {
             unsafe {
                 if IsIconic(self.hwnd) != 0 { ShowWindowAsync(self.hwnd, 9); } // SW_RESTORE
-                SetForegroundWindow(self.hwnd);
+                bring(self.hwnd);
             }
             let begun = Instant::now();
             while unsafe { GetForegroundWindow() } != self.hwnd {
@@ -108,7 +108,17 @@ fn within(r: &Area, p: Pt) -> bool {
 }
 
 impl Quick {
-    fn front(&self) -> Result<()> { if unsafe { GetForegroundWindow() } == self.hwnd { Ok(()) } else { Err(AWAY.into()) } }
+    fn front(&self) -> Result<()> {
+        if unsafe { GetForegroundWindow() } == self.hwnd { return Ok(()); }
+        if crate::engine::acting_lock::shared() {
+            bring(self.hwnd);
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_millis(10));
+                if unsafe { GetForegroundWindow() } == self.hwnd { return Ok(()); }
+            }
+        }
+        Err(AWAY.into())
+    }
     fn look(&mut self) -> Result<()> {
         let now = frame_of(self.hwnd).filter(|_| owner(self.hwnd) == self.pid).ok_or("The window is gone")?;
         if now[2..] != self.win[2..] { return Err("The window moved".into()); }
@@ -177,6 +187,7 @@ impl Hands for Quick {
         Ok(img)
     }
     fn key(&mut self, key: &str, down: bool) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         let code = self.code(key)?;
         if !down {
             self.down.retain(|k| k.0 != code.0);
@@ -194,10 +205,12 @@ impl Hands for Quick {
         Ok(())
     }
     fn letter(&mut self, c: char) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         self.front()?;
         input::letters(c.encode_utf8(&mut [0; 4]))
     }
     fn mouse(&mut self, what: Mouse, right: bool, at: Point) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         // Whatever else there is: a button that is down has to come up again.
         if what == Mouse::Up { return self.let_go(); }
         let _px = PhysicalPixels::new();
@@ -205,23 +218,28 @@ impl Hands for Quick {
         // Outside of its own window there is nothing for it.
         if !within(&self.win, p) { return Err("That point is outside the window".into()); }
         self.front()?;
-        if what != Mouse::Down { return self.put(p); }
+        if what != Mouse::Down {
+            crate::platform::check_pointer(what, || covered_by(self.hwnd, self.pid, p), || {})?;
+            return self.put(p);
+        }
         // A game that holds the pointer takes the button where it is. Moving it would turn the view.
         let ours = self.pointer.placed() || pointer_seen().is_some();
         if ours { self.put(p)?; }
         let mut now = Pt::default();
         if unsafe { GetCursorPos(&mut now) } == 0 || ours && (now.x.abs_diff(p.x) > 2 || now.y.abs_diff(p.y) > 2) { return Err("The pointer does not get to that point".into()); }
-        if unsafe { GetAncestor(WindowFromPoint(now), 2) } != self.hwnd { return Err("Another window covers that point".into()); }
+        crate::platform::check_pointer(what, || covered_by(self.hwnd, self.pid, now), || raise_for_pointer(self.hwnd, self.pid))?;
         mouse(if right { 8 } else { 2 })?;
         self.button = Some(right);
         Ok(())
     }
     fn turn(&mut self, dx: i32, dy: i32) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         self.front()?;
         self.pointer.lose();
         mouse_by(1, (dx, dy), 0)
     }
     fn wheel(&mut self, lines: i32) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         let _px = PhysicalPixels::new();
         self.front()?;
         // It goes to what is under the pointer.

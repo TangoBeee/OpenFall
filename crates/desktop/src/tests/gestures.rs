@@ -146,3 +146,18 @@ fn replacement_instance_refuses_mutation_and_releases_input() {
     assert!(error.contains("app changed"));
     assert_eq!(state.borrow().held, ["shift true", "shift false"]);
 }
+
+#[test]
+fn named_gestures_use_the_local_route() {
+    let st = Rc::new(RefCell::new(CanvasState::default()));
+    let mut s = canvas(&st);
+    for (request, kind) in [("double-click Close", Gesture::DoubleClick), ("right click on the Close button", Gesture::RightClick)] {
+        let lines = crate::agent::sure(&mut s, &Allow, request).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].step(&|_, _| unreachable!()).unwrap(), Step::Gesture { id: 1, kind, to: None });
+    }
+    for request in ["right click 2", "double click Close and wait", "right click Missing"] {
+        assert!(crate::agent::sure(&mut s, &Allow, request).is_err());
+    }
+    assert!(st.borrow().gestures.is_empty());
+}

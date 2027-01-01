@@ -1,11 +1,23 @@
+mod menu;
+pub(crate) mod arrange;
+pub(crate) mod portable;
 use crate::engine::session::{Desktop, Node, Op, Result};
 mod appmatch;
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+mod screenshot;
+pub(crate) mod setting;
+pub(crate) mod install;
+pub(crate) mod file_step;
 pub(crate) mod command;
 pub(crate) mod files;
+#[cfg(not(target_os = "macos"))]
+mod index;
 pub(crate) mod pages;
 pub(crate) mod rhythm;
 #[cfg(any(windows, target_os = "linux", test))]
 mod reading;
+#[cfg(any(windows, target_os = "linux", target_os = "android", test))]
+pub(crate) mod resume;
 pub use appmatch::{exactly, folder_path, home_folder, is_browser, names_browser, no_app, pick_error, rank, the_browser, Pick};
 #[cfg(not(windows))]
 pub use appmatch::titled;
@@ -30,6 +42,19 @@ mod windows_rules;
 mod linux_rules;
 
 /// Was this started by the bar of this very copy of the program, by way of its runner?
+#[cfg(target_os = "android")]
+pub(crate) fn from_the_bar() -> bool {
+    android::from_app()
+}
+
+/// Was this started directly by the bar of this very copy of the program (live voice)?
+#[cfg(target_os = "android")]
+pub(crate) fn from_the_bar_direct() -> bool {
+    android::from_app()
+}
+
+/// Was this started by the bar of this very copy of the program, by way of its runner?
+#[cfg(not(target_os = "android"))]
 pub(crate) fn from_the_bar() -> bool {
     let Ok(own) = std::env::current_exe().and_then(|p| p.canonicalize()) else { return false };
     let beside = |name: &str| own.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
@@ -43,12 +68,26 @@ pub(crate) fn from_the_bar() -> bool {
         up.is_some()
     })
 }
+
+/// Was this started directly by the bar of this very copy of the program (live voice)?
+#[cfg(not(target_os = "android"))]
+#[cfg_attr(not(feature = "live"), allow(dead_code))]
+pub(crate) fn from_the_bar_direct() -> bool {
+    let Ok(own) = std::env::current_exe().and_then(|p| p.canonicalize()) else { return false };
+    let bar = if cfg!(target_os = "macos") {
+        own.with_file_name(format!("OpenfallUI{}", std::env::consts::EXE_SUFFIX))
+    } else {
+        own
+    };
+    let Some((parent, born, _)) = running(std::process::id()) else { return false };
+    running(parent).is_some_and(|(_, since, path)| since <= born && path.canonicalize().is_ok_and(|p| p == bar))
+}
 #[test]
 fn a_test_was_not_started_by_the_bar() {
     let (parent, born, path) = running(std::process::id()).unwrap();
     assert_eq!(path.canonicalize().unwrap(), std::env::current_exe().unwrap().canonicalize().unwrap());
     let (_, since, _) = running(parent).unwrap();
-    assert!(parent > 1 && since <= born && !from_the_bar());
+    assert!(parent > 1 && since <= born && !from_the_bar() && !from_the_bar_direct());
 }
 
 /// What a box, a switch, a choice or a tab holds, in a word: a small model reads "on" right, and a
@@ -71,6 +110,70 @@ fn a_switch_says_in_a_word_how_it_stands() {
     assert_eq!([says("switch", "1"), says("checkbox", "0"), says("checkbox", "2"), says("tab", "1"), says("radio", "0")], ["on", "off", "partly on", "selected", ""]);
     // Anything else keeps what it says itself.
     assert_eq!([says("slider", "1"), says("textfield", "0"), says("switch", "Ein"), says("popup", "2")], ["1", "0", "Ein", "2"]);
+}
+
+/// Normalize a browser document URL or address-bar string for keep-out checks.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn clean_page_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 4096 || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if let Some((scheme, rest)) = s.split_once("://") {
+        if !scheme.is_empty() && !rest.is_empty()
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return Some(s.to_owned());
+        }
+        return None;
+    }
+    if s.starts_with("about:") || s.starts_with("file:") {
+        return Some(s.to_owned());
+    }
+    let authority = s.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default().split(':').next().unwrap_or_default();
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(format!("https://{s}"));
+    }
+    let ipv4 = host.split('.').count() == 4 && host.split('.').all(|p| !p.is_empty() && p.parse::<u8>().is_ok());
+    let domain = host.contains('.')
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        && host.rsplit('.').next().is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()));
+    (ipv4 || domain).then(|| format!("https://{s}"))
+}
+
+/// An address field is only trusted when it does not have keyboard focus.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn address_bar_url(raw: &str, focused: bool) -> Option<String> {
+    if focused { return None; }
+    clean_page_url(raw)
+}
+
+#[test]
+fn clean_page_url_accepts_urls_and_rejects_plain_text() {
+    assert_eq!(clean_page_url("https://en.wikipedia.org/wiki/Rust").as_deref(), Some("https://en.wikipedia.org/wiki/Rust"));
+    assert_eq!(clean_page_url("en.wikipedia.org/wiki/Rust").as_deref(), Some("https://en.wikipedia.org/wiki/Rust"));
+    assert_eq!(clean_page_url("bank.com").as_deref(), Some("https://bank.com"));
+    assert_eq!(clean_page_url("localhost:3000/app").as_deref(), Some("https://localhost:3000/app"));
+    assert_eq!(clean_page_url("127.0.0.1:8080/test").as_deref(), Some("https://127.0.0.1:8080/test"));
+    assert_eq!(clean_page_url("file:///tmp/page.html").as_deref(), Some("file:///tmp/page.html"));
+    assert_eq!(clean_page_url("about:blank").as_deref(), Some("about:blank"));
+    for bad in ["", "   ", "Search or type web address", "NewTab", "v1.2", "foo..bar.com", ".example.com", "example.com."] {
+        assert_eq!(clean_page_url(bad), None, "{bad:?}");
+    }
+    // Keep-out integration: readable URL lets non-blocked sites through and blocks listed sites.
+    let rules = crate::keep_out::Rules::parse("bank.com");
+    assert!(rules.document("Chrome", clean_page_url("en.wikipedia.org/wiki/Rust")).is_ok());
+    assert!(rules.document("Chrome", clean_page_url("bank.com/login")).is_err());
+    assert!(rules.document("Chrome", clean_page_url("Search or type web address")).is_err());
+    // Focused address field is never trusted while being typed into; unfocused is accepted.
+    assert_eq!(address_bar_url("public.example/page", true), None);
+    assert!(rules.document("Chrome", address_bar_url("public.example/page", true)).is_err());
+    assert_eq!(address_bar_url("public.example/page", false).as_deref(), Some("https://public.example/page"));
+    assert!(rules.document("Chrome", address_bar_url("public.example/page", false)).is_ok());
 }
 
 /// In-memory practice app for demos, tests and trying an agent safely.
@@ -154,6 +257,42 @@ pub enum Mouse {
     Up,
 }
 
+#[cfg(any(test, windows, target_os = "linux"))]
+fn covered(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    if name.trim().is_empty() { "Another window covers that point".into() }
+    else { format!("Another window covers that point: one of {name}") }
+}
+
+#[cfg(any(test, windows, target_os = "linux"))]
+fn check_pointer(what: Mouse, cover: impl Fn() -> Option<String>, raise: impl FnOnce()) -> Result<()> {
+    if !matches!(what, Mouse::Down | Mouse::Drag) { return Ok(()); }
+    let Some(name) = cover() else { return Ok(()) };
+    if what == Mouse::Down {
+        raise();
+        return cover().map_or(Ok(()), |name| Err(covered(&name)));
+    }
+    Err(covered(&name))
+}
+
+#[test]
+fn only_a_press_raises_a_covered_window() {
+    use std::cell::Cell;
+    let raised = Cell::new(0);
+    let cover = || (raised.get() == 0).then(|| "Oak".to_owned());
+    let raise = || raised.set(raised.get() + 1);
+    for event in [Mouse::Move, Mouse::Up] {
+        assert!(check_pointer(event, || panic!("Move and release never check coverage"), raise).is_ok());
+    }
+    assert_eq!(check_pointer(Mouse::Drag, cover, raise).unwrap_err(), "Another window covers that point: one of Oak");
+    assert_eq!(raised.get(), 0);
+    assert!(check_pointer(Mouse::Down, cover, raise).is_ok());
+    assert_eq!(raised.get(), 1);
+    assert_eq!(check_pointer(Mouse::Down, || Some("Elm\n".into()), raise).unwrap_err(), "Another window covers that point: one of Elm");
+    assert_eq!(raised.get(), 2);
+    assert_eq!(covered("\n"), "Another window covers that point");
+}
+
 // Keep the last attempted position so a failed move or stop still releases there.
 struct Held<'a> {
     send: &'a dyn Fn(Mouse, Point, i64) -> Result<()>,
@@ -233,11 +372,20 @@ pub fn pointer(
 pub struct Identity {
     pid: u32,
     started: u64,
-    executable: std::path::PathBuf,
+    pub(crate) executable: std::path::PathBuf,
     window: String,
 }
 
 impl Identity {
+    // AX hashes are local to the engine process. The window server number survives it.
+    pub(crate) fn place_id(&self) -> (u32, u64, &str) {
+        let mut window = self.window.as_str();
+        if cfg!(target_os = "macos") {
+            if let Some((number, _)) = window.split_once(':') { window = number; }
+        }
+        (self.pid, self.started, window)
+    }
+    pub(crate) fn pid(&self) -> u32 { self.pid }
     pub(crate) fn new(pid: u32, started: u64, executable: std::path::PathBuf, window: String) -> Self {
         Self { pid, started, executable, window }
     }
@@ -346,3 +494,32 @@ fn live_hands_here() {
     hands.free().expect("nor is what was let go of");
     assert!(hands.mouse(Mouse::Move, false, (x + w + 5000., y)).is_err(), "nothing outside of the window");
 }
+
+pub(crate) mod facts;
+pub(crate) fn layout_requested(said: &str) -> bool {
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    return arrange::recognizes(said);
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    { let _ = said; false }
+}
+
+/// Two apps to stand side by side, open or not.
+pub(crate) fn side_by_side(said: &str) -> Option<(&str, &str)> {
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    return arrange::side_by_side(said);
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    { let _ = said; None }
+}
+
+/// Who is to stand on the left half and who on the right, and whether that is all they ask.
+pub(crate) fn halves(said: &str) -> Option<((&str, &str), bool)> {
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    return arrange::halves(said);
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    { let _ = said; None }
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(crate) mod android;
+#[cfg(target_os = "android")]
+pub use android::*;

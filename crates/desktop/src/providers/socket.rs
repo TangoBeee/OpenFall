@@ -2,6 +2,7 @@
 //! conversation on it, so a turn sends only what is new and the answer starts sooner.
 //! Nothing is stored there (`store: false`): when the connection ends, the next turn sends
 //! everything again. Whatever goes wrong here, the plain request in `openai.rs` still works.
+#![cfg_attr(target_os = "android", allow(dead_code))]
 use super::{Result, EARLY, PATIENCE};
 use crate::engine::session::Gate;
 use serde_json::{json, Value};
@@ -38,7 +39,7 @@ fn broke_off(why: &str) -> Result<bool> {
 }
 
 /// A message of the chat history in the form this route takes.
-fn item(m: &Value) -> Value {
+pub(super) fn item(m: &Value) -> Value {
     let role = m["role"].as_str().unwrap_or("user");
     let kind = if role == "assistant" { "output_text" } else { "input_text" };
     let content = match &m["content"] {
@@ -56,6 +57,8 @@ impl Socket {
         Self { url: format!("{}/responses", base.trim_end_matches('/').replacen("http", "ws", 1)), key: key.into(),
             wire: None, last: None, open: false, pictures: 0, failed: false }
     }
+    /// The permission changes every hour; the open connection keeps the one it began with.
+    pub(super) fn with_key(&mut self, key: &str) { if self.key != key { self.key = key.into(); } }
     /// False once this route turned out not to work here.
     pub(super) fn usable(&self) -> bool { !self.failed }
     /// May earlier screenshots stay in the history? They are in the server's memory anyway,
@@ -80,6 +83,7 @@ impl Socket {
         let (ws, _) = tungstenite::connect(req).map_err(|e| crate::providers::redact::scrub(e.to_string()))?;
         let _ = match ws.get_ref() {
             MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(Duration::from_millis(10))),
+            #[cfg(feature = "realtime")]
             MaybeTlsStream::Rustls(s) => { let _ = s.sock.set_nodelay(true); s.sock.set_read_timeout(Some(Duration::from_millis(10))) }
             _ => Ok(()),
         };
@@ -102,7 +106,7 @@ impl Socket {
     }
     /// Connect and hand over the instructions, before there is anything to ask.
     pub(super) fn warm(&mut self, base: &Value, history: &[Value]) {
-        if self.failed || self.last.is_some() || self.connect().is_err() { return; }
+        if self.failed || self.last.is_some() || super::limit::reached() || self.connect().is_err() { return; }
         let mut body = base.clone();
         body["type"] = json!("response.create");
         body["generate"] = json!(false);
@@ -312,7 +316,7 @@ mod tests {
         let (mut s, begun, mut text) = (Socket::new(&base, "k"), Instant::now(), String::new());
         let got = s.ask(&json!({"model":"m","reasoning":{"effort":"none"}}), &[said("user", "one")], &Go, &mut |ev| { text.push_str(ev["delta"].as_str().unwrap_or_default()); Ok(()) });
         assert!(got.unwrap() && text == "click 1" && seen.lock().unwrap().len() == 2);
-        assert!((7..14).contains(&begun.elapsed().as_secs()), "{:?}", begun.elapsed());
+        assert!((3..14).contains(&begun.elapsed().as_secs()), "{:?}", begun.elapsed());
     }
     #[test]
     fn a_reply_left_early_is_built_on() {

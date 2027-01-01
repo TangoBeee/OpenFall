@@ -66,6 +66,9 @@ pub struct Each {
     deeds: usize,
     /// The same button, pressed for one thing after the other: its kind, its name, and what it stood beside.
     pressed: Vec<(String, String, Vec<String>)>,
+    pressing: Option<(String, String, String)>,
+    /// How many such buttons stood beside the same words when the first of them was pressed.
+    twins: Vec<(String, String, usize)>,
     /// What does not fit on the one in front.
     snag: Option<String>,
     /// How many were left when the end was refused, and what was told last.
@@ -483,6 +486,7 @@ impl Each {
             if let (Some(one), None) = (own.next(), own.next()) { lot.push(one.clone()); }
         }
         if lot.len() < 2 { return; }
+        session.list_progress = true;
         // It had opened one that stands alone, and that was not what is meant.
         if self.all.len() == 1 && self.all[0].deeds == 0 && !lot.iter().any(|k| same(&k.1, &self.all[0].to)) { self.all.clear(); (self.at, self.first) = (None, None); }
         let known = |e: &Each, to: &str| e.all.iter().any(|o| same(&o.to, to)) || e.others.iter().any(|o| same(&o.0, to));
@@ -497,6 +501,32 @@ impl Each {
         }
         self.about(&self.request.clone());
     }
+    pub fn checkpoint(&self, session: &mut Session, step: &Step) -> Result<Option<String>> {
+        if self.all.len() < 2 || !self.opens() && !self.does() { return Ok(None); }
+        let link = session.link_to(step);
+        let here = self.at.filter(|&i| session.address() == Some(self.all[i].to.as_str()));
+        let Some(book) = &mut session.book else { return Ok(None) };
+        book.items(self.all.iter().map(|o| o.to.as_str()), self.opens());
+        if !self.opens() {
+            if let Some(i) = here.filter(|_| !self.idle && link.is_none() && !matches!(step, Step::Open { .. } | Step::Goto { .. })) {
+                book.work_on(&self.all[i].to)?;
+            }
+            return Ok(None);
+        }
+        let Some(url) = link.filter(|url| self.all.iter().any(|o| &o.to == url)) else { return Ok(None) };
+        book.start_item(&url)?;
+        Ok(Some(url))
+    }
+
+    pub fn checkpoint_deed(&self, session: &mut Session) -> Result<()> {
+        if self.does() {
+            if let (Some(i), Some(book)) = (self.at.filter(|&i| self.enough(i)), &mut session.book) {
+                book.finish_item(&self.all[i].to, true)?;
+            }
+        }
+        Ok(())
+    }
+
     /// This step comes next. Where it leads to one of several, all of them are noted.
     pub fn goes(&mut self, session: &mut Session, step: &Step) {
         (self.going, self.mark, self.names) = (None, None, false);
@@ -530,12 +560,17 @@ impl Each {
             if self.enough(i) && matches!(step, Step::Open { .. } | Step::Goto { .. }) { self.whole = true; }
             else { self.mark = session.moves(step, &self.all[i].to); self.odd = self.mark.is_none(); }
         }
+        self.pressing = None;
         if let (Step::Click { id, .. }, None) = (step, self.going) {
             if let Some((role, name)) = session.kind_and_name(*id).filter(|(role, name)| role == "button" && !name.trim().is_empty()) {
                 let low = name.to_lowercase();
                 self.names = !session.covered() && low.split(|c: char| !c.is_alphanumeric()).any(|w| AT_ONCE.contains(&w) && self.words.contains(&w));
                 let beside = session.told_beside(*id).unwrap_or_default();
-                match self.pressed.iter_mut().find(|p| (&p.0, &p.1) == (&role, &name)) { Some(p) => p.2.push(beside), None => self.pressed.push((role, name, vec![beside])) }
+                if !self.twins.iter().any(|t| t.0 == name && t.1 == beside) {
+                    let n = session.more_like(&name, &role).iter().filter(|b| b.as_deref() == Some(beside.as_str())).count();
+                    self.twins.push((name.clone(), beside.clone(), n));
+                }
+                self.pressing = Some((role, name, beside));
             }
         }
     }
@@ -587,9 +622,15 @@ impl Each {
             if by_code && !fits && self.done.is_some() { self.missed += 1; if let Some(i) = self.at { self.all[i].unfit = true; } }
             if !fits { self.done = None; }
         }
+        if let Some((role, name, beside)) = self.pressing.take().filter(|_| ok) {
+            match self.pressed.iter_mut().find(|p| (&p.0, &p.1) == (&role, &name)) { Some(p) => p.2.push(beside), None => self.pressed.push((role, name, vec![beside])) }
+        }
         if ok && (session.deeds > self.deeds || self.names && !session.covered()) { if let Some(i) = self.at { (self.all[i].deeds, self.all[i].by_code) = (self.all[i].deeds + 1, by_code); if self.first == Some(i) && !self.whole { self.upto = self.way.len(); } } }
         if let Some(i) = self.at.filter(|_| to.is_some() && self.opens()) { self.all[i].by_code = by_code; }
         self.deeds = session.deeds;
+        if self.all.len() > 1 {
+            crate::ui::show::note_items(self.all.iter().filter(|o| o.deeds > 0).count(), self.all.len());
+        }
     }
 
     /// Is this one through, as far as can be told?
@@ -620,6 +661,13 @@ impl Each {
     /// the next one of them.
     pub fn further(&mut self, session: &mut Session, gate: &dyn Gate) -> Result<Option<(String, &'static str)>> {
         if let Some(to) = self.point.take().filter(|_| !gate.waiting()) { self.instead = true; return Ok(Some((format!("goto {to:?}"), POINTED))); }
+        if self.opens() && !gate.waiting() {
+            if let Some(book) = &session.book {
+                if let Some(url) = book.next(self.all.iter().map(|o| o.to.as_str())) { return Ok(Some((format!("goto {url:?}"), SAME))); }
+                let failures = book.failures();
+                if !failures.is_empty() { return Err(failures); }
+            }
+        }
         let Some(i) = self.at.filter(|_| self.all.len() > 1 && !gate.waiting()) else { return Ok(None) };
         if self.tour && self.seek.is_none() && self.vain.contains(&self.all[i].to) { if let Some(line) = self.unopened() { return Ok(Some((line, SAME))); } }
         if self.whole && self.upto > 0 { self.way.truncate(self.upto); }
@@ -854,10 +902,17 @@ impl Each {
         // Or it pressed "Accept" for one after the other on one page, and there is one more. Where each has
         // a page of its own, one that was left out has such a button as well.
         if !self.several() || self.all.len() > 1 { return None; }
-        let more = self.pressed.iter().filter(|p| p.2.len() > 1).find_map(|(role, name, beside)| {
+        let more = self.pressed.iter().filter(|p| p.2.len() > 1 || self.words.contains(&p.1.to_lowercase().as_str())).find_map(|(role, name, beside)| {
             let kind = common(&self.request, beside);
             // "Every newsletter", and each one that was archived says so: the rent receipt beneath them is none.
-            let left = session.more_like(name, role).iter().filter(|b| kind.is_empty() || b.as_ref().is_none_or(|b| kind.iter().any(|k| stems(b).contains(k)))).count();
+            // A row that was already pressed and keeps its button is not left over.
+            // Two rows with the same words: only when all of them were pressed and all still stand there.
+            let now = session.more_like(name, role);
+            let done_row = |b: &Option<String>| b.as_deref().is_some_and(|b| {
+                let (stand, pressed) = (now.iter().filter(|o| o.as_deref() == Some(b)).count(), self.pressed.iter().map(|p| p.2.iter().filter(|d| *d == b).count()).sum::<usize>());
+                !b.is_empty() && pressed >= stand && self.twins.iter().any(|t| t.1 == b && stand >= t.2)
+            });
+            let left = now.iter().filter(|b| !done_row(b) && (kind.is_empty() || b.as_ref().is_none_or(|b| kind.iter().any(|k| stems(b).contains(k))))).count();
             (left > 0).then(|| (name.clone(), left))
         })?;
         self.pressed.clear();
@@ -883,6 +938,8 @@ impl Each {
         let all: Vec<String> = [left, out, noted].into_iter().flatten().collect();
         (!all.is_empty()).then(|| all.join(". "))
     }
+    /// Are there several, each with a page of its own? Those have their own way to an end.
+    pub fn a_list(&self) -> bool { !self.all.is_empty() }
     /// Was the same button pressed for one after the other? Then "no more of them" is how it ends.
     pub fn one_by_one(&self) -> bool { self.pressed.iter().any(|p| p.2.len() > 1) }
     /// Was it done on any of them?

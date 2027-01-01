@@ -3,7 +3,7 @@ import Foundation
 /// What the words of a sentence mean for Openfall.
 extension Ear {
   static func words(_ text: String) -> [String] {
-    text.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
+    text.replacingOccurrences(of: "’", with: "'").lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
   }
   /// The hearings that differ from the first in more than spelling marks.
   static func different(_ said: String, _ others: [String]) -> [String] {
@@ -50,6 +50,14 @@ extension Ear {
   static let name = #"^(hey |hi |ok |okay |he |hey, )?((open|aapan|apan|aap|upon|up and|up) ?(fall|falls|fault|fold|foal|fowl|fal)\b|(aapan|apan) (phone|fone|full|for|fell|fault|call)\b|open (full|for|four|file|ball|fell)$|((open|aap|upon|up and) (phone|fone|full|call)|(often|i|top|top and) (fall|full|phone)),?(?= (open|close|click|search|find|add|remove|play|go to|send|message|reply|order|buy|book|write|type|create|scroll|show|turn|what|how|where|when|who|why|can you|please) \w| (stop|cancel|wait)\b)|open(?= open \w))[\s,.!?]*"#
   static func named(_ text: String) -> Bool { text.range(of: name, options: [.regularExpression, .caseInsensitive]) != nil }
   /// The sentence without its name in front.
+  /// "Cuando diga …", "wenn ich … sage": a shortcut of one's own is told. The engine reads the rest.
+  static func namesShortcut(_ low: String) -> Bool {
+    if ["cuando diga ", "cuando digo ", "cuando yo diga ", "quand je dis ", "lorsque je dis ", "quando eu disser ", "quando eu digo ", "quando eu falar "].contains(where: low.hasPrefix) { return true }
+    if low.hasPrefix("wenn ich ") { return low.split(whereSeparator: { " ,".contains($0) }).dropFirst(2).contains("sage") }
+    return ["जब मैं ", "jab main ", "jab mai "].contains(where: low.hasPrefix)
+      && low.split(whereSeparator: { " ,".contains($0) }).dropFirst(2).contains { ["कहूँ", "कहूं", "बोलूँ", "बोलूं", "kahun", "kahoon", "kahu", "bolun", "bolu", "boloon"].contains(String($0)) }
+  }
+
   static func bare(_ text: String) -> String {
     let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let r = text.range(of: name, options: [.regularExpression, .caseInsensitive]) else { return text }
@@ -83,6 +91,8 @@ extension Ear {
     var sure: Double?
     /// What the task is about: the request, as it was said.
     var about = ""
+    var playing = false
+    var recent: Bool { !running && !aside && !playing && since < 90 && (sure ?? 0) >= Moment.clear }
     /// How long after an exchange a sentence may be about it.
     static let attention = 45.0
     var near: Bool { works || first || called || since < Moment.attention }
@@ -100,11 +110,11 @@ extension Ear {
     /// like talk between people, and it is what they most want to be heard. The agent finds out whether it was for it.
     func remark(_ words: [String]) -> Bool {
       // Remarks that were left alone make it look as if people were talking here: that must not silence the next one.
-      guard works, !aside, sure ?? 1 >= (busy ? 0.85 : 0.8), (3...60).contains(words.count) else { return false }
+      guard works || recent, !aside, sure ?? 1 >= (busy ? 0.85 : 0.8), (3...60).contains(words.count) else { return false }
       let points: Set<String> = ["it's", "its", "that's", "you", "your", "you're", "our", "we", "we're", "my", "not", "don't", "isn't", "doesn't", "didn't", "wrong", "why", "instead", "should", "can", "could", "please", "now", "close", "leave", "exit", "stop", "play", "just", "try", "skip", "no", "let's"]
       guard words.contains(where: points.contains) else { return false }
       func root(_ w: String) -> String { String(w.prefix(4)) }
-      let doing: Set<String> = ["clic", "draw", "gues", "type", "typi", "scro", "curs", "mous", "butt", "scre", "pres", "drag", "pain", "colo", "answ", "game", "turn", "clos", "exit", "play", "word", "lett", "hint", "roun", "skip", "spel", "pict", "wind", "page"]
+      let doing: Set<String> = ["clic", "draw", "gues", "type", "typi", "scro", "curs", "mous", "butt", "scre", "pres", "drag", "pain", "colo", "answ", "turn", "clos", "exit", "play", "word", "lett", "hint", "roun", "skip", "spel", "pict", "wind", "page"]
       let small: Set<String> = ["that", "this", "with", "have", "from", "what", "then", "them", "they", "when", "some", "your", "plea", "just", "like", "keep", "open", "make", "want", "will", "ther", "tell", "abou", "it's"]
       let said = Set(words.filter { $0.count > 3 }.map(root))
       return !said.isDisjoint(with: doing) || !said.subtracting(small).isDisjoint(with: Ear.words(about).filter { $0.count > 3 }.map(root))
@@ -124,14 +134,39 @@ extension Ear {
     case unclear
     case request(String)
   }
-  static let stops: Set<String> = ["stop", "stop it", "stop stop", "wait stop", "no stop", "please stop", "stop that", "cancel", "cancel that", "cancel it", "never mind", "nevermind", "abort",
-    "stopp", "halt", "anhalten", "aufhören", "hör auf", "abbrechen", "para", "para ya", "pare", "parar", "detente", "alto", "basta", "basta así", "cancela", "cancelar", "pará",
-    "arrête", "arrêtez", "arrête toi", "arrête ça", "stoppe", "annule", "annuler", "ferma", "fermati", "fermo", "annulla", "stoppen", "hou op", "annuleer", "stoppa", "sluta", "avbryt",
+  static let stops: Set<String> = ["stop", "stop it", "stop stop", "wait stop", "no stop", "please stop", "stop that", "stop now", "cancel", "cancel that", "cancel it", "never mind", "nevermind", "abort",
+    "stopp", "halt", "anhalten", "aufhören", "hör auf", "abbrechen", "para", "para ya", "pare", "parar", "detente", "detén", "alto", "basta", "basta así", "cancela", "cancelar", "pará",
+    "arrête", "arrêtez", "arrête toi", "arrête ça", "arrêtez ça", "stoppe", "annule", "annuler", "ferma", "fermati", "fermo", "annulla", "stoppen", "hou op", "annuleer", "stoppa", "sluta", "avbryt",
     "przestań", "zatrzymaj", "zatrzymaj się", "anuluj", "dur", "durdur", "iptal", "iptal et", "стоп", "остановись", "стой", "хватит", "отмена", "зупинись", "досить", "скасувати",
-    "रुको", "रुक जाओ", "रुकिए", "बंद करो", "बस करो", "स्टॉप", "ruko", "ruk jao", "band karo", "bas karo", "থামো", "நிறுத்து", "ఆపు",
+    "रुको", "रोको", "रुक जाओ", "रुकिए", "रोक दो", "बंद करो", "बस करो", "स्टॉप", "ruko", "roko", "rok do", "ruk jao", "band karo", "bas karo", "থামো", "நிறுத்து", "ఆపు",
     "توقف", "قف", "إلغاء", "עצור", "止めて", "とめて", "やめて", "停止", "ストップ", "キャンセル", "中止", "停", "停下", "停下来", "取消", "멈춰", "그만", "중지", "취소", "berhenti", "dừng lại"]
   /// These also begin a sentence ("para mañana …"): they stop only when nothing follows.
   static let halfway: Set<String> = ["para", "pare", "alto", "dur", "halt", "停", "取消", "cancelar", "annuler", "abbrechen", "إلغاء", "취소"]
+
+  static let stopNegations: Set<String> = ["don't", "dont", "not", "never", "until", "till", "mat", "मत", "नहीं", "nahi", "nahin", "no", "ne", "pas", "nicht", "não", "nao"]
+  static let stopClauses = ".,;!?।"
+  static let stopSeparators = ".,;!?।-¡¿"
+
+  static func stopWords(_ text: String) -> [String] {
+    text.replacingOccurrences(of: "’", with: "'").lowercased()
+      .split { $0.isWhitespace || stopSeparators.contains($0) }.map(String.init)
+  }
+
+  static func negatedStop(_ text: String) -> Bool {
+    let plain = stopWords(text).joined(separator: " ")
+    if stops.contains(plain) { return false }
+    let clauses = text.split { stopClauses.contains($0) }.map { stopWords(String($0)) }.filter { !$0.isEmpty }
+    return clauses.last.map { !Set($0).isDisjoint(with: stopNegations) } ?? false
+  }
+
+  static func isStop(_ text: String) -> Bool {
+    let plain = stopWords(text).joined(separator: " ")
+    if stops.contains(plain) { return true }
+    let clauses = text.split { stopClauses.contains($0) }.map { stopWords(String($0)) }.filter { !$0.isEmpty }
+    guard clauses.count == 2, !Set(clauses[0]).isDisjoint(with: stopNegations),
+      stops.contains(clauses[0].filter { !stopNegations.contains($0) }.joined(separator: " ")) else { return false }
+    return stops.contains(clauses[1].joined(separator: " "))
+  }
 
   static func meaning(_ text: String, _ moment: Moment) -> Meaning {
     var rest = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -145,7 +180,7 @@ extension Ear {
     // "Open Amazon and …" is sometimes heard as "Openfall Amazon and …": a bare name first, then a joining word or the end.
     if called, let first = all.first, !verbs.contains(first), !text.contains("?"),
        let r = rest.range(of: #"^[a-z0-9.\-]+( [a-z0-9.\-]+)?(?=$|[.,]| and | then )"#, options: [.regularExpression, .caseInsensitive]),
-       !["stop", "cancel", "wait", "yes", "no", "never", "please", "what", "how", "why", "can", "go", "mic"].contains(first), !rest[r].isEmpty {
+       !isStop(rest), !["stop", "cancel", "wait", "yes", "no", "never", "please", "what", "how", "why", "can", "go", "mic"].contains(first), !rest[r].isEmpty {
       rest = "open " + rest
     }
     let plain = all.joined(separator: " ")
@@ -157,9 +192,9 @@ extension Ear {
       if plain.range(of: "^(open|aap|upon|up and|often|top|i) (phone|fone|full|fall|call)$", options: .regularExpression) != nil { return .wake }
       // "Open full stop": the name was lost, the word that counts was not.
       let few = all.count <= (["hey", "he", "ok", "okay"].contains(all[0]) ? 4 : 3)
-      if few, all.last == "stop", all[0] == "open" || !verbs.contains(all[0]), Set(all).isDisjoint(with: ["don't", "not", "never", "bus", "non", "next", "last", "first"]) { return .stop }
+      if few, all.last == "stop", all[0] == "open" || !verbs.contains(all[0]), !negatedStop(rest), Set(all).isDisjoint(with: ["bus", "non", "next", "last", "first"]) { return .stop }
     }
-    if stops.contains(plain) {
+    if isStop(rest) {
       if moment.running { return .stop }
       // The task it was meant for has just ended. Later it is about something else, like a song.
       return called || moment.since > 3 && moment.near && !moment.aside ? .request(rest) : .ignore
@@ -174,15 +209,33 @@ extension Ear {
     // "Hello?": who has just been working with it wants to know whether it hears them.
     if greetings.contains(plain), moment.together, moment.sure ?? 1 >= 0.55 { return .request(rest) }
     if all.count == 1, all[0].allSatisfy(\.isASCII) { return moment.near && alone.contains(all[0]) ? .request(rest) : .ignore }
-    if likely(rest, near: moment.near) >= moment.limit(rest) { return .request(rest) }
+    let score = likely(rest, near: moment.near)
+    if score >= 0.75 && score >= moment.limit(rest) { return .request(rest) }
+    let near = moment.near || !moment.together ? score : likely(rest, near: true)
+    if moment.together || moment.running && !moment.stands {
+      // A low score by itself is common for a refinement. Personal conversation also
+      // gets a boost from context, even when it has no connection to the task.
+      if near < 0.75, all.count >= 4, all.contains("you") || all.contains("me"),
+        !all.contains(where: verbs.contains), !["can", "could", "would", "will", "please"].contains(all[0]),
+        !stepsIn(rest), likely(rest) < 0.1, !moment.remark(all) { return .ignore }
+      if (moment.recent || moment.running && !moment.stands && !moment.busy && !moment.playing),
+        moment.sure ?? 0 >= Moment.clear, !Set(all).isSubset(of: polite),
+        near >= Moment.maybe || adjustment(all) { return .request(rest) }
+    }
+    if score >= moment.limit(rest) { return .request(rest) }
     // During a task most of what is said is about that. What is more likely for it than not, though it was heard badly, and
     // what was heard well and may be for it, goes to the agent as something in doubt: people who talk beside it change nothing.
     if moment.running, !moment.stands, !Set(all).isSubset(of: polite) {
-      let near = likely(rest, near: true), sure = moment.sure ?? 1
+      let sure = moment.sure ?? 1
       if sure >= Moment.clear && near >= 0.1 || sure >= 0.4 && near >= 0.6 && all.count > 1 { return .request(rest) }
     }
-    return moment.together && moment.sure ?? 1 >= Moment.clear && !Set(all).isSubset(of: polite) && likely(rest, near: true) >= Moment.maybe || moment.remark(all) ? .request(rest) : .ignore
+    return moment.together && moment.sure ?? 1 >= Moment.clear && !Set(all).isSubset(of: polite) && near >= Moment.maybe || moment.remark(all) ? .request(rest) : .ignore
   }
+  private static func adjustment(_ words: [String]) -> Bool {
+    guard let last = words.last, ["up", "down", "left", "right", "higher", "lower", "faster", "slower"].contains(last) else { return false }
+    return words.count <= 6 && words.dropLast().allSatisfy { ["a", "little", "bit", "more", "much", "further", "farther", "slightly", "just", "please"].contains($0) }
+  }
+
   /// 0 to 1: how much a sentence sounds like something said to a computer. Shortly after a
   /// request "the cheaper one" does too.
   static func likely(_ text: String, near: Bool = false) -> Double {
@@ -206,8 +259,13 @@ extension Ear {
     }
   }
   /// Left alone as talk in the room, but it may have been meant for Openfall.
-  static func perhaps(_ text: String, _ moment: Moment) -> Bool {
-    !moment.aside && moment.sure ?? 1 >= Moment.clear && words(text).count >= 4 && !talk(text)
+  static func perhaps(_ text: String, _ moment: Moment, minimum: Double = 0.33) -> Bool {
+    guard minimum.isFinite, !moment.aside, !moment.playing, !moment.busy, moment.sure ?? 0 >= Moment.clear else { return false }
+    let said = words(text).drop(while: { ["hey", "hi", "ok", "okay", "so", "well", "um", "uh", "now", "and", "then", "please", "also"].contains($0) })
+    guard said.count > 1, !named(text), !talk(said.joined(separator: " ")), let first = said.first,
+      verbs.contains(first) || ["where", "when", "how", "what", "which", "why"].contains(first) else { return false }
+    let score = likely(text, near: moment.near)
+    return score >= minimum && score < moment.limit(text) && meaning(text, moment) == .ignore
   }
   /// Plainly said to someone else. One word, or a request it did not hear well, is no sign of that.
   static func talk(_ text: String) -> Bool {
@@ -234,7 +292,7 @@ extension Ear {
     "undo", "redo", "try", "skip", "launch", "start", "draw", "use", "fill", "switch", "move", "read", "reply", "download",
     "get", "give", "tell", "ask", "help", "check", "look", "continue", "do", "bring", "put", "watch", "listen", "call", "email", "message", "text",
     "remind", "translate", "summarize", "summarise", "explain", "compare", "describe", "calculate", "convert", "count", "list", "rename", "sort", "filter",
-    "highlight", "insert", "replace", "edit", "fix", "format", "draft", "compose", "attach", "forward", "share", "post", "upload", "install",
+    "point", "circle", "where", "where's", "highlight", "insert", "replace", "edit", "fix", "format", "draft", "compose", "attach", "forward", "share", "post", "upload", "install",
     "uninstall", "update", "export", "import", "print", "merge", "drag", "resize", "crop", "rotate", "zoom", "archive", "clear", "empty", "pin", "unpin",
     "schedule", "reschedule", "cancel", "reserve", "track", "join", "subscribe", "unsubscribe", "mute", "unmute", "increase", "decrease", "raise", "lower",
     "enable", "disable", "connect", "disconnect", "hide", "minimize", "minimise", "maximize", "maximise", "quit", "restart", "refresh", "reload",
@@ -258,5 +316,51 @@ extension Ear {
       // It is sure of the words: another hearing counts only when it has the name or a "stop" in it.
       moment.sure ?? 0 < Moment.clear || worth(better) >= 2 else { return (said, others) }
     return (better, [said] + others.filter { $0 != better })
+  }
+}
+
+/// Only a whole answer belongs to the short question on the island.
+struct ListeningCues {
+  private var declined = 0
+  private var until = -Double.infinity
+  mutating func decline(_ now: Double) {
+    declined = now < until ? declined + 1 : 1
+    until = now + 600
+  }
+  mutating func addressed() { declined = 0 }
+  func minimum(_ now: Double) -> Double {
+    if now >= until || declined == 0 { return 0.33 }
+    return declined == 1 ? 0.48 : .infinity
+  }
+  private var last = -Double.infinity
+  private var recent: [String: Double] = [:]
+  mutating func take(_ text: String, _ now: Double, muted: Bool = false, aside: Bool = false, playing: Bool = false, delay: Double = 0) -> Bool {
+    guard delay <= 0.5, !muted, !aside, !playing, now - last >= 10 else { return false }
+    recent = recent.filter { now - $0.value < 90 }
+    let key = Ear.words(text).joined(separator: " ")
+    guard recent[key] == nil else { return false }
+    recent[key] = now
+    last = now
+    return true
+  }
+  static func audible(_ text: String, clear: Bool) -> Bool {
+    guard clear, !Ear.talk(text) else { return false }
+    let words = Ear.words(Ear.bare(text))
+    return words.count >= 3 || words.first.map(Ear.verbs.contains) == true || Ear.likely(text, near: true) >= 0.45
+  }
+  static let lifetime = 6.0
+  enum Reply { case take, leave, wait, other }
+  static func reply(_ text: String, to kept: String, age: Double, sure: Double?, others: [String] = []) -> Reply {
+    guard age < lifetime, let yes = answer(text, to: kept) else { return .other }
+    guard sure ?? (Ear.named(text) ? 1 : 0) >= Ear.Moment.clear else { return .wait }
+    return yes && !others.contains(where: { answer($0, to: kept) == false }) ? .take : .leave
+  }
+  private static func answer(_ text: String, to kept: String) -> Bool? {
+    let words = Answer.words(Ear.bare(text)), line = words.joined(separator: " ")
+    if words.isEmpty { return Ear.named(text) ? true : nil }
+    if Answer.nos.contains(line) { return false }
+    if words == Answer.words(Ear.bare(kept)) { return true }
+    if words.count <= 3 && (Answer.yeses.contains(line) || ["ok", "okay", "sure"].contains(line)) { return true }
+    return nil
   }
 }

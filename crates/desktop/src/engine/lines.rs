@@ -34,11 +34,28 @@ enum Tok {
     Quoted(String),
 }
 
+/// "C:\Users\sam\notes.txt" as Windows writes it: its strokes are no signs for tabs or other characters.
+fn drive_path(line: &str) -> Option<(&str, &str)> {
+    let b = line.as_bytes();
+    if b.len() < 5 || b[0] != b'"' || !b[1].is_ascii_alphabetic() || &b[2..4] != b":\\" || b[4] == b'\\' { return None; }
+    line[1..].split_once('"')
+}
+#[test]
+fn a_path_of_windows_is_taken_as_it_stands() {
+    let quoted = |l: &str| match tokens(l).unwrap().pop() { Some(Tok::Quoted(s)) => s, t => panic!("{t:?}") };
+    assert_eq!(quoted(r#"fill 23 "C:\Users\tester\notes.txt""#), r"C:\Users\tester\notes.txt");
+    assert_eq!(quoted(r#"fill 23 "C:\\Users\\tester\\notes.txt""#), r"C:\Users\tester\notes.txt");
+    assert_eq!(quoted(r#"type "one\ntwo""#), "one\ntwo");
+}
+
 fn tokens(line: &str) -> Result<Vec<Tok>, String> {
     let mut out = vec![];
     let mut rest = line.trim();
     while !rest.is_empty() {
-        if rest.starts_with('"') {
+        if let Some((path, after)) = drive_path(rest) {
+            out.push(Tok::Quoted(path.into()));
+            rest = after.trim_start();
+        } else if rest.starts_with('"') {
             let mut de = serde_json::Deserializer::from_str(rest).into_iter::<String>();
             let s = de.next().ok_or("Unclosed quote")?.map_err(|_| "Bad quoted text")?;
             rest = rest[de.byte_offset()..].trim_start();
@@ -84,8 +101,8 @@ pub enum Parsed {
     Line(Result<Line, String>),
 }
 
-const VERBS: [&str; 49] = [
-    "draw", "play", "sketch", "copytype", "cell", "menu", "run", "web",
+const VERBS: [&str; 51] = [
+    "draw", "play", "sketch", "copytype", "cell", "menu", "run", "web", "tool", "tool_info",
     "say", "done", "ask", "numbers", "select_number", "point", "zoom", "zoom_at", "hold", "release", "drag",
     "click", "focus", "double_click", "right_click", "hover", "fill", "type", "key", "press", "scroll", "open",
     "launch", "switch", "wait", "look", "screenshot", "click_at", "clickat", "tap", "double_click_at",
@@ -166,10 +183,53 @@ fn shell(line: &str) -> Option<String> {
     }
 }
 
+/// External MCP tool line: `tool server/name {"arg":"val"}` or `tool_info server/name`.
+fn mcp_tool_line(line: &str) -> Option<Result<Line, String>> {
+    let mut parts = line.splitn(3, char::is_whitespace);
+    let verb = parts.next()?.to_lowercase();
+    if verb != "tool" && verb != "tool_info" {
+        return None;
+    }
+    let target = parts.next().map(str::trim).unwrap_or("").trim_matches('"');
+    if target.is_empty() || !target.contains('/') {
+        return Some(Err(format!("Use: {verb} <server>/<tool>{}", if verb == "tool" { " {\"arg\":\"value\"}" } else { "" })));
+    }
+    if verb == "tool_info" {
+        return Some(Ok(Line::Act {
+            verb,
+            target: Some(Target::Label(target.to_string())),
+            text: None,
+            expect: None,
+            extra: vec![],
+        }));
+    }
+    let rest = parts.next().map(str::trim).unwrap_or("{}");
+    let raw = if rest.is_empty() { "{}" } else { rest };
+    if serde_json::from_str::<serde_json::Value>(raw).is_err() {
+        return Some(Err("tool arguments must be valid JSON, e.g. tool server/name {\"key\":\"val\"}".into()));
+    }
+    Some(Ok(Line::Act {
+        verb,
+        target: Some(Target::Label(target.to_string())),
+        text: Some(raw.to_string()),
+        expect: None,
+        extra: vec![],
+    }))
+}
+
 /// Parse one line, telling prose apart from commands. Known verbs with bad
 /// arguments stay hard errors.
+mod calls;
 pub fn parse_line(line: &str) -> Parsed {
+    if line == "invalid_call" { return Parsed::Line(Err("Incomplete or ambiguous call. Use one plain command per line.".into())); }
+    if let Some(hint) = line.strip_prefix("invalid_call ") {
+        return Parsed::Line(Err(format!("Broken call. If intended, reply with this plain line: {hint}")));
+    }
     let line = line.trim().trim_start_matches(['-', '*', '>']).trim();
+    // The end of a call in the model's own signs is no part of the command, not of one for the shell either.
+    let line = line.find("</｜").map_or(line, |i| line[..i].trim_end());
+    let line = ["</parameter>", "</invoke>", "</tool_call>"].iter().fold(line, |l, tag| l.strip_suffix(tag).map_or(l, str::trim_end));
+    if let Some(res) = mcp_tool_line(line) { return Parsed::Line(res); }
     if let Some(text) = shell(line) { return Parsed::Line(Ok(Line::Act { verb: "run".into(), target: None, text: Some(text), expect: None, extra: vec![] })); }
     let line = unbracketed(nested(line).as_deref().unwrap_or(line));
     let line = line.trim();
@@ -327,6 +387,10 @@ fn parse_tokens(line: &str) -> Result<Line, String> {
             };
             Ok(Line::Act { verb, target: t, text, expect: None, extra: vec![] })
         }
+        // By position, as it is written for a click: "drag 100 200 to 200 200".
+        "drag" if args.iter().filter(|t| matches!(t, Tok::Word(w) if !w.starts_with('#') && w.trim_matches([',', '(', ')']).split(',').all(|n| n.parse::<f64>().is_ok()))).count() >= 2
+            && args.iter().filter(|t| matches!(t, Tok::Word(w) if w != "to")).flat_map(|t| if let Tok::Word(w) = t { w.trim_matches([',', '(', ')']).split(',').collect::<Vec<_>>() } else { vec![] }).count() == 4 =>
+            parse_tokens(&line.trim_start().replacen(char::is_whitespace, "_at ", 1)),
         "drag" => {
             let [a, Tok::Word(w), b] = args else { return Err("Use: drag #12 to #30".into()) };
             let (Some(start @ Target::Id(_)), "to", Some(Target::Id(end))) = (target(a), w.as_str(), target(b))
@@ -579,7 +643,24 @@ impl Line {
             }
             "run" => Step::Run { line: text },
             "web" => Step::Web { what: text },
+            "tool_info" => {
+                let Some(Target::Label(t)) = target else { return Err("Use: tool_info <server>/<tool>".into()); };
+                Step::ToolInfo { target: t.clone() }
+            }
+            "tool" => {
+                let Some(Target::Label(t)) = target else { return Err("Use: tool <server>/<tool> {\"arg\":\"value\"}".into()); };
+                let args: serde_json::Value = if text.trim().is_empty() {
+                    serde_json::json!({})
+                } else {
+                    serde_json::from_str(&text).map_err(|_| "tool arguments must be valid JSON".to_string())?
+                };
+                if !args.is_object() {
+                    return Err("tool arguments must be a JSON object".into());
+                }
+                Step::ToolCall { target: t.clone(), args }
+            }
             "cell" => Step::Cell { at: extra.first().cloned().ok_or("Which cell?")?, text },
+            "edit_range" | "select_range" => Step::TextRange { edit: verb == "edit_range" },
             "sketch" => {
                 let n = |i: usize| extra.get(i).and_then(|s| s.parse().ok()).ok_or("sketch needs x y w h");
                 Step::Sketch { area: [n(0)?, n(1)?, n(2)?, n(3)?], shapes: text }
@@ -600,6 +681,8 @@ impl Line {
 pub struct Splitter {
     buf: String,
 }
+/// The call of a tool, in words, that says nothing which could be done.
+pub fn unreadable(text: &str) -> bool { matches!(calls::read(text, true), Some(Some(all)) if all.iter().any(|l| l.starts_with("invalid_call"))) }
 /// Does the text of this `done "…`, `ask "…`, `say "…`, `fill 4 "…` or `type "…` go on in the next line?
 fn goes_on(line: &str) -> bool {
     let line = line.trim_start_matches(['-', '*', '>', ' ']);
@@ -618,7 +701,8 @@ fn goes_on(line: &str) -> bool {
 /// Some models write their commands as the call of a tool, in words: act(commands=["click 3", "play"]), or as a piece of
 /// JSON, or between tags. The commands that are in such a line; None for a line that is none of that.
 pub fn unwrapped(line: &str) -> Option<Vec<String>> {
-    let t = line.trim();
+    let plain = line.replace("｜DSML｜ ", "").replace("｜DSML｜", "");
+    let t = plain.trim();
     let low = t.to_lowercase();
     let bare = low.trim_matches(|c: char| "()[]{},:=\"' ".contains(c));
     if t.is_empty() || matches!(parse_line(t), Parsed::Line(Ok(_))) { return None; }
@@ -627,7 +711,7 @@ pub fn unwrapped(line: &str) -> Option<Vec<String>> {
     if t.starts_with('<') {
         let Some(end) = t.find('>') else { return None };
         let name = low[1..end].trim_start_matches('/');
-        if !["param", "function", "invoke", "tool", "antml", "commands", "act", "json"].iter().any(|k| name.starts_with(k)) { return None; }
+        if !["param", "function", "invoke", "tool", "calls", "antml", "commands", "act", "json"].iter().any(|k| name.starts_with(k)) { return None; }
         let rest = t[end + 1..].trim();
         let rest = rest.rfind("</").map_or(rest, |i| rest[..i].trim());
         return Some(if rest.is_empty() { vec![] } else { unwrapped(rest).unwrap_or_else(|| vec![rest.into()]) });
@@ -660,6 +744,13 @@ impl Splitter {
         let mut out = vec![];
         let mut from = 0;
         while let Some(i) = self.buf[from..].find('\n').map(|i| from + i) {
+            if let Some(calls) = calls::read(&self.buf[..i], false) {
+                let Some(lines) = calls else { from = i + 1; continue };
+                out.extend(lines);
+                self.buf.drain(..=i);
+                from = 0;
+                continue;
+            }
             if goes_on(&self.buf[..i]) {
                 self.buf.replace_range(i..=i, "\\n");
                 from = i + 2;
@@ -673,6 +764,7 @@ impl Splitter {
     }
     pub fn finish(&mut self) -> Option<String> {
         let mut rest = std::mem::take(&mut self.buf);
+        if let Some(Some(lines)) = calls::read(&rest, true) { return Some(lines.join("\n")); }
         // The reply ended in the middle of its last text: that is all of it.
         if goes_on(&rest) && ["done", "ask", "say"].iter().any(|v| rest.trim_start_matches(['-', '*', '>', ' ']).to_lowercase().starts_with(v)) { rest.push('"'); }
         if let Some(all) = unwrapped(&rest) { rest = all.join("\n"); }
@@ -706,6 +798,7 @@ mod tests {
             ("run \"wc -w \\\"$HOME/My Essay.txt\\\"\"", "wc -w \"$HOME/My Essay.txt\""), ("run \"wc -w \"$HOME/My Essay.txt\"\"", "wc -w \"$HOME/My Essay.txt\""),
             ("run if [ -d ~/x ]; then ls ~/x; fi", "if [ -d ~/x ]; then ls ~/x; fi"), ("run \"ls ~\" # what is there", "ls ~"), ("run \"cd ~/Desktop\\nls\"", "cd ~/Desktop\nls"),
             ("run mdfind \"kind:pdf\" | head -3", "mdfind \"kind:pdf\" | head -3"), ("- run ls 'a [1].txt'", "ls 'a [1].txt'")] { assert_eq!(line(said), meant, "{said}"); }
+        for l in ["run \"df -h / /System\"</｜DSML｜ parameter>", "run df -h / /System</｜DSML｜ parameter>", "run \"df -h / /System\"</parameter>"] { assert!(matches!(parse_line(l), Parsed::Line(Ok(Line::Act { text: Some(t), .. })) if t == "df -h / /System"), "{l}"); }
         for prose in ["Run the search again and pick the first one.", "run it", "Running late", "run"] { assert!(!matches!(parse_line(prose), Parsed::Line(Ok(_))), "{prose}"); }
         let mut s = Splitter::default();
         assert_eq!(s.push("run \"for f in ~/Desktop/*; do\necho x\ndone\"\ndone \"ok\"\n"), ["run \"for f in ~/Desktop/*; do\\necho x\\ndone\"", "done \"ok\""]);
@@ -812,6 +905,17 @@ mod tests {
         assert_eq!(step("fill 4 \"see [1] below]\""), Step::Fill { id: 4, text: "see [1] below]".into() });
         assert_eq!(step("click [12]"), Step::Click { id: 12, expect: None });
         assert!(matches!(parse_line("GOTO a.com"), Parsed::Line(Ok(_))));
+    }
+    #[test]
+    fn what_small_models_write_is_understood() {
+        let at = |x, y, tx, ty| parse(&format!("drag_at {x} {y} to {tx} {ty}")).unwrap().unwrap();
+        for line in ["drag 100 200 to 200 220", "drag (100, 200) to (200, 220)", "drag 100,200 to 200,220"] { assert_eq!(parse(line).unwrap().unwrap(), at(100, 200, 200, 220), "{line}"); }
+        assert!(matches!(parse("drag #12 to #30").unwrap().unwrap(), Line::Act { verb, .. } if verb == "drag") && matches!(parse("drag 12 to 30").unwrap().unwrap(), Line::Act { verb, .. } if verb == "drag"));
+        // Pieces of the marks around a call, after commands that are whole.
+        let mut s = Splitter::default();
+        assert_eq!(s.push("click 3\nfind \"invented\"</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n"), ["click 3", "find \"invented\"</｜DSML｜ parameter>"]);
+        assert!(matches!(parse("find \"invented\"</｜DSML｜ parameter>").unwrap().unwrap(), Line::Act { text: Some(t), .. } if t == "invented"));
+        assert!(unreadable(r#"{"tool_calls":[{"arguments":"{}","name":"click"}]}"#) && !unreadable(r#"{"tool_calls":[{"arguments":"{\"id\":5}","name":"click"}]}"#));
     }
     #[test]
     fn splitter() {

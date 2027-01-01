@@ -26,7 +26,7 @@ With the agent already waiting when the request comes, which is so for two minut
 
 Time of one turn in longer tasks, when everything is connected (December 2026, this Mac, median): Codex with its model for using a computer (`gpt-6.1-terra`, low) 1.4 s, with a larger one (`gpt-6.3-astra`, low) 2.4 s; Claude Code with Haiku 2.5 s; the OpenAI API with `gpt-6-luna` 0.4 to 0.8 s.
 
-Whole tasks: the 17 practice tasks of `tests/practice.rs` (shopping, mail, a form, settings, a board game, in memory only, so without the time a real page needs to load), one after the other, on 27 December 2026. Each was run once per route, so differences of a second mean nothing.
+Whole tasks: the 17 practice tasks of `crates/desktop/src/tests/practice.rs` (shopping, mail, a form, settings, a board game, in memory only, so without the time a real page needs to load), one after the other, on 27 December 2026. Each was run once per route, so differences of a second mean nothing.
 
 | Route | Right | Time per task (mean) | Time per turn |
 |---|---:|---:|---:|

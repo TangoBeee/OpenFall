@@ -271,8 +271,11 @@ fn every_documented_verb_is_in_the_prompt_and_parses() {
         "click_at", "say", "done", "ask", "goto", "open_url", "find", "zoom", "point", "hold", "release"] {
         assert!(crate::agent::SYSTEM.contains(verb), "prompt lacks {verb}");
     }
-    // Only where they work.
-    for verb in ["\nmenu \"", "\nrun \""] { assert_eq!(crate::agent::SYSTEM.contains(verb), cfg!(target_os = "macos"), "{verb}"); }
+    // Both work on every computer; on a phone neither does.
+    for verb in ["menu \"", "\nrun \""] {
+        assert!(crate::agent::SYSTEM.contains(verb), "prompt lacks {verb}");
+        assert!(!crate::agent::PHONE.contains(verb), "{verb}");
+    }
 }
 
 /// A results page: Enter shows a spinner at once and the results a second later. A right-click
@@ -501,7 +504,7 @@ fn a_find_tells_the_model_what_it_found() {
     let prompts = Rc::new(RefCell::new(vec![]));
     let mut model = Script { replies: vec!["find \"Save\"", "done \"ok\""], prompts: prompts.clone() };
     let mut s = Session::new(Box::<Notes>::default(), true);
-    crate::agent::run(&mut s, &Allow, "where is the save button", &mut model).unwrap();
+    crate::agent::run(&mut s, &Allow, "find Save and tell me whether it is enabled", &mut model).unwrap();
     assert!(prompts.borrow()[1].contains("Found: #2 button \"Save\""), "{}", prompts.borrow()[1]);
 }
 
@@ -688,6 +691,7 @@ fn a_limit_per_minute_does_not_end_a_task() {
     assert!(out.ok && out.message.starts_with("Won"), "{}", out.message);
     assert_eq!(fresh.get(), 1);
     let p = prompts.borrow();
+    assert!(p[2].contains("in the middle of it"));
     assert!(p[2].starts_with("Request: sort all of these") && p[2].contains("✓ Click “Move 0”") && p[2].contains("button \"Move 1\""), "{}", p[2]);
 }
 
@@ -1261,16 +1265,16 @@ fn a_form_is_not_done_while_needed_fields_are_empty() {
 }
 
 /// A form with a button for a file, and the window of the system that it opens.
-struct Upload { home: std::path::PathBuf, open: bool, given: Rc<RefCell<Vec<String>>> }
+struct Upload { button: &'static str, home: std::path::PathBuf, open: bool, given: Rc<RefCell<Vec<String>>> }
 impl Desktop for Upload {
     fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
     fn app(&self) -> String { "Firefox — Jobs".into() }
     fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
     fn home(&self) -> Option<std::path::PathBuf> { Some(self.home.clone()) }
     fn resumes(&self, _: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { vec![(self.home.join("Asha 2026.pdf"), "Asha Rao\nasha@mail.example".into())] }
-    fn path_for_window(&mut self, path: &str) -> Result<()> { self.given.borrow_mut().push(path.into()); self.open = false; Ok(()) }
+    fn path_for_window(&mut self, path: &str, _: &std::collections::HashSet<String>, _: &dyn Gate) -> Result<()> { self.given.borrow_mut().push(path.into()); self.open = false; Ok(()) }
     fn read(&mut self) -> Result<Vec<Node>> {
-        let mut all = vec![control("n", "textfield", "Name", "Asha", 60.), control("b", "button", "Upload File", "", 100.)];
+        let mut all = vec![control("n", "textfield", "Name", "Asha", 60.), control("b", "button", self.button, "", 100.)];
         if self.open { all.extend([control("c", "button", "Cancel", "", 300.), control("o", "button", "Open", "", 340.)]); }
         else if let Some(p) = self.given.borrow().last() { all.push(control("f", "text", p.rsplit('/').next().unwrap(), "", 140.)); }
         Ok(all)
@@ -1285,7 +1289,7 @@ fn the_resume_is_known_before_the_first_step_and_given_to_the_form() {
     std::fs::create_dir_all(&home).unwrap();
     for f in ["Asha 2026.pdf", "passport.pdf"] { std::fs::write(home.join(f), "x").unwrap(); }
     let (given, prompts) = (Rc::new(RefCell::new(vec![])), Rc::new(RefCell::new(vec![])));
-    let mut s = Session::new(Box::new(Upload { home: home.clone(), open: false, given: given.clone() }), false);
+    let mut s = Session::new(Box::new(Upload { button: "Upload File", home: home.clone(), open: false, given: given.clone() }), false);
     s.user_request = "fill the job form but dont apply".into();
     let mut model = Script { replies: vec!["fill 2 \"~/passport.pdf\"", "fill 2 \"~/Asha 2026.pdf\"\ndone \"Filled in\"", "done \"Filled in\"", "done \"Filled in\"", "done \"Filled in\""], prompts: prompts.clone() };
     crate::agent::run(&mut s, &Allow, "fill the job form but dont apply", &mut model).unwrap();
@@ -1296,4 +1300,458 @@ fn the_resume_is_known_before_the_first_step_and_given_to_the_form() {
     let given = given.borrow().clone();
     std::fs::remove_dir_all(&home).unwrap();
     assert!(given.len() == 1 && std::path::Path::new(&given[0]).ends_with("Asha 2026.pdf"), "{given:?}");
+}
+
+#[test]
+fn pointing_never_lets_a_model_press_the_target() {
+    for request in ["point at Close", "where is the Close button?", "highlight Close", "circle Close", "show me the Close button"] {
+        let prompts = Rc::new(RefCell::new(vec![]));
+        let mut model = Script { replies: vec!["click_at 40 40\ndone \"ok\""], prompts: prompts.clone() };
+        let state = Rc::new(RefCell::new(CanvasState::default()));
+        let mut s = canvas(&state);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        s.show = Show::recorded(events.clone());
+        let out = crate::agent::run(&mut s, &Allow, request, &mut model);
+        assert!(events.lock().unwrap().iter().any(|(_, event)| event["ev"] == "draw"));
+        assert!(state.borrow().clicks.is_empty() && prompts.borrow().is_empty(), "{request}");
+        assert!(out.unwrap().ok);
+    }
+}
+
+#[test]
+fn editor_needs_evidence_after_each_act() {
+    let prompts = Rc::new(RefCell::new(vec![]));
+    let mut model = Script { replies: vec!["fill 1 \"Moonrise\"\nclick 2\ndone \"Exported\"", "done \"Exported\"", "done \"Exported\"", "done \"Exported\""], prompts: prompts.clone() };
+    let mut s = Session::new(Box::<Notes>::default(), false);
+    let out = crate::agent::run(&mut s, &Allow, "Create a poster with title \"Moonrise\" and pictures and export it", &mut model).unwrap();
+    let p = prompts.borrow();
+    assert!(p[0].contains("template") && p[0].contains("library"));
+    assert!(p[1].contains("✓text") && p[1].contains("·pictures") && !p[1].contains("✓ Click"));
+    assert!(!out.ok && out.message.contains("export"));
+}
+
+#[test]
+fn editor_wall_respects_the_named_tool() {
+    let mut s = Session::new(Box::<Notes>::default(), false);
+    s.observe(None, &Allow).unwrap();
+    s.nodes = vec![Node::new("w", "heading", "Sign in to continue", "")];
+    let open = Step::Open { app: "Free Studio".into() };
+    for fixed in [true, false] {
+        let place = if fixed { s.app_name() } else { "any editor".into() };
+        s.start_editor(&format!("Create a video with music and effects in {place}"));
+        assert!(s.editor_note(true).contains("Wall."));
+        assert_eq!(s.editor_blocked(&open), fixed);
+        assert!(s.editor_blocked(&Step::Key { keys: "enter".into() }));
+    }
+}
+
+#[test]
+fn editor_export_must_settle_and_match() {
+    use crate::platform::files::{Found, Want};
+    struct Studio(usize);
+    impl Desktop for Studio {
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { "Studio".into() }
+        fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
+        fn files(&mut self, _: &Want, _: &dyn Fn() -> bool) -> Vec<Found> {
+            self.0 += 1;
+            if self.0 == 1 { return vec![]; } // initial snapshot in start_editor
+            let i = self.0 - 2;
+            vec![Found { path: if i == 0 { "Other.out" } else { "Dawn.out" }.into(), size: [30, 0, 5, 15, 15, 15][i.min(5)], changed: u64::MAX, ..Default::default() }]
+        }
+    }
+    let mut s = Session::new(Box::new(Studio(0)), false);
+    s.start_editor("Create a video with music and export Dawn.out");
+    s.nodes = vec![Node::new("a","button","Music","")];
+    assert!(s.editor_note(false).contains("·music"));
+    s.nodes.push(Node::new("b","text","Music track","Sunrise"));
+    assert!(s.editor_end(&Allow).unwrap().is_none());
+    assert!(s.editor_note(false).contains("✓export"));
+}
+
+#[test]
+fn picker_waits_for_a_visible_path() {
+    #[derive(Default)]
+    struct Picker { reads: usize, typed: bool, submitted: bool }
+    impl Desktop for Picker {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { "Studio".into() }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn read(&mut self) -> Result<Vec<Node>> {
+            self.reads += 1;
+            let mut page_loc = Node::new("page_loc", "textfield", "Location", "");
+            page_loc.edit = true;
+            let mut cancel = Node::new("c", "button", "Cancel", "");
+            cancel.layer = Some("dialog");
+            let mut open = Node::new("o", "button", "Open", "");
+            open.layer = Some("dialog");
+            let mut nodes = vec![page_loc, cancel, open];
+            if self.reads >= 2 {
+                let mut field = Node::new("p", "textfield", "File name", if self.typed && self.reads >= 4 { "/sample.dat" } else { "" });
+                field.edit = true;
+                field.focused = true;
+                field.layer = Some("dialog");
+                nodes.push(field);
+            }
+            Ok(nodes)
+        }
+        fn perform(&mut self, i: Option<usize>, op: &Op) -> Result<()> {
+            match op {
+                Op::Fill(p) => { assert_eq!(i, Some(3)); assert_eq!(p, "/sample.dat"); self.typed = true; }
+                Op::Click => { assert_eq!(i, Some(2)); assert!(self.reads >= 4); self.submitted = true; }
+                _ => panic!(),
+            }
+            Ok(())
+        }
+    }
+    let mut picker = Picker::default();
+    let had: std::collections::HashSet<String> = ["page_loc".into()].into_iter().collect();
+    struct Waiting;
+    impl Gate for Waiting {
+        fn check(&self) -> Result<()> { Ok(()) }
+        fn ask(&self, _: &str, _: &str) -> Result<()> { panic!() }
+        fn sleep(&self, _: std::time::Duration) -> Result<()> {
+            // Another task can type between the picker appearing and its field updating.
+            std::thread::spawn(|| crate::engine::acting_lock::with_shared(true, || {
+                crate::engine::acting_lock::focus(false).map(drop)
+            })).join().unwrap()
+        }
+    }
+    crate::engine::acting_lock::with_shared(true, || picker.path_for_window("/sample.dat", &had, &Waiting)).unwrap();
+    assert!(picker.submitted);
+}
+
+#[test]
+fn editor_wall_detects_signup_upgrade_and_respects_domain() {
+    let addr = |url: &str| {
+        let mut n = Node::new("addr", "textfield", "Address", url);
+        n.toolbar = true;
+        n.edit = true;
+        n
+    };
+    let open = Step::Open { app: "Free Studio".into() };
+    // app.clipchamp.com -> registrable domain "clipchamp" matches named tool
+    let mut s = Session::new(Box::<Notes>::default(), false);
+    s.start_editor("Create a video with music and effects in Clipchamp");
+    s.nodes = vec![addr("https://app.clipchamp.com/edit"), Node::new("b", "button", "Sign up to continue", "")];
+    assert!(s.editor_note(true).contains("Wall."));
+    assert!(s.editor_blocked(&open));
+
+    // editor.site.com -> "in an editor" does NOT fix the tool, and Upgrade to Pro in value triggers wall
+    let mut s2 = Session::new(Box::<Notes>::default(), false);
+    s2.start_editor("Create a video with music and effects in an editor");
+    s2.nodes = vec![addr("https://editor.site.com/new"), Node::new("d", "dialog", "Export", "Upgrade to Pro")];
+    assert!(s2.editor_note(true).contains("Wall."));
+    assert!(!s2.editor_blocked(&open));
+    assert!(s2.editor_blocked(&Step::Click { id: 1, expect: None }));
+}
+
+#[test]
+fn editor_wall_switches_at_most_twice_covers_public_upload_and_keeps_progress() {
+    let addr = |url: &str| {
+        let mut n = Node::new("addr", "textfield", "Address", url);
+        n.toolbar = true;
+        n.edit = true;
+        n
+    };
+    let goto = Step::Goto { url: "https://other.example/edit".into(), app: None };
+    let mut s = Session::new(Box::<Notes>::default(), false);
+    s.start_editor("Create a video with music and export it in a free web video editor");
+    // Tool 1: user made music progress, then hits a public-upload wall.
+    s.nodes = vec![addr("https://first.example/edit")];
+    let _ = s.editor_note(true);
+    s.nodes.push(Node::new("m", "text", "Audio track", "theme.mp3"));
+    assert!(s.editor_note(false).contains("✓music"));
+    s.nodes.push(Node::new("w1", "dialog", "Export", "Publish publicly to export"));
+    let n1 = s.editor_note(false);
+    assert!(n1.contains("Wall.") && n1.contains("music"), "{n1}");
+    assert!(!s.editor_blocked(&goto));
+    assert!(s.editor_blocked(&Step::Click { id: 1, expect: None }));
+
+    // Switch 1 -> Tool 2: hits an account wall.
+    s.nodes = vec![addr("https://second.example/edit"), Node::new("w2", "heading", "Sign in to continue", "")];
+    let n2 = s.editor_note(false);
+    assert!(n2.contains("Wall."), "{n2}");
+    assert!(!s.editor_blocked(&goto));
+
+    // Switch 2 -> Tool 3: hits a payment wall. At most two changes: now blocked from switching again.
+    s.nodes = vec![addr("https://third.example/edit"), Node::new("w3", "heading", "Payment required", "")];
+    let n3 = s.editor_note(false);
+    assert!(n3.contains("Wall.") && n3.contains("two"), "{n3}");
+    assert!(s.editor_blocked(&goto));
+    assert!(matches!(s.editor_end(&Allow).unwrap(), Some(crate::engine::session::EditorEnd::Fail(_))));
+}
+
+#[test]
+fn editor_wall_ignores_ambient_upgrade_buttons() {
+    let mut s = Session::new(Box::<Notes>::default(), false);
+    s.start_editor("Create a video with music and effects in Notes");
+    s.nodes = vec![
+        Node::new("u1", "button", "Upgrade to Pro", ""),
+        Node::new("u2", "link", "Start free trial", ""),
+        Node::new("u3", "seen", "Unlock with Pro", ""),
+        Node::new("u4", "button", "Choose a plan", ""),
+        Node::new("u5", "link", "Create a free account", ""),
+    ];
+    assert!(!s.editor_note(true).contains("Wall."));
+    assert!(!s.editor_blocked(&Step::Click { id: 1, expect: None }));
+}
+
+#[test]
+fn editor_fails_unverified_non_export_after_retry() {
+    let prompts = Rc::new(RefCell::new(vec![]));
+    let mut model = Script { replies: vec!["fill 1 \"Moonrise\"", "done \"Poster ready\"", "done \"Poster ready\""], prompts: prompts.clone() };
+    let mut s = Session::new(Box::<Notes>::default(), false);
+    let out = crate::agent::run(&mut s, &Allow, "Create a poster with title \"Moonrise\" and pictures", &mut model).unwrap();
+    assert!(!out.ok && out.message.contains("pictures"));
+}
+
+#[test]
+fn editor_resnapshots_before_on_navigation() {
+    let addr = |url: &str| {
+        let mut n = Node::new("addr", "textfield", "Address", url);
+        n.toolbar = true;
+        n.edit = true;
+        n
+    };
+    let mut s = Session::new(Box::<Notes>::default(), false);
+    s.start_editor("Create a 30-second video with music and export it");
+    s.nodes = vec![addr("https://search.example/")];
+    let _ = s.editor_note(true);
+    // Navigate into the editor: landing UI already has a stock clip duration and track label.
+    s.nodes = vec![
+        addr("https://editor.example/new"),
+        Node::new("d", "text", "Duration", "00:30"),
+        Node::new("m", "text", "Audio track", "stock.mp3"),
+    ];
+    let note = s.editor_note(false);
+    assert!(note.contains("·length") && note.contains("·music"), "{note}");
+    // Subsequent edits inside the editor DO verify.
+    s.nodes.push(Node::new("d2", "text", "Timeline duration", "00:30"));
+    s.nodes.push(Node::new("m2", "text", "Audio track", "chosen.mp3"));
+    let note2 = s.editor_note(false);
+    assert!(note2.contains("✓length") && note2.contains("✓music"), "{note2}");
+}
+
+#[test]
+fn editor_export_accepts_single_fresh_file_and_missing_duration_metadata() {
+    use crate::platform::files::{Found, Want};
+    struct Exports { snap: Option<Vec<Found>>, later: Vec<Found> }
+    impl Desktop for Exports {
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { "Studio".into() }
+        fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
+        fn files(&mut self, _: &Want, _: &dyn Fn() -> bool) -> Vec<Found> {
+            if let Some(snap) = self.snap.take() { return snap; }
+            self.later.clone()
+        }
+    }
+    let old = Found { path: "/tmp/old.mp4".into(), size: 100, changed: u64::MAX, ..Default::default() };
+    let proj = Found { path: "/tmp/edit.prproj".into(), size: 200, changed: u64::MAX, ..Default::default() };
+    let mut s = Session::new(Box::new(Exports { snap: Some(vec![old.clone()]), later: vec![old, proj] }), false);
+    s.start_editor("Create a video with music and export old.mp4 and edit.prproj");
+    s.nodes = vec![Node::new("b", "text", "Music track", "Sunrise")];
+    assert!(s.editor_end(&Allow).unwrap().is_some());
+    assert!(s.editor_note(false).contains("·export"));
+
+    // Single newly written file is accepted when request says "export it" without a persistent toast.
+    let unnamed = Found { path: "/tmp/untitled-export.mp4".into(), size: 500, changed: u64::MAX, ..Default::default() };
+    let mut s2 = Session::new(Box::new(Exports { snap: Some(vec![]), later: vec![unnamed] }), false);
+    s2.start_editor("Create a video with music and export it");
+    s2.nodes = vec![Node::new("b", "text", "Music track", "Sunrise")];
+    assert!(s2.editor_end(&Allow).unwrap().is_none());
+    assert!(s2.editor_note(false).contains("✓export"));
+
+    // When length() returns None, export still succeeds if length was verified in the editor,
+    // and still retries for missing length if length was not verified.
+    let fresh = Found { path: "/tmp/nonexistent-openfall-export-check.mp4".into(), size: 500, changed: u64::MAX, ..Default::default() };
+    let mut s3 = Session::new(Box::new(Exports { snap: Some(vec![]), later: vec![fresh.clone()] }), false);
+    s3.start_editor("Create a 30-second video and export nonexistent-openfall-export-check.mp4");
+    assert!(s3.editor_end(&Allow).unwrap().is_some());
+    let note3 = s3.editor_note(false);
+    assert!(note3.contains("✓export") && note3.contains("·length"), "{note3}");
+
+    let mut s4 = Session::new(Box::new(Exports { snap: Some(vec![]), later: vec![fresh] }), false);
+    s4.start_editor("Create a 30-second video and export nonexistent-openfall-export-check.mp4");
+    s4.nodes = vec![Node::new("d", "text", "Duration", "00:30")];
+    assert!(s4.editor_end(&Allow).unwrap().is_none());
+}
+
+#[test]
+fn upload_sends_escape_twice_when_sheet_and_picker_stay_open() {
+    struct FailPicker { home: std::path::PathBuf, layers_open: usize, escapes: Rc<RefCell<usize>> }
+    impl Desktop for FailPicker {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { "Browser".into() }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn home(&self) -> Option<std::path::PathBuf> { Some(self.home.clone()) }
+        fn path_for_window(&mut self, _: &str, _: &std::collections::HashSet<String>, _: &dyn Gate) -> Result<()> {
+            self.layers_open = 2; // Go-to-Folder sheet over NSOpenPanel
+            Err("Picker failed".into())
+        }
+        fn read(&mut self) -> Result<Vec<Node>> {
+            let mut all = vec![control("b", "button", "Upload File", "", 100.)];
+            if self.layers_open > 0 { all.extend([control("c", "button", "Cancel", "", 300.), control("o", "button", "Open", "", 340.)]); }
+            Ok(all)
+        }
+        fn perform(&mut self, i: Option<usize>, op: &Op) -> Result<()> {
+            match op {
+                Op::Click if i == Some(0) => self.layers_open = 1,
+                Op::Key(k) if k == "escape" => {
+                    *self.escapes.borrow_mut() += 1;
+                    self.layers_open = self.layers_open.saturating_sub(1);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+    let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/esc-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("report.pdf"), "x").unwrap();
+    let escapes = Rc::new(RefCell::new(0));
+    let mut s = Session::new(Box::new(FailPicker { home: home.clone(), layers_open: 0, escapes: escapes.clone() }), false);
+    s.user_request = "upload report.pdf".into();
+    s.observe(None, &Allow).unwrap();
+    let res = s.run(&Step::Fill { id: 1, text: "~/report.pdf".into() }, &Allow);
+    std::fs::remove_dir_all(home).unwrap();
+    assert!(res.is_err());
+    assert_eq!(*escapes.borrow(), 2);
+}
+
+#[test]
+fn editor_import_uses_only_the_named_asset() {
+    let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/import-{}", std::process::id()));
+    std::fs::create_dir(&home).unwrap();
+    for f in ["Sunset.dat", "Other.dat"] { std::fs::write(home.join(f), "x").unwrap(); }
+    let given = Rc::new(RefCell::new(vec![]));
+    let mut s = Session::new(Box::new(Upload { button: "Import", home: home.clone(), open: false, given: given.clone() }), false);
+    let request = "Create a poster with pictures and text and import Sunset.dat";
+    s.user_request = request.into();
+    s.observe(None, &Allow).unwrap();
+    s.start_editor(request);
+    let fill = |name: &str| Step::Fill { id: 2, text: format!("~/{name}") };
+    assert!(s.run(&fill("Other.dat"), &Allow).is_err());
+    assert!(given.borrow().is_empty());
+    let result = s.run(&fill("Sunset.dat"), &Allow);
+    std::fs::remove_dir_all(home).unwrap();
+    assert_eq!(result.unwrap()["verified"], true);
+    assert_eq!(given.borrow().len(), 1);
+}
+
+#[test]
+fn long_task_turns() {
+    use crate::providers::{Model, failure};
+    use std::{cell::Cell, time::Duration};
+    struct Clock(Cell<u64>, Cell<bool>);
+    impl Gate for Clock {
+        fn check(&self) -> Result<()> { Ok(()) }
+        fn ask(&self, _: &str, _: &str) -> Result<()> { Err("Unexpected consent".into()) }
+        fn sleep(&self, d: Duration) -> Result<()> {
+            if d.as_secs() >= 60 { self.0.set(self.0.get() + d.as_secs()); }
+            Ok(())
+        }
+        fn added(&self) -> Vec<String> {
+            if self.0.get() > 0 && !self.1.replace(true) { vec!["Use blue now".into()] } else { vec![] }
+        }
+    }
+    #[derive(Default)]
+    struct Counter { step: usize, limited: bool, context: String, counts: Vec<usize> }
+    impl Model for Counter {
+        fn label(&self) -> String { "counter".into() }
+        fn fresh(&mut self) -> Result<bool> { self.context.clear(); Ok(true) }
+        fn turn(&mut self, prompt: &str, _: &dyn Gate, emit: &mut dyn FnMut(&str) -> bool) -> Result<String> {
+            if self.step == 250 && !self.limited {
+                self.limited = true;
+                failure::record(Some(failure::of("x", 429, "", "", Some(7200))));
+                return Err("Busy".into());
+            }
+            self.context.push_str(prompt);
+            self.step += 1;
+            assert!(self.context.contains("never save"));
+            if self.step > 252 { assert!(self.context.contains("Use blue now")); }
+            if matches!(self.step, 10 | 500) {
+                self.counts.push(self.context.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).count()
+                    + self.context.chars().filter(|c| !c.is_alphanumeric() && !c.is_whitespace()).count());
+            }
+            assert!(self.step <= 501);
+            let color = if self.context.contains("Use blue now") { "blue" } else { "red" };
+            let reply = if self.step == 501 { "done \"Finished\"\n".into() } else { format!("fill 1 \"{color} {}\"\n", self.step) };
+            emit(&reply);
+            self.context.push_str(&reply);
+            Ok(reply)
+        }
+    }
+    let mut session = Session::new(Box::<Notes>::default(), true);
+    let clock = Clock(Cell::new(0), Cell::new(false));
+    let mut model = Counter::default();
+    let out = crate::agent::run(&mut session, &clock, "Count to 500 in the note in red, never save", &mut model).unwrap();
+    assert!(out.ok && out.message.contains("500 steps verified"), "{}", out.message);
+    assert_eq!(clock.0.get(), 7200);
+    let n = model.counts;
+    eprintln!("Context tokens at steps 10 and 500: {n:?}");
+    assert!(n[0].abs_diff(n[1]) * 5 <= n[0]);
+}
+
+#[test]
+fn a_slow_upload_needs_more_than_the_old_button_or_a_similar_file() {
+    struct Form(usize);
+    impl Desktop for Form {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { "Forms".into() }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn home(&self) -> Option<std::path::PathBuf> { Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/form-{}", std::process::id()))) }
+        fn read(&mut self) -> Result<Vec<Node>> {
+            let mut nodes = vec![control("b", "button", "Upload portfolio", "", 50.)];
+            if self.0 > 0 {
+                self.0 += 1;
+                nodes.push(control("f", "text", if self.0 < 4 { "portfolio-old.pdf" } else { "portfolio.pdf" }, "", 90.));
+            }
+            Ok(nodes)
+        }
+        fn upload_file(&mut self, _: usize, _: &std::path::Path) -> Result<bool> { self.0 = 1; Ok(true) }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { panic!() }
+    }
+    let home = Form(0).home().unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let path = home.join("portfolio.pdf");
+    std::fs::write(&path, "sample").unwrap();
+    let mut s = Session::new(Box::new(Form(0)), false);
+    s.user_request = "upload portfolio.pdf".into();
+    s.observe(None, &Allow).unwrap();
+    let result = s.run(&Step::Fill { id: 1, text: "~/portfolio.pdf".into() }, &Allow);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(home).unwrap();
+    assert_eq!(result.unwrap()["verified"], true);
+    assert!(s.rows().join(" ").contains("portfolio.pdf"));
+}
+
+#[test]
+fn a_save_sheet_replaced_after_folder_selection_takes_the_name() {
+    struct Save(bool, String);
+    impl Desktop for Save {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { "Studio".into() }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn instance(&self) -> Result<Option<crate::platform::Identity>> {
+            Ok(Some(crate::platform::Identity::new(1, 1, "Studio".into(), self.0.to_string())))
+        }
+        fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![control("n", "textfield", "Save As", &self.1, 60.)]) }
+        fn file_field(&self, _: usize, path: bool) -> bool { !path }
+        fn rebind(&mut self) -> Result<()> { Ok(()) }
+        fn save_folder(&mut self, _: &str, _: &dyn Gate) -> Result<bool> { self.0 = true; Ok(true) }
+        fn perform(&mut self, _: Option<usize>, op: &Op) -> Result<()> {
+            if let Op::Fill(t) = op { assert_eq!(t, "drawing.pdf"); self.1 = t.clone(); }
+            Ok(())
+        }
+    }
+    let mut s = Session::new(Box::new(Save(false, String::new())), false);
+    s.user_request = "save drawing.pdf".into();
+    s.observe(None, &Allow).unwrap();
+    let text = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target").join("drawing.pdf").display().to_string();
+    assert_eq!(s.run(&Step::Fill { id: 1, text }, &Allow).unwrap()["verified"], true);
 }

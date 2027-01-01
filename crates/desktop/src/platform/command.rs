@@ -34,7 +34,7 @@ fn keep(from: Option<impl Read + Send + 'static>, most: usize) -> thread::JoinHa
 }
 /// It and all that it started.
 fn end(child: &mut Child) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
     let _ = child.kill();
     let _ = child.wait();
@@ -46,7 +46,7 @@ pub fn run(c: &mut Command, time: Duration, most: usize, stop: &dyn Fn() -> bool
 
 /// The same with a few words for it to read. Who looks at the list of all programs does not see those.
 pub fn run_on(c: &mut Command, input: &[u8], time: Duration, most: usize, stop: &dyn Fn() -> bool) -> io::Result<Ran> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     std::os::unix::process::CommandExt::process_group(c, 0);
     let mut child = c.stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     if let Some(mut to) = child.stdin.take() { let _ = to.write_all(input); }

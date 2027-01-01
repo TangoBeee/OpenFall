@@ -1,6 +1,9 @@
 //! One foreground session. stdin accepts one JSON command per line, e.g.
 //! {"op":"list"}, {"op":"fill","id":"…","value":"…"} or {"op":"click","id":"…"}.
 //! Select uses the option value, check uses a boolean. EOF closes the profile.
+pub(crate) mod background;
+pub(crate) mod bridge;
+pub(crate) mod ext;
 pub(crate) mod session;
 pub(crate) mod web;
 pub(crate) mod hybrid;
@@ -52,7 +55,7 @@ fn rows(mut data: Value) -> Result<Value> {
     Ok(data)
 }
 
-fn decode(data: &str) -> Result<Vec<u8>> {
+pub(crate) fn decode(data: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let (mut bits, mut count) = (0u32, 0);
     for c in data.trim_end_matches('=').bytes() {

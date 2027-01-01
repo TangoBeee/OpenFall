@@ -79,20 +79,28 @@ pub fn said_to(line: &str) -> Option<bool> {
 
 /// The agent says that they were for it: from here on this is a request like any other. What code does by itself
 /// with such words, and had left alone until now, is done: the answer to it, if that is all of it.
-pub(super) fn taken(session: &mut crate::engine::session::Session) -> Option<String> {
+pub(super) fn taken(session: &mut crate::engine::session::Session, gate: &dyn crate::engine::session::Gate) -> Result<Option<String>, String> {
     session.doubted = false;
     super::diary::meant();
     crate::ui::show::meant();
+    if session.show_only() || session.coaching() { return Ok(None); }
     let said = session.user_request.clone();
     if session.mode == crate::engine::session::Mode::Run && !session.demo {
-        if let Some(told) = session.later.command(&said, chrono::Local::now()) { return Some(told); }
+        if let Some(told) = super::later::control(session, gate, &said, |_| None)? { return Ok(Some(told)); }
+        if session.starts.on() {
+            if let Some(told) = session.later.command_with_ticket(&said, chrono::Local::now(), &mut session.ticket)? { return Ok(Some(told)); }
+        }
     }
-    if let Some(told) = session.memory.command(&said) { return Some(told); }
-    session.memory.notice(&said);
+    if !session.private_task {
+        if let Some(told) = session.memory.command_with_ticket(&said, &mut session.ticket)? { return Ok(Some(told)); }
+        if !session.memory.notice_with_ticket(&said, &mut session.ticket)? {
+            session.memory.corrected_with_ticket(&said, &mut session.ticket)?;
+        }
+    }
     if super::opening::refuses(&said) {
-        if let Some((wish, _)) = session.history.last_request().and_then(super::opening::wish) { session.memory.not_that(&wish.name()); }
+        if let Some((wish, _)) = session.history.last_request().and_then(super::opening::wish) { session.memory.not_that(&wish.name(), &mut session.ticket)?; }
     }
-    None
+    Ok(None)
 }
 
 /// "Nothing to do.": what a model says about words that were not meant for it.
@@ -274,4 +282,19 @@ mod tests {
         grow(&mut all, "open Slack\nsend hi to Ana", "and Ben", &[]);
         assert_eq!(all, ["open Slack\nsend hi to Anya\nand Ben"]);
     }
+    #[test]
+    fn private_task_never_saves_memory_command() {
+        let mut s = crate::engine::session::Session::new(Box::<crate::platform::Notes>::default(), false);
+        s.private_task = true;
+        s.user_request = "remember that I like cedar".into();
+        assert_eq!(taken(&mut s, &crate::mcp::Control::default()).unwrap(), None);
+        assert!(s.memory.facts().is_empty());
+    }
+}
+
+// Compare what would happen, even when the words differ. A second distinct match needs judgment.
+pub(crate) fn agree<K: PartialEq, T>(best: &mut Option<(K, T)>, key: K, value: T) -> bool {
+    if let Some((old, _)) = best { return *old == key; }
+    *best = Some((key, value));
+    true
 }

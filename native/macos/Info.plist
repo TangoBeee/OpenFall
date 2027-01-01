@@ -10,7 +10,7 @@
 <key>CFBundleVersion</key><string>3</string>
 <key>CFBundleShortVersionString</key><string>0.3.0</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>NSMicrophoneUsageDescription</key><string>Hear what you ask for, from when you click the microphone until you click it again.</string>
+<key>NSMicrophoneUsageDescription</key><string>Hear your requests while the microphone is on. Say “stop listening” to turn it off.</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>Turn speech into text on this Mac.</string>
 <key>NSDesktopFolderUsageDescription</key><string>So Openfall can find, open and sort the files you ask for.</string>
 <key>NSDocumentsFolderUsageDescription</key><string>So Openfall can find, open and sort the files you ask for.</string>

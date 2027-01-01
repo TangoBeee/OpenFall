@@ -211,8 +211,8 @@ final class Island: NSView {
   /// Nothing to do, at work, waiting for the person, or only on the watch for something that is still to come.
   enum Mood { case rests, works, waits, watches }
   static let height: CGFloat = 36, most: CGFloat = 440
-  /// The person wants fewer movements: things fade instead.
-  static var still = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+  /// The person wants fewer movements, or Low Power Mode is on: things fade instead.
+  static var still = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled }
   /// As wide as what it shows. In steps, so that a number that changes does not make it tremble.
   static func width(_ form: Form, text: CGFloat = 0) -> CGFloat {
     switch form {
@@ -223,6 +223,38 @@ final class Island: NSView {
   }
 
   let mark = Mark(), field = Entry(), mic = Knob(), shut = Shut()
+  let recordMark = Control(title: "", target: nil, action: nil)
+  private var watchMark: NSView?
+  var watching: Bool {
+    get { watchMark != nil }
+    set {
+      guard newValue != watching else { return }
+      guard newValue else { watchMark?.removeFromSuperview(); watchMark = nil; return }
+      let dot = NSView(frame: NSRect(x: 13, y: 3, width: 4, height: 4))
+      dot.wantsLayer = true
+      dot.layer?.backgroundColor = NSColor.leaf.cgColor
+      dot.layer?.cornerRadius = 2
+      dot.toolTip = "Automatic tasks waiting"
+      body.addSubview(dot)
+      watchMark = dot
+    }
+  }
+  private let meter = NSView()
+  private let modeTag = NSTextField(labelWithString: "")
+  private(set) var runMode = ""
+  private var modeGap: CGFloat { modeTag.isHidden ? 0 : ceil(modeTag.intrinsicContentSize.width) + 6 }
+  func typingLevel(_ level: Double) { meter.frame.size.width = Self.still() ? 14 : 4 + 18 * level }
+  func dictating(_ on: Bool) {
+    guard meter.isHidden == on else { return }
+    if on { near(false) }
+    mark.isHidden = on
+    mic.isHidden = on
+    watchMark?.isHidden = on
+    modeTag.isHidden = on || runMode.isEmpty
+    meter.isHidden = !on
+    line.lineBreakMode = on ? .byTruncatingHead : .byTruncatingTail
+    if !on { line.stringValue = "" }
+  }
   private let rim = Rim(), bolt = NSImageView()
   private let body = NSView(), middle = NSView(), line = NSTextField(labelWithString: "")
   /// The click between its buttons, and the pointer leaving it.
@@ -269,7 +301,19 @@ final class Island: NSView {
     (field.cell as? NSTextFieldCell)?.sendsActionOnEndEditing = false
     field.setAccessibilityLabel("Ask Openfall to control your computer")
     addSubview(body)
-    for view in [middle, bolt, mark, mic] { body.addSubview(view) }
+    meter.wantsLayer = true
+    meter.layer?.backgroundColor = NSColor.white.cgColor
+    meter.frame = NSRect(x: 11, y: 17, width: 4, height: 2)
+    meter.isHidden = true
+    modeTag.font = .systemFont(ofSize: 10, weight: .semibold)
+    modeTag.isHidden = true
+    for view in [middle, bolt, mark, modeTag, mic, meter, recordMark] { body.addSubview(view) }
+    recordMark.isBordered = false
+    recordMark.contentTintColor = .systemRed
+    recordMark.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+    recordMark.toolTip = "Stop screen recording"
+    recordMark.setAccessibilityLabel("Stop screen recording")
+    recordMark.isHidden = true
     // On top of it and not in it: the round end would cut off its corner.
     addSubview(shut)
     for view in [line, field] { view.isHidden = true; middle.addSubview(view) }
@@ -283,7 +327,7 @@ final class Island: NSView {
   override func hitTest(_ point: NSPoint) -> NSView? {
     guard let hit = super.hitTest(point), hit !== self else { return nil }
     // Words that are being heard stand in the field too: a click on them opens it.
-    return hit === mark || hit === mic || hit === shut && close || field.currentEditor() != nil && hit.isDescendant(of: field) ? hit : self
+    return hit === mark || hit === mic || hit === recordMark || hit === shut && close || field.currentEditor() != nil && hit.isDescendant(of: field) ? hit : self
   }
   override func mouseDown(with event: NSEvent) { onPress() }
   override func mouseEntered(with event: NSEvent) { near(true) }
@@ -347,14 +391,39 @@ final class Island: NSView {
     if !Self.still() { bolt.layer?.add(Spring.grow(bolt.bounds.size, from: CGPoint(x: 0.5, y: 0.5), by: 0.3), forKey: "pop") }
   }
 
+  func wear(mode: String) {
+    let next = (mode == "preview" || mode == "guide") ? mode : ""
+    guard next != runMode else { return }
+    runMode = next
+    let label = next == "preview" ? "Preview" : next == "guide" ? "Guide" : ""
+    modeTag.stringValue = label
+    modeTag.textColor = next == "preview" ? .amber : .leaf
+    modeTag.isHidden = label.isEmpty || !meter.isHidden
+    arrange(in: width)
+  }
+
   /// Shows this, with the middle of its upper edge at `top`. Under the pointer it only gets wider:
   /// the stop button must not run away from a click.
-  func take(_ next: Form, _ text: String, top at: NSPoint, pointer: NSPoint) {
+  func take(_ next: Form, _ text: String, top at: NSPoint, pointer: NSPoint, jobs: [Work] = []) {
     guard let window else { return }
     let was = form, said = line.stringValue
     form = next
-    if next == .line { line.stringValue = text }
-    var wide = Self.width(next, text: line.intrinsicContentSize.width)
+    if next == .line {
+      line.stringValue = text
+      if jobs.count > 1 {
+        let styled = NSMutableAttributedString(string: text, attributes: [.foregroundColor: NSColor.ivory, .font: NSFont.systemFont(ofSize: 13, weight: .medium)])
+        var start = 0
+        for job in jobs {
+          let length = (job.shortLabel as NSString).length + 2
+          guard start + length <= styled.length else { break }
+          styled.addAttribute(.foregroundColor, value: job.tint, range: NSRange(location:start,length:length))
+          start += length + 2
+        }
+        line.attributedStringValue = styled
+      }
+    }
+    let gap = modeGap
+    var wide = Self.width(next, text: line.intrinsicContentSize.width) + recordingRoom + (next == .open ? 0 : gap)
     if was != .open, next != .open, window.isVisible, window.frame.contains(pointer) { wide = max(wide, width) }
     if next != was {
       line.isHidden = next != .line
@@ -371,7 +440,10 @@ final class Island: NSView {
     }
     // Its edge may have moved away from a pointer that stands still.
     defer { if close, !window.isVisible || !NSRect(x: at.x - wide / 2, y: at.y - Self.height, width: wide, height: Self.height).contains(pointer) { near(false) } }
-    guard wide != width || at != top else { return }
+    guard wide != width || at != top else {
+      if middle.frame.width != max(0, width - 72 - recordingRoom - gap) { arrange(in: window.frame.width) }
+      return
+    }
     let moves = window.isVisible && at == top && !Self.still()
     // Whoever is at it already does not wait for the bird.
     if opensIn > 0 { for view in [body, mic, middle, bolt] { view.layer?.removeAnimation(forKey: "appear") } }
@@ -404,16 +476,22 @@ final class Island: NSView {
       arrange(in: room)
     }
   }
+  private var recordingRoom: CGFloat { recordMark.isHidden ? 0 : 55 }
   private func arrange(in room: CGFloat) {
+    let tagW: CGFloat = modeTag.isHidden ? 0 : ceil(modeTag.intrinsicContentSize.width)
+    let gap: CGFloat = tagW > 0 ? tagW + 6 : 0
     body.frame = NSRect(x: (room - width) / 2, y: 0, width: width, height: Self.height)
     rim.fit(width)
-    bolt.frame = NSRect(x: width / 2 - 7, y: 11, width: 14, height: 14)
+    bolt.frame = NSRect(x: tagW > 0 ? width - 48 - recordingRoom : width / 2 - 7, y: 11, width: 14, height: 14)
     mark.frame = NSRect(x: 4, y: 4, width: 28, height: 28)
+    modeTag.frame = NSRect(x: 34, y: 12, width: tagW, height: 13)
     shut.frame = NSRect(x: body.frame.minX, y: Self.height - Shut.size, width: Shut.size, height: Shut.size)
     mic.frame = NSRect(x: width - 32, y: 4, width: 28, height: 28)
-    middle.frame = NSRect(x: 36, y: 0, width: width - 72, height: Self.height)
-    line.frame = NSRect(x: 0, y: 10, width: width - 78, height: 16)
-    field.frame = NSRect(x: 0, y: 7, width: width - 76, height: 20)
+    recordMark.frame = NSRect(x: width - 86, y: 4, width: 52, height: 28)
+    let free = width - 72 - recordingRoom - gap
+    middle.frame = NSRect(x: 36 + gap, y: 0, width: max(0, free), height: Self.height)
+    line.frame = NSRect(x: 0, y: 10, width: max(0, free - 6), height: 16)
+    field.frame = NSRect(x: 0, y: 7, width: max(0, free - 4), height: 20)
   }
   /// From the width it had to the new one: the body, what is in it, and the button at its end.
   private func stretch(in room: CGFloat, after delay: Double = 0) {
@@ -423,12 +501,14 @@ final class Island: NSView {
     }
     // The layer of a view is placed by the corner it calls its anchor.
     func edge(_ view: NSView) -> CGFloat { view.layer?.anchorPoint.x ?? 0 }
+    let gap = modeGap
     move(body.layer, "bounds.size.width") { $0 }
     move(body.layer, "position.x") { [a = edge(body)] in (room - $0) / 2 + a * $0 }
-    move(middle.layer, "bounds.size.width") { max(0, $0 - 72) }
-    move(middle.layer, "position.x") { [a = edge(middle)] in 36 + a * max(0, $0 - 72) }
+    move(middle.layer, "bounds.size.width") { max(0, $0 - 72 - recordingRoom - gap) }
+    move(recordMark.layer, "position.x") { if recordMark.isHidden { return 0 }; return $0 - 60 }
+    move(middle.layer, "position.x") { [a = edge(middle)] in 36 + gap + a * max(0, $0 - 72 - recordingRoom - gap) }
     move(mic.layer, "position.x") { [a = edge(mic)] in $0 - 32 + a * 28 }
-    move(bolt.layer, "position.x") { [a = edge(bolt)] in $0 / 2 - 7 + a * 14 }
+    move(bolt.layer, "position.x") { [a = edge(bolt)] in (gap > 0 ? $0 - 48 - recordingRoom : $0 / 2 - 7) + a * 14 }
     move(shut.layer, "position.x") { [a = edge(shut)] in (room - $0) / 2 + a * Shut.size }
     for part in rim.parts { move(part, "bounds.size.width") { $0 } }
   }
@@ -473,10 +553,11 @@ extension Composer {
   /// A task, a picture of the screen or a live conversation is under way.
   var works: Bool { run != nil || captureID != nil || live != nil }
   /// Most things are done before anybody could read what they were.
-  static let short = 2.0
+  static let short = 0.85
   /// What it does now, or what it has to say while it waits. Resting and listening need no words, nor
   /// does a task that has only begun.
   var line: String {
+    if let taskLine { return taskLine }
     let text = field.placeholderAttributedString?.string ?? ""
     // Until it is known that they were for it, the words themselves stand there.
     if works { return filler && ProcessInfo.processInfo.systemUptime - started < Self.short * (doubted ? 3 : 1) ? (doubted && !cancelled ? Self.quoted(lastText) : "") : text }
@@ -488,10 +569,16 @@ extension Composer {
     guard let screen = barScreen else { return }
     // Below the menu bar; where that hides itself, below the camera.
     let top = min(screen.visibleFrame.maxY, screen.frame.maxY - screen.safeAreaInsets.top) - 6
+    if let typingLine {
+      panel.ignoresMouseEvents = !typing && island.recordMark.isHidden
+      island.take(typing ? .open : .line, typingLine, top: NSPoint(x: screen.visibleFrame.midX.rounded(), y: top), pointer: .zero)
+      return
+    }
     let line = line
     island.wear(auto: autoWorks && live == nil)
+    island.wear(mode: runMode)
     island.take(typing || heardAt > 0 && !works ? .open : line.isEmpty ? .small : .line, line,
-                top: NSPoint(x: screen.visibleFrame.midX.rounded(), y: top), pointer: Self.pointer())
+                top: NSPoint(x: screen.visibleFrame.midX.rounded(), y: top), pointer: Self.pointer(), jobs: running)
     if works { island.mark.untick() }
     island.be(!works || !panel.isVisible ? .rests : waits ? .waits : watches ? .watches : .works)
   }
@@ -509,7 +596,9 @@ extension Composer {
     layout()
     _ = ghost.panel
   }
-  /// Opens the field with the cursor in it. While a task runs there is nothing to type into.
+  // The field stays enabled for a second request by clicking the body of the island.
+  var runningWithoutInput: Bool { run != nil && asking == nil && !typing && field.stringValue.isEmpty }
+  /// Opens the field with the cursor in it.
   func startTyping() {
     guard field.isEnabled else { return }
     typing = true
@@ -529,7 +618,7 @@ extension Composer {
     if panel.isKeyWindow { panel.resignKey() }
     layout()
   }
-  @objc func pressMark() { if typing { stopTyping() } else if !takesUp() { startTyping() } }
+  @objc func pressMark() { if !takesUp() && !runningWithoutInput { if typing { stopTyping() } else { startTyping() } } }
   /// The person went on somewhere else: an empty field closes, a half-written request stays.
   func windowDidResignKey(_ notification: Notification) {
     if notification.object as? NSWindow === panel, field.stringValue.isEmpty, !recording { stopTyping() }
@@ -537,6 +626,7 @@ extension Composer {
 
   /// Out of sight and nothing more: a running task goes on, listening goes on, and replies still come.
   func hide() {
+    if screenRecordingSince != nil { stopTyping(); return }
     vanish()
     stopTyping()
     notice.close()
@@ -549,6 +639,8 @@ extension Composer {
     guard panel.isVisible else { return }
     ghost.fold(island.picture(), panel.frame, flies: flies)
     panel.orderOut(nil)
+    shortcutScreen = nil
+    if shortcutHint && !works { rest() }
   }
   /// On the screen again, also for clicks and typing at once. At a start the bird flies in first, from here.
   func unhide(from start: NSPoint? = nil) {
@@ -558,8 +650,44 @@ extension Composer {
     ghost.clear()
     island.arrive(after: start.map { Island.still() ? 0 : ghost.fly(from: $0, to: nest) } ?? 0)
     bubble.untuck()
+    if !away, let (path, message) = screenRecordingNotice {
+      screenRecordingNotice = nil
+      showRecording(path, message)
+    }
   }
   /// The middle of the island, and a place in the sky from where the bird comes.
   var nest: NSPoint { NSPoint(x: panel.frame.midX, y: panel.frame.midY) }
   var sky: NSPoint { NSPoint(x: nest.x - 430, y: nest.y - 30) }
+}
+
+extension Composer {
+  func showTyping(_ text: String) {
+    #if !CHECK_UI
+    typingHide?.cancel()
+    if typingLine == nil {
+      typingRaised = !panel.isVisible
+      island.dictating(true)
+    }
+    typingLine = text
+    layout()
+    if !panel.isVisible { panel.orderFrontRegardless(); island.arrive() }
+    #endif
+  }
+  func flashTyping(_ text: String) { showTyping(text); hideTypingSoon() }
+  func hideTypingSoon() {
+    typingHide?.cancel()
+    let hide = DispatchWorkItem { [weak self] in self?.clearTypingLine() }
+    typingHide = hide
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: hide)
+  }
+  func clearTypingLine() {
+    typingHide?.cancel()
+    typingHide = nil
+    guard typingLine != nil else { return }
+    typingLine = nil
+    if typingRaised && !typing && island.recordMark.isHidden { panel.orderOut(nil) }
+    panel.ignoresMouseEvents = false
+    island.dictating(false)
+    layout()
+  }
 }

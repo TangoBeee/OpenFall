@@ -8,5 +8,6 @@ app="$mount/Openfall.app"
 codesign --verify --deep --strict "$app"
 for bin in OpenfallUI openfall openfall-runner openfall-tools openfall-review openfall-overlay; do
   test -x "$app/Contents/MacOS/$bin"
-  lipo "$app/Contents/MacOS/$bin" -verify_arch arm64 x86_64
+  # shellcheck disable=SC2086
+  lipo "$app/Contents/MacOS/$bin" -verify_arch ${MAC_ARCHS:-arm64 x86_64}
 done

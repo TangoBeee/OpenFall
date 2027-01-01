@@ -192,10 +192,23 @@ fn locale() -> &'static str {
         #[cfg(target_os = "macos")]
         return std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleLocale"]).stderr(std::process::Stdio::null())
             .output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).unwrap_or_default();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            use windows::Win32::Globalization::{GetUserDefaultGeoName, GetUserDefaultLocaleName};
+            let words = |buf: &[u16], n: i32| String::from_utf16_lossy(&buf[..(n.max(1) as usize - 1).min(buf.len())]);
+            let (mut name, mut place) = ([0u16; 85], [0u16; 16]);
+            // The region is a setting of its own there: English as in America, and a home in India.
+            let (n, p) = unsafe { (GetUserDefaultLocaleName(&mut name), GetUserDefaultGeoName(&mut place)) };
+            let (name, place) = (words(&name, n), words(&place, p));
+            return if place.len() == 2 { format!("{name}@rg={place}zzzz") } else { name };
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         return std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).unwrap_or_default();
     })
 }
+
+/// Is this computer set to English?
+pub fn english() -> bool { matches!(locale().split(['_', '-', '.', '@']).next(), Some("en" | "C" | "POSIX" | "")) }
 
 /// The person's country, two lowercase letters: the region they chose, or where the clock is
 /// set when that is the factory setting. Read from this computer; nothing is looked up online.
@@ -269,10 +282,24 @@ pub fn named(text: &str) -> Vec<String> {
     (1..=3).flat_map(|n| words.windows(n).filter_map(|w| known(&w.concat())).collect::<Vec<_>>()).collect()
 }
 
+/// The site something is to be looked up on: "find it on Wikipedia", and not "the news on Tesla".
+pub fn looked_up_on(request: &str) -> Option<String> {
+    let text = request.to_ascii_lowercase();
+    let words: Vec<&str> = text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    (1..words.len()).filter(|i| matches!(words[i - 1], "on" | "from"))
+        .filter(|i| *i < 2 || !matches!(words[i - 2], "news" | "info" | "information" | "update" | "updates" | "latest" | "opinion" | "opinions" | "review" | "reviews" | "report" | "facts" | "data" | "article" | "articles" | "video" | "videos"))
+        .find_map(|i| (1..=3).rev().filter_map(|n| words.get(i..i + n)).find_map(|w| known(&w.concat())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_site_to_look_on() {
+        for r in ["look up the population of Malta on Wikipedia and write it down", "get it from wikipedia"] { assert_eq!(looked_up_on(r).as_deref(), Some("wikipedia.org"), "{r}"); }
+        for r in ["what is the news on Netflix", "how much is Netflix", "write it on the page", "wikipedia"] { assert_eq!(looked_up_on(r), None, "{r}"); }
+    }
     #[test]
     fn urls() {
         let u = normalize_url("https://Rust-Lang.org/learn?x=1#a").unwrap();

@@ -7,7 +7,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     path::Path,
-    time::SystemTime,
 };
 
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
@@ -17,9 +16,16 @@ pub struct Request {
     cached: u64,
     writes: u64,
     usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported: Option<f64>,
+    #[serde(default)]
+    api: bool,
 }
 
 impl Request {
+    #[cfg(test)]
+    pub(super) fn priced(reported: Option<f64>) -> Self { Self { usd: reported, reported, api: true, ..Default::default() } }
+
     /// Merge cumulative snapshots, including the separate message start and delta.
     pub fn observe(&mut self, event: &Value) {
         let g = &event["usageMetadata"];
@@ -28,6 +34,7 @@ impl Request {
             self.cached = g["cachedContentTokenCount"].as_u64().unwrap_or(self.cached);
             self.output = g["candidatesTokenCount"]
                 .as_u64()
+                .or_else(|| g["responseTokenCount"].as_u64())
                 .unwrap_or(0)
                 .saturating_add(g["thoughtsTokenCount"].as_u64().unwrap_or(0));
             return;
@@ -103,19 +110,86 @@ impl Request {
 }
 
 /// Call once per completed response, including Realtime response.done.
-pub fn record(model: &str, mut request: Request) {
-    if request == Request::default() {
-        return;
-    }
-    let Some(dir) = crate::providers::config_dir() else { return };
-    request.usd = request.usd.or_else(|| request.cost(model));
-    let day = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs() / 86400;
-    if append(&dir, day, request).is_err() {
+pub fn record(model: &str, mut request: Request, api: bool) {
+    request.api = api;
+    if api {
+        request.reported = request.usd;
+        crate::agent::private_flag().budget.lock().unwrap().charge(request.reported);
+    } else if request == Request::default() { return; }
+    let Some(dir) = super::limit::home() else { return };
+    // A reply cut off early may bring no counts at all: its price is unknown, not zero.
+    if request.input + request.output > 0 { request.usd = request.usd.or_else(|| request.cost(model)); }
+    if append(&dir, day(), &request).is_err() {
         eprintln!("Could not save model usage.");
     }
+    if api { super::limit::inspect(); }
 }
 
-fn append(dir: &Path, day: u64, request: Request) -> io::Result<()> {
+/// What API keys cost on that day, and whether a price is missing. Read from the end: the file keeps every day.
+pub(super) fn spent_on(dir: &Path, day: u64) -> (f64, bool) {
+    use std::io::{Read, Seek, SeekFrom};
+    let (mut total, mut unknown) = (0., false);
+    let Ok(mut file) = File::open(dir.join("usage.jsonl")) else { return (total, unknown) };
+    let (mut at, mut rest) = (file.metadata().map_or(0, |m| m.len()), Vec::new());
+    while at > 0 {
+        let size = at.min(64 * 1024);
+        at -= size;
+        let mut part = vec![0; size as usize];
+        if file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(&mut part)).is_err() { break; }
+        part.append(&mut rest);
+        // The first line may have begun in the part before.
+        let from = if at == 0 { 0 } else { match part.iter().position(|b| *b == b'\n') { Some(n) => n + 1, None => { rest = part; continue; } } };
+        let mut older = false;
+        for line in part[from..].split(|b| *b == b'\n') {
+            let Ok((d, r)) = serde_json::from_slice::<(u64, Request)>(line) else { continue };
+            older |= d < day;
+            if d != day { continue; }
+            match if r.api { r.usd } else { r.reported } {
+                Some(cost) => total += cost,
+                None => unknown |= r.api,
+            }
+        }
+        if older { break; }
+        part.truncate(from);
+        rest = part;
+    }
+    (total, unknown)
+}
+
+#[test]
+fn a_long_history_is_read_from_its_end() {
+    let dir = std::env::temp_dir().join(format!("spent-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let mut all = String::new();
+    for (day, n) in [(1, 3000), (2, 3000)] {
+        for _ in 0..n { all += &format!("{}\n", serde_json::to_string(&(day, Request { input: 10, usd: Some(0.001), api: true, ..Default::default() })).unwrap()); }
+    }
+    fs::write(dir.join("usage.jsonl"), all).unwrap();
+    let (total, unknown) = spent_on(&dir, 2);
+    assert!((total - 3.).abs() < 1e-6 && !unknown, "{total}");
+    assert!((spent_on(&dir, 1).0 - 0.).abs() < 3.1);
+    // Tokens at the list price count for a key, and never for a sign-in.
+    append(&dir, 3, &Request { usd: Some(2.), ..Default::default() }).unwrap();
+    append(&dir, 3, &Request { usd: Some(0.5), api: true, ..Default::default() }).unwrap();
+    assert_eq!(spent_on(&dir, 3), (0.5, false));
+    let days = by_day_in(&dir, 14, 4);
+    assert_eq!((days.len(), days[2]["requests"].as_u64(), days[3]["usd"].as_f64(), days[4]["requests"].as_u64()), (5, Some(3000), Some(0.5), Some(0)));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn local_day(now: chrono::NaiveDate) -> u64 {
+    (now - chrono::NaiveDate::default()).num_days().max(0) as u64
+}
+pub(super) fn day() -> u64 { local_day(chrono::Local::now().date_naive()) }
+
+#[test]
+fn midnight_follows_local_date() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:01:00+05:30").unwrap();
+    assert_eq!(local_day(now.date_naive()), local_day(now.naive_utc().date()) + 1);
+    assert_eq!(date(local_day(now.date_naive())), "2026-01-02");
+}
+
+pub(super) fn append(dir: &Path, day: u64, request: &Request) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut line = serde_json::to_vec(&(day, request))?;
     line.push(b'\n');
@@ -170,6 +244,21 @@ fn date(mut day: u64) -> String {
     }
 }
 
+/// What the last days cost, the oldest first, with a day of nothing too: for the window.
+pub(crate) fn by_day(days: u64) -> Vec<Value> { crate::providers::config_dir().map(|d| by_day_in(&d, days, day())).unwrap_or_default() }
+fn by_day_in(dir: &Path, days: u64, today: u64) -> Vec<Value> {
+    let from = (today + 1).saturating_sub(days);
+    let mut all = vec![(0u64, 0f64, 0u64, false); (today + 1 - from) as usize];
+    for line in fs::read_to_string(dir.join("usage.jsonl")).unwrap_or_default().lines() {
+        let Ok((d, r)) = serde_json::from_str::<(u64, Request)>(line) else { continue };
+        let Some(t) = d.checked_sub(from).and_then(|i| all.get_mut(i as usize)) else { continue };
+        t.0 += 1;
+        t.2 += r.input + r.output;
+        match if r.api { r.usd } else { r.reported } { Some(cost) => t.1 += cost, None => t.3 |= r.api }
+    }
+    all.iter().enumerate().map(|(i, t)| serde_json::json!({ "day": date(from + i as u64), "requests": t.0, "usd": t.1, "tokens": t.2, "unknown": t.3 })).collect()
+}
+
 pub fn print() -> Result<()> {
     let path = crate::providers::config_dir().ok_or("No config folder")?.join("usage.jsonl");
     let file = match File::open(path) {
@@ -181,7 +270,7 @@ pub fn print() -> Result<()> {
         Err(e) => return Err(e.to_string()),
     };
     let days = totals(BufReader::new(file)).map_err(|_| "Cannot read usage records")?;
-    println!("UTC day     requests  input  output  cached (included)  estimated USD  unpriced requests");
+    println!("Local day     requests  input  output  cached (included)  estimated USD  unpriced requests");
     for (day, t) in days {
         println!(
             "{}  {}  {}  {}  {}  {:.8}  {}",
@@ -253,7 +342,7 @@ mod tests {
             append(
                 &dir,
                 day,
-                Request {
+                &Request {
                     input: 5,
                     ..Default::default()
                 },

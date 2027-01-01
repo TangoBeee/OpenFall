@@ -34,6 +34,21 @@ pub(super) fn bare(message: &str) -> (&str, bool) {
     (text, sure)
 }
 
+/// Replace internal engine errors ("No attached window", "Not attached") with plain words.
+pub(crate) fn plain_error(e: &str) -> String {
+    if e.contains("No attached window") || e.trim() == "Not attached" {
+        "There is no open window in front right now. Tell me which app or site to open.".into()
+    } else {
+        // Who works with it in a terminal can use the error as it is.
+        let bar = std::env::var_os("OPENFALL_BAR_STATUS").is_some();
+        crate::providers::failure::told(e).filter(|_| bar).map_or_else(|| e.to_string(), |(_, words)| words)
+    }
+}
+
+/// Stands before the site that an answer is from, in its last line, and is not to be seen: there it is written smaller.
+#[cfg(any(test, not(target_os = "macos")))]
+pub(crate) const FROM: char = '\u{2063}';
+
 /// How a task ended, as far as the person has to be told.
 #[cfg(any(test, not(target_os = "macos")))]
 #[derive(Debug, PartialEq)]
@@ -50,14 +65,14 @@ pub(crate) fn end(ok: bool, stopped: bool, out: &str, err: &str) -> End {
     if stopped && !ok { return End::Nothing; }
     if ok && marks.contains(&"nothing") { return End::Nothing; }
     if ok && marks.contains(&"tick") { return End::Tick; }
-    let site = marks.iter().rev().find_map(|m| m.strip_prefix("from ")).filter(|_| ok).map(|s| format!("\n{s}")).unwrap_or_default();
+    let site = marks.iter().rev().find_map(|m| m.strip_prefix("from ")).filter(|_| ok).map(|s| format!("\n{FROM}{s}")).unwrap_or_default();
     End::Words(if words.is_empty() { "No response from agent.".into() } else { words.chars().take(600).collect::<String>() + &site })
 }
 #[test]
 fn a_small_thing_ends_with_a_tick_and_a_stop_with_nothing() {
     let words = |t: &str| End::Words(t.into());
     assert_eq!(end(true, false, "Notes is open 👍 · 1 step verified · 0.4s\n", "\u{1}status Opening Notes\n\u{1}tick\n"), End::Tick);
-    assert_eq!(end(true, false, "8,611 m 🏔️ · 0.4s\n", "\u{1}status Thinking\n\u{1}from en.wikipedia.org\n"), words("8,611 m 🏔️\nen.wikipedia.org"));
+    assert_eq!(end(true, false, "8,611 m 🏔️ · 0.4s\n", "\u{1}status Thinking\n\u{1}from en.wikipedia.org\n"), words("8,611 m 🏔️\n\u{2063}en.wikipedia.org"));
     assert_eq!(end(false, false, "", "\u{1}status Working…\nNo app window to work in\n"), words("No app window to work in"));
     assert_eq!(end(false, true, "", "\u{1}status Working…\nCancelled or disconnected\n"), End::Nothing);
     assert_eq!(end(true, false, "Nothing to do. · 0.6s\n", "\u{1}status Working…\n\u{1}nothing\n"), End::Nothing);

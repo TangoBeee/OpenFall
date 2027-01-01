@@ -15,8 +15,10 @@ pub(super) fn connect() -> Result<Connection> {
 /// nothing on it. That is what to tell someone whose app is not found.
 pub(super) fn hint() -> &'static str {
     let Ok(session) = Connection::session() else { return "" };
-    let on = plain(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status").and_then(|p| p.get_property::<bool>("IsEnabled").map_err(e));
-    if on == Ok(false) { OFF } else { "" }
+    let Ok(status) = plain(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status") else { return "" };
+    if status.get_property::<bool>("IsEnabled") != Ok(false) { return ""; }
+    // Any program that helps to use the computer may switch it on. Apps look at it when they start.
+    if status.set_property("IsEnabled", true).is_ok() && status.get_property::<bool>("IsEnabled") == Ok(true) { TURNED_ON } else { OFF }
 }
 /// Each property is asked for alone. The usual way asks for all of them at once first, and where an
 /// app has no answer to that, as with Qt, nothing has a name.
@@ -52,11 +54,44 @@ pub(super) fn apps(bus: &Connection) -> Result<Vec<(Id, String)>> {
 }
 /// A window, the app it belongs to, and what both are called.
 pub(super) struct Found {
-    app: Id,
-    win: Id,
-    name: String,
-    title: String,
+    pub(super) app: Id,
+    pub(super) win: Id,
+    pub(super) name: String,
+    pub(super) title: String,
 }
+pub(crate) fn front_app() -> Option<String> {
+    active_window(&connect().ok()?).ok()?.map(|w| w.name)
+}
+
+pub(super) fn active_window(bus: &Connection) -> Result<Option<Found>> {
+    let active = window(bus, |_, _, s| s & ACTIVE != 0)?;
+    if active.is_some() || wayland() { return Ok(active); }
+    // The bar can have focus. Match the window below it by both title and owner.
+    let Some((Some(id), wins)) = x11::arrange_windows() else { return Ok(None) };
+    let Some((_, pid, _, title, _)) = wins.first().filter(|w| w.0 == id && !w.3.is_empty()) else { return Ok(None) };
+    let found = window(bus, |_, t, state| t == title && state & SHOWING != 0)?;
+    Ok(found.filter(|w| pid_of(bus, &w.win.0).ok() == Some(*pid)))
+}
+
+/// All open windows as `(app_name, full_title)`.
+pub(super) fn all_windows(bus: &Connection) -> Vec<(String, String)> {
+    let Ok(all_apps) = apps(bus) else { return vec![] };
+    let mut out = vec![];
+    for (app, app_name) in all_apps {
+        let Ok(p) = proxy(bus, &app, ACCESS) else { continue };
+        for win in children(&p).into_iter().take(64) {
+            let Ok(w) = proxy(bus, &win, ACCESS) else { continue };
+            let title = name(&w);
+            if title.starts_with("Openfall") && !crate::platform::is_browser(&app_name) {
+                continue;
+            }
+            let full = if title.is_empty() || title == app_name { app_name.clone() } else { format!("{app_name} — {title}") };
+            out.push((app_name.clone(), full));
+        }
+    }
+    out
+}
+
 /// The first window that is `want`ed, by the name of its app, its title and its state.
 pub(super) fn window(bus: &Connection, want: impl Fn(&str, &str, u32) -> bool) -> Result<Option<Found>> {
     for (app, app_name) in apps(bus)? {
@@ -111,6 +146,8 @@ pub(super) struct Handle {
     pub(super) edit: bool,
     /// Its text can be set without the keyboard. No browser made from Chromium has that.
     pub(super) direct: bool,
+    /// Whether this node was focused at the last read.
+    pub(super) focused: bool,
 }
 /// Which action of a control clicks it. They are asked for one by one, by the names that programs
 /// use: the list of all has the words for people, in their language and with a capital.
@@ -181,10 +218,14 @@ impl Native {
         let now = self.live()?;
         if self.win.as_ref() == Some(&now) { return Ok(()); }
         self.title = name(&proxy(self.bus()?, &now, ACCESS)?);
+        self.menus = Default::default();
         self.win = Some(now);
         self.remote = None;
         self.secure = SecureFields::default();
         self.handles.clear();
+        self.drawn = false;
+        self.doc.borrow_mut().take();
+        self.focused_field.borrow_mut().take();
         Ok(())
     }
     pub(super) fn dec(&self) -> Result<Proxy<'_>> {
@@ -194,15 +235,20 @@ impl Native {
         self.bus.as_ref().ok_or_else(|| "Attach first".to_string())
     }
     pub(super) fn take(&mut self, bus: Connection, w: Found) -> Result<()> {
+        self.take_window(bus, w, true)
+    }
+    pub(super) fn take_window(&mut self, bus: Connection, w: Found, watch_input: bool) -> Result<()> {
+        crate::keep_out::rules().app(&w.name)?;
+        self.menus = Default::default();
         if self.win.as_ref() != Some(&w.win) {
             self.remote = None;
         }
-        if wayland() {
-            if self.shortcut.is_none() {
-                self.shortcut = portal::Shortcut::start();
+        if watch_input {
+            if wayland() {
+                if self.shortcut.is_none() { self.shortcut = portal::Shortcut::start(); }
+            } else {
+                self.monitor.get_or_insert_with(x11::Monitor::start);
             }
-        } else {
-            self.monitor.get_or_insert_with(x11::Monitor::start);
         }
         let about = |what| proxy(&bus, &w.app, "org.a11y.atspi.Application").ok().and_then(|p| p.get_property::<String>(what).ok()).unwrap_or_default();
         self.toolkit = about("ToolkitName");
@@ -220,6 +266,9 @@ impl Native {
         self.title = w.title;
         self.secure = SecureFields::default();
         self.handles.clear();
+        self.drawn = false;
+        self.doc.borrow_mut().take();
+        self.focused_field.borrow_mut().take();
         self.bus = Some(bus);
         self.follow()
     }
@@ -237,7 +286,22 @@ impl Native {
     }
     pub(super) fn pid(&self) -> Result<u32> {
         let win = self.win.as_ref().ok_or("Attach first")?;
-        let dbus = plain(self.bus()?, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")?;
-        dbus.call("GetConnectionUnixProcessID", &(win.0.as_str(),)).map_err(e)
+        pid_of(self.bus()?, &win.0)
     }
+}
+
+pub(super) fn pid_of(bus: &Connection, owner: &str) -> Result<u32> {
+    let dbus = plain(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")?;
+    dbus.call("GetConnectionUnixProcessID", &(owner,)).map_err(e)
+}
+
+pub(super) fn close_action(bus: &Connection, id: &Id) -> bool {
+    let Ok(p) = proxy(bus, id, ACTION) else { return false };
+    let Ok(n) = p.get_property::<i32>("NActions") else { return false };
+    for i in 0..n.clamp(0, 16) {
+        if p.call::<_, _, String>("GetName", &(i,)).is_ok_and(|s| s.eq_ignore_ascii_case("close")) {
+            return p.call::<_, _, bool>("DoAction", &(i,)).unwrap_or(false);
+        }
+    }
+    false
 }

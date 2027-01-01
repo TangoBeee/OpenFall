@@ -369,7 +369,7 @@ impl Session {
         if plain && hands.key(&name, true).is_ok() {
             thread::sleep(Duration::from_millis(28));
             hands.key(&name, false)?;
-        } else { self.desk.perform(None, &Op::Type(c.to_string()))?; }
+        } else { self.deliver(None, &Op::Type(c.to_string()))?; }
         thread::sleep(whole.saturating_sub(begun.elapsed()));
         Ok(())
     }

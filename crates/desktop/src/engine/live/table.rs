@@ -8,6 +8,8 @@ pub struct Table { pub area: Area, pub columns: usize, pub rows: usize }
 
 /// No square of a board is smaller, in pixels of the picture.
 const LEAST: usize = 14;
+/// A letter for each colour of a piece.
+const KINDS: [(char, &str); 12] = [('B', "black"), ('W', "white"), ('E', "grey"), ('R', "red"), ('O', "orange"), ('Y', "yellow"), ('G', "green"), ('C', "cyan"), ('U', "blue"), ('P', "purple"), ('K', "pink"), ('N', "brown")];
 
 impl Table {
     /// The board on which a piece goes from `a` to `b`. Its squares end where straight lines run through the
@@ -68,6 +70,78 @@ impl Table {
         if (long(&x) / columns as f64 / (long(&y) / rows as f64) - 1.).abs() > 0.15 || columns < 3 || rows < 3 { return None; }
         let t = Table { area: [x.0[0], y.0[0], long(&x), long(&y)].map(|v| v.round() as usize), columns, rows };
         (t.square(a).is_some() && t.square(b).is_some()).then_some(t)
+    }
+    /// The board of a picture in which nothing has been pressed yet: looked for from many places, and there when
+    /// several of them find the same one.
+    pub fn find(img: &Rgb) -> Option<Table> {
+        let (w, h) = (img.w as f64, img.h as f64);
+        let mut found: Vec<(Table, usize)> = vec![];
+        for (fx, fy) in [(0.5, 0.5), (0.4, 0.55), (0.6, 0.45), (0.35, 0.4), (0.65, 0.6), (0.25, 0.5), (0.75, 0.5), (0.5, 0.3), (0.5, 0.7), (0.3, 0.7), (0.7, 0.3)] {
+            for d in [34., 62., 110.] {
+                let (x, y) = (w * fx, h * fy);
+                let Some(t) = Table::around(img, (x, y), (x + d, y + d)).filter(|t| t.area[2].min(t.area[3]) >= 110 && t.columns.max(t.rows) <= 20) else { continue };
+                match found.iter_mut().find(|f| (f.0.columns, f.0.rows) == (t.columns, t.rows) && (0..4).all(|i| f.0.area[i].abs_diff(t.area[i]) < 6)) { Some(f) => f.1 += 1, None => found.push((t, 1)) }
+                if let Some(f) = found.iter().find(|f| f.1 >= 3 && f.0.read(img).is_some()) { return Some(f.0.clone()); }
+            }
+        }
+        None
+    }
+    /// What stands on each square, row by row, by its colour alone: one letter each, "." where nothing does, "," for a
+    /// small mark. None where the squares themselves differ, as tiles with numbers on them do.
+    pub fn read(&self, img: &Rgb) -> Option<Vec<Vec<char>>> {
+        let [l, t, w, h] = self.area.map(|v| v as f64);
+        if l + w > img.w as f64 + 1. || t + h > img.h as f64 + 1. { return None; }
+        let (w, h) = (w / self.columns as f64, h / self.rows as f64);
+        let mut grounds = vec![];
+        let mut rows = vec![];
+        for r in 0..self.rows {
+            let mut row = vec![];
+            for c in 0..self.columns {
+                let at = |x: f64, y: f64| eyes::pixel(img, ((l + w * (c as f64 + x)) as usize).min(img.w - 1), ((t + h * (r as f64 + y)) as usize).min(img.h - 1));
+                let rim = [(0.1, 0.1), (0.5, 0.08), (0.9, 0.1), (0.08, 0.5), (0.92, 0.5), (0.1, 0.9), (0.5, 0.92), (0.9, 0.9)].map(|(x, y)| at(x, y));
+                let ground = *rim.iter().max_by_key(|p| rim.iter().filter(|q| !differ(**p, **q)).count()).unwrap();
+                grounds.push(ground);
+                let (mut n, mut sum, mut core) = (0usize, [0usize; 3], 0);
+                for j in 0..20 { for i in 0..20 {
+                    let p = at(0.2 + 0.03 * (i as f64 + 0.5), 0.2 + 0.03 * (j as f64 + 0.5));
+                    if (0..3).map(|k| p[k].abs_diff(ground[k]) as u32).sum::<u32>() > 60 {
+                        n += 1;
+                        for k in 0..3 { sum[k] += p[k] as usize; }
+                        core += usize::from((8..12).contains(&i) && (8..12).contains(&j));
+                    }
+                } }
+                row.push(if n < 10 { '.' } else if n < 60 && core > 7 { ',' } else {
+                    let c = super::scene::kind(sum.map(|s| (s / n) as u8));
+                    let letter = KINDS.iter().find(|k| k.1 == c).map_or('?', |k| k.0);
+                    // A ring is another piece than a disc of that colour.
+                    if core == 0 { letter.to_ascii_lowercase() } else { letter }
+                });
+            }
+            rows.push(row);
+        }
+        // All of one colour, or two that take turns; but for the few that are marked.
+        let plain = |side: Option<usize>| {
+            let of: Vec<[u8; 3]> = grounds.iter().enumerate().filter(|(i, _)| side.is_none_or(|s| (i % self.columns + i / self.columns) % 2 == s)).map(|g| *g.1).collect();
+            of.iter().map(|p| of.iter().filter(|q| differ(*p, **q)).count()).min().unwrap_or(0)
+        };
+        let odd = plain(None).min(plain(Some(0)) + plain(Some(1)));
+        (odd <= grounds.len() / 12).then_some(rows)
+    }
+    /// That, as the model reads it: with the places to click beside it.
+    pub fn told(&self, img: &Rgb) -> Option<String> {
+        let rows = self.read(img)?;
+        let [l, t, w, h] = self.area.map(|v| v as f64);
+        let (w, h) = (w / self.columns as f64, h / self.rows as f64);
+        let mut out = format!("y \\ x {}\n", (0..self.columns).map(|c| format!("{:>4.0}", l + w * (c as f64 + 0.5))).collect::<String>());
+        for (r, row) in rows.iter().enumerate() { out.push_str(&format!("{:>5.0} {}\n", t + h * (r as f64 + 0.5), row.iter().map(|c| format!("   {c}")).collect::<String>())); }
+        let mut seen: Vec<char> = rows.concat();
+        seen.sort_unstable();
+        seen.dedup();
+        out.push_str(&seen.iter().map(|c| match c {
+            '.' => ". nothing".into(), ',' => ", a small mark".into(), '?' => "? something".into(),
+            c => { let of = KINDS.iter().find(|k| k.0 == c.to_ascii_uppercase()).map_or("", |k| k.1); format!("{c} {of}{}", if c.is_lowercase() { ", open in the middle" } else { "" }) }
+        }).collect::<Vec<_>>().join("; "));
+        Some(out)
     }
     /// The square at a place of the picture.
     pub fn square(&self, (x, y): (f64, f64)) -> Option<(usize, usize)> {

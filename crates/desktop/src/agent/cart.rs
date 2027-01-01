@@ -288,3 +288,4 @@ mod tests {
         assert_eq!((thing("Delete Blue Pen"), thing("Remove Mug from cart"), thing("Mug entfernen")), ("Blue Pen", "Mug", "Mug entfernen"));
     }
 }
+pub(crate) fn recognizes(request: &str) -> bool { wish(request).is_some() }

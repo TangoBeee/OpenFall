@@ -24,6 +24,15 @@ impl Command {
     fn title(&self) -> &str { self.path.last().map_or("", String::as_str) }
     /// "File > Export as PDF…"
     fn place(&self) -> String { clip(&flat(&self.path.join(" > ")), 120) }
+    // Some menu bars give no shortcut. Judge the title as well, without inventing a key to press.
+    fn title_key(&self, app: &str) -> Option<&'static str> {
+        match self.says().first()?.as_str() {
+            "close" => Some("ctrl+w"),
+            "exit" | "quit" => Some("ctrl+q"),
+            "paste" if risk::is_terminal(&app.to_lowercase()) => Some("ctrl+v"),
+            _ => None,
+        }
+    }
     fn says(&self) -> Vec<String> { words(self.title()) }
 }
 
@@ -47,8 +56,29 @@ pub(super) fn words(title: &str) -> Vec<String> {
 }
 
 /// What everyone knows by its shortcut, whatever an app or a language calls it.
-const KNOWN: &[(&str, &str)] = &[("save", "cmd+s"), ("save as", "cmd+shift+s"), ("open", "cmd+o"), ("new", "cmd+n"), ("print", "cmd+p"), ("undo", "cmd+z"), ("redo", "cmd+shift+z"), ("cut", "cmd+x"), ("copy", "cmd+c"),
-    ("paste", "cmd+v"), ("select all", "cmd+a"), ("find", "cmd+f"), ("close", "cmd+w"), ("quit", "cmd+q"), ("settings", "cmd+,"), ("hide", "cmd+h"), ("minimize", "cmd+m")];
+const KNOWN: &[(&str, &[&str])] = &[
+    ("save", &["cmd+s", "ctrl+s"]),
+    ("save as", &["cmd+shift+s", "ctrl+shift+s"]),
+    ("open", &["cmd+o", "ctrl+o"]),
+    ("new", &["cmd+n", "ctrl+n"]),
+    ("print", &["cmd+p", "ctrl+p"]),
+    ("undo", &["cmd+z", "ctrl+z"]),
+    ("redo", &["cmd+shift+z", "ctrl+shift+z", "ctrl+y"]),
+    ("cut", &["cmd+x", "ctrl+x"]),
+    ("copy", &["cmd+c", "ctrl+c"]),
+    ("paste", &["cmd+v", "ctrl+v"]),
+    ("select all", &["cmd+a", "ctrl+a"]),
+    ("find", &["cmd+f", "ctrl+f"]),
+    ("close", &["cmd+w", "ctrl+w"]),
+    ("quit", &["cmd+q", "ctrl+q", "alt+f4"]),
+    ("settings", &["cmd+,", "ctrl+,"]),
+    ("hide", &["cmd+h"]),
+    ("minimize", &["cmd+m"]),
+    ("zoom in", &["cmd++", "cmd+=", "ctrl++", "ctrl+="]),
+    ("zoom out", &["cmd+-", "ctrl+-"]),
+    ("actual size", &["cmd+0", "ctrl+0"]),
+    ("full screen", &["cmd+ctrl+f", "f11"]),
+];
 /// Words that make another command of one: "Close All" is not what "Close" means.
 const MORE: &[&str] = &["all", "delete", "remove", "quit", "close", "discard", "empty", "erase", "reset", "clear", "without", "no", "not", "dont", "stop", "send", "revert", "others", "log", "sign", "undo", "redo"];
 /// Does this title say one of those, and `said` not?
@@ -83,7 +113,7 @@ fn pick(all: &[Command], said: &str) -> std::result::Result<usize, String> {
         &|| some(&|c| !above.is_empty() && c.says() == *last),
         // "Make Upper Case" is "Make Uppercase".
         &|| some(&|c| c.says().concat() == last.concat() && within(c)),
-        &|| some(&|c| known.is_some_and(|k| c.keys == k)),
+        &|| some(&|c| known.is_some_and(|ks| ks.contains(&c.keys.as_str()))),
         &|| least(&within),
         &|| if above.is_empty() { vec![] } else { least(&|_| true) },
     ];
@@ -129,6 +159,31 @@ const COMMON: &[&str] = &["a", "an", "the", "to", "of", "in", "on", "as", "for",
 const WEAK: &[&str] = &["new", "show", "view", "open", "file", "files", "window", "go", "get", "make", "set", "use", "add", "text", "page", "name", "date", "size", "kind", "other", "more", "start", "next", "last", "first", "up", "down",
     "left", "right", "home", "back", "tab", "document", "image", "item", "items", "find", "search", "close", "hide", "help", "select", "move", "edit", "format", "insert", "tools", "check", "play", "list", "type", "table", "app", "email", "mail", "message", "web", "work"];
 
+/// "Window > Full-Screen Tile > Left of Screen": the half of the screen that such a command is for. That one makes
+/// a desktop of its own for the window, and what should stand beside it stays behind on the other one; others are
+/// grey for a window in full screen.
+fn splits(name: &str) -> Option<crate::agent::early_arrange::Place> {
+    use crate::agent::early_arrange::Place;
+    let (said, last) = (words(name), words(name.rsplit(['>', '→', '›', '▸', '»']).next()?));
+    let has = |w: &str| said.iter().any(|s| s == w);
+    if !(has("tile") || has("split") || has("move") && has("resize")) || last.iter().any(|w| matches!(w.as_str(), "top" | "bottom" | "quarters" | "return" | "remove")) { return None; }
+    // "Left & Right" is for two windows: the one in front takes the first of them.
+    last.iter().find_map(|w| match w.as_str() { "left" => Some(Place::Left), "right" => Some(Place::Right), _ => None })
+}
+/// Do they ask for just that?
+fn wants_split(request: &str) -> bool {
+    let r = request.to_lowercase().replace('-', " ");
+    ["split view", "split screen", "full screen", "fullscreen"].iter().any(|k| r.contains(k))
+}
+#[test]
+fn halves_of_the_screen_are_no_desktop_of_their_own() {
+    use crate::agent::early_arrange::Place;
+    for (name, place) in [("Window > Full-Screen Tile > Left of Screen", Some(Place::Left)), ("Window > Full Screen Tile > Right of Screen", Some(Place::Right)), ("Tile Window to Left of Screen", Some(Place::Left)),
+        ("Window > Move & Resize > Left", Some(Place::Left)), ("Window > Move & Resize > Right & Left", Some(Place::Right)),
+        ("Window > Move & Resize > Top Left", None), ("Window > Move & Resize > Return to Previous Size", None), ("Tools > Rotate Left", None), ("Align Left", None), ("Tile", None)] { assert_eq!(splits(name), place, "{name}"); }
+    assert!(wants_split("put both in split view") && wants_split("make them full-screen side by side") && !wants_split("put notes on the left half of the screen"));
+}
+
 /// Read while the app was not in front, or not quite there yet: then nearly all of them are grey, and
 /// that says nothing.
 fn dim(all: &[Command]) -> bool { all.iter().filter(|c| !c.enabled).count() * 2 > all.len() }
@@ -161,7 +216,11 @@ impl Session {
         let all = self.desk.commands(false)?;
         let dim = dim(&all);
         let some: Vec<String> = fitting(&all, request, 6).iter().map(|c| format!("{:?}{}", self.disclosure.mask(&c.place()), if !c.enabled && !dim { ", greyed out until it makes sense" } else if c.on { ", on now" } else { "" })).collect();
-        (!some.is_empty()).then(|| format!("(This app's own menu commands that may fit: {}. The quickest way: menu \"its name\" runs one at once.)", some.join("; ")))
+        (!some.is_empty()).then(|| if self.show_only() {
+            format!("(This app's own menu commands that may fit: {}. Do not run them; point at or describe where the menu is instead.)", some.join("; "))
+        } else {
+            format!("(This app's own menu commands that may fit: {}. The quickest way: menu \"its name\" runs one at once.)", some.join("; "))
+        })
     }
 
     /// The command that these words name in full, if it can be chosen now and nothing in the window
@@ -181,6 +240,29 @@ impl Session {
 
     /// `menu "Export as PDF"`: choose that command of the app, whatever is on screen.
     pub(super) fn command(&mut self, name: &str, text: &str, gate: &dyn Gate) -> Result<Value> {
+        if let Some(place) = splits(name).filter(|_| self.mode == Mode::Run && !wants_split(&self.user_request)) {
+            self.show.status(text);
+            let app = self.app_name();
+            // The request says who stands where: then both are placed at once.
+            if let Some((a, b)) = self.wanted_halves() {
+                if let Some(Ok(())) = self.both_placed(&format!("put {} left and {} right", a.to_lowercase(), b.to_lowercase()), gate) {
+                    return Ok(json!({"verified": true, "note": format!("Both are placed now, side by side: {a} on the left half and {b} on the right half. That part is done.")}));
+                }
+            }
+            let words = place.command(&app.to_lowercase());
+            let mut done = self.arrange(&words, gate);
+            // Opened just now, it may still be on its way into view.
+            for _ in 0..if cfg!(test) { 1 } else { 15 } {
+                if done.is_some() { break; }
+                gate.sleep(Duration::from_millis(120))?;
+                done = self.arrange(&words, gate);
+            }
+            return match done {
+                Some(Ok(_)) => Ok(json!({"verified": true, "note": format!("{app} fills the {} half now, on the same desktop as the rest.", place.label())})),
+                Some(Err(e)) => Err(if gate.check().is_err() { e } else { format!("{app} was not placed: {e} Bring it to the front and try once more.") }),
+                None => Err(format!("That command would give {app} a desktop of its own, where nothing else can be seen. It could not be placed another way: go on without it.")),
+            };
+        }
         self.leave_menu(&Step::Menu { id: None, name: name.into() }, gate)?;
         let app_before = self.desk.app();
         let unread = "The menus of this app cannot be read here. Use a listed control or a shortcut.";
@@ -199,7 +281,7 @@ impl Session {
 
         let verdict = self.command_risk(&it);
         let deed = matches!(verdict, Risk::Ask(_));
-        let verdict = self.with_held(if deed && self.told_to(&it) { Risk::Safe } else { verdict });
+        let verdict = self.with_held(if deed && !self.unconfirmed && self.told_to(&it) { Risk::Safe } else { verdict });
         self.show.status(text);
         let field = if deed { self.outgoing(&Op::Click, None) } else { None };
         if let Some(f) = field.clone().filter(|f| self.mode == Mode::Run && risk::writes_to_people(Some(f), &self.desk.app())) { self.keeps_to(&f)?; }
@@ -217,13 +299,26 @@ impl Session {
         self.asis = self.sight.as_ref().filter(|s| self.last_act.is_none_or(|t| t < s.at) && !crate::platform::is_browser(&self.app_name())).map(|s| s.shot.thumb.clone());
         let keys = Op::Key(it.keys.clone());
         if it.keys.is_empty() { self.left = None; } else { self.sets_out(&keys, None, None, &before); }
+        let evidence = self.evidence(&keys);
+        self.guard_window(it.title())?;
+        self.guard_window(&it.keys)?;
+        self.input_target(None)?;
         let mut sent = self.desk.command(&it.path);
         // Its title is another one by now, as "Undo Typing" that became "Undo Paste": its shortcut is not.
         let renamed = |c: &Command| !it.keys.is_empty() && c.keys == it.keys && c.path[..c.path.len() - 1] == it.path[..it.path.len() - 1];
         if let Some(now) = sent.is_err().then(|| self.desk.commands(true)).flatten().and_then(|all| all.iter().position(renamed).or_else(|| pick(&all, name).ok()).map(|i| all[i].clone())) {
-            if now.path != it.path && (deed && renamed(&now) || self.command_risk(&now) == Risk::Safe) { (sent, it) = (self.desk.command(&now.path), now); }
+            if now.path != it.path && (deed && renamed(&now) || self.command_risk(&now) == Risk::Safe) { self.guard_window(now.title())?; self.guard_window(&now.keys)?; self.input_target(None)?; (sent, it) = (self.desk.command(&now.path), now); }
         }
-        if !sent? { return Err(format!("{:?} is greyed out now, so nothing was done. Open or select what it is for first.", self.disclosure.mask(&it.place()))); }
+        if !sent? {
+            let place = self.disclosure.mask(&it.place());
+            // A click on words of a page selects none of them, so there was nothing to copy either.
+            let words = place.rsplit('>').next().is_some_and(|l| l.trim().to_lowercase().starts_with("paste"));
+            return Err(format!("{place:?} is greyed out now, so nothing was done. {}", if words { "Nothing that fits was copied. Words that you have read need no copying: write them here in full with type." } else { "Open or select what it is for first." }));
+        }
+        let action = if super::place::private_key(&it.keys) && self.private_place() { "new private window" }
+            else if super::place::normal(&it.keys) { "new window" }
+            else if matches!(it.keys.as_str(), "cmd+t" | "ctrl+t") { "new tab" } else { it.title() };
+        self.opened_window(action, true, gate)?;
         self.deeds += usize::from(deed);
         self.wrote(&Op::Click, false, false, field.as_ref());
         self.last_act = Some(Instant::now());
@@ -237,13 +332,17 @@ impl Session {
             // The app has taken it: what cannot be seen here may still show in the menu itself.
             let now = self.desk.commands(true).and_then(|all| all.into_iter().find(|c| c.path == it.path)).map(|c| c.on);
             quiet = true;
-            note = Some(match now { Some(on) if on != it.on => format!("It is {} now.", if on { "on" } else { "off" }), _ => "Done by the app; nothing in this window shows it.".into() });
+            note = Some(match now { Some(on) if on != it.on => format!("It is {} now.", if on { "on" } else { "off" }), _ => "The app accepted the command. Its effect is not visible.".into() });
         }
         let mut v = self.came_out(&before, after, verified, note, &app_before);
         if quiet { v["quiet"] = json!(true); }
+        self.check_key(evidence, &mut v);
         Ok(v)
     }
 
+    pub(crate) fn safe_menu(&mut self, name: &str) -> bool {
+        self.desk.commands(true).is_some_and(|all| all.iter().any(|it| it.enabled && it.path.join(" > ") == name && self.command_risk(it) == Risk::Safe))
+    }
     /// What its name says it does, and what its shortcut is known to do. One that ends in "…" only
     /// opens a window, where the button that does it is judged by itself.
     fn command_risk(&self, it: &Command) -> Risk {
@@ -251,24 +350,26 @@ impl Session {
         let focused = self.nodes.iter().find(|n| n.focused);
         let by_name = risk::assess(&Op::Click, Some(&item(it)), &self.nodes, &app, flagged);
         let by_keys = if it.keys.is_empty() { Risk::Safe } else { risk::assess(&Op::Key(it.keys.clone()), focused, &self.nodes, &app, flagged) };
+        let title_key = it.title_key(&app).map_or(Risk::Safe, |k| risk::assess(&Op::Key(k.into()), focused, &self.nodes, &app, flagged));
         let asks = it.title().ends_with('…') || it.title().ends_with("...");
         match (by_name, by_keys) {
             (Risk::Block(why), _) | (_, Risk::Block(why)) => Risk::Block(why),
-            _ if asks && !flagged => Risk::Safe,
+            _ if matches!(title_key, Risk::Block(_)) => title_key,
+            _ if asks && !flagged && title_key == Risk::Safe => Risk::Safe,
             (Risk::Ask(why), _) | (_, Risk::Ask(why)) => Risk::Ask(why),
-            _ => Risk::Safe,
+            _ => title_key,
         }
     }
     /// Did the person ask for just this, in so many words?
     fn told_to(&self, it: &Command) -> bool {
         let (app, n) = (self.desk.app(), item(it));
-        if self.ordered() { return false; }
+        if self.starts.fired() || self.ordered() { return false; }
         let safe = |r: Risk| r == Risk::Safe;
         let name = safe(risk::assess(&Op::Click, Some(&n), &self.nodes, &app, false))
             || risk::asked_for(&n, &app, &self.nodes, &self.user_request, &self.hearings) && !risk::spares(&self.user_request, &n, None);
         let keys = it.keys.is_empty() || safe(risk::assess(&Op::Key(it.keys.clone()), self.nodes.iter().find(|n| n.focused), &self.nodes, &app, false))
             || risk::heard(&self.user_request, &self.hearings, |said| risk::asked_to_close(&it.keys, &app, said) || risk::asked_to_bin(&it.keys, &app, said));
-        name && keys
+        name && keys && it.title_key(&app).is_none_or(|k| risk::heard(&self.user_request, &self.hearings, |said| risk::asked_to_close(k, &app, said)))
     }
 }
 
@@ -327,5 +428,36 @@ pub(super) mod tests {
         for other in ["what is the weather in Goa", "open youtube and play a song", "add a pen to my cart", "write a mail to the team", "find the cheapest phone", "show me the holiday plan"] {
             assert!(fit(other).is_empty(), "{other}: {:?}", fit(other));
         }
+    }
+
+    #[test]
+    fn windows_and_linux_menu_shortcuts_match_known_commands() {
+        let all = menus("Datei > Speichern | ctrl+s\nDatei > Drucken… | ctrl+p\nDatei > Beenden | alt+f4\nBearbeiten > Wiederholen | ctrl+y\nBearbeiten > Suchen… | ctrl+f\nAnsicht > Vergrößern | ctrl+=\nAnsicht > Verkleinern | ctrl+-\nAnsicht > Originalgröße | ctrl+0\nAnsicht > Vollbild | f11");
+        for (said, want) in [
+            ("save", "Datei > Speichern"),
+            ("print", "Datei > Drucken…"),
+            ("quit", "Datei > Beenden"),
+            ("redo", "Bearbeiten > Wiederholen"),
+            ("find", "Bearbeiten > Suchen…"),
+            ("zoom in", "Ansicht > Vergrößern"),
+            ("zoom out", "Ansicht > Verkleinern"),
+            ("actual size", "Ansicht > Originalgröße"),
+            ("full screen", "Ansicht > Vollbild"),
+        ] {
+            assert_eq!(pick(&all, said).map(|i| all[i].place()).as_deref(), Ok(want), "{said}");
+        }
+    }
+}
+
+impl Session {
+    pub(crate) fn menu_pid(&self) -> Option<u32> { self.instance.as_ref().map(|i| i.pid()) }
+    pub(crate) fn reveal_command(&mut self, name: &str, gate: &dyn Gate) -> Result<Option<[f64; 4]>> {
+        let Some(all) = self.desk.commands(false).filter(|v| !v.is_empty()).or_else(|| self.desk.commands(true)) else { return Ok(None) };
+        let Ok(i) = pick(&all, name) else { return Ok(None) };
+        let c = &all[i];
+        if c.own || c.path.len() < 2 { return Ok(None); }
+        gate.settle()?;
+        self.input_target(None)?;
+        Ok(self.desk.reveal_command(&c.path))
     }
 }

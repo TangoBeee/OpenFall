@@ -5,7 +5,7 @@
 use super::{
     paint::{alike, apart, bare, colour, deepest, differ, differs, ground, leaks, missed, mostly, nearest, open, plain, poured, shown_in, sides, slivers, spilled, stripe, things, Part},
     palette::{closest, near, says, tell_apart, word, Swatch},
-    shapes::{beside, by_tool, closed, covered, edges, inner, inside, length, on_grid, path, pieces, said, size, visible, within, Old, Piece, STEP},
+    shapes::{backdrop, earth, beside, by_tool, closed, covered, edges, fitted, inner, inside, length, on_grid, path, pieces, said, size, visible, within, Old, Piece, STEP},
     *,
 };
 use crate::{capture::shot::Rgb, engine::live::sketch, platform::Mouse};
@@ -107,6 +107,8 @@ pub(super) struct Drawn {
     slow: bool,
     /// The fill tool has painted something here: whatever goes wrong later, it is one.
     pours: bool,
+    /// The upper edge of the ground, from where to where. It is drawn last, around what stands on it.
+    ground: Option<[Point; 2]>,
     /// The last clicks: where, and when.
     taps: Vec<(Point, Instant)>,
 }
@@ -114,7 +116,7 @@ impl Drawn {
     /// A new sheet: what was drawn before is gone from it.
     pub(super) fn fresh(&mut self) { self.asked.clear(); }
     pub(super) fn looked(&mut self) { self.looks += 1; }
-    pub(super) fn forget(&mut self) { self.all.clear(); self.lines.clear(); self.boxes.clear(); (self.pen, self.took, self.other) = (None, false, false); }
+    pub(super) fn forget(&mut self) { self.all.clear(); self.lines.clear(); self.boxes.clear(); self.ground = None; (self.pen, self.took, self.other) = (None, false, false); }
     /// What lies in this outline and is left alone by its paint: windows in a wall, and what has its
     /// own colour already.
     fn holes(&self, which: usize) -> Vec<usize> {
@@ -172,7 +174,7 @@ fn scale(img: &Rgb, place: [f64; 4]) -> Point { (img.w as f64 / place[2], img.h 
 
 impl Session {
     /// The request is for a picture in an app. One is in front when it says so, or shows such tools.
-    pub fn draws(&self) -> bool { crate::agent::craft::draws(&self.user_request, self.easel()) }
+    pub fn draws(&self) -> bool { !self.show_only() && crate::agent::craft::draws(&self.user_request, self.easel()) }
     /// Something to draw in is in front.
     pub fn easel(&self) -> bool {
         let tools = |n: &Node| n.click && matches!(called(&n.name).as_str(), "pencil" | "brush" | "pen" | "eraser" | "paintbrush" | "marker" | "crayon" | "highlighter");
@@ -354,6 +356,21 @@ impl Session {
             .map(|n| format!("{} {:?}", n.role, clip(&self.disclosure.mask(&n.name), 40)))
     }
 
+    /// The line of the ground, once all that stands on it is there: only where nothing is in front of it.
+    pub fn draw_ground(&mut self, gate: &dyn Gate) -> Result<()> {
+        let Some(line) = self.sketched.ground.take() else { return Ok(()) };
+        let front: Vec<&[Point]> = self.sketched.all.iter().map(|o| o.line.as_slice()).collect();
+        let parts = visible(&line, &front);
+        let mut hands = self.hands_for(true, false, gate)?;
+        if self.pens.get(&self.app_name()) == Some(&true) { hands.lend(true)?; }
+        let mut shown = Instant::now();
+        for part in parts {
+            gate.check()?;
+            self.stroke(&mut hands, &path(&part), &mut shown, gate)?;
+            self.sketched.lines.push((self.sketched.sketches, part));
+        }
+        Ok(())
+    }
     pub(super) fn sketch(&mut self, area: [u32; 4], shapes: &str, gate: &dyn Gate) -> Result<Value> {
         let text = said(shapes);
         self.show.status(&text);
@@ -369,6 +386,7 @@ impl Session {
             Err(e) => on_grid(shapes, [x, y, w, h]).and_then(|s| pieces(&s, bw, bh).ok()).ok_or(e)?,
             Ok(all) => all,
         };
+        let all = fitted(all);
         self.show.aim([left, top, bw, bh], &text);
         let before = self.read(gate)?;
         self.adopt(before.clone());
@@ -435,6 +453,21 @@ impl Session {
 
         // Its tools and colours are chosen here, when a shape says its colour or that was so before.
         let mut kit = (coloured || self.sketched.took || all.iter().any(|p| p.old.is_some())).then(|| self.kit(&was, place));
+        // One pen and no paint: the sky would only be a frame around everything.
+        if all.len() > 1 && kit.as_ref().is_some_and(|k| k.paints.is_empty()) {
+            for p in all.iter_mut().filter(|p| backdrop(p, [left, top, bw, bh])) { (p.colour, p.fill) = (None, false); p.lines.clear(); }
+            // The ground hides nothing here and would run through all that stands on it.
+            if bw > pw * 0.4 && !crate::agent::craft::in_bands(&self.user_request) {
+                for p in all.iter_mut() {
+                    let Some(y) = earth(p, [left, top, bw, bh]) else { continue };
+                    self.sketched.ground = Some([(left.max(px + 1.), y), ((left + bw).min(px + pw - 2.), y)]);
+                    (p.colour, p.fill) = (None, false);
+                    p.lines.clear();
+                }
+            }
+        } else if kit.is_some() { self.sketched.ground = None; }
+        // It was only sky and ground: their line comes when all that stands on it is there.
+        if self.sketched.ground.is_some() && all.iter().all(|p| p.lines.is_empty()) { return Ok(json!({"verified": true, "drew": true, "note": "(the line of the ground is drawn at the end)"})); }
         let paints = |c: Paint| kit.as_ref().and_then(|k| closest(&k.paints, c)).map(|s| s.colour);
         let mut got: Vec<Option<Paint>> = all.iter().map(|p| p.colour.and_then(paints)).collect();
         if let Some(kit) = &kit { for i in 1..all.len() {
@@ -1084,7 +1117,7 @@ impl Session {
         Ok(None)
     }
     fn take_back(&mut self, hands: &mut Box<dyn Hands>, was: &mut Rgb, gate: &dyn Gate) -> Result<()> {
-        self.desk.perform(None, &Op::Key("cmd+z".into()))?;
+        self.deliver(None, &Op::Key("cmd+z".into()))?;
         gate.sleep(Duration::from_millis(140))?;
         *was = look(hands);
         Ok(())

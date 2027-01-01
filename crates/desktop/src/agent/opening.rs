@@ -138,6 +138,15 @@ fn thing(said: &str, sure: bool, here: &Here) -> Option<Certain> {
 
 /// What a clause opens, when that has one meaning, and whether its verb says so plainly.
 pub fn opens(clause: &str, here: &Here) -> Option<(Certain, bool)> {
+    if let Some(name) = crate::ui::tasks::behind_target(clause) {
+        if name.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+            if let Ok(url) = navigation::normalize_url(name) { return Some((Certain::Site { host: url.url, browser: here.browser.map(str::to_owned) }, true)); }
+        }
+        return match thing(name, true, here) {
+            Some(step @ Certain::Site { .. }) => Some((step, true)),
+            _ => None,
+        };
+    }
     let mut s = bare(clause);
     // "Start the music", "music chalao": it is to be heard, and not only to be open.
     let low = s.to_lowercase();
@@ -261,6 +270,13 @@ mod tests {
             Certain::Site { host, browser } => format!("{host}{}", browser.map(|b| format!(" in {b}")).unwrap_or_default()),
             Certain::Keys(_) => unreachable!(),
         })
+    }
+
+    #[test]
+    fn an_explicit_background_address_is_opened_by_code() {
+        assert_eq!(opened("Please open https://board.example/Case in the background"), "https://board.example/Case");
+        assert_eq!(opened("Open board.example in a background tab"), "board.example");
+        assert_eq!(opened("Open Notes in the background"), "");
     }
 
     #[test]

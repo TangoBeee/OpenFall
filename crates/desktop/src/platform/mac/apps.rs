@@ -238,6 +238,22 @@ pub fn open_url_os(url: &str, app: Option<&str>) -> Result<()> {
     quiet(c.arg(url)).map_err(|_| "The browser did not open the page".to_string())
 }
 
+/// The same, with the browser left where it is: what is in front stays there.
+pub(super) fn open_behind(url: &str, app: Option<&str>) -> Result<()> {
+    let mut c = Command::new("/usr/bin/open");
+    c.arg("-g");
+    if let Some(a) = app { c.args(["-a", &resolve_name(a)?]); }
+    let front = super::frontmost();
+    quiet(c.arg(url)).map_err(|_| "The browser did not open the page".to_string())?;
+    // Some browsers come forward by themselves with a new page: what was in front goes back there.
+    let (began, mut back) = (std::time::Instant::now(), 0);
+    while let Some(pid) = front.filter(|_| back < 3 && began.elapsed() < Duration::from_millis(1200)) {
+        if super::frontmost() != Some(pid) { super::activate_pid(pid); back += 1; }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    Ok(())
+}
+
 /// Open a file, a folder or a page of the settings with what macOS has for it.
 pub(super) fn show(what: &str) -> Result<()> {
     quiet(Command::new("/usr/bin/open").arg(what)).map_err(|_| "Nothing on this Mac opened it".to_string())

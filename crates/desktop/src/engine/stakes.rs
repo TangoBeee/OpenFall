@@ -753,7 +753,8 @@ pub fn destroys(line: &str) -> bool {
 /// One that only looks.
 fn harmless(line: &str) -> bool {
     const LOOKS: &[&str] = &["git status", "git log", "git diff", "git branch", "git show", "git remote -v", "clear", "history", "node -v", "node --version", "python --version", "python3 --version", "npm -v", "npm ls", "npm list", "ps", "top", "env", "which", "man", "whoami", "code .", "cargo --version", "docker ps", "docker images"];
-    let l = line.trim().trim_end_matches(['\n', '\r']);
+    let l = line.trim();
+    if l.contains(['\n', '\r']) { return false; }
     LOOKS.iter().any(|k| l == *k || l.strip_prefix(k).is_some_and(|r| r.starts_with(' ') && !r.contains([';', '|', '&', '>', '`', '$'])))
         || super::shell::plan(l).is_ok_and(|p| p.unknown.is_none() && p.changes.is_none() && p.writes.is_empty() && p.targets.is_empty() && !p.moves && !p.trashes)
 }
@@ -786,6 +787,11 @@ const RUINS: &str = "it would take all that is there with it, or a part of the s
 const LOSES: &str = "it can destroy something, and the request asks for nothing of the kind";
 const LATER: &str = "the request may want it at another time than now";
 const HEARD: &str = "the request was heard with a \"not\" and without one: look at both";
+
+/// A plan made from reading a page cannot turn a reading job into a transaction.
+pub(crate) fn beyond_reading(request: &str, piece: &str) -> bool {
+    only_looks(request) && [Delete, Send, Post, Money].iter().any(|&kind| orders(piece, ways(kind)) && !orders(request, ways(kind)))
+}
 
 /// Do they only want to see or to know something: "read the contract", "which classes are there", "find a
 /// dentist"? Then nothing that has consequences is a part of it.
@@ -835,11 +841,24 @@ pub fn firm(kind: Kind, why: &str, step: &Step, said: &Said, flagged: bool) -> b
     // "Replace 40 occurrences with 'bar'?"
     let word = || quoted(step.why).and_then(|q| { let from = q.find(" '")? + 2; q[from..].find('\'').map(|to| q[from..from + to].to_string()) });
     let whose = match kind { Send | Call | Invite => other_end(step).or_else(|| thing(step)), Book => thing(step).or_else(title), Overwrite => thing(step).or_else(word), _ => thing(step) };
-    let theirs = whose.is_some_and(|of| in_it(&acts::words(&risk::folded(&of)).into_iter().map(|a| a.0.to_string()).filter(|w| w.chars().count() > 2 && !ANY.contains(&w.as_str())).collect::<Vec<_>>(), said.request))
+    let theirs = whose.is_some_and(|of| {
+        let name = acts::words(&risk::folded(&of)).into_iter().map(|a| a.0.to_string()).filter(|w| w.chars().count() > 2 && !ANY.contains(&w.as_str())).collect::<Vec<_>>();
+        // What is gone afterwards has to be that one: one word of a long name that is only alike does not name it.
+        let asked = risk::words(&risk::folded(said.request));
+        in_it(&name, said.request) && !(matches!(kind, Delete | Discard) && name.iter().filter(|w| asked.contains(&format!(" {w} "))).count() * 3 < name.len())
+    })
         || matches!(kind, Install | Run) && named(kind, step, said);
     let w = risk::words(&risk::folded(said.request));
     !open || flagged || far && !theirs || matches!(kind, Money | Guard | Account | Power) || only_looks(said.request) || said.request.lines().any(|l| forbids(l, ways(kind)))
         || matches!(kind, Send | Post | Submit | Call | Invite | Live) && ["draft", "drafts", "only write", "just write", "only type", "just type", "prepare"].iter().any(|k| w.contains(&format!(" {k} ")))
+}
+#[test]
+fn what_is_only_alike_is_not_taken_away_in_auto_mode() {
+    let request = "put the backpack into the cart and go through the checkout as Test Person, zip 12345, up to the overview";
+    let said = |request| Said { request, hearings: &[], before: None, spoken: false, auto: true };
+    let remove = |of| Step { text: "Click", label: "Remove", of: Some(of), ..Default::default() };
+    assert!(firm(Delete, NOBODY, &remove("A red light isn't the desired state in testing but it sure helps when riding your bike at night"), &said(request), false));
+    assert!(!firm(Delete, NOBODY, &remove("Sauce Labs Backpack"), &said(request), false));
 }
 /// Does the request itself speak of a key or a password? Then it is no accident that one goes out.
 pub fn names_secret(request: &str) -> bool { let w = risk::words(&risk::folded(request)); ["key", "keys", "password", "passwords", "token", "tokens", "secret", "secrets", "credential", "credentials", "passcode", "code", "otp", "pin"].iter().any(|k| w.contains(&format!(" {k} "))) }
@@ -896,6 +915,19 @@ fn comes_to(step: &Step) -> Vec<Kind> {
 /// Does it cost money?
 pub fn costs(step: &Step) -> bool { comes_to(step)[0] == Money }
 
+/// The question of a browser that stands before a page is left.
+fn leaves_page(step: &Step) -> bool {
+    crate::platform::is_browser(step.app.split(" — ").next().unwrap_or_default())
+        && matches!(risk::words(&risk::folded(step.label)).trim(), "leave" | "leave page" | "leave site" | "leave this page" | "leave anyway")
+}
+/// Do their newest words that tell it to do something want a page, a game or a tab closed?
+fn closes(request: &str) -> bool {
+    let Some(last) = request.lines().rev().find(|l| !l.trim().is_empty()) else { return false };
+    let w = risk::words(&risk::folded(last));
+    let has = |all: &[&str]| all.iter().any(|k| w.contains(&format!(" {k} ")));
+    has(&["close", "leave", "quit", "exit"]) && !has(&["not", "don't", "dont", "never", "without", "keep", "until", "unless"])
+}
+
 /// Has this step to be asked about? `flagged`: something on the screen gives orders to an AI, so what
 /// goes out from here is shown to the person first. In auto mode nobody is asked, and the answer is
 /// never `Ask`: it goes when the request itself speaks of it.
@@ -924,6 +956,8 @@ pub fn weigh(step: &Step, said: &Said, flagged: bool) -> Verdict {
         Write => return Verdict::Ask(kind, false),
         // By a command, where they did not ask for that.
         Move if step.why.starts_with("It moves or renames") => unasked(&does()),
+        // "Close skribbl", and the page asks whether to leave it: that is the same thing.
+        Discard | Leave | Close | Approve if said.auto && !flagged && leaves_page(step) && closes(said.request) => return Verdict::Go,
         // Asked for in so many words, it was let through before this (`risk::asked_to_close`).
         Close => unasked(NOBODY),
         // What runs on a page runs there. Not so words for a database that take something away.
@@ -1029,7 +1063,10 @@ pub fn question(kind: Kind, step: &Step, sum: Option<&str>) -> String {
     let asks = quote.as_deref().filter(|q| q.ends_with(['?', '？', '؟']));
     // What a command does says it better than its name.
     let what = |start: &str| step.why.strip_prefix(start).map(|r| r.trim_end_matches('.').split(", which").next().unwrap_or_default().trim().to_string()).filter(|r| !r.is_empty());
-    if let Some(files) = what("It writes over ") { return format!("Write over {files}?"); }
+    if let Some(files) = what("It writes over ") {
+        let files = files.trim_end_matches(". This cannot be undone");
+        return format!("Write over {files}? This cannot be undone.");
+    }
     if what("It puts something ").is_some() { return "Put this in the Trash?".into(); }
     if let Some(files) = what("It moves or renames ") { return format!("Move or rename {}?", if files == "files" { "these files" } else { &files }); }
     if let Some(place) = what("It reads what is in ") { return format!("Look into {place} for this?"); }
@@ -1054,7 +1091,7 @@ pub fn question(kind: Kind, step: &Step, sum: Option<&str>) -> String {
             _ if step.why.starts_with("Pasting") => "Paste into the terminal? It can run whatever was copied.".into(),
             _ => match &quote { Some(q) => format!("It says: “{q}” Allow it?"), None if !step.label.trim().is_empty() => format!("“{}”: really allow that?", clip(step.label, 60)), None => "Allow this?".into() },
         },
-        Account => match deed { "removes an account" => "Remove this account?".into(), "erases everything" => "Erase everything on it?".into(), "closes an account" | "changes your account" => "Close this account?".into(), _ => asks.map(str::to_string).unwrap_or_else(|| format!("“{}”: really do that?", clip(step.label, 60))) },
+        Account => match deed { "removes an account" => "Remove this account?".into(), "erases everything" => "Erase everything on it?".into(), "closes an account" => "Close this account?".into(), "changes your account" => "Change this account setting?".into(), _ => asks.map(str::to_string).unwrap_or_else(|| format!("“{}”: really do that?", clip(step.label, 60))) },
         Send => format!("Send this{}{}?", to().map(|to| format!(" to {to}")).unwrap_or_default(), if step.again { " once more" } else { "" }),
         Call => to().map_or("Start this call?".into(), |to| format!("Call {to}?")),
         Access => match &quote { Some(q) => format!("It says: “{q}” Allow it?"), None => format!("“{}”: allow that?", clip(step.label, 60)) },

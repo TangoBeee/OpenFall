@@ -203,6 +203,22 @@ impl Rgb {
         let px = line.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
         Some(Rgb { w, h, px })
     }
+    /// The same with its longer side at most `most`.
+    #[cfg(any(test, target_os = "android"))]
+    pub fn smaller(&self, most: usize) -> Rgb {
+        let k = self.w.max(self.h) as f64 / most.max(1) as f64;
+        if k <= 1. { return self.clone(); }
+        let (w, h) = (((self.w as f64 / k) as usize).max(1), ((self.h as f64 / k) as usize).max(1));
+        let px = (0..w * h).flat_map(|i| { let at = (i / w * self.h / h * self.w + i % w * self.w / w) * 3; [self.px[at], self.px[at + 1], self.px[at + 2]] }).collect();
+        Rgb { w, h, px }
+    }
+    #[cfg(any(test, target_os = "android"))]
+    pub fn from_jpeg(data: &[u8]) -> Option<Rgb> {
+        let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(data));
+        let px = decoder.decode().ok()?;
+        let (w, h) = decoder.dimensions()?;
+        (w > 0 && h > 0 && px.len() == w.checked_mul(h)?.checked_mul(3)?).then_some(Rgb { w, h, px })
+    }
     /// One part (left, top, width, height) of 32-bit BGRA rows, its longer side at most `most`: cut out
     /// and made smaller in one go, for what is looked at many times a second.
     #[cfg(any(test, windows, target_os = "linux"))]
@@ -348,6 +364,9 @@ impl SecureFields {
     pub fn at(window: Option<[f64; 4]>) -> Self {
         Self { window, ..Default::default() }
     }
+
+    /// Is there one at all?
+    pub fn any(&self) -> bool { self.missing || !self.rects.is_empty() }
 
     pub fn record(&mut self, rect: Option<[f64; 4]>) {
         if let Some(r) = rect.filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0. && r[3] > 0.) {

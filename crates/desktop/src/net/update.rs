@@ -1,4 +1,5 @@
 // GitHub owner/repository, named by the build that is published. Empty in one of your own, which then never asks.
+#[allow(dead_code)]
 pub const REPOSITORY: &str = match option_env!("OPENFALL_REPOSITORY") {
     Some(name) => name,
     None => "",
@@ -31,6 +32,9 @@ fn release(repo: &str, current: &str, tag: &str) -> Option<String> {
     (stable(tag)? > stable(current)?)
         .then(|| format!("https://github.com/{repo}/releases/tag/{tag}"))
 }
+
+#[allow(dead_code)]
+pub fn newer(tag: &str) -> bool { release("a/b", env!("CARGO_PKG_VERSION"), tag).is_some() }
 
 fn recent(time: std::time::SystemTime, now: std::time::SystemTime) -> bool {
     now.duration_since(time)

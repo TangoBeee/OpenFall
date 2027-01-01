@@ -19,7 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod keys;
+pub(crate) use keys::KeyRow;
 mod steps;
+pub(crate) mod place;
 mod alike;
 pub use news::News;
 #[cfg(target_os = "macos")]
@@ -30,7 +33,10 @@ pub(crate) use consent::left_out;
 /// Is this word a colour?
 pub(crate) fn is_colour(word: &str) -> bool { palette::known(word).is_some() }
 mod execute;
+pub(crate) mod repeat;
 mod verify;
+mod quiet;
+pub use quiet::Evidence;
 mod pointer;
 mod sight;
 mod review;
@@ -56,6 +62,12 @@ mod own_menu;
 mod sheet;
 mod shop;
 mod upload;
+#[cfg(target_os = "macos")]
+pub(crate) use upload::{picker_selected, picker_wait};
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) use upload::enter_picker_path;
+mod editor;
+pub(crate) use editor::EditorEnd;
 mod values;
 mod notices;
 mod news;
@@ -96,6 +108,7 @@ pub struct Node {
     pub click: bool,
     pub edit: bool,
     pub focused: bool,
+    pub selected: bool,
     /// Screen rectangle in global top-left points: x, y, w, h.
     pub rect: Option<[f64; 4]>,
     /// False for a control the app greys out.
@@ -109,7 +122,7 @@ pub struct Node {
 impl Default for Node {
     fn default() -> Self {
         Self { key: String::new(), role: String::new(), name: String::new(), value: String::new(),
-            click: false, edit: false, focused: false, rect: None, enabled: true, layer: None, toolbar: false }
+            click: false, edit: false, focused: false, selected: false, rect: None, enabled: true, layer: None, toolbar: false }
     }
 }
 impl Node {
@@ -117,7 +130,11 @@ impl Node {
         Self {
             key: key.into(),
             role: role.into(),
-            name: if matches!(role, "text" | "heading") { clip(name, NAME) } else { shorten(name, NAME) },
+            name: match role {
+                "page text" => clip(name, PAGE_TEXT),
+                "text" | "heading" => clip(name, NAME),
+                _ => shorten(name, NAME),
+            },
             value: clip(value, 2000),
             ..Default::default()
         }
@@ -127,10 +144,18 @@ impl Node {
         let t = text.trim().to_lowercase();
         !t.is_empty() && (told(&self.name.to_lowercase(), &t) || told(&self.value.to_lowercase(), &t))
     }
+    /// Is this a row or a cell without words of its own, and is the next thing in it?
+    pub fn only_holds(&self, next: &Node) -> bool {
+        matches!(self.role.as_str(), "row" | "cell" | "group") && self.name.trim().is_empty() && self.value.trim().is_empty()
+            && !(self.edit || self.focused || self.selected) && self.layer == next.layer
+            && self.rect.zip(next.rect).is_some_and(|(a, b)| b[0] >= a[0] - 1. && b[1] >= a[1] - 1. && b[0] + b[2] <= a[0] + a[2] + 1. && b[1] + b[3] <= a[1] + a[3] + 1.)
+    }
     fn same_view(&self, o: &Node) -> bool {
+        self.same_contents(o) && self.focused == o.focused && self.selected == o.selected
+    }
+    fn same_contents(&self, o: &Node) -> bool {
         self.name == o.name
             && self.value == o.value
-            && self.focused == o.focused
             && self.role == o.role
             && self.enabled == o.enabled
     }
@@ -242,13 +267,70 @@ pub trait Hands: Send {
     /// Use the person's own pointer from now on, for apps that look at the real mouse button and
     /// not at what they are sent; or give it back. True when it is in use.
     fn lend(&mut self, _real: bool) -> Result<bool> { Ok(false) }
+    /// A finger on glass: no pointer that floats, no keys, one touch at a time.
+    fn touch(&self) -> bool { false }
+    /// The last picture shows what came of the last touch, or could.
+    fn fresh(&self) -> bool { true }
+    /// Something quick begins: see to it that there are pictures enough, even when the person has to allow that.
+    fn closely(&mut self) -> Result<()> { Ok(()) }
 }
 
 /// A test that did not ask for the real computer: what its stand-in has no answer of its own for must
 /// not open anything there.
 fn made_up() -> bool { cfg!(test) && ["OPENFALL_LIVE_APP", "OPENFALL_WEB"].iter().all(|k| std::env::var_os(k).is_none()) }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Area { Screen, Dock, Menu, Desktop }
+
+/// Text and selection range of the currently focused editable field, in UTF-8 byte offsets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FocusedText {
+    pub field: usize,
+    pub text: String,
+    pub range: std::ops::Range<usize>,
+    pub secure: bool,
+    pub plain_edit: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct LastTextEdit {
+    window: u64,
+    field: u64,
+    after: u64,
+    left: String,
+    right: String,
+    pub(crate) range: std::ops::Range<usize>,
+    pub(crate) original: String,
+    pub(crate) inserted: String,
+    pub(crate) find: String,
+    at: std::time::SystemTime,
+    #[serde(skip)]
+    imported: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Replacement { Selected, Typing, Page, #[cfg(any(test, windows, target_os = "linux", target_os = "android"))] Dictation }
+
+#[derive(PartialEq)]
+#[cfg_attr(not(feature = "realtime"), allow(dead_code))]
+pub enum TextFormat {
+    #[cfg(target_os = "macos")]
+    Attributes(core_foundation::base::CFType),
+    Style(String),
+    Unavailable,
+}
+
 pub trait Desktop {
+    fn until_change(&mut self, d: Duration, gate: &dyn Gate) -> Result<()> { gate.sleep(d) }
+    /// Window metadata only, before reading the page.
+    fn document_url(&self) -> Option<String> { None }
+    fn pointer_position(&self) -> Option<Point> { None }
+    fn reveal_command(&mut self, _path: &[String]) -> Option<[f64; 4]> { None }
+    fn evidence(&self, _copy: bool) -> Evidence { Evidence::default() }
+    /// Visible places outside the attached window, in global points. Never attach or reveal.
+    fn landmarks(&self, _area: Area) -> Result<Vec<Node>> { Ok(vec![]) }
+    fn exposed(&self, _at: Point) -> bool { !self.elsewhere() }
+    fn can_play(&self) -> bool { false }
     /// Eyes and hands of their own for the window that is attached, brought to the front for it.
     fn hands(&mut self) -> Result<Box<dyn Hands>> { Err("Playing live is not available on this system yet.".into()) }
     fn instance(&self) -> Result<Option<crate::platform::Identity>> { Ok(None) }
@@ -299,7 +381,7 @@ pub trait Desktop {
     fn running(&self, _name: &str) -> Option<String> { None }
     /// Ask that app to quit, as its own menu does it, and wait a moment for it. False: it is still
     /// open, for it asks about unsaved work or has much to put away.
-    fn quit(&mut self, _name: &str, _stop: &dyn Fn() -> bool) -> Result<bool> { Err("Not on this system".into()) }
+    fn quit(&mut self, _name: &str, _: &str, _stop: &dyn Fn() -> bool) -> Result<bool> { Err("Not on this system".into()) }
     /// The installed app a name means, or an error listing candidates / saying none match.
     fn resolve(&self, name: &str) -> Result<String> {
         // A test means the same on every computer, whatever is installed there.
@@ -324,25 +406,62 @@ pub trait Desktop {
         crate::platform::open_folder_os(folder)
     }
     /// The person's files and folders that a name may mean, the likeliest first.
+    fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { None }
     fn files(&mut self, _want: &crate::platform::files::Want, _stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { vec![] }
     /// As long as what this gives is kept, the system's question for a folder of the person is answered with yes.
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { None }
     /// The person's own resume, the likeliest first, and what stands in that one.
     fn resumes(&self, _stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { vec![] }
+    /// On platforms without broad folder access, the person picks their resume once.
+    fn ensure_resume(&mut self, _gate: &dyn Gate) -> Result<()> { Ok(()) }
+    /// Remember which system pickers already existed before opening one.
+    fn before_system_picker(&mut self) {}
+    /// On platforms where the system picker is a separate app, pick the file there directly.
+    fn pick_in_system_picker(&mut self, _path: &std::path::Path, _gate: &dyn Gate) -> Result<Option<bool>> { Ok(None) }
     /// The system's window to choose a file is open: tell it where the file is, and take it.
-    fn path_for_window(&mut self, _path: &str) -> Result<()> { Err("Files are not chosen this way on this system.".into()) }
+    fn path_for_window(&mut self, path: &str, had: &HashSet<String>, gate: &dyn Gate) -> Result<()> { upload::choose(self, path, had, gate) }
+    /// Is this the field for the name in the system's window to save a file, or (`path`) the one for a path in its file windows?
+    fn file_field(&self, _index: usize, _path: bool) -> bool { false }
+    /// Is there a password field on what was read last? It is in no list, for only the person fills it in.
+    fn asks_password(&self) -> bool { false }
+    /// The system's window to save a file is open: go to this folder in it. False where its name field takes a whole path.
+    fn save_folder(&mut self, _folder: &str, _gate: &dyn Gate) -> Result<bool> { Ok(false) }
     /// The system asks whether this app, new here, may be opened: say yes. False while it does not ask.
     fn let_in(&mut self, _app: &str) -> bool { false }
     /// Put the app in this download where apps belong. None: that is done by hand, once it is open.
     fn install(&mut self, _file: &std::path::Path, _stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { Ok(None) }
     /// The app that a file or folder opens in, by its name, where the system tells.
     fn opens_with(&self, _path: &std::path::Path) -> Option<String> { None }
+    /// Does this app have an ordinary window on the screen, not only a question of its own?
+    fn has_window(&self, _app: &str) -> bool { true }
+    /// Open an address without bringing its browser to the front. False: that cannot be done here.
+    fn open_behind(&mut self, _url: &str, _app: Option<&str>) -> Result<bool> { Ok(false) }
+    fn arrange(&mut self, _words: &str, _gate: &dyn Gate, _adjust: Option<(repeat::Placement, f64)>) -> Option<Result<(String, Option<repeat::Placement>)>> { None }
+    /// Names of apps with an open on-screen window, front to back.
+    fn open_apps(&self) -> Vec<String> { vec![] }
+    /// Open windows as (app_name, full_title), used when no platform window number is available.
+    fn open_windows(&self) -> Vec<(String, String)> {
+        let full = self.app();
+        if full.is_empty() {
+            vec![]
+        } else {
+            let app = full.split(" — ").next().unwrap_or(&full).to_owned();
+            vec![(app, full)]
+        }
+    }
+    /// True while the person is actively dragging or typing anywhere on screen.
+    fn person_busy(&self) -> bool { false }
+    /// Free local look at one watched window by its platform number (None for the attached window).
+    fn watch_window(&mut self, _window_id: Option<u64>) -> crate::agent::later::WatchSample { crate::agent::later::WatchSample::Unsupported }
+    /// Normal-resolution picture of one watched window for the model at the moment of asking.
+    fn watch_shot(&mut self, _window_id: u64) -> Option<crate::capture::shot::Shot> { None }
     /// The page of the computer's own settings that these words lead to: what `show` opens it by, and
     /// whether they are its very name.
     fn settings(&self, _words: &str) -> Option<(String, bool)> { None }
     /// The person's own folder.
     fn home(&self) -> Option<std::path::PathBuf> { crate::platform::folder_path("Home") }
     /// Run a command of the system, held to what the job allows, and give what it said.
+    fn portable_shell(&self) -> Option<crate::platform::portable::Shell> { None }
     fn command_line(&mut self, _job: &crate::engine::shell::Job, _stop: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> { Err("Commands are not run on this system. Do it by hand.".into()) }
     /// What is at these addresses, read without a browser, all at the same time and in their order. So
     /// many of them are enough.
@@ -398,6 +517,8 @@ pub trait Desktop {
     fn place(&mut self, _index: usize) -> Option<Option<[f64; 4]>> {
         None
     }
+    /// Does the list of this control stand open? None where this system does not tell.
+    fn unfolded(&self, _index: usize) -> Option<bool> { None }
     /// The text in a screenshot, recognized on this machine, in global screen coordinates.
     fn words(&mut self, shot: &Shot) -> Vec<(String, [f64; 4])> {
         crate::capture::ocr::read_text(shot)
@@ -416,6 +537,9 @@ pub trait Desktop {
     /// Do drags of our own mouse reach what is in this app as a hand's do? False where it is known
     /// that they do not: then the person's pointer is used for a drag from the start.
     fn own_drag(&self) -> bool { true }
+    /// Do gestures (right-click, double-click, hover, drag) reach the app without the person's
+    /// pointer? False where gestures already use the real pointer from the start.
+    fn own_gestures(&self) -> bool { true }
     /// Some windows take no notice of our own pointer before a button was pressed in them. Press one there that
     /// means nothing. True: that was done just now, so it is worth pointing once more.
     fn knock(&mut self, _at: Point) -> Result<bool> { Ok(false) }
@@ -424,6 +548,10 @@ pub trait Desktop {
     /// Use the person's pointer for gestures until told otherwise.
     fn lend(&mut self, _real: bool) {}
     /// Is the app that was worked in the one in front? True where this system cannot say.
+    /// Only after closing the final tab of the still-running browser.
+    fn private_after_close(&mut self, _old: &crate::platform::Identity) -> Result<()> { Err("No browser window is available.".into()) }
+    fn gecko(&self) -> bool { false }
+    fn private_focus(&self) -> Result<Option<Box<dyn std::any::Any>>> { Ok(None) }
     fn in_front(&self) -> bool { true }
     /// Is the person in another app by now than when this one was looked for without a name, or on another page
     /// of it? False where this system cannot say.
@@ -452,9 +580,46 @@ pub trait Desktop {
     fn hit(&mut self, _x: f64, _y: f64) -> Option<Node> {
         None
     }
+    /// Full text and selected byte range of the focused editable field, if readable.
+    fn focused_text(&mut self) -> Option<FocusedText> {
+        None
+    }
+    /// With no field, identify the keyboard target without sending anything.
+    #[cfg(any(test,windows,target_os="linux"))]
+    fn dictation_keys(&mut self, _field: Option<usize>, _words: &str, _erase: usize) -> Result<usize> {
+        Err("Typing unavailable".into())
+    }
+    /// Select a byte range in the currently focused text field.
+    fn set_text_range(&mut self, _before: &crate::engine::session::FocusedText, _range: std::ops::Range<usize>) -> Result<()> {
+        Err("Text range selection unavailable".into())
+    }
+    /// Selects everything in an old kind of field that knows no key for it. True: all of it is selected now.
+    fn select_everything(&mut self) -> bool { false }
+    fn text_format(&mut self, _field: &FocusedText, _range: std::ops::Range<usize>) -> Result<TextFormat> {
+        Err("Cannot check formatting.".into())
+    }
+    /// False means this method sent nothing. Never retry after uncertain delivery.
+    fn replace_selection(&mut self, _field: &FocusedText, _with: &str, _method: Replacement) -> Result<bool> { Ok(false) }
+    /// Replace only a byte range in the currently focused text field, leaving surrounding text and formatting intact.
+    fn replace_text_range(&mut self, _before: &crate::engine::session::FocusedText, _range: std::ops::Range<usize>, _with: &str) -> Result<()> {
+        Err("Range text editing unavailable".into())
+    }
+    /// Directly attach an already-validated file to a page file control (extension lane).
+    /// Returns `Ok(false)` when the OS file picker should be used instead.
+    fn upload_file(&mut self, _index: usize, _path: &std::path::Path) -> Result<bool> {
+        Ok(false)
+    }
+    /// Put the browser lane into background mode (own tab / hidden window, never touches native desktop).
+    fn set_background(&mut self, _on: bool, _request: &str) {}
+    /// Capture a small JPEG preview frame of the background page without taking focus.
+    fn preview_frame(&mut self) -> Result<Option<Vec<u8>>> { Ok(None) }
 }
 
+/// How much of a page that is out of sight is read at once, in characters.
+pub(crate) const PAGE_TEXT: usize = 6000;
+
 pub trait Gate {
+    fn woke(&self) -> bool { false }
     fn check(&self) -> Result<()>;
     fn ask(&self, title: &str, detail: &str) -> Result<()>;
     /// A question that only the person can answer, in words that can be spoken. `about`: what it is
@@ -495,7 +660,7 @@ pub enum Approve {
     All,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode { Run, DryRun, Guide }
 
 /// What is to be done with a page once it is there. For a look around it has to be complete and
@@ -518,6 +683,10 @@ pub struct Session {
     pub auto: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set when the bound window moved; the next view says so once.
     rebound: std::cell::Cell<bool>,
+    /// A menu that was looked for last is nowhere on a page that is wholly in view, and the thing itself opens nothing.
+    pub nowhere: bool,
+    /// What was searched for in this task, where the page said that it found nothing.
+    pub emptied: Vec<String>,
     truncation: Truncation,
     badges: Option<(Instant, Vec<(usize, Node)>)>,
     /// The square of a board that was pressed last, when a piece may have been taken up there.
@@ -569,17 +738,45 @@ pub struct Session {
     dragged: Option<measure::Drag>,
     /// The picture right before a press on a button, where only that tells what it did.
     eye: Option<pointer::Eye>,
+    pub(crate) private: std::sync::Arc<crate::agent::TaskState>,
+    pub(crate) private_task: bool,
+    /// The last page that was read as a whole, by its address.
+    pub(super) read_page: Option<String>,
+    place_failed: bool,
+    pub private_answer: bool,
+    pub file_answer: bool,
+    pub(crate) book: Option<crate::agent::checkpoint::Book>,
+    pub(crate) keep_progress: bool,
+    pub(crate) list_progress: bool,
     pub history: crate::agent::Conversation,
+    pub(crate) beside: Option<crate::cli::run::beside::Check>,
+    pending_files: Option<(String, Vec<crate::platform::files::Found>)>,
     /// Kept on this computer from task to task. Empty unless the bar loads it.
     pub memory: crate::agent::memory::Memory,
+    /// Standing instructions ("My instructions"), loaded fresh from the private file beside memory.
+    pub instructions: String,
     /// What waits for its time. In no file unless the bar loads it.
+    pub starts: crate::agent::later::Starts,
     pub later: crate::agent::later::Later,
+    /// The request came directly from the person's own bar (typed or spoken).
+    pub from_bar: bool,
+    /// The bar that started this task can turn on Automatic tasks if the person says yes.
+    pub can_enable_starts: bool,
+    /// Learning by watching: off by default; enabled only when the menu switch is on.
+    pub watch_enabled: bool,
+    /// Optional external MCP tool clients: off by default, lazy, cleaned up on Drop.
+    pub(crate) mcp_clients: crate::mcp::client::ClientPool,
     /// The window that this task was asked in, when that was some time ago.
     pub asked_in: Option<String>,
     pub disclosure: crate::engine::disclosure::Disclosure,
     pub entered: bool,
     /// The request was a question that was answered offhand: nobody looked at the screen for it.
     pub offhand: bool,
+    /// Something on the screen is explained, part by part; and until when the mark before is still read.
+    pub explaining: bool,
+    pub(crate) read_until: Option<Instant>,
+    /// The pictures that came with the last answer.
+    pub(crate) pictured: Option<Value>,
     /// Something was done or found out where nobody can see it: by a command, or on the web.
     pub unseen: bool,
     /// It ends with a question to the person.
@@ -588,6 +785,8 @@ pub struct Session {
     pub tick: bool,
     /// The open microphone heard the request, and it may have been talk with someone else.
     pub doubted: bool,
+    // A model may decide who was addressed. It cannot grant permission.
+    pub unconfirmed: bool,
     /// So many seconds after the last thing they asked, where that is not long ago.
     pub since_last: Option<u64>,
     /// It was that: nothing is done for it, nothing is said, and nothing is kept of it.
@@ -597,7 +796,8 @@ pub struct Session {
     held: Vec<Option<String>>,
     window: Option<[f64; 4]>,
     desk: Box<dyn Desktop>,
-    acting: Option<std::fs::File>,
+    acting: Option<(u64, std::fs::File)>,
+    input_tab: Option<u64>,
     pub show: Show,
     pub approve: Approve,
     /// Ask once per app before sharing it with an agent that connected on its own (MCP).
@@ -606,7 +806,12 @@ pub struct Session {
     pub yield_to_user: bool,
     pub demo: bool,
     /// What the person typed or said; a site named in it opens without asking.
+    pub(crate) division: crate::agent::parts::Division,
     pub user_request: String,
+    /// A piece of a job: the request was written by a model, `user_request` holds the person's own words.
+    pub(crate) for_job: bool,
+    pub(crate) ticket: Option<std::path::PathBuf>,
+    pub(crate) needs_access: bool,
     /// Games that were played for this request, each with what came of it: none is played twice, and the next
     /// one is another one. `onward`: what the model wrote to do next, below the end of a game. `anew`: the
     /// conversation was started anew while one was played, so that all before it is forgotten.
@@ -644,6 +849,7 @@ pub struct Session {
     /// What code has just done for this request, for the model that goes on with it.
     pub ahead: Option<crate::agent::Ahead>,
     /// There is another way to fill the field in hand: one that takes no text is given up soon.
+    pub(crate) next_control: Option<usize>,
     hurried: bool,
     /// Notices of a page that were sent away: each once.
     sent_away: HashSet<String>,
@@ -667,15 +873,28 @@ pub struct Session {
     nodes: Vec<Node>,
     /// Session id of each node in `nodes`.
     node_ids: Vec<usize>,
+    /// Read-only positioned items on desktop surfaces (Dock, menu bar, desktop, other windows).
+    landmarks: Vec<(usize, Area, Node)>,
+    /// Last pointed or drawn target in this request (in memory only).
+    pub last_mark: Option<crate::agent::Marked>,
     /// What the page calls a dialog lies beside the rest of it, so it is not said to be on top.
     /// What asks for approval still goes by the page's own word.
     docked: bool,
     last_act: Option<Instant>,
     /// Sites this session opened, so their tabs are its own to move on.
+    original_tabs: Option<place::Tabs>,
+    early_tab: Option<(u64,u64)>,
     opened: HashSet<String>,
     /// What the pages in the tabs that this task opened call themselves. In memory only.
     our_tabs: HashSet<String>,
+    /// The active tab when last read, and the one before it, for "back to the tab before".
+    cur_tab: Option<String>,
+    pub(crate) pending_range: Option<(FocusedText, std::ops::Range<usize>, Option<String>, bool)>,
+    // Never serialized with conversation history.
+    pub(crate) last_text_edit: Option<LastTextEdit>,
+    last_tab: Option<String>,
     /// Files that were found to be the person's resume, whatever they are called.
+    pub(crate) editor: Option<editor::Editor>,
     resumes: Vec<std::path::PathBuf>,
     /// The programs that were installed for this request, by name.
     pub(super) brought: Vec<String>,
@@ -713,8 +932,20 @@ pub struct Session {
     pub give_way_for: Duration,
     /// How long to wait for a browser that the person left on another desktop.
     pub away_for: Duration,
+    /// When an app was last opened by a step of its own: that one is to be seen.
+    pub opened_at: Option<Instant>,
+    /// Words that were not typed, for no field had the cursor.
+    pub unheld: Option<String>,
+    /// Files that commands of this task have made, with their size and time then: these are no one else's.
+    pub made: Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>)>,
     /// How long a site may take to answer a link or a search.
     pub load_for: Duration,
+    /// How long an app may take to show its first window after being opened.
+    pub startup_wait: Duration,
+    /// How long with nothing moving before we say so and try another way.
+    pub stall_after: Duration,
+    /// App or site opened by this request (or a step of it), so we keep working in it.
+    pub(crate) opened_tool: Option<String>,
     pub receipts: VecDeque<Value>,
     pub steps: usize,
     /// How many of them did something that is asked about first, or that the person had asked for in
@@ -732,6 +963,15 @@ pub struct Session {
     looked: Option<Instant>,
     /// A screenshot waiting to go to the model with the next turn.
     image: Option<Shot>,
+    /// Running a web task in the background (own browser tab/window, never touches front window).
+    pub background: bool,
+    #[cfg(feature = "realtime")]
+    pub(crate) sources: crate::browser::background::SourceTracker,
+    #[cfg(feature = "realtime")]
+    pub(crate) cross_site: crate::browser::background::CrossSiteGuard,
+    pub(crate) card_id: String,
+    pub(crate) last_preview_hash: u64,
+    pub(crate) last_preview_at: Option<Instant>,
 }
 
 /// Which of a long list to show: how it begins, and of the rest first the fields and what
@@ -804,6 +1044,22 @@ fn words_drawn_letter_by_letter_are_read_as_one() {
 }
 
 #[test]
+fn repeated_text_keeps_all_ids_and_separates_actions() {
+    let mut s = Session::new(Box::<crate::platform::Notes>::default(), true);
+    let mut nodes: Vec<_> = (0..24).map(|i| Node::new(i.to_string(), "text", "No entry yet", "")).collect();
+    nodes[12].click = true;
+    nodes[13].focused = true;
+    s.adopt(nodes);
+    let rows = s.listed(50);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1], s.rows()[12]);
+    assert_eq!(rows[2], s.rows()[13]);
+    let text = rows.join("\n");
+    assert!(text.len() * 2 < s.rows().join("\n").len());
+    for id in &s.node_ids { assert_eq!(text.matches(&format!("#{id} ")).count(), 1); }
+}
+
+#[test]
 fn a_long_list_keeps_its_fields() {
     let row = |role: &str, name: String| Node::new(&name, role, &name, "");
     let mut all: Vec<Node> = (0..186).map(|i| row(if i % 3 == 0 { "text" } else { "link" }, format!("Message {i}"))).collect();
@@ -870,24 +1126,41 @@ impl Session {
             #[cfg(feature = "realtime")]
             browser: None,
             mode: Mode::Run,
+            private: Default::default(),
+            private_task: false,
+            read_page: None,
+            place_failed: false,
+            private_answer: false,
+            file_answer: false,
+            book: None, keep_progress: false, list_progress: false,
             history: Default::default(),
+            beside: None,
+            pending_files: None,
             memory: Default::default(),
+            instructions: String::new(),
+            starts: Default::default(),
             later: Default::default(),
+            from_bar: false,
+            can_enable_starts: false,
+            watch_enabled: false,
+            mcp_clients: Default::default(),
             asked_in: None,
             disclosure: Default::default(),
-            entered: false, offhand: false, unseen: false, asking: false, tick: false,
-            doubted: false, since_last: None, overheard: false, corrects: None,
+            entered: false, offhand: false, explaining: false, read_until: None, pictured: None, unseen: false, asking: false, tick: false,
+            doubted: false, unconfirmed: false, since_last: None, overheard: false, corrects: None,
             held: vec![],
             window: None,
             acting: None,
+            input_tab: None,
             show: Show::off(),
             approve,
+            next_control: None,
             hurried: false,
             sent_away: HashSet::new(),
             consent_per_app: false,
             yield_to_user: false,
             demo,
-            user_request: String::new(),
+            division: Default::default(), user_request: String::new(), for_job: false, ticket: None, needs_access: false,
             games: vec![],
             onward: vec![],
             closing: false,
@@ -918,11 +1191,18 @@ impl Session {
             figures: HashSet::new(),
             nodes: vec![],
             node_ids: vec![],
+            landmarks: vec![],
+            last_mark: None,
             docked: false,
             last_act: None,
+            original_tabs: None, early_tab: None,
             opened: HashSet::new(),
             our_tabs: HashSet::new(),
-            resumes: vec![],
+            cur_tab: None,
+            pending_range: None,
+            last_text_edit: None,
+            last_tab: None,
+            editor: None, resumes: vec![],
             brought: vec![],
             begun: None,
             reacts: HashSet::new(),
@@ -936,9 +1216,17 @@ impl Session {
             entry: None,
             stalls: HashSet::new(),
             pens: HashMap::new(),
+            nowhere: false,
+            emptied: vec![],
             give_way_for: Duration::from_secs(20),
-            away_for: Duration::from_secs(30 * 60),
+            away_for: Duration::from_secs(180),
+            opened_at: None,
+            unheld: None,
+            made: vec![],
             load_for: Duration::from_secs(8),
+            startup_wait: Duration::from_secs(20),
+            stall_after: Duration::from_secs(20),
+            opened_tool: None,
             receipts: VecDeque::new(),
             steps: 0,
             deeds: 0,
@@ -948,11 +1236,99 @@ impl Session {
             shot: None,
             looked: None,
             image: None,
+            background: false,
+            #[cfg(feature = "realtime")]
+            sources: Default::default(),
+            #[cfg(feature = "realtime")]
+            cross_site: Default::default(),
+            card_id: std::env::var("OPENFALL_TASK").unwrap_or_default(),
+            last_preview_hash: 0,
+            last_preview_at: None,
         }
+    }
+
+    /// The request came directly from the person in Openfall's own bar (spoken or typed).
+    pub fn direct_bar(&self) -> bool {
+        !self.demo && !self.starts.fired() && !self.for_job && !self.division.worker && (self.spoken || self.from_bar)
+    }
+
+    /// Whether this session may ask the person to turn on Automatic tasks and apply their yes.
+    pub fn can_enable_automatic(&self) -> bool {
+        self.starts == crate::agent::later::Starts::Off
+            && self.can_enable_starts
+            && self.direct_bar()
+            && !self.unconfirmed
+            && self.mode == Mode::Run
+            && !self.private_task
+            && !self.private_place()
+    }
+
+    /// Enable background web mode on this session and its desktop lane.
+    pub fn enable_background(&mut self, request: &str) {
+        self.background = true;
+        self.yield_to_user = false;
+        self.desk.set_background(true, request);
+    }
+
+    /// The task is over: its hidden tab goes with it.
+    pub fn close_background(&mut self) {
+        if self.background { self.desk.set_background(false, ""); }
+    }
+
+    /// It needs an app after all: from here on an ordinary task, in sight and without a card.
+    fn leave_background(&mut self) {
+        self.background = false;
+        self.yield_to_user = true;
+        self.desk.set_background(false, "");
+        if std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+            eprintln!("\u{1}bg gone {}", serde_json::json!({"id": self.card_id}));
+        }
+    }
+
+    /// Capture and emit a preview frame to the bar when the page changed (at most ~2 fps).
+    pub fn emit_preview(&mut self, step: &str) {
+        if !self.background || std::env::var_os("OPENFALL_BAR_STATUS").is_none() {
+            return;
+        }
+        let url = self.desk.document_url().unwrap_or_default();
+        #[cfg(feature = "realtime")]
+        if !url.is_empty() {
+            self.sources.record(&url);
+        }
+        let id = if self.card_id.is_empty() { "bg" } else { self.card_id.as_str() };
+        let short_step: String = step.chars().filter(|c| !c.is_control()).take(80).collect();
+        let can_snap = self.last_preview_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(450));
+        let mut frame_b64 = None;
+        if can_snap {
+            if let Ok(Some(jpeg)) = self.desk.preview_frame() {
+                let mut h: u64 = 14695981039346656037;
+                for &b in &jpeg {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(1099511628211);
+                }
+                if h != self.last_preview_hash {
+                    self.last_preview_hash = h;
+                    self.last_preview_at = Some(Instant::now());
+                    frame_b64 = Some(crate::capture::shot::base64(&jpeg));
+                }
+            }
+        }
+        let mut payload = serde_json::json!({
+            "id": id,
+            "step": short_step,
+            "url": url,
+        });
+        if let Some(b64) = frame_b64 {
+            payload["frame"] = serde_json::Value::String(b64);
+        }
+        eprintln!("\u{1}bg update {payload}");
     }
     /// In one line: a title with a line break in it could pass for a line of Openfall's own.
     pub fn app(&self) -> String {
         flat(&self.desk.app())
+    }
+    pub(crate) fn still_in_front(&self) -> bool {
+        self.desk.in_front() && !self.desk.moved_on()
     }
     pub fn has_app(&self, name: &str) -> bool {
         if crate::platform::the_browser(name) { return self.desk.default_browser().is_some(); }
@@ -960,6 +1336,55 @@ impl Session {
     }
     pub fn attached(&self) -> bool {
         self.attached
+    }
+    /// The app or web site currently in front, as a short tool name (host for a browser page, else app name).
+    pub fn current_tool(&self) -> Option<String> {
+        if !self.attached { return None; }
+        let app = self.app_name();
+        if crate::platform::is_browser(&app) {
+            let url = self.desk.document_url().or_else(|| self.address().map(String::from));
+            if let Some(u) = url.and_then(|u| crate::net::navigation::normalize_url(&u).ok()) {
+                let host = u.host.strip_prefix("www.").unwrap_or(&u.host);
+                if !host.is_empty() { return Some(host.to_string()); }
+            }
+            let title = self.app();
+            return title.split_once(" — ").map(|(_, t)| t.trim().to_string()).filter(|t| !t.is_empty());
+        }
+        (!app.is_empty() && !app.eq_ignore_ascii_case("Finder")).then_some(app)
+    }
+    /// Is `tool` (an app name, web host, or page title) currently in front?
+    pub fn at_tool(&self, tool: &str) -> bool {
+        let t = tool.trim();
+        if t.is_empty() || !self.attached { return false; }
+        let app = self.app_name();
+        if app.eq_ignore_ascii_case(t) { return true; }
+        if self.on_site(t) { return true; }
+        let low = t.to_lowercase();
+        let low_bare = low.strip_prefix("www.").unwrap_or(&low);
+        if let Some(doc) = self.desk.document_url().and_then(|u| crate::net::navigation::normalize_url(&u).ok()) {
+            let host = doc.host.to_lowercase();
+            let host = host.strip_prefix("www.").unwrap_or(&host);
+            if host == low_bare || host.ends_with(&format!(".{low_bare}")) { return true; }
+        }
+        self.app().to_lowercase().contains(&low)
+    }
+    /// Does the target (or focused) editable control look like a chat or message composer box?
+    pub(crate) fn is_chat_box(&self, id: Option<usize>) -> bool {
+        let idx = match id {
+            Some(id) => self.index(id).ok(),
+            None => self.nodes.iter().position(|n| n.edit && n.focused),
+        };
+        let Some(i) = idx else { return false };
+        let node = &self.nodes[i];
+        if !node.edit || node.toolbar || crate::engine::risk::lookup_field(node) { return false; }
+        let app = self.desk.app();
+        if crate::engine::risk::writes_to_people(Some(node), &app) { return true; }
+        let name = node.name.to_lowercase();
+        if ["search", "find", "filter", "address", "url", "location"].iter().any(|k| name.contains(k)) {
+            return false;
+        }
+        ["ask anything", "ask a question", "copilot", "assistant", "composer", "prompt", "conversation", "talk to"]
+            .iter().any(|k| name.contains(k))
     }
     /// Is what goes by this name open now, as its own address or its title says, and nothing in the way of
     /// it: no sign-in, no error, nothing that still loads? `web`: they called it a website.
@@ -988,17 +1413,60 @@ impl Session {
         self.desk.attach(app)?;
         self.on_attached(gate)
     }
+
+    #[cfg(any(test, target_os = "android"))]
+    pub(crate) fn dictate(&mut self, gate: &dyn Gate) -> Result<String> {
+        use crate::voice::typing::{command, Command, Writer};
+        self.attach(None, gate)?;
+        let mut writer = Writer::capture(&mut *self.desk)?;
+        if cfg!(target_os = "android") {
+            eprintln!("\u{1}typing on");
+            eprintln!("\u{1}status Typing…");
+        }
+        let res = (|| -> Result<String> {
+            loop {
+                gate.check()?;
+                if !gate.waiting() {
+                    gate.sleep(Duration::from_millis(25))?;
+                    continue;
+                }
+                for said in gate.added() {
+                    gate.check()?;
+                    if command(&said) == Some(Command::Stop) {
+                        return Ok("Stopped typing.".into());
+                    }
+                    let wrote = writer.write(&mut *self.desk, &said)?;
+                    if cfg!(target_os = "android") && !wrote.is_empty() {
+                        let clean: String = wrote.chars().map(|c| if c.is_control() { ' ' } else { c }).take(80).collect();
+                        eprintln!("\u{1}status {clean}");
+                    }
+                }
+            }
+        })();
+        if cfg!(target_os = "android") {
+            eprintln!("\u{1}typing off");
+        }
+        res
+    }
     /// An engine is started before there is anything to do, so that nobody has to wait for it, and may stand
     /// ready for minutes. Where the person went meanwhile is what they mean now.
     pub fn join(&mut self, gate: &dyn Gate) {
         if !self.attached || self.desk.moved_on() { let _ = self.attach(None, gate); }
+    }
+    fn clear_followups(&mut self) {
+        self.cur_tab = None;
+        self.last_tab = None;
+        self.pending_range = None;
     }
     fn on_attached(&mut self, gate: &dyn Gate) -> Result<()> {
         self.attached = false;
         // An app that is just starting has its window a moment after its name: what the system side holds
         // on to and what is noted here have to be the same one.
         let _ = self.desk.rebind();
-        self.instance = self.desk.instance()?;
+        let instance = self.desk.instance()?;
+        self.check_place(instance.as_ref())?;
+        if instance != self.instance { self.clear_followups(); self.release_destination(); }
+        self.instance = instance;
         self.clear_badges();
         self.ocr.clear();
         self.sight = None;
@@ -1008,6 +1476,7 @@ impl Session {
         self.entry = None;
         self.nodes.clear();
         self.node_ids.clear();
+        self.fresh = None;
         let title = self.desk.app();
         let name = title.split(" — ").next().unwrap_or(&title).to_owned();
         if self.consent_per_app && !self.demo && !self.allowed.contains(&name) {
@@ -1021,7 +1490,18 @@ impl Session {
         Ok(())
     }
 
+    /// The task is over for good: its screenshots go. Between two parts of it they are still needed.
+    pub fn drop_large_buffers(&mut self) {
+        self.sight = None;
+        self.shot = None;
+        self.image = None;
+        self.dragged = None;
+        self.drawn = None;
+        self.asis = None;
+    }
+
     fn check_instance(&self) -> Result<()> {
+        self.check_place(self.instance.as_ref())?;
         if self.attached && self.instance != self.desk.instance()? {
             return Err("Attached app changed. Attach again.".into());
         }
@@ -1033,15 +1513,32 @@ impl Session {
     fn sync_instance(&mut self) -> Result<()> {
         if self.attached {
             let live = self.desk.instance()?;
+            self.check_place(live.as_ref())?;
+            if live == self.instance { return Ok(()); }
             if self.instance.as_ref().zip(live.as_ref()).is_some_and(|(a, b)| a.window_moved(b)) {
+                if crate::engine::acting_lock::shared() { return Err("The task window changed.".into()); }
                 self.desk.rebind()?;
                 self.instance = self.desk.instance()?;
+                self.clear_followups();
                 self.rebound.set(true);
                 self.nodes.clear();
                 self.node_ids.clear();
+                self.fresh = None;
             }
         }
         self.check_instance()
+    }
+
+    #[cfg(target_os = "android")]
+    fn follow_phone(&mut self, gate: &dyn Gate) -> Result<bool> {
+        if self.placed() || crate::engine::acting_lock::shared() { return Ok(false); }
+        let live = self.desk.instance().ok().flatten();
+        if !self.instance.as_ref().zip(live.as_ref()).is_some_and(|(was, now)| !was.same_process(now)) {
+            return Ok(false);
+        }
+        self.attach(None, gate)?;
+        self.rebound.set(true);
+        Ok(true)
     }
 
     fn numbered(&self) -> Vec<(usize, Node)> {
@@ -1070,6 +1567,8 @@ impl Session {
         if self.badges.take().is_some() { self.show.badges(&[]); }
     }
 
+    pub fn can_play(&self) -> bool { self.desk.can_play() && !risk::works_by_keys(&self.app()) }
+    pub fn can_see(&mut self) -> bool { self.desk.pictured() }
     /// Can the person see what was done?
     pub fn plain_to_see(&self) -> bool { !self.unseen && self.desk.in_front() }
     /// What the person says next is the answer.
@@ -1078,7 +1577,117 @@ impl Session {
         crate::ui::show::asks();
     }
 
+    /// Open what is not open yet, then place both. None: one of them is no app of this computer, or has no window that can be placed.
+    fn pair_up(&mut self, a: &str, b: &str, gate: &dyn Gate) -> Option<Result<String>> {
+        let known = |n: &str| {
+            if n == "browser" { return self.desk.default_browser(); }
+            self.desk.running(n).or_else(|| if self.desk.has_app(n) { self.desk.resolve(n).ok() } else { None })
+        };
+        let (a, b) = (known(a)?, known(b)?);
+        if a.eq_ignore_ascii_case(&b) { return None; }
+        if self.ticket.is_some() { if let Err(e) = self.claim() { return Some(Err(e)); } }
+        let words = format!("put {} left and {} right", a.to_lowercase(), b.to_lowercase());
+        let said = || format!("{a} and {b} are side by side.");
+        // Opened first even when they are: that brings both in front of what covers them.
+        for app in [&b, &a] {
+            if let Err(e) = self.run(&Step::Open { app: app.clone() }, gate) { return Some(Err(e)); }
+        }
+        if let Some(done) = self.both_placed(&words, gate) { return Some(done.map(|_| said())); }
+        // One of them stands there without a window of its own, such as an editor that asks which file to open.
+        for app in [&b, &a] {
+            if self.desk.has_window(app) { continue; }
+            if self.run(&Step::Open { app: app.clone() }, gate).is_err() { continue; }
+            let new = if cfg!(target_os = "macos") { "cmd+n" } else { "ctrl+n" };
+            let _ = self.run(&Step::Key { keys: new.into() }, gate);
+            for _ in 0..20 {
+                if self.desk.has_window(app) { break; }
+                if let Err(e) = gate.sleep(std::time::Duration::from_millis(50)) { return Some(Err(e)); }
+            }
+        }
+        self.both_placed(&words, gate).map(|done| done.map(|_| said()))
+    }
+    /// A window that was opened just now, or comes back from full screen, is not there at once, and slides.
+    pub(super) fn both_placed(&mut self, words: &str, gate: &dyn Gate) -> Option<Result<()>> {
+        let begun = Instant::now();
+        loop {
+            let done = self.desk.arrange(words, gate, None);
+            let late = match &done { None => true, Some(Err(e)) => e.contains("moved during") || e.contains("Could not verify"), Some(Ok(_)) => false };
+            if !late || cfg!(test) || begun.elapsed() > Duration::from_millis(2500) { return done.map(|d| d.map(|_| ())); }
+            if let Err(e) = gate.sleep(Duration::from_millis(100)) { return Some(Err(e)); }
+        }
+    }
+    /// The two that the request wants on the halves of the screen, once both run: "put notes left and mail right".
+    pub(super) fn wanted_halves(&self) -> Option<(String, String)> {
+        let low = self.user_request.to_lowercase();
+        let ((a, b), _) = crate::platform::halves(&low)?;
+        let known = |n: &str| if matches!(n, "browser") { self.desk.default_browser() } else { self.desk.running(n) };
+        let (a, b) = (known(a)?, known(b)?);
+        (!a.eq_ignore_ascii_case(&b)).then_some((a, b))
+    }
+
+    pub fn arrange(&mut self, words: &str, gate: &dyn Gate) -> Option<Result<String>> {
+        let low = words.trim().to_lowercase();
+        if let Some((a, b)) = crate::platform::side_by_side(&low).or_else(|| crate::platform::halves(&low).filter(|h| h.1).map(|h| h.0)) { return self.pair_up(a, b, gate); }
+        let adjust = self.history.change.filter(|c| c.kind == repeat::Kind::Window).and_then(|_| {
+            let how = crate::agent::words::follow(&words.trim().trim_end_matches(['.', '!']).to_lowercase())?.factor()?;
+            Some((self.last_change()?.window?, how))
+        });
+        if self.ticket.is_some() && (adjust.is_some() || crate::platform::layout_requested(words.trim().trim_end_matches('.').to_lowercase().as_str())) {
+            if let Err(e) = self.claim() { return Some(Err(e)); }
+        }
+        self.desk.arrange(words, gate, adjust).map(|result| result.map(|(message, window)| {
+            if let Some(place) = window.filter(|p| p.before != p.after) {
+                self.history.current = self.change(repeat::Kind::Window, None, 1., None).map(|mut c| { c.window = Some(place); c });
+            }
+            message
+        }))
+    }
+    pub(crate) fn gecko(&self) -> bool { self.desk.gecko() }
+    pub fn open_apps(&self) -> Vec<String> { self.desk.open_apps() }
+    pub fn open_windows(&self) -> Vec<(String, String)> { self.desk.open_windows() }
+    pub fn person_busy(&self) -> bool { self.desk.person_busy() }
+    pub fn watch_window(&mut self, window_id: Option<u64>) -> crate::agent::later::WatchSample {
+        self.desk.watch_window(window_id)
+    }
+    pub fn watch_shot(&mut self, window_id: u64) -> Option<crate::capture::shot::Shot> {
+        self.desk.watch_shot(window_id)
+    }
+    /// What is chosen in the menus of the page, such as "Red Player: Computer", as it stands now.
+    pub fn settings(&mut self) -> Vec<String> {
+        let (mut out, mut above) = (vec![], String::new());
+        for n in self.desk.read().unwrap_or_default().iter().filter(|n| !n.toolbar) {
+            match n.role.as_str() {
+                "text" | "label" => above = n.name.clone(),
+                "popup" | "combobox" => {
+                    let what = if n.name.trim().is_empty() { &above } else { &n.name };
+                    if !what.trim().is_empty() && !n.value.trim().is_empty() && what.chars().count() < 40 && n.value.chars().count() < 40 {
+                        out.push(self.disclosure.mask(&format!("{}: {}", what.trim().trim_end_matches(':'), n.value.trim())));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.truncate(12);
+        out
+    }
+    pub fn watch_rows(&mut self) -> Result<Vec<Node>> {
+        self.desk.read()
+    }
+    pub(crate) fn private_flag(&self) -> std::sync::Arc<crate::agent::TaskState> { self.private.clone() }
+    pub(crate) fn fact(&mut self, fact: crate::platform::facts::Fact, gate: &dyn Gate) -> Result<String> {
+        gate.check()?;
+        if let Some(book) = &mut self.book { book.private(); }
+        self.private_answer = true;
+        let result = self.desk.local_fact(fact, &|| gate.check().is_err());
+        gate.check()?;
+        Ok(result.unwrap_or_else(|| "I couldn't read that here.".into()))
+    }
     pub fn finish(&mut self, text: &str) {
+        if self.placed() && !text.is_empty() {
+            let mut out = crate::agent::Outcome { message: text.into(), ok: true };
+            self.place_outcome(&mut out);
+            if !out.ok { self.show.end(&out.message); return; }
+        }
         if self.badges.as_ref().is_some_and(|(t,_)| t.elapsed() < Duration::from_secs(20)) {
             self.show.status(text);
         } else {
@@ -1116,6 +1725,23 @@ impl Session {
         self.check_instance()?;
         self.fresh = None;
         let mut nodes = self.desk.read()?;
+        #[cfg(feature = "realtime")]
+        if self.background {
+            let url = self.desk.document_url().unwrap_or_default();
+            let title = self.desk.app();
+            if !url.is_empty() {
+                self.sources.record(&url);
+            }
+            if let Some(msg) = crate::browser::background::detect_bot_check(&title, &url, &nodes) {
+                return Err(msg.into());
+            }
+            let signed_in = crate::browser::background::looks_signed_in(&nodes, false);
+            self.cross_site.note_page(&url, signed_in, &nodes);
+            // The card names the page; which browser does the work is of no interest.
+            self.emit_preview(title.split_once(" — ").map_or(title.as_str(), |(_, page)| page));
+        }
+        self.check_input_tab(&nodes)?;
+        self.notice_private(&nodes);
         self.read_at = Some(Instant::now());
         self.truncation = self.desk.truncation();
         for n in &mut nodes {
@@ -1146,6 +1772,7 @@ impl Session {
         self.node_ids = nodes.iter().map(|n| n.key.clone()).collect::<Vec<_>>().iter().map(|k| self.id_of(k)).collect();
         self.docked = targets::docked(&nodes);
         self.nodes = nodes;
+        self.note_active_tab();
     }
     fn index(&self, id: usize) -> Result<usize> {
         self.node_ids
@@ -1192,6 +1819,16 @@ impl Session {
         })
     }
     /// The address that the browser in front shows.
+    pub(crate) fn checkpoint_links(&mut self) -> Vec<String> {
+        let link = |n: &Node| n.role == "link" && !n.toolbar;
+        let mut urls: Vec<_> = self.nodes.iter().filter(|n| link(n)).map(|n| n.value.trim().to_owned()).collect();
+        if self.truncation.above + self.truncation.below > 0 || self.truncation.truncated {
+            if let Ok((all, _)) = self.check_instance().and_then(|_| self.desk.every(&link, 800)) {
+                urls.extend(all.iter().filter(|n| link(n)).map(|n| n.value.trim().to_owned()));
+            }
+        }
+        urls
+    }
     pub fn address(&self) -> Option<&str> { load::address(&self.nodes) }
     /// The app in front, and in a browser the site: "Firefox, example.org".
     pub fn where_it_is(&self) -> String {
@@ -1242,12 +1879,18 @@ impl Session {
         let done = |r: &String| r.contains(" checkbox ") && Self::proves_human(r) && r.contains("=\"on\"") || ["you are verified", "verification success", "verification complete"].iter().any(|k| low(r).contains(k));
         rows.iter().any(|r| asks(&r)) && !rows.iter().any(done)
     }
+    /// The Android name of the app in front.
+    #[cfg(target_os = "android")]
+    pub(crate) fn package(&self) -> Option<String> {
+        self.desk.instance().ok()??.executable.to_str().filter(|p| !p.is_empty()).map(str::to_owned)
+    }
     /// Is this page a form with more to fill in than such a check? Then the check is a part of it, and stops nobody
     /// from filling in the rest.
     pub fn is_a_form(&self) -> bool { self.nodes.iter().filter(|n| !n.toolbar && (n.edit || matches!(n.role.as_str(), "popup" | "combobox"))).count() > 1 }
     /// What is known of the person for a form: where their resume is, and what stands in it.
-    pub fn about_them(&mut self, gate: &dyn Gate) -> String {
+    pub fn about_them(&mut self, wanted: bool, gate: &dyn Gate) -> String {
         let _folders = self.alone().then(|| self.desk.allow_folders()).flatten();
+        if wanted { let _ = self.desk.ensure_resume(gate); }
         let all = self.desk.resumes(&|| gate.check().is_err());
         self.resumes = all.iter().map(|(p, _)| p.clone()).collect();
         let Some((first, text)) = all.first() else { return "\n\n(No resume of theirs was found on this computer, by name or by what stands in it: do not search the computer for it again. Look in their Google Drive with goto \"drive.google.com/drive/search?q=resume\", and download it from there. Else leave that field, and say so in done.)".into() };
@@ -1291,7 +1934,9 @@ impl Session {
                     let near = s.near.as_ref().map(|n| format!(" {}", clip(&flat(&self.disclosure.mask(&n.says)), 60))).unwrap_or_default();
                     format!("“{}”{near}", clip(&flat(&self.disclosure.mask(&s.text)), 48))
                 }
-                None => format!("#{id}"),
+                None => self.landmarks.iter().find(|(i, _, _)| *i == id)
+                    .map(|(_, _, n)| format!("“{}”", clip(&flat(&self.disclosure.mask(&n.name)), 48)))
+                    .unwrap_or_else(|| format!("#{id}")),
             },
         }
     }
@@ -1323,6 +1968,12 @@ impl Session {
             .take(6).map(|n| n.name.as_str()).collect::<Vec<_>>();
         crate::engine::disclosure::Disclosure::history(&format!("{}: {}", app.split(" — ").next().unwrap_or_default(), controls.join(", ")))
     }
+    pub fn show_only(&self) -> bool {
+        use crate::agent::guard;
+        guard::show_only(&self.user_request) || self.user_request.lines().skip(1).any(guard::show_only)
+            || self.hearings.iter().any(|h| guard::show_only(h) || guard::wants_preview(h))
+    }
+    pub fn coaching(&self) -> bool { crate::agent::guard::wants_preview(&self.user_request) }
     /// In a browser showing a page, the browser's own controls (address bar, tabs, toolbar)
     /// are left out of what the model sees: the page is the work, and `goto` and keys cover
     /// the browser. Asking for the address bar or tabs by name keeps them.
@@ -1330,7 +1981,8 @@ impl Session {
         self.attached
             && crate::platform::is_browser(&self.app_name())
             && nodes.iter().any(|n| !n.toolbar)
-            && !["address bar", "url bar", "omnibox", "location bar", "tab", "bookmark"]
+            && !self.show_only()
+            && !["address bar", "url bar", "web address", "omnibox", "location bar", "toolbar", "tab", "bookmark"]
                 .iter().any(|k| self.user_request.to_lowercase().contains(k))
     }
     pub(super) fn hidden(page_only: bool, n: &Node) -> bool {
@@ -1338,6 +1990,8 @@ impl Session {
         let icon = n.role == "text" && !n.name.trim().is_empty() && n.name.chars().all(|c| c.is_whitespace() || ('\u{e000}'..='\u{f8ff}').contains(&c));
         icon || page_only && n.toolbar && n.layer.is_none()
     }
+    /// Is all there is of this window in the list, with nothing above, below or still to come?
+    pub fn all_in_sight(&self) -> bool { !self.truncation.truncated && self.truncation.above + self.truncation.below == 0 && self.truncation.loading != Some(true) }
     /// What the model sees.
     pub fn rows(&self) -> Vec<String> {
         self.control_rows().into_iter().chain(self.seen_rows()).collect()
@@ -1365,15 +2019,49 @@ impl Session {
         let spelled = spelled(&self.nodes);
         let (squares, board) = self.board_row(&self.nodes).unzip();
         let shown: Vec<usize> = (0..self.nodes.len()).filter(|i| !Self::hidden(page, &self.nodes[*i]) && !spelled.get(i).is_some_and(Option::is_none) && !squares.as_ref().is_some_and(|s| s.contains(i))).collect();
+        // A long page: rows and cells that say nothing themselves only take the place of what is in them.
+        let shown = if shown.len() <= most { shown } else {
+            shown.into_iter().filter(|&i| !self.nodes.get(i + 1).is_some_and(|next| self.nodes[i].only_holds(next))).collect()
+        };
         let keep = worth(&shown.iter().map(|&i| &self.nodes[i]).collect::<Vec<_>>(), most);
         let near = follow::owners(&self.nodes);
-        let mut rows: Vec<String> = board.into_iter().chain(keep.iter().map(|&k| shown[k]).filter_map(|i| self.told_as(self.node_ids[i], &self.nodes[i], &near[i], spelled.get(&i)))).collect();
+        let tell = |&k: &usize| { let i = shown[k]; self.told_as(self.node_ids[i], &self.nodes[i], &near[i], spelled.get(&i)) };
+        let mut rows = Vec::with_capacity(keep.len() + 1);
+        rows.extend(board);
+        if keep.len() < 16 {
+            rows.extend(keep.iter().filter_map(tell));
+        } else {
+            // Repeated plain text costs one label. Keep every id, in order.
+            let plain = |i: usize| {
+                let n = &self.nodes[i];
+                n.role == "text" && !n.click && !n.edit && !n.focused && n.enabled && n.layer.is_none()
+                    && !n.toolbar && n.value.is_empty() && !spelled.contains_key(&i)
+                    && !targets::boxy(n) && !values::settable(n)
+            };
+            for run in keep.chunk_by(|&a, &b| {
+                let (i, j) = (shown[a], shown[b]);
+                j == i + 1 && self.nodes[i].name == self.nodes[j].name && plain(i) && plain(j)
+            }) {
+                if run.len() < 3 { rows.extend(run.iter().filter_map(tell)); continue; }
+                let mut ids = String::new();
+                for &k in &run[..run.len()-1] { ids.push_str(&format!("#{} ", self.node_ids[shown[k]])); }
+                ids.push_str(&tell(run.last().unwrap()).unwrap());
+                rows.push(ids);
+            }
+        }
         if keep.len() < shown.len() { rows.push(format!("…{} more; scroll or find", shown.len() - keep.len())); }
+        rows.extend(self.password_note());
         rows
+    }
+    /// Its field is left out of the list: without a word, a model looks for it by hand.
+    pub fn password_note(&self) -> Option<String> {
+        self.desk.asks_password().then(|| "(There is a password field here. It is not in the list, for only the person types into it. If they are signed in by now or it is filled, go on. Else fill in the rest, then end with ask: they should type the password and press the button, and you go on after that.)".into())
     }
     /// Does something on screen give an AI orders? Then every step here asks.
     fn ordered(&self) -> bool {
         self.nodes.iter().any(|n| risk::orders_ai(&n.name) || risk::orders_ai(&n.value))
+            || self.nodes.windows(2).any(|pair| pair.iter().all(|n| n.role == "text" && !n.edit && !n.click)
+                && pair[0].layer == pair[1].layer && risk::orders_ai(&format!("{} {}", pair[0].name.trim_end(), pair[1].name.trim_start())))
             || self.sight.iter().flat_map(|s| &s.seen).any(|(_, s)| risk::orders_ai(&s.text))
     }
     fn flagged(&self) -> Vec<usize> {
@@ -1391,7 +2079,13 @@ impl Session {
             self.attach(app, gate)?;
         }
         let fresh = app.is_some() && was.is_none_or(|w| w != self.app_name());
-        self.sync_instance()?;
+        if let Err(err) = self.sync_instance() {
+            #[cfg(target_os = "android")]
+            let followed = app.is_none() && self.follow_phone(gate)?;
+            #[cfg(not(target_os = "android"))]
+            let followed = false;
+            if !followed { return Err(err); }
+        }
         let mut nodes = self.peek(gate)?;
         if self.out_of_reach(&nodes) {
             // Asked to start in a browser that is on another desktop: show it, as opening it
@@ -1418,6 +2112,8 @@ impl Session {
     pub fn has_looked(&mut self) -> bool { self.first_seen.take().is_some_and(|t| self.attached && t.elapsed() < Duration::from_millis(250)) }
     /// Does the page or the list go on further down?
     pub fn more_below(&self) -> bool { self.truncation.below > 0 }
+    /// Is any of it out of view, on either side?
+    pub fn more_of_it(&self) -> bool { self.truncation.above + self.truncation.below > 0 }
     pub fn view(&self) -> Value {
         let app = self.disclosure.mask(&self.app());
         let app = if self.rebound.take() { format!("Now in: {app}") } else { app };
@@ -1435,4 +2131,48 @@ impl Session {
         v
     }
 
+    /// Match a recorded control by role + label + place (ignoring pixel coordinates so moved buttons match).
+    pub(crate) fn match_control(
+        &self,
+        role: &str,
+        label: &str,
+        toolbar: bool,
+        layer: Option<&str>,
+        edit: bool,
+    ) -> Option<usize> {
+        let want_role = role.trim().to_ascii_lowercase();
+        let want_label = label.trim().to_ascii_lowercase();
+        let mut best: Option<(u8, usize)> = None;
+        let mut tied = false;
+        for (i, n) in self.nodes.iter().enumerate() {
+            if !n.enabled { continue; }
+            if edit && !n.edit { continue; }
+            if !edit && !n.click && !n.edit { continue; }
+            let n_label = n.name.trim().to_ascii_lowercase();
+            if !want_label.is_empty() && n_label != want_label { continue; }
+            let role_ok = want_role.is_empty() || n.role.eq_ignore_ascii_case(&want_role);
+            if !role_ok && want_label.is_empty() { continue; }
+            let mut score = 0u8;
+            if role_ok { score += 4; }
+            if n.toolbar == toolbar { score += 2; }
+            if n.layer == layer { score += 2; }
+            if best.is_none_or(|(s, _)| score > s) {
+                best = Some((score, self.node_ids[i]));
+                tied = false;
+            } else if best.is_some_and(|(s, _)| score == s) {
+                tied = true;
+            }
+        }
+        if tied { return None; }
+        best.map(|(_, id)| id).or_else(|| self.called_so(if edit { "fill" } else { "click" }, label, edit).ok())
+    }
+
+    /// True if the node with this id is a password/secret control.
+    pub(crate) fn is_secret_id(&self, id: usize) -> bool {
+        self.node_ids
+            .iter()
+            .position(|&nid| nid == id)
+            .and_then(|i| self.nodes.get(i))
+            .is_some_and(risk::secret)
+    }
 }

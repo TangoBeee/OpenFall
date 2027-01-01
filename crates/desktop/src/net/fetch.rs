@@ -16,7 +16,7 @@ const MOST: usize = 4 << 20;
 const NAME: &str = concat!("Openfall/", env!("CARGO_PKG_VERSION"));
 
 /// Is this the address of a computer that anybody can reach? A public name may lead to one at home.
-fn public(ip: IpAddr) -> bool {
+pub(crate) fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
@@ -35,6 +35,8 @@ fn quoted(s: &str) -> String { format!("\"{}\"", s.replace('\\', "\\\\").replace
 fn told(url: &str, time: Duration) -> String {
     let mut out = format!("url = {}\nsilent\nlocation\nmax-redirs = 5\nproto = \"=https\"\nproto-redir = \"=https\"\nconnect-timeout = 3\nmax-time = {:.1}\nuser-agent = {}\nheader = \"accept-language: {}\"\n",
         quoted(url), time.as_secs_f64(), quoted(NAME), super::navigation::languages());
+    // A redirect has not passed the host check.
+    if crate::keep_out::rules().sites() { out = out.replace("\nlocation\n", "\n"); }
     // The one that comes with Windows cannot always unpack.
     if cfg!(not(windows)) { out.push_str("compressed\n"); }
     out + "write-out = \"%{stderr}%{http_code} %{remote_ip} %{content_type}\\n%{url_effective}\"\n"
@@ -70,6 +72,7 @@ fn text(bytes: Vec<u8>) -> String {
 
 fn get(url: &str, time: Duration, stop: &dyn Fn() -> bool) -> Result<Got, String> {
     let url = super::navigation::normalize_url(url)?.url;
+    crate::keep_out::rules().url(&url)?;
     if !super::search::readable(&url) { return Err(format!("{} does not let programs read it", super::search::site(&url))); }
     let mut c = Command::new("curl");
     // Its own settings of the person are not meant for this.

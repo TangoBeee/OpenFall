@@ -7,7 +7,7 @@ use crate::mcp::join::Door;
 use std::{path::Path, sync::{Arc, Mutex}};
 
 const FAIL: &str = "Claude Code failed. Check that it is installed and signed in: run claude once in a terminal.";
-const SIGN_IN: &str = "Claude Code is not signed in. Open a terminal, type claude and sign in there. Then try again.";
+pub(super) const SIGN_IN: &str = "Claude Code is not signed in. Open a terminal, type claude and sign in there. Then try again.";
 const MISSING: &str = "Claude Code not found. Install it and sign in, or pick another agent.";
 const SILENT_NOW: &str = "Claude Code stopped answering. Try again, or pick another agent or model in the Openfall menu.";
 /// What the instructions for every model leave open: how the commands get to the engine.
@@ -88,7 +88,9 @@ impl Drop for Alive {
     }
 }
 /// The program, and the way it calls us.
-struct Program { _alive: Option<Alive>, to: Box<dyn Write + Send>, events: Receiver<Event>, back: Arc<Mutex<Option<std::net::TcpStream>>> }
+struct Program { _alive: Option<Alive>, to: Box<dyn Write + Send>, events: Receiver<Event>, back: Arc<Mutex<Option<std::net::TcpStream>>>,
+    /// How many beginnings of a message stand before the first words that are news.
+    overtook: u8 }
 impl Program {
     fn start(exe: &Path, model: &str, system: &str) -> Result<Self> {
         let door = Door::open()?;
@@ -136,9 +138,15 @@ impl Program {
         });
         let writer = back.clone();
         thread::spawn(move || { if let Some(stream) = door.wait() { *writer.lock().unwrap() = stream.try_clone().ok(); serve(stream, &calls, &writer); } });
-        Self { _alive: None, to, events, back }
+        Self { _alive: None, to, events, back, overtook: 0 }
     }
     fn write(&mut self, v: Value) -> Result<()> { writeln!(self.to, "{v}").map_err(|_| FAIL.to_string()) }
+    /// Words of a call that has long been carried out.
+    fn stale(&mut self, e: &Event) -> bool {
+        let Event::Said(v) = e else { return false };
+        if self.overtook > 0 && v["event"]["type"] == "message_start" { self.overtook -= 1; }
+        self.overtook > 0 && matches!(v["type"].as_str(), Some("stream_event" | "assistant"))
+    }
     fn result(&mut self, id: &Value, content: Vec<Value>) -> Result<()> { answer(&self.back, id, json!({"content": content})) }
 }
 
@@ -189,6 +197,8 @@ fn private_folder() -> Result<PathBuf> {
 }
 
 pub struct Claude {
+    careful: bool,
+    ponder: bool,
     exe: PathBuf,
     system: String,
     model: String,
@@ -217,7 +227,7 @@ impl Claude {
         Self::run(&crate::providers::models::locate("claude").ok_or(MISSING)?, if model.is_empty() { USUAL } else { model }, system)
     }
     fn run(exe: &Path, model: &str, system: &str) -> Result<Self> {
-        Ok(Self { exe: exe.into(), system: system.into(), model: model.into(), program: Program::start(exe, model, system)?, call: None, owed: false, image: None, shown: 0, told: 0, first: String::new(), spare: None, usual: 2., least: 6. })
+        Ok(Self { careful: false, ponder: false, exe: exe.into(), system: system.into(), model: model.into(), program: Program::start(exe, model, system)?, call: None, owed: false, image: None, shown: 0, told: 0, first: String::new(), spare: None, usual: 2., least: 6. })
     }
     /// The next thing that comes in, or None when nothing has until then.
     fn next(&mut self, gate: &dyn Gate, end: Instant) -> Result<Option<Event>> {
@@ -225,8 +235,9 @@ impl Claude {
             gate.check()?;
             match self.program.events.recv_timeout(Duration::from_millis(15)) {
                 Ok(Event::Gone) | Err(RecvTimeoutError::Disconnected) => return Err(FAIL.into()),
+                Ok(e) if self.program.stale(&e) => {}
                 Ok(e) => {
-                    if env::var_os("OPENFALL_DEBUG_CLAUDE").is_some() {
+                    if !super::BRIEF.get() && !crate::agent::is_private() && env::var_os("OPENFALL_DEBUG_CLAUDE").is_some() {
                         let told = match &e { Event::Said(v) => v.to_string(), Event::Call { commands, .. } => format!("CALL {commands}"), Event::Gone => String::new() };
                         eprintln!("CLAUDE< {}", crate::providers::redact::scrub(told).chars().take(300).collect::<String>());
                     }
@@ -258,6 +269,48 @@ impl Claude {
         (self.call, self.owed, self.shown, self.told) = (None, false, 0, 0);
         Ok(())
     }
+    // Only the winner reaches the stream parser. Dropping a program stops its child.
+    fn first_event(&mut self, user: &str, image: Option<&str>, gate: &dyn Gate, sent: Instant, wait: Duration) -> Result<Option<Event>> {
+        let early = Duration::from_secs_f64((self.usual * 2.).min(5.).max((self.least / 4.).min(1.5)));
+        let mut end = sent + wait;
+        let mut other = None::<Program>;
+        let first = |e: &Event| match e {
+            Event::Said(v) => matches!(v["type"].as_str(), Some("result" | "assistant" | "stream_event" | "error")) || v["type"] == "rate_limit_event" && v["rate_limit_info"]["status"] == "rejected",
+            _ => true,
+        };
+        while Instant::now() < end {
+            if self.spare.is_some() && Instant::now() >= sent + early {
+                // A limit or reply may already have arrived during startup.
+                if let Ok(e) = self.program.events.try_recv() {
+                    if self.program.stale(&e) { continue; }
+                    if matches!(e, Event::Gone) { return Err(FAIL.into()); }
+                    if first(&e) { return Ok(Some(e)); }
+                    continue;
+                }
+                let mut ready = self.spare.take().unwrap();
+                let text = if user == self.first || user.starts_with(&self.first) { user.to_owned() } else { format!("{}{TAKES_OVER}{user}", self.first) };
+                let picture = image.map(|data| json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":data}}));
+                let content: Vec<Value> = picture.into_iter().chain([json!({"type":"text","text":text})]).collect();
+                if ready.write(json!({"type":"user","message":{"role":"user","content":content}})).is_ok() {
+                    super::extra();
+                    other = Some(ready);
+                    end = Instant::now() + wait;
+                }
+            }
+            if let Some(ready) = &other {
+                if let Ok(e) = ready.events.try_recv() {
+                    if first(&e) && !matches!(e, Event::Gone) {
+                        self.program = other.take().unwrap();
+                        (self.shown, self.told) = (usize::from(image.is_some()), self.first.len() + user.len());
+                        return Ok(Some(e));
+                    }
+                }
+            }
+            let until = if other.is_some() { end.min(Instant::now() + Duration::from_millis(10)) } else if self.spare.is_some() { end.min(sent + early) } else { end };
+            if let Some(e) = self.next(gate, until)? { if first(&e) { return Ok(Some(e)); } }
+        }
+        Ok(None)
+    }
     /// Tell it something, and read what comes back for as long as there are signs of life.
     fn once(&mut self, user: &str, image: Option<&str>, wait: Duration, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Heard> {
         // The call that was not listened to until its end comes first: what it is told now is its result.
@@ -287,6 +340,10 @@ impl Claude {
             }
         }
         let sent = Instant::now();
+        if self.spare.is_none() && !super::BRIEF.get() && self.exe.is_file() {
+            self.spare = Program::start(&self.exe, &self.model, &self.system).ok();
+        }
+        let mut first_event = if self.spare.is_some() && !super::BRIEF.get() { Some(self.first_event(user, image, gate, sent, wait)?) } else { None };
         let (mut heard, mut thinks, mut begun) = (sent, false, false);
         // While a step of ours runs nobody listens: that time is no silence of its own.
         let busy = std::cell::Cell::new(None::<Instant>);
@@ -294,13 +351,15 @@ impl Claude {
         let (mut lines, mut said, mut words) = (Lines::default(), String::new(), String::new());
         loop {
             if let Some(until) = busy.take() { heard = heard.max(until); }
-            let Some(event) = self.next(gate, heard + if thinks { THINKS } else { wait })? else {
+            let Some(event) = (match first_event.take() { Some(e) => e, None => self.next(gate, heard + if thinks { THINKS } else { wait })? }) else {
                 self.interrupt(gate)?;
                 return Ok(Heard::Nothing { begun: !said.is_empty() });
             };
             heard = Instant::now();
             match event {
                 Event::Call { id, commands } => {
+                    // It came before its own words, over the other connection: those are not the next answer.
+                    if !begun { self.program.overtook = 2; }
                     let Some(rest) = commands.strip_prefix(said.as_str()) else { return Err("Stopped: the call contradicts the steps it began with.".into()) };
                     self.call = Some(id);
                     if rest.is_empty() || on_text(rest) { on_text("\n"); }
@@ -334,6 +393,7 @@ impl Claude {
                 Event::Said(v) if v["type"] == "result" => {
                     let text = v["result"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(&words).trim().to_owned();
                     if v["is_error"] == true || text.is_empty() {
+                        failure::record(failure::limited(&text));
                         let why = if text.is_empty() { FAIL.to_string() } else if text.contains("/login") { SIGN_IN.to_string() } else { format!("Claude Code: {}", text.chars().take(300).collect::<String>()) };
                         return Err(crate::providers::redact::scrub(why));
                     }
@@ -346,6 +406,8 @@ impl Claude {
     }
 }
 impl Model for Claude {
+    fn careful(&mut self, on: bool) { self.careful = on; }
+    fn ponder(&mut self, on: bool) { self.ponder = on; }
     fn label(&self) -> String { format!("Claude Code {}", self.model) }
     fn sees(&self) -> bool { true }
     fn see(&mut self, shot: &Shot) -> bool { self.image = Some(base64(&shot.jpeg)); true }
@@ -361,8 +423,13 @@ impl Model for Claude {
     fn turn(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
         failure::record(None);
         let image = self.image.take();
-        let mut text = (user, image.as_deref());
+        let hint = if self.ponder { "Check why the last attempt failed and work out another way before acting." }
+            else if self.careful { "Think briefly through all parts before acting." } else { "" };
+        let asked = if hint.is_empty() { None } else { Some(format!("{user}\n({hint})")) };
+        let mut text = (asked.as_deref().unwrap_or(user), image.as_deref());
+        let before = super::EXTRA.get();
         for asked in 0..2 {
+            if asked > 0 { super::extra(); }
             let wait = Duration::from_secs_f64((self.usual * 3.).clamp(self.least, 12.) * if asked == 0 { 1. } else { 1.5 });
             // It has to start first.
             let wait = if self.shown == 0 && self.call.is_none() && !self.owed { wait.max(Duration::from_secs(20).min(wait * 4)) } else { wait };
@@ -374,7 +441,7 @@ impl Model for Claude {
                 Heard::Nothing { begun } => {
                     crate::agent::trace(Instant::now(), if begun { "Claude Code fell silent in the middle of a reply" } else { "Claude Code gave no answer" });
                     // What it had begun to say may have been done already: the caller goes on from there.
-                    if begun { break; }
+                    if begun || super::BRIEF.get() || super::EXTRA.get() != before { break; }
                     // The one that took over knows nothing of it.
                     if self.told > 0 { text = (AGAIN, None); }
                 }
@@ -442,7 +509,7 @@ mod tests {
             }
             thread::sleep(Duration::from_secs(5));
         });
-        (Claude { exe: "/nowhere/claude".into(), system: String::new(), model: "x".into(), program, call: None, owed: false, image: None, shown: 1, told: 0, first: String::new(), spare: None, usual: 0.05, least: 0.4 }, told)
+        (Claude { careful: false, ponder: false, exe: "/nowhere/claude".into(), system: String::new(), model: "x".into(), program, call: None, owed: false, image: None, shown: 1, told: 0, first: String::new(), spare: None, usual: 0.05, least: 0.8 }, told)
     }
     fn said(c: &mut Claude, what: &str, stop: bool) -> (Result<String>, String) {
         let mut all = String::new();
@@ -481,6 +548,40 @@ mod tests {
         assert!(c.fresh().unwrap() && c.spare.is_none());
         assert_eq!(said(&mut c, "a new task", false).0.unwrap(), "click 3");
         assert_eq!(text(&last), "a new task");
+    }
+    #[test]
+    fn words_that_come_after_their_call_are_not_the_next_answer() {
+        let (tx, events) = mpsc::channel();
+        let program = Program { _alive: None, to: Box::new(Vec::<u8>::new()), events, back: Arc::new(Mutex::new(None)), overtook: 0 };
+        let mut c = Claude { careful: false, ponder: false, exe: PathBuf::new(), system: String::new(), model: "x".into(), program,
+            call: None, owed: false, image: None, shown: 1, told: 0, first: String::new(), spare: None, usual: 0.5, least: 2. };
+        let words = |what: &str| for e in [json!({"type":"message_start"}), json!({"type":"content_block_start","content_block":{"type":"tool_use"}}),
+            json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":json!({"commands": what}).to_string()}})] {
+            tx.send(Event::Said(json!({"type":"stream_event","event":e}))).unwrap();
+        };
+        tx.send(Event::Call { id: json!(1), commands: "click 1".into() }).unwrap();
+        assert_eq!(said(&mut c, "first", false).0.unwrap(), "click 1");
+        words("click 1");
+        words("click 2");
+        tx.send(Event::Call { id: json!(2), commands: "click 2".into() }).unwrap();
+        c.call = None;
+        let (r, all) = said(&mut c, "second", false);
+        assert_eq!((r.unwrap(), all.trim()), ("click 2".into(), "click 2"));
+    }
+    #[test]
+    fn standby_wins_once() {
+        let program = || {
+            let (tx, events) = mpsc::channel();
+            (Program { _alive: None, to: Box::new(Vec::<u8>::new()), events, back: Arc::new(Mutex::new(None)), overtook: 0 }, tx)
+        };
+        let (primary, _quiet) = program();
+        let (ready, reply) = program();
+        let mut c = Claude { careful: false, ponder: false, exe: PathBuf::new(), system: String::new(), model: "x".into(), program: primary,
+            call: None, owed: false, image: None, shown: 1, told: 0, first: String::new(), spare: Some(ready), usual: 0.02, least: 0.4 };
+        reply.send(Event::Call { id: json!(1), commands: "click 2".into() }).unwrap();
+        let (r, all) = said(&mut c, "task", false);
+        assert_eq!((r.unwrap(), all.trim()), ("click 2".into(), "click 2"));
+        assert_eq!(super::super::EXTRA.get(), 1);
     }
     #[test]
     fn silence_is_noticed_and_what_is_wrong_is_told() {

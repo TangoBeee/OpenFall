@@ -31,6 +31,61 @@ fn about(n: f64, here: &Here) -> String {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum T { N(f64), Op(char), Open, Close, Percent, Root }
 
+fn below_hundred(word: &str) -> Option<u32> {
+    let i = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety"
+        .split_whitespace().position(|w| w == word)? as u32;
+    Some(if i < 20 { i } else { (i - 18) * 10 })
+}
+
+/// Read groups of up to three digits, in descending order of scale.
+fn spoken(words: &[String]) -> Option<(f64, usize)> {
+    let at = |i: usize| words.get(i).map_or("", String::as_str);
+    if at(0) == "a" && at(1) == "dozen" { return Some((12., 2)); }
+    let (mut i, mut total, mut limit) = (0, 0, u32::MAX);
+    loop {
+        let mut group = 0;
+        if at(i + 1) == "hundred" {
+            let hundreds = if at(i) == "a" { 1 } else { below_hundred(at(i)).filter(|n| (1..10).contains(n))? };
+            group = hundreds * 100;
+            i += 2;
+            if at(i) == "and" { below_hundred(at(i + 1))?; i += 1; }
+        }
+        if let Some(n) = below_hundred(at(i)) {
+            if n == 0 && (group > 0 || total > 0) { return None; }
+            group += n;
+            i += 1;
+            if n >= 20 {
+                if let Some(unit) = below_hundred(at(i)).filter(|n| (1..10).contains(n)) { group += unit; i += 1; }
+            }
+        } else if group == 0 {
+            if at(i) != "a" || !matches!(at(i + 1), "million" | "thousand") { return None; }
+            group = 1;
+            i += 1;
+        }
+        let scale = |word: &str| match word { "million" => 1_000_000, "thousand" => 1000, _ => 1 };
+        if at(i) == "point" {
+            i += 1;
+            let mut decimal = format!("{}.", total + group);
+            while let Some(digit) = below_hundred(at(i)).filter(|n| *n < 10) {
+                decimal.push(char::from_digit(digit, 10)?);
+                i += 1;
+            }
+            if decimal.ends_with('.') { return None; }
+            let by = if total == 0 { scale(at(i)) } else { 1 };
+            return Some((decimal.parse::<f64>().ok()? * by as f64, i + usize::from(by > 1)));
+        }
+        let by = scale(at(i));
+        if by >= limit { return None; }
+        total += group * by;
+        if by == 1 { break; }
+        limit = by;
+        i += 1;
+        if at(i) == "and" { i += 1; }
+        else if below_hundred(at(i)).is_none() && at(i) != "a" { break; }
+    }
+    Some((total as f64, i))
+}
+
 /// The signs of a sum, also where they are said: "15 percent of 80" and "12 times 7".
 fn signs(text: &str) -> Option<Vec<T>> {
     let mut s = format!(" {} ", text.to_lowercase().replace(['’', '\''], ""));
@@ -42,7 +97,14 @@ fn signs(text: &str) -> Option<Vec<T>> {
     let mut parts: Vec<String> = vec![];
     for w in s.split_whitespace() {
         let digits = w.chars().any(|c| c.is_ascii_digit());
-        if !digits { parts.push(w.to_string()); continue; }
+        if !digits {
+            let w = w.trim_end_matches('.');
+            if let Some((tens, unit)) = w.split_once('-').filter(|_| w != "-") {
+                if below_hundred(tens)? < 20 || !(1..10).contains(&below_hundred(unit)?) { return None; }
+                parts.extend([tens.to_string(), unit.to_string()]);
+            } else { parts.push(w.to_string()); }
+            continue;
+        }
         let mut part = String::new();
         for c in w.chars() {
             if matches!(c, 'x' | '*' | '-' | '/') { if !part.is_empty() { parts.push(std::mem::take(&mut part)); } parts.push(c.to_string()); } else { part.push(c); }
@@ -52,13 +114,13 @@ fn signs(text: &str) -> Option<Vec<T>> {
     let parts: Vec<String> = parts.into_iter().map(|p| if p.starts_with(|c: char| c.is_ascii_digit()) { p.replace(',', "").trim_end_matches('.').to_string() } else { p }).collect();
     let (mut out, mut i) = (vec![], 0);
     while i < parts.len() {
-        if let Some((n, took)) = number(&parts[i..]) { out.push(T::N(n)); i += took; continue; }
+        if let Some((n, took)) = number(&parts[i..]).or_else(|| spoken(&parts[i..])) { out.push(T::N(n)); i += took; continue; }
         out.push(match parts[i].as_str() {
             "+" => T::Op('+'), "-" => T::Op('-'), "*" | "x" => T::Op('*'), "/" => T::Op('/'), "^" => T::Op('^'), "%" => T::Percent, "(" => T::Open, ")" => T::Close, "√" => T::Root,
             // "Of" after a percentage is a sign of its own.
             "of" if out.last() == Some(&T::Percent) => T::Op('*'),
             "off" if out.last() == Some(&T::Percent) => T::Op('o'),
-            w if small(w, ASKING) => { i += 1; continue; }
+            w if out.is_empty() && small(w, ASKING) || i + 1 == parts.len() && small(w, "please now equals equal") => { i += 1; continue; }
             _ => return None,
         });
         i += 1;
@@ -270,6 +332,20 @@ mod tests {
             ("square root of 144", "√144 = 12 🧮"), ("2 to the power of 10", "2^10 = 1,024 🧮"), ("9 squared", "9^2 = 81 🧮"), ("20% off 1,500", "20% off 1,500 = 1,200 🧮"), ("1500 + 18%", "1,500 + 18% = 1,770 🧮"), ("10 divided by 3", "10 ÷ 3 ≈ 3.333333 🧮"), ("0.1 + 0.2", "0.1 + 0.2 = 0.3 🧮"),
             ("how much is 2.5 lakh times 4", "2,50,000 × 4 = 10,00,000 🧮"), ("-5 + 3", "−5 + 3 = −2 🧮"), ("what's 1,234 × 5,678?", "1,234 × 5,678 = 70,06,652 🧮")]);
         for other in ["2026-12-24", "what is 5", "15% of my salary", "10 / 0", "what is love", "divide the bill by 3", "5 +", "half of the team", "is 7 prime", "24/7 support", "open 2 tabs", "(5+3", "1 + 1 is easy right", "times square"] { assert_eq!(say(other), None, "{other}"); }
+    }
+    #[test]
+    fn spoken_sums_need_the_whole_question() {
+        for (said, digits) in [("What is twelve times nine?", "12 times 9"), ("twenty five plus zero", "25+0"),
+            ("one hundred and five minus twenty-five.", "105 - 25"), ("two point zero five times 4", "2.05 * 4"), ("two point five times four", "2.5 * 4"),
+            ("a dozen divided by three", "12 / 3"), ("half of eighty", "half of 80"),
+            ("two point five million plus one", "2500000+1"), ("nine million eight hundred thousand and six plus one", "9800006+1"),
+            ("square root of one hundred and forty four", "sqrt 144")] {
+            let want = say(digits).unwrap();
+            assert_eq!(say(said), Some(want), "{said}");
+        }
+        for other in ["one more thing", "two times I asked", "open one of nine", "one plus two tabs", "one plus two is it", "one plus and two", "one million million plus two", "one point plus two", "one two plus three", "one hundred a million plus two"] {
+            assert_eq!(say(other), None, "{other}");
+        }
     }
     #[test]
     fn measures_are_changed_without_a_model() {

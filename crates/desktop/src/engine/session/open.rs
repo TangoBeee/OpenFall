@@ -17,6 +17,9 @@ impl Session {
     /// `open "X"`: a link, a well-known folder, a page of the settings, an app, or a file of theirs.
     pub(super) fn open_any(&mut self, app: &str, text: &str, gate: &dyn Gate) -> Result<Value> {
         self.release_all()?;
+        if self.pending_files.is_some() || platform::files::path(app).is_some() && !app.ends_with(".app") && !app.eq_ignore_ascii_case("/Applications") {
+            if let Some(v) = self.open_file(app, "", text, gate)? { return Ok(v); }
+        }
         let own = self.their_browser(app);
         let name = own.as_deref().unwrap_or(app).trim();
         // "/Applications/OBS.app" is OBS.
@@ -73,13 +76,14 @@ impl Session {
             self.shot = None;
             let deadline = Instant::now() + Duration::from_secs(60);
             while Instant::now() < deadline {
-                gate.sleep(Duration::from_millis(250))?;
+                gate.check()?;
                 if self.desk.attach(None).is_ok() && self.app_name().eq_ignore_ascii_case(name) {
                     self.on_attached(gate)?;
                     let mut v = self.observe(None, gate)?;
                     v["verified"] = json!(true);
                     return Ok(v);
                 }
+                gate.sleep(Duration::from_millis(250))?;
             }
             return Err("Requested app did not become active".into());
         }
@@ -89,9 +93,12 @@ impl Session {
         }
         self.show.status(&format!("Opening {name}"));
         self.let_go();
+        self.opened_tool = Some(name.to_string());
+        if self.background && !platform::is_browser(name) { self.leave_background(); }
         self.desk.open(name)?;
         self.taken_over(Some(name), gate)?;
         self.first_look(None, gate)?;
+        self.own_window(gate)?;
         let mut v = self.view();
         v["verified"] = json!(true);
         self.last_act = Some(Instant::now());
@@ -103,8 +110,15 @@ impl Session {
         self.desk.running(name).or_else(|| self.desk.resolve(name).ok().and_then(|name| self.desk.running(&name)))
     }
     /// The same, but only by its own name or one that everybody uses for it: "the player" is no "QuickTime Player".
-    pub fn open_exactly(&self, name: &str) -> Option<String> {
-        self.desk.running(name).or_else(|| if self.has_app(name) { self.open_app(name) } else { None })
+    pub fn open_exactly(&self, name: &str) -> Option<(String, String)> {
+        // Keep the title that picked this instance. An installed alias needs its resolved name.
+        if let Some(app) = self.desk.running(name) {
+            // On a phone a name picks no window: there the app is called by its own.
+            let target = if cfg!(target_os = "android") { app.clone() } else { name.into() };
+            return Some((app, target));
+        }
+        let app = self.has_app(name).then(|| self.open_app(name))??;
+        Some((app.clone(), app))
     }
     /// Is the site of this name in front?
     pub fn is_at_site(&self, name: &str) -> bool { navigation::known(name).is_some_and(|host| self.on_site(&host)) }
@@ -122,6 +136,10 @@ impl Session {
         // By its name, as the one in front, or with others: "close all my apps".
         let named = risk::words(&risk::folded(&format!("{app} {name}")));
         let told = !self.ordered() && risk::heard(&self.user_request, &self.hearings, |said| {
+            let norm = crate::agent::words::normalize(said);
+            if let Some(en) = &norm {
+                return en.strip_prefix("close ").is_some_and(|target| target.eq_ignore_ascii_case(&app) && risk::asked_to_close(key, &app, en));
+            }
             let said_so = risk::words(&risk::folded(said));
             let has = |w: &str| said_so.contains(&format!(" {w} "));
             risk::asked_to_close(key, &app, said) && (front || ["all", "every", "everything", "apps", "both", "them", "these", "those"].iter().any(|w| has(w)) || named.split_whitespace().any(|w| w.len() > 1 && has(w)))
@@ -132,7 +150,7 @@ impl Session {
         if self.mode != Mode::Run { return self.preview(&[], &course.risk(), gate); }
         self.cleared(course, &format!("Quit {}", visible(&app)), text, gate)?;
         gate.check()?;
-        let gone = self.desk.quit(&app, &|| gate.check().is_err())?;
+        let gone = self.desk.quit(&app, name.trim(), &|| gate.check().is_err())?;
         gate.check()?;
         self.last_act = Some(Instant::now());
         if gone {
@@ -140,7 +158,15 @@ impl Session {
             return Ok(json!({"verified": true, "closed": app}));
         }
         // What it asks has to be seen.
-        let mut v = if self.desk.running(&app).is_some() { self.open_any(&app, text, gate)? } else { json!({}) };
+        let mut v = if self.desk.running(&app).is_some() {
+            match self.open_any(&app, text, gate) {
+                Ok(v) => v,
+                Err(e) if crate::agent::over(&e) => return Err(e),
+                Err(_) => json!({}),
+            }
+        } else {
+            json!({})
+        };
         let app = clip(&app, 60);
         v["verified"] = json!(false);
         v["note"] = json!(format!("{app} is still open. It may be asking what to do with unsaved work, and that is for the person to decide."));
@@ -151,28 +177,46 @@ impl Session {
     /// The name of the browser they use, when that is what `name` stands for: "the browser".
     fn their_browser(&self, name: &str) -> Option<String> { platform::the_browser(name).then(|| self.desk.default_browser()).flatten() }
 
-    /// Take the window that has just come. An app that starts may put another one in its place a moment
-    /// later, as the settings of a Mac do: that one then, for up to 2 s.
+    /// Take the window that has just come. Slow-starting apps (editors, IDEs) may take many
+    /// seconds to show their first window; wait up to `startup_wait` instead of giving up early.
     fn taken_over(&mut self, app: Option<&str>, gate: &dyn Gate) -> Result<()> {
         let begun = Instant::now();
+        let limit = if app.is_some() { self.startup_wait } else { Duration::from_secs(2) };
+        let mut last_tick = 0u64;
         loop {
             match self.on_attached(gate) {
-                Err(e) if !crate::agent::over(&e) && begun.elapsed() < Duration::from_secs(2) => {
+                Err(e) if !crate::agent::over(&e) && begun.elapsed() < limit => {
+                    let secs = begun.elapsed().as_secs();
+                    if secs >= 2 && secs >= last_tick + 2 {
+                        last_tick = secs;
+                        if let Some(name) = app { self.show.status(&format!("Waiting for {name} to open ({secs}s)")); }
+                    }
                     gate.sleep(Duration::from_millis(40))?;
                     let _ = self.desk.attach(app);
+                }
+                Err(e) if !crate::agent::over(&e) && app.is_some() => {
+                    let name = app.unwrap_or("The app");
+                    return Err(format!("{name} has not shown a window yet."));
                 }
                 done => return done,
             }
         }
     }
 
-    /// The first reading. While an app comes over from another desktop, its window is not the
-    /// same from one moment to the next: look again, as a person would, for up to 2 s.
+    /// The first reading. While an app starts or comes over from another desktop, its window may
+    /// not be ready right away: wait up to `startup_wait` when it was just opened.
     fn arrive(&mut self, gate: &dyn Gate) -> Result<Vec<Node>> {
         let begun = Instant::now();
+        let limit = if self.opened_tool.is_some() { self.startup_wait } else { Duration::from_secs(2) };
+        let mut last_tick = 0u64;
         loop {
             match self.read(gate) {
-                Err(_) if begun.elapsed() < Duration::from_secs(2) => {
+                Err(_) if begun.elapsed() < limit => {
+                    let secs = begun.elapsed().as_secs();
+                    if secs >= 2 && secs >= last_tick + 2 {
+                        last_tick = secs;
+                        if let Some(name) = self.opened_tool.clone() { self.show.status(&format!("Waiting for {name} to open ({secs}s)")); }
+                    }
                     gate.sleep(Duration::from_millis(40))?;
                     let _ = self.desk.rebind();
                     let _ = self.sync_instance();
@@ -236,7 +280,8 @@ impl Session {
             } else {
                 watch = None;
             }
-            gate.sleep(rest)?;
+            // A notification can bring the first page sooner. Keep the two checks of a complete page apart.
+            if watch.is_none() { self.wait_change(rest, gate)?; } else { gate.sleep(rest)?; }
             nodes = self.arrive(gate)?;
         }
         self.adopt(nodes);
@@ -244,8 +289,58 @@ impl Session {
     }
 
     /// Open an https link in the named browser, else the attached browser, else the default one.
+    /// Would this address carry words from the screen to another site? That is ordinary work: looking up what stands
+    /// here, comparing it in another shop. So it counts only where the page gives orders to an AI or names that
+    /// site itself in its text, and for what was filled into a form.
+    pub(super) fn url_carries_screen_text(&self, address: &str, link: Option<&Node>, flagged: bool) -> bool {
+        let Ok(url) = url::Url::parse(address) else { return false };
+        if !matches!(url.scheme(), "http" | "https") || self.user_request.contains(address) { return false; }
+        let host = url.host_str().unwrap_or_default();
+        let same_host = |h: &str| {
+            let (a, b) = (h.strip_prefix("www.").unwrap_or(h), host.strip_prefix("www.").unwrap_or(host));
+            !b.is_empty() && (a.eq_ignore_ascii_case(b) || a.ends_with(&format!(".{b}")))
+        };
+        if self.on_site(host) || self.desk.document_url().and_then(|u| url::Url::parse(&u).ok()).and_then(|u| u.host_str().map(same_host)).unwrap_or(false) {
+            return false;
+        }
+        let bare = host.strip_prefix("www.").unwrap_or(host).to_lowercase();
+        let named = !self.user_request.to_lowercase().contains(&bare) && self.nodes.iter().any(|n| !n.toolbar && !n.edit && !n.click && n.name.to_lowercase().contains(&bare));
+        let words = |s: &str| risk::words(&risk::folded(s));
+        let own = words(&self.user_request);
+        let label = link.map(|n| words(&n.name));
+        let decode = |part: &str| crate::net::results::uncoded(part).map(|s| words(&s));
+        let path = decode(url.path());
+        let extra: Vec<_> = url.query().into_iter().chain(url.fragment()).filter_map(decode).collect();
+        self.nodes.iter().filter(|n| !n.toolbar).flat_map(|n| {
+            [(n.edit, (n.edit && !super::load::searches(n)).then_some(n.value.as_str())), (false, matches!(n.role.as_str(), "text" | "heading").then_some(n.name.as_str()))]
+        }).filter_map(|(edit, t)| t.map(|t| (edit, words(t)))).any(|(edit, text)| {
+            if text.trim().len() < 8 || !edit && text.split_whitespace().count() < 2
+                || text.split_whitespace().all(|w| own.contains(&format!(" {w} "))) {
+                return false;
+            }
+            let in_extra = extra.iter().any(|p| p.contains(&text));
+            let in_path = path.as_ref().is_some_and(|p| p.contains(&text));
+            if !in_extra && !in_path { return false; }
+            match link {
+                None => edit || flagged || named,
+                Some(_) if label.as_ref().is_some_and(|l| l.contains(&text)) && !in_extra => false,
+                Some(_) => edit || flagged,
+            }
+        })
+    }
+
+    pub(super) fn review_screen_address(&self, url: &str, gate: &dyn Gate) -> Result<()> {
+        if self.alone() || self.unconfirmed {
+            return Err("Blocked: this address carries words from the screen.".into());
+        }
+        gate.ask("Open an address carrying words from the screen?", &review_detail(visible(url))?)?;
+        gate.check()
+    }
+
     fn goto(&mut self, raw: &str, app: Option<&str>, text: &str, gate: &dyn Gate) -> Result<Value> {
+        if self.private_task && !self.placed() && self.place_failed { return Err("The private window closed.".into()); }
         let mut site = navigation::normalize_url(raw)?;
+        crate::keep_out::rules().url(&site.url)?;
         let said = navigation::mentioned(&self.user_request, &site.host);
         // A model writes "amazon.com" for "amazon": use the shop of the person's own country.
         let near = navigation::nearest(&site.host);
@@ -253,12 +348,14 @@ impl Session {
         if near != site.host && front && !navigation::spelled_out(&self.user_request, &site.host) {
             site.url = site.url.replacen(&site.host, &near, 1);
             site.host = near;
+            crate::keep_out::rules().url(&site.url)?;
         }
         if self.demo {
             return Err("Practice mode cannot open websites".into());
         }
         self.show.state("loading");
         let browser = match app {
+            _ if self.placed() => None,
             Some(a) if !plain(a) => return Err("Give a plain browser name".into()),
             Some(a) => Some(self.desk.resolve(self.their_browser(a).as_deref().unwrap_or(a))?),
             None => {
@@ -277,7 +374,9 @@ impl Session {
             return Err(format!("Blocked: {why}"));
         }
         let named = said || navigation::mentioned(&self.user_request, &site.host);
-        let ask = matches!(risk, Risk::Ask(_)) || ((self.approve == Approve::All || self.consent_per_app) && !named);
+        let link = self.nodes.iter().find(|n| n.role == "link" && n.value.trim() == site.url);
+        let carries = self.url_carries_screen_text(&site.url, link, self.ordered());
+        let ask = carries || matches!(risk, Risk::Ask(_)) || ((self.approve == Approve::All || self.consent_per_app) && !named);
         if self.mode != Mode::Run {
             self.show.status(text);
             if self.mode == Mode::Guide {
@@ -285,7 +384,9 @@ impl Session {
             }
             return self.preview(&self.nodes.clone(), &if ask { Risk::Ask("Navigation".into()) } else { Risk::Safe }, gate);
         }
-        if ask && self.own() {
+        if carries {
+            self.review_screen_address(&site.url, gate)?;
+        } else if ask && self.own() {
             let course = self.course(risk, stakes::Step { label: &site.url, ..Default::default() });
             self.cleared(course, &format!("Open {}", visible(&site.url)), text, gate)?;
         } else if ask {
@@ -295,12 +396,34 @@ impl Session {
         }
         gate.check()?;
         self.show.status(&format!("Opening {}", site.host));
+        self.opened_tool = Some(bare(&site.host).to_owned());
         let began = Instant::now();
         self.let_go();
+        if self.placed() {
+            self.at_results = self.results.take();
+            if let Some(r) = &self.at_results { self.next = if r.all { Next::Results } else { Next::Look }; }
+            let url = self.at_results.as_ref().map_or(site.url, |r| r.url.clone());
+            self.place_failed = true;
+            let opened = self.goto_place(&url, gate)?;
+            self.place_failed = false;
+            return Ok(opened);
+        }
+        let window = browser.clone().or_else(|| self.desk.default_browser().and_then(|b| self.desk.resolve(&b).ok()));
+        if let Some(b) = window.as_deref().filter(|_| !self.background) { crate::keep_out::rules().app(b)?; }
+        if !self.background && self.mode == Mode::Run && self.results.is_none() && crate::ui::tasks::opens_behind(&self.user_request) && self.desk.open_behind(&site.url, browser.as_deref())? {
+            self.opened.insert(bare(&site.host).to_owned());
+            self.last_act = Some(Instant::now());
+            let b = window.as_deref().unwrap_or("the browser");
+            return Ok(json!({"verified": true, "note": format!("Opened in {b}, which was not brought to the front. It cannot be seen from here and need not be: if that was all, end with done.")}));
+        }
         // Know the browser by name even when it is the default one: the person may be in
         // another app by the time its window comes.
-        let window = browser.clone().or_else(|| self.desk.default_browser().and_then(|b| self.desk.resolve(&b).ok()));
-        if let Some(b) = window.as_deref() {
+        #[cfg(feature = "realtime")]
+        if self.division.public && app.is_none() && !named && !self.browser_named && !self.background && !self.private_task && !self.placed()
+            && browser.as_deref().map_or_else(|| crate::browser::web::default_browser().is_some(), |b| crate::browser::web::executable(b).is_some()) {
+            self.enable_background(&self.user_request.clone());
+        }
+        if let Some(b) = window.as_deref().filter(|_| !self.background) {
             if let Some(v) = self.stay(b, &site, gate)? { return Ok(v); }
             // A tab that was only read in is led on to the next site: no row of left-over tabs.
             if self.results.is_none() && app.is_none() && self.reads_on_here(b) {
@@ -319,8 +442,25 @@ impl Session {
         // The results take longer than a page that only needs its search field.
         if let Some(r) = &self.at_results { self.next = if r.all { Next::Results } else { Next::Look }; }
         let url = self.at_results.as_ref().map_or(site.url, |r| r.url.clone());
+        #[cfg(feature = "realtime")]
+        if self.background {
+            crate::browser::background::check_background_url(&url, &self.user_request, crate::keep_out::rules()).into_result()?;
+            if let crate::browser::background::CrossSiteDecision::AskUser { from_origin, to_origin } = self.cross_site.check_outbound(&url, &url) {
+                gate.ask(
+                    &format!("Share information from {from_origin} with {to_origin}?"),
+                    &format!("{from_origin} -> {to_origin}"),
+                )?;
+                self.cross_site.approve(&from_origin, &to_origin);
+            }
+        }
         self.sought = crate::net::results::sought(&url);
+        let tabs = if self.begun.is_some() { self.tabs_before() } else { None };
         self.desk.open_url(&url, browser.as_deref())?;
+        #[cfg(feature = "realtime")]
+        if self.background {
+            self.sources.record(&url);
+            self.emit_preview(&format!("Opening {}", bare(&site.host)));
+        }
         crate::agent::trace(began, "address sent");
         self.opened.insert(bare(&site.host).to_owned());
         // The next one is opened beside it at once: nothing is to be done on this page.
@@ -330,6 +470,7 @@ impl Session {
             return Ok(json!({"verified": true, "note": "Opened in a tab of its own."}));
         }
         let v = self.wait_front(window.as_deref(), before, Some(&url), gate)?;
+        if let Some(tabs) = tabs { self.remember_early(tabs); }
         self.note_our_tab();
         Ok(v)
     }
@@ -343,8 +484,7 @@ impl Session {
         let gone = match step {
             Certain::App(_) => !platform::is_browser(&self.app_name()) && self.desk.leave(since),
             Certain::Site { host, .. } => {
-                let ours = platform::is_browser(&self.app_name()) && self.opened.contains(bare(host)) && self.on_site(host);
-                ours && self.desk.perform(None, &Op::Key(if cfg!(target_os = "macos") { "cmd+w" } else { "ctrl+w" }.into())).is_ok() && self.opened.remove(bare(host))
+                self.opened.contains(bare(host)) && self.close_early(host) && self.opened.remove(bare(host))
             }
             Certain::Keys(_) => false,
         };
@@ -361,6 +501,12 @@ impl Session {
     /// not, or when its bar does not take the address.
     pub fn to_results(&mut self, to: Results, gate: &dyn Gate) -> Result<bool> {
         gate.settle()?;
+        if self.placed() {
+            let url = to.url.clone();
+            self.results = Some(to);
+            self.goto(&url, None, "Open results", gate)?;
+            return Ok(true);
+        }
         let url = to.url.as_str();
         let host = navigation::normalize_url(url)?.host;
         if !self.attached || !self.on_site(&host) && !self.ours(url) { return Ok(false); }
@@ -384,8 +530,20 @@ impl Session {
             if self.desk.attach(Some(browser)).is_err() { return Ok(None); }
             self.on_attached(gate)?;
         }
+        // They are in another app, and the last window of the browser is a private one. Nobody asked for that
+        // one: the page is opened as usual, and the browser takes a window that is not private.
+        if !here && !self.placed() && super::place::private_controls(&self.desk.read()?) {
+            self.let_go();
+            self.attached = false;
+            return Ok(None);
+        }
         let nodes = self.peek(gate)?;
         self.adopt(nodes);
+        if self.private_place() {
+            self.at_results = self.results.take();
+            let url = self.at_results.as_ref().map_or_else(|| site.url.clone(), |r| r.url.clone());
+            return self.goto_place(&url,gate).map(Some);
+        }
         // Not in front: another tab may have it.
         if !self.on_site(&site.host) && !self.to_tab_of(&site.host, gate)? { return Ok(None); }
         let path = site.url.splitn(4, '/').nth(3).unwrap_or_default();
@@ -415,21 +573,78 @@ impl Session {
 
     /// Put an address in the browser's own address bar and go there. False when the bar did not
     /// take it exactly: a completed or shortened address would lead somewhere else.
+    fn goto_place(&mut self, url: &str, gate: &dyn Gate) -> Result<Value> {
+        let target = navigation::normalize_url(url)?;
+        let host = target.host;
+        self.at_place(gate)?;
+        crate::keep_out::rules().app(&self.app_name())?;
+        if !self.fixed_tab() && (self.passing || self.keep_tabs || self.holds_writing()) { self.beside_place(gate)?; }
+        let old = self.nodes.clone();
+        if !self.in_tab(url, gate)? {
+            self.check_instance()?;
+            self.deliver(None, &Op::Key(if cfg!(target_os="macos") { "cmd+l" } else { "ctrl+l" }.into()))?;
+            gate.sleep(Duration::from_millis(70))?;
+            let nodes = self.peek(gate)?;
+            self.check_tab(&nodes)?;
+            self.adopt(nodes);
+            if !self.in_tab(url, gate)? { return Err("I couldn't use the address field in that window.".into()); }
+        }
+        self.sought = crate::net::results::sought(url);
+        let seen = self.check_instance().and_then(|_| self.first_look(Some(&old), gate)).and_then(|_| self.check_instance());
+        if let Err(e) = seen {
+            if self.desk.instance()? == self.instance || self.original_tabs.is_none() { return Err(e); }
+            self.recover_tab(&host, gate)?;
+            return self.goto_place(url, gate);
+        }
+        self.check_tab(&self.nodes)?;
+        let doc = self.desk.document_url().and_then(|u| navigation::normalize_url(&u).ok());
+        let changed = !calm(&old, &self.nodes);
+        let matches = |d: navigation::Url| bare(&d.host) == bare(&host);
+        if !doc.map_or_else(|| self.nodes.iter().any(|n| n.toolbar && n.edit && (!n.focused || changed) &&
+            navigation::normalize_url(&n.value).is_ok_and(matches)), matches) {
+            return Err("I couldn't verify the page in the requested window.".into());
+        }
+        self.opened.insert(bare(&host).to_owned());
+        let mut v = self.view();
+        v["verified"] = json!(true);
+        Ok(v)
+    }
+
     fn in_tab(&mut self, url: &str, gate: &dyn Gate) -> Result<bool> {
-        let bar = |s: &Self| s.nodes.iter().position(|n| n.toolbar && n.edit && n.value.contains('.') && !n.value.trim().contains(' '));
-        let Some(i) = bar(self) else { return Ok(false) };
+        crate::keep_out::rules().url(url)?;
+        let address = |n: &Node| n.toolbar && n.edit && n.value.contains('.') && !n.value.trim().contains(' ');
+        let field = if self.placed() {
+            self.nodes.iter().position(|n| n.toolbar && n.edit && n.focused)
+                .or_else(|| self.nodes.iter().position(|n| n.toolbar && n.edit && n.name.to_lowercase().contains("address")))
+                .or_else(|| self.nodes.iter().position(address))
+                .or_else(|| { let mut fields = self.nodes.iter().enumerate().filter(|(_,n)| n.toolbar && n.edit); let (i,_) = fields.next()?; fields.next().is_none().then_some(i) })
+        } else { self.nodes.iter().position(address) };
+        let Some(mut i) = field else { return Ok(false) };
         let key = self.nodes[i].key.clone();
-        if self.desk.perform(Some(i), &Op::Focus).is_err() || self.desk.perform(Some(i), &Op::Fill(url.into())).is_err() { return Ok(false); }
+        if self.placed() { self.check_instance()?; self.check_tab(&self.nodes)?; }
+        if self.deliver(Some(i), &Op::Focus).is_err() { return Ok(false); }
+        if self.placed() {
+            let nodes = self.peek(gate)?;
+            self.check_tab(&nodes)?;
+            let Some(now) = nodes.iter().position(|n| n.focused && n.key == key && n.toolbar && n.edit) else { return Ok(false) };
+            i = now;
+            self.check_instance()?;
+        }
+        if self.deliver(Some(i), &Op::Fill(url.into())).is_err() { return Ok(false); }
         gate.sleep(Duration::from_millis(60))?;
         let nodes = self.peek(gate)?;
         self.adopt(nodes);
-        let plain = |s: &str| s.trim().trim_start_matches("https://").trim_end_matches('/').to_owned();
-        if !self.nodes.iter().any(|n| n.key == key && n.focused && plain(&n.value) == plain(url)) {
+        if self.placed() { self.check_instance()?; self.check_tab(&self.nodes)?; }
+        let plain = |s: &str| navigation::normalize_url(s.trim()).map(|u| u.url.trim_end_matches('/').to_owned()).unwrap_or_default();
+        if !self.nodes.iter().any(|n| n.key == key && n.focused && n.toolbar && n.edit && !plain(url).is_empty() && plain(&n.value) == plain(url)) {
             // Put the page's own address back.
-            for _ in 0..2 { let _ = self.desk.perform(None, &Op::Key("escape".into())); }
+            for _ in 0..2 {
+                if self.placed() { self.check_instance()?; }
+                let _ = self.deliver(None, &Op::Key("escape".into()));
+            }
             return Ok(false);
         }
-        self.desk.perform(None, &Op::Key("return".into()))?;
+        self.deliver(None, &Op::Key("return".into()))?;
         self.last_act = Some(Instant::now());
         Ok(true)
     }
@@ -450,7 +665,7 @@ impl Session {
             gate.ask("Open this folder?", &visible(folder))?;
         }
         gate.check()?;
-        self.show.status(&format!("Opening {folder}"));
+        self.show.status("Opening folder");
         self.let_go();
         let before = self.title_before(None);
         self.desk.open_folder(folder)?;
@@ -474,7 +689,7 @@ impl Session {
         let secs = Duration::from_secs;
         let (began, mut seen, mut again) = (Instant::now(), false, false);
         while began.elapsed() < secs(12) {
-            gate.sleep(Duration::from_millis(60))?;
+            gate.check()?;
             if !seen && !again && began.elapsed() > secs(6) {
                 again = true;
                 if let Some(u) = url {
@@ -488,6 +703,7 @@ impl Session {
                     break;
                 }
             }
+            gate.sleep(Duration::from_millis(60))?;
         }
         if !seen {
             return Err("The window did not come to the front".into());
@@ -520,27 +736,64 @@ impl Session {
                 let nodes = self.read(gate)?;
                 self.adopt(nodes);
                 // A name that was told in part has dots where it was cut.
-                let needle = needle.trim().trim_end_matches("...");
-                let hits = self.desk.find(needle)?;
+                let whole = needle.trim().trim_end_matches("...");
+                let (mut needle, mut hits) = (whole, self.desk.find(whole)?);
+                // Nobody writes it just so: the word that says most is looked for at once, not in another turn.
+                if hits.is_empty() {
+                    if let Some(w) = whole.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).filter(|w| w.len() < whole.len() && w.chars().count() > 3).max_by_key(|w| w.chars().count()) {
+                        hits = self.desk.find(w)?;
+                        if !hits.is_empty() { needle = w; }
+                    }
+                }
                 // Read again, so that what is in view has a live id. The first one is brought there
                 // when none is: the name of a tab says the same and is not it.
                 let nodes = self.read(gate)?;
                 self.adopt(nodes);
                 let bars = crate::platform::is_browser(&self.app_name());
                 if !hits.is_empty() { self.bring(&|n| n.has(needle) && !(bars && n.toolbar), gate)?; }
-                let rows: Vec<String> = hits.iter().take(20).map(|h| match self.nodes.iter().position(|n| n.key == h.key) {
-                    Some(i) => self.row(i),
-                    None => format!("(off screen) {} {:?}", h.role, clip(&self.disclosure.mask(&h.name), 80)),
+                // What is written there is what they want to know: the words around it, not only its beginning.
+                let mut left = 5;
+                let rows: Vec<String> = hits.iter().take(20).map(|h| {
+                    let long = !h.click && !h.edit && h.name.chars().count() > 110 && left > 0;
+                    if long { left -= 1; }
+                    let says = |most: usize| if long { passage(&self.disclosure.mask(&h.name), needle, 420) } else { clip(&self.disclosure.mask(&h.name), most) };
+                    match self.nodes.iter().position(|n| n.key == h.key) {
+                        Some(i) if long => format!("#{} {} {:?}", self.node_ids[i], h.role, says(0)),
+                        Some(i) => self.row(i),
+                        None => format!("(off screen) {} {:?}", h.role, says(80)),
+                    }
                 }).collect();
                 let mut v = json!({"verified":true,"matches":rows,"count":hits.len()});
                 if hits.is_empty() {
                     v["note"] = json!("No match on this screen. Scroll or look, or try other words.");
-                }
+                } else if needle != whole { v["note"] = json!(format!("Not in these words; this is where {needle:?} stands.")); }
                 Ok(v)
             }
             _ => Err("Not a web step".into()),
         }
     }
+}
+
+/// So much of a longer text as stands around these words.
+fn passage(text: &str, needle: &str, most: usize) -> String {
+    let all: Vec<char> = text.chars().collect();
+    if all.len() <= most { return text.into(); }
+    let low: String = text.to_lowercase();
+    let at = low.find(&needle.to_lowercase()).map_or(0, |i| low[..i].chars().count()).min(all.len());
+    let from = at.saturating_sub(most / 3).min(all.len() - most);
+    // Whole words at both ends.
+    let from = if from == 0 { 0 } else { (from..at).find(|&i| all[i - 1].is_whitespace()).unwrap_or(from) };
+    let to = (from + most).min(all.len());
+    let to = if to == all.len() { to } else { (at.max(from + 1)..to).rev().find(|&i| all[i].is_whitespace()).unwrap_or(to) };
+    format!("{}{}{}", if from > 0 { "…" } else { "" }, all[from..to].iter().collect::<String>(), if to < all.len() { "…" } else { "" })
+}
+#[test]
+fn the_words_around_what_was_found() {
+    let text = format!("{} Karl von Drais invented the first one in 1817. {}", "Some words before it. ".repeat(30), "Many more after it. ".repeat(30));
+    let got = passage(&text, "drais", 420);
+    assert!(got.contains("Karl von Drais invented the first one in 1817.") && got.starts_with('…') && got.ends_with('…') && got.chars().count() <= 422, "{got}");
+    assert_eq!(passage("short", "x", 420), "short");
+    assert!(passage(&"ä".repeat(900), "zz", 420).chars().count() <= 422);
 }
 
 #[cfg(test)]
@@ -552,6 +805,53 @@ mod tests {
         fn check(&self) -> Result<()> { Ok(()) }
         fn ask(&self, _: &str, _: &str) -> Result<()> { Ok(()) }
     }
+    #[test]
+    fn opening_behind_leaves_the_attached_browser_alone() {
+        struct Browser;
+        impl Desktop for Browser {
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn app(&self) -> String { "Firefox — Board".into() }
+            fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+            fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { unreachable!() }
+            fn open_url(&mut self, _: &str, _: Option<&str>) -> Result<()> { panic!("Foreground launch") }
+            fn open_behind(&mut self, url: &str, _: Option<&str>) -> Result<bool> {
+                assert_eq!(url, "https://board.example/");
+                Ok(true)
+            }
+        }
+        let mut s = Session::new(Box::new(Browser), false);
+        s.user_request = "Open board.example in the background".into();
+        s.attached = true;
+        let out = s.goto("https://board.example/", None, "", &Allow).unwrap();
+        assert_eq!(out["verified"], true);
+        assert_eq!(s.desk.app(), "Firefox — Board");
+    }
+
+    #[test]
+    fn the_first_page_can_wake_a_read() {
+        struct Page(usize);
+        impl Desktop for Page {
+            fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+            fn app(&self) -> String { "Arc — Board".into() }
+            fn read(&mut self) -> Result<Vec<Node>> {
+                Ok((0..self.0 * 2).map(|i| Node::new(&i.to_string(), "text", "Row", "")).collect())
+            }
+            fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { unreachable!() }
+            fn open(&mut self, _: &str) -> Result<()> { unreachable!() }
+            fn until_change(&mut self, _: Duration, gate: &dyn Gate) -> Result<()> { self.0 += 1; gate.check() }
+        }
+        struct Awake;
+        impl Gate for Awake {
+            fn check(&self) -> Result<()> { Ok(()) }
+            fn ask(&self, _: &str, _: &str) -> Result<()> { unreachable!() }
+            fn sleep(&self, _: Duration) -> Result<()> { panic!("missed the page") }
+        }
+        let mut s = Session::new(Box::new(Page(0)), true);
+        s.first_look(None, &Awake).unwrap();
+        assert_eq!(s.nodes.len(), 4);
+    }
+
     /// A browser that has only its bar at first, then one word of the page, then all of it.
     struct Slow { begun: Instant, tells: bool, short: bool }
     impl Desktop for Slow {

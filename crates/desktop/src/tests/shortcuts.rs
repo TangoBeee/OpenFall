@@ -4,6 +4,9 @@ use super::*;
 use crate::{cli::run::route, net::navigation::nearest, platform::{exactly, pick_error, rank, Pick}};
 use std::sync::{Arc, Mutex};
 
+#[path = "showing.rs"]
+mod showing;
+
 /// What is installed: no Zoom, Spotify or WhatsApp, and nothing of Google's but the browser.
 fn apps() -> Vec<String> {
     ["Google Chrome", "Firefox", "Notes", "Calendar", "Maps", "Music", "News", "Photos", "Mail", "Messages", "Terminal", "Finder", "App Store",
@@ -32,7 +35,20 @@ struct State { app: String, site: String, focus: &'static str, filled: Vec<(Stri
     /// What this computer says of its sound, where that can be asked for.
     sound: &'static str,
     /// The apps that are open besides, and the one of them that asks about unsaved work first.
-    open: Vec<&'static str>, unsaved: &'static str }
+    quit_title: Option<String>,
+    open: Vec<&'static str>, unsaved: &'static str,
+    /// Focused text field content, selection range, and whether rich-text formatting stayed intact.
+    text: Option<crate::engine::session::FocusedText>,
+    formatting_kept: bool,
+    rich: &'static str,
+    /// Tabs exposed by the window itself, and which one is currently selected.
+    exposes_tabs: bool,
+    tabs: Vec<String>,
+    active_tab: usize,
+    /// Omit the default "Play" button from the mock page.
+    no_play: bool,
+    /// Simulated vertical scroll offset of the page.
+    scroll_y: f64 }
 impl State {
     fn visit(&mut self, url: &str) {
         self.site = url.trim_start_matches("https://").trim_end_matches('/').into();
@@ -44,6 +60,9 @@ impl State {
 }
 struct Computer(Rc<RefCell<State>>);
 impl Desktop for Computer {
+    fn local_fact(&self, fact: crate::platform::facts::Fact, _: &dyn Fn() -> bool) -> Option<String> {
+        Some(format!("fixture plum {fact:?}"))
+    }
     fn has_app(&self, name: &str) -> bool { matches!(exactly(name, &apps()), Pick::One(_)) }
     fn resolve(&self, name: &str) -> Result<String> {
         match rank(name, &apps()) { Pick::One(n) => Ok(n), other => Err(pick_error(name, other, &apps())) }
@@ -52,6 +71,9 @@ impl Desktop for Computer {
     fn attach(&mut self, app: Option<&str>) -> Result<()> {
         if let Some(a) = app { self.0.borrow_mut().app = a.into(); }
         Ok(())
+    }
+    fn instance(&self) -> Result<Option<crate::platform::Identity>> {
+        Ok((self.0.borrow().exposes_tabs || self.0.borrow().text.is_some()).then(|| crate::platform::Identity::new(1,1,"Leaf".into(),"1".into())))
     }
     fn app(&self) -> String { let s = self.0.borrow(); format!("{} — {}", s.app, s.titled.iter().find(|t| s.site.starts_with(t.0)).map_or(s.site.as_str(), |t| t.1)) }
     fn open(&mut self, name: &str) -> Result<()> {
@@ -77,11 +99,13 @@ impl Desktop for Computer {
     }
     fn running(&self, name: &str) -> Option<String> {
         let s = self.0.borrow();
+        if s.titled.iter().any(|(_, title)| title.eq_ignore_ascii_case(name)) { return Some(s.app.clone()); }
         let one = s.open.iter().copied().chain([s.app.as_str()]).find(|n| n.eq_ignore_ascii_case(name)).map(str::to_string);
         one
     }
-    fn quit(&mut self, name: &str, _: &dyn Fn() -> bool) -> Result<bool> {
+    fn quit(&mut self, name: &str, asked: &str, _: &dyn Fn() -> bool) -> Result<bool> {
         let mut s = self.0.borrow_mut();
+        s.quit_title = Some(asked.into());
         s.log.push(format!("quit {name}"));
         if s.unsaved == name { return Ok(false); }
         s.open.retain(|n| *n != name);
@@ -97,6 +121,7 @@ impl Desktop for Computer {
     fn open_url(&mut self, url: &str, app: Option<&str>) -> Result<()> {
         let mut s = self.0.borrow_mut();
         s.visit(url);
+        if s.exposes_tabs { s.tabs.push("New page".into()); s.active_tab = 1; }
         let line = format!("site {}{}", s.site, app.map(|a| format!(" in {a}")).unwrap_or_default());
         s.log.push(line);
         Ok(())
@@ -108,16 +133,20 @@ impl Desktop for Computer {
         let mut put = |role: &str, name: &str| {
             let value = if name == "Address" { s.bar.as_deref().unwrap_or(&s.site) } else { s.filled.iter().rev().find(|f| f.0 == name).map_or("", |f| &f.1) };
             let mut n = Node::new(format!("{role} {name}"), role, name, value);
+            if out.iter().any(|x| x.key == n.key) { n.key.push_str(&format!(" #{}", out.len())); }
             (n.click, n.edit) = (matches!(role, "button" | "link"), role == "textfield");
             n.focused = n.edit && s.focus == name;
             n.toolbar = web && matches!(name, "Address" | "Find in page");
-            n.rect = Some([20., 40. * out.len() as f64 + 60., 200., 24.]);
+            let y = 40. * out.len() as f64 + 60. - if n.toolbar { 0. } else { s.scroll_y };
+            n.rect = Some([20., y, 200., 24.]);
             out.push(n);
         };
         if web { put("textfield", "Address"); }
         if s.finding { put("textfield", "Find in page"); }
         for (role, name) in [("button", "Save"), ("button", "Play"), ("link", "Sign in"), ("button", "Sign in"), ("link", "Pricing"), ("link", "Blue shirts"),
-            ("link", "First video of the week"), ("textfield", "Search"), ("textfield", "Comment"), ("textfield", "Note")] { if !(s.down && name == "Search") { put(role, name); } }
+            ("link", "First video of the week"), ("textfield", "Search"), ("textfield", "Comment"), ("textfield", "Note")] {
+            if !(s.down && name == "Search") && !(s.no_play && name == "Play") { put(role, name); }
+        }
         put("text", &format!("{} changes", s.log.len()));
         if !s.says.is_empty() { put("text", s.says); }
         for name in &s.has { put("button", name); }
@@ -128,9 +157,59 @@ impl Desktop for Computer {
             if s.late.get() == 0 { for i in 1..6 { put("link", &format!("Result {i}: {q}")); } }
             else { for t in ["Results for", "About", "Sort"] { put("text", &format!("{t} {q}")); } s.late.set(s.late.get() - 1); }
         }
+        for (i, title) in s.tabs.iter().enumerate() {
+            let mut n = Node::new(format!("tab {title}"), "tab", title, if i == s.active_tab { "selected" } else { "" });
+            n.click = true;
+            n.toolbar = web;
+            n.rect = Some([20. + 120. * i as f64, 12., 110., 24.]);
+            out.push(n);
+        }
         Ok(out)
     }
     fn truncation(&self) -> Truncation { let s = self.0.borrow(); Truncation { below: if s.results.is_some() && s.late.get() == 0 { 9 } else { 0 }, above: usize::from(s.down), ..Default::default() } }
+    fn gesture(&mut self, kind: Gesture, (x, y): Point, _: Option<Point>, _: &dyn Gate) -> Result<()> {
+        let rows = self.read()?;
+        let n = rows.iter().find(|n| n.rect.is_some_and(|[a, b, w, h]| x == a + w/2. && y == b + h/2.)).ok_or("Missed control")?;
+        self.0.borrow_mut().log.push(format!("{kind:?} {}", n.name));
+        Ok(())
+    }
+    fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
+        self.0.borrow().text.clone()
+    }
+    fn set_text_range(&mut self, _before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
+        let mut s = self.0.borrow_mut();
+        let ft = s.text.as_mut().ok_or("No focused text")?;
+        if ft.secure { return Err("Never edit password fields".into()); }
+        ft.range = range.clone();
+        s.log.push(format!("select_range {}..{}", range.start, range.end));
+        Ok(())
+    }
+    fn text_format(&mut self, _: &FocusedText, _: std::ops::Range<usize>) -> Result<TextFormat> {
+        let s = self.0.borrow();
+        if s.rich.is_empty() { return Err("Unsupported".into()); }
+        Ok(TextFormat::Style(s.formatting_kept.to_string()))
+    }
+    fn replace_selection(&mut self, field: &FocusedText, with: &str, method: Replacement) -> Result<bool> {
+        let mut s = self.0.borrow_mut();
+        let path = match method { Replacement::Selected => "selected", Replacement::Typing => "typing", Replacement::Page => "page", Replacement::Dictation => "dictation" };
+        s.log.push(format!("attempt {path}"));
+        if s.rich == "moved" { s.text.as_mut().unwrap().field += 1; return Ok(false); }
+        if s.rich == "changed" { s.formatting_kept = !s.formatting_kept; }
+        else if s.rich != path { return Ok(false); }
+        drop(s);
+        self.replace_text_range(field,field.range.clone(),with)?;
+        Ok(true)
+    }
+    fn replace_text_range(&mut self, _before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
+        let mut s = self.0.borrow_mut();
+        let ft = s.text.as_mut().ok_or("No focused text")?;
+        if ft.secure { return Err("Never edit password fields".into()); }
+        ft.text.replace_range(range.clone(), with);
+        let end = range.start + with.len();
+        ft.range = range.start..end;
+        s.log.push(format!("replace_range {}..{}", range.start, range.end));
+        Ok(())
+    }
     fn perform(&mut self, at: Option<usize>, op: &Op) -> Result<()> {
         let name = at.map(|i| self.read().unwrap()[i].name.clone()).unwrap_or_default();
         let mut s = self.0.borrow_mut();
@@ -143,13 +222,22 @@ impl Desktop for Computer {
             Op::Focus => format!("focus {name}"),
         });
         match op {
+            Op::Click => {
+                if let Some(i) = s.tabs.iter().position(|t| t == &name) {
+                    s.active_tab = i;
+                }
+            }
             Op::Focus => s.focus = if name == "Address" { "Address" } else { s.focus },
             Op::Fill(t) if name == "Address" => s.bar = Some(t.clone()),
             Op::Key(k) if k == "return" => if let Some(to) = s.bar.take() { s.down = false; s.visit(&to) },
-            Op::Scroll(..0) => s.down = false,
+            Op::Scroll(n) => {
+                if *n < 0 { s.down = false; }
+                s.scroll_y += if *n > 0 { 120. } else { -120. };
+            }
             Op::Fill(t) => {
                 // What is written in has the cursor.
                 s.focus = ["Search", "Comment", "Note"].into_iter().find(|f| *f == name).unwrap_or(s.focus);
+                s.formatting_kept = false;
                 s.filled.push((name, t.clone()));
             }
             Op::Key(k) if k.ends_with("+f") => (s.finding, s.focus) = (true, "Find in page"),
@@ -339,6 +427,7 @@ fn a_key_is_pressed_when_nothing_else_can_be_meant() {
     let (tab, close, copy, save, undo, reload) = (cmd("t"), cmd("w"), cmd("c"), cmd("s"), cmd("z"), cmd("r"));
     let (back, end) = if cfg!(target_os = "macos") { (cmd("["), cmd("down")) } else { ("key alt+left".into(), cmd("end")) };
     check(&[
+        ("right click on save", "RightClick Save", ""), ("double-click Play", "DoubleClick Play", ""),
         ("open a new tab", &tab, ""), ("new tab", &tab, ""), ("close this tab", &close, ""), ("copy", &copy, ""), ("undo", &undo, ""),
         ("reload", &reload, ""), ("refresh the page", &reload, ""), ("go back", &back, ""), ("scroll to the bottom", &end, ""), ("scroll down", "scroll 1", ""), ("scroll down 3", "scroll 3", ""),
         ("press enter", "key enter", ""), ("hit enter", "key enter", ""), ("press escape", "key escape", ""), ("scroll down 2 and type \"x\"", "scroll 2, type x", ""),
@@ -346,10 +435,57 @@ fn a_key_is_pressed_when_nothing_else_can_be_meant() {
         ("Hey, can you close this tab please?", &close, ""), ("open another tab", &tab, ""), ("refresh this page now", &reload, ""), ("go back please", &back, ""), ("scroll down a bit", "scroll 1000", ""), ("could you scroll up a little", "scroll -1000", ""),
         ("press the enter key", "key enter", ""), ("hit tab twice", "key tab, key tab", ""), ("undo the last change", &undo, ""), ("go to the bottom of the page", &end, ""),
     ]);
-    left_to_the_model(&["scroll down to the comments", "scroll until you see the price", "go back to the home page", "right click on save", "redo it",
-        "close all tabs", "close the window", "copy the first paragraph", "save this as a pdf", "new note"]);
+    left_to_the_model(&["scroll down to the comments", "scroll until you see the price", "go back to the home page", "right click on sign in", "redo it",
+        "close all tabs", "copy the first paragraph", "save this as a pdf", "new note"]);
+    // The keys that Windows and Linux have for it; on a Mac it is in the menu.
+    if cfg!(target_os = "macos") { left_to_the_model(&["close the window", "zoom in"]); }
+    else { check(&[("close the window", "key alt+f4", ""), ("zoom in", "key ctrl+=", "")]); }
     // Those keys mean something else in an app that is no browser, and the other way around.
     check_in("Notes", &[("save", &save, ""), ("reload", "", "reload"), ("new tab", "", "new tab"), ("open notes and save it", &format!("app Notes, {save}"), "")]);
+}
+
+/// A field that does not know the key for "select all" has its text selected all the same, but no terminal has.
+#[test]
+fn everything_is_selected_where_the_key_does_nothing() {
+    for (app, secure, selects) in [("Notes", false, true), ("Terminal", false, false), ("Notes", true, false)] {
+        let mut c = Command::new();
+        (c.session.user_request, c.session.mode) = ("select all".into(), crate::engine::session::Mode::Run);
+        {
+            let mut s = c.state.borrow_mut();
+            s.app = app.into();
+            s.text = Some(crate::engine::session::FocusedText { field: 1, text: "violet sky".into(), range: 10..10, secure, plain_edit: false });
+        }
+        c.session.observe(None, &Allow).unwrap();
+        let out = c.session.run(&Step::Key { keys: if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" }.into() }, &Allow);
+        assert_eq!(c.state.borrow().text.as_ref().unwrap().range == (0..10), selects, "{app} {secure}: {out:?}");
+    }
+}
+
+/// The keys that close a window on Windows and Linux go out when that is what was asked, and only then.
+#[test]
+fn a_window_is_closed_by_its_keys_when_that_was_asked() {
+    for (said, closes) in [("close the window", true), ("close this tab", false), ("make a note of this", false)] {
+        let mut c = Command::new();
+        (c.session.user_request, c.session.mode) = (said.into(), crate::engine::session::Mode::Run);
+        c.session.observe(None, &Allow).unwrap();
+        let _ = c.session.run(&Step::Key { keys: "alt+f4".into() }, &Allow);
+        assert_eq!(c.did().contains("alt+f4"), closes, "{said}: {}", c.did());
+    }
+}
+
+#[test]
+fn ordinal_counts_only_buttons_with_the_given_name() {
+    let mut c = Command::new();
+    c.state.borrow_mut().has.extend(["Other", "Save"]);
+    let (out, asked) = c.ask("click the second Save button");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().log, ["click Save"]);
+    let second = c.session.numbered_name("second Save button").unwrap();
+    assert_ne!(Some(second), c.session.numbered_name("first Save button"));
+    assert_eq!(Some(second), c.session.numbered_name("last Save button"));
+    for label in ["third Save button", "second Save link", "second Sa button", "second button"] {
+        assert_eq!(c.session.numbered_name(label), None);
+    }
 }
 
 #[test]
@@ -409,6 +545,15 @@ fn the_volume_is_set_at_once() {
     let mut c = Command::new();
     c.state.borrow_mut().sound = "output volume:missing value, input volume:50, alert volume:100, output muted:missing value";
     assert_eq!(c.with("louder", &["done \"This screen has a knob of its own\""], false).2, "osascript -e 'get volume settings'");
+}
+
+#[test]
+fn quit_keeps_the_title_that_picked_the_instance() {
+    let mut c = Command::new();
+    c.state.borrow_mut().app = "Canvas".into();
+    c.state.borrow_mut().titled.push(("", "Violet"));
+    c.with("quit Violet", &[], false);
+    assert_eq!(c.state.borrow().quit_title.as_deref(), Some("violet"));
 }
 
 /// An app that is open is quit by its name, without going there first. It asks about unsaved work itself.
@@ -474,7 +619,7 @@ fn the_rest_is_for_the_model() {
     left_to_the_model(&["play some music", "play the next song", "pause", "pause the video", "stop the video", "paste it in notes", "search for cheap flights to delhi",
         "find this on amazon", "find a cheap cable", "find my order from last week", "read this page to me", "summarize this page",
         "what is on my screen", "what does this error mean", "take a screenshot", "turn on dark mode", "turn off wifi", "turn the volume down", "mute", "send hi to sam",
-        "reply to ana that I'm on my way", "book a cab to the airport", "buy a pen", "delete this email", "archive all newsletters", "rename this file to budget", "zoom in",
+        "reply to ana that I'm on my way", "book a cab to the airport", "buy a pen", "delete this email", "archive all newsletters", "rename this file to budget",
         "make the text bigger", "translate this to hindi", "Can you see a red button?"]);
 }
 
@@ -605,6 +750,7 @@ fn what_was_begun_wrongly_is_taken_back() {
     ];
     for (early, fresh, said, did, asks) in cases {
         let mut c = Command::new();
+        if matches!(early, Certain::Site { .. }) { let mut state = c.state.borrow_mut(); state.exposes_tabs = true; state.tabs.push("Earlier".into()); }
         c.session.attach(None, &Allow).unwrap();
         c.session.begun = Some((std::time::SystemTime::now(), "Firefox".into()));
         crate::cli::run::run_certain(&mut c.session, &Allow, &early, false).unwrap();
@@ -728,8 +874,8 @@ fn without_a_model_a_shortcut_says_what_it_missed() {
     let mut c = Command::new();
     c.provider = "local";
     let e = c.say("click sign in").0.err().unwrap();
-    assert!(e.contains("sign in") && !e.contains("AI agent"), "{e}");
-    assert!(c.say("order a pizza").0.err().unwrap().contains("AI agent"));
+    assert!(e.contains("sign in") && !e.contains("needs an AI"), "{e}");
+    assert!(c.say("order a pizza").0.err().unwrap().contains("needs an AI"));
 }
 
 /// Pages come from top to bottom: with only their head there, the model would have to scroll or
@@ -758,4 +904,712 @@ fn a_search_field_that_is_out_of_view_is_no_reason_to_ask_a_model() {
         assert_eq!(c.did(), *did, "{said}");
         assert!(asked.is_none() && out.unwrap().message.starts_with("Here is what came up for"), "{said}");
     });
+}
+
+#[test]
+fn pointing_precedes_shortcuts_and_dismissals() {
+    let mut c = Command::new();
+    c.session.show = Show::recorded(Default::default());
+    c.state.borrow_mut().has.extend(["Accept all", "Reject all", "Cookie preferences"]);
+    for text in ["Where is the Save button?", "Just point to Save, don't click it", "Show me the Pricing link",
+        "Point at the Sign in button, not the link", "Point at Save", "Point to Reject all without clicking",
+        "Show me where I'm typing"] {
+        let (result, turns, did) = c.with(text, &["click 1"], false);
+        assert_eq!((result.as_str(), turns, did.as_str()), ("Right here.", 0, ""), "{text}");
+    }
+    let (_, turns, did) = c.with("show me an unfamiliar symbol", &["open \"Flint\"\nclick 1"], false);
+    assert_eq!((turns, did.as_str()), (1, ""));
+    let (said, turns, did) = c.with("point to Save", &["think \"to somebody else\"\nclick 1"], true);
+    assert_eq!((said.as_str(), turns, did.as_str()), (crate::agent::hearing::NOTHING, 1, ""));
+}
+
+#[test]
+fn a_spoken_role_separates_equal_names() {
+    check(&[("click the sign in button", "click Sign in", "")]);
+    left_to_the_model(&["click Sign in", "click the pricing button"]);
+    let mut c = Command::new();
+    c.state.borrow_mut().has.push("Save button");
+    assert!(c.ask("click Save button").1.is_some());
+    assert!(c.state.borrow().log.is_empty());
+}
+
+#[test]
+fn focused_text_range_commands_run_without_model() {
+    use crate::engine::session::FocusedText;
+    let init = |text: &str, range: std::ops::Range<usize>, secure: bool| {
+        let c = Command::new();
+        {
+            let mut s = c.state.borrow_mut();
+            s.app = "Notes".into();
+            s.focus = "Note";
+            s.formatting_kept = true;
+            s.text = Some(FocusedText { field: 1, text: text.into(), range, secure, plain_edit: !secure });
+        }
+        c
+    };
+
+    let mut c = init("draft", 0..0, false);
+    c.session.attach(None, &Allow).unwrap();
+    let lines = crate::agent::sure(&mut c.session, &Allow, "replace draft by final").unwrap();
+    c.state.borrow_mut().text.as_mut().unwrap().text = "other".into();
+    assert!(crate::agent::act(&mut c.session, &Allow, &lines, &mut Default::default()).is_err());
+    assert!(c.did().is_empty());
+
+    let mut c = init("draft", 0..0, false);
+    for req in ["show me how to replace draft by final", "preview replace draft by final"] {
+        let _ = c.ask(req);
+        assert!(c.did().is_empty());
+    }
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "draft");
+
+    // 1. Select the second paragraph
+    let mut c = init("First paragraph.\n\nSecond paragraph here.\n\nThird paragraph.", 0..0, false);
+    let (out, asked) = c.say("select the second paragraph");
+    assert!(asked.is_none() && out.unwrap().ok);
+    let ft = c.state.borrow().text.clone().unwrap();
+    assert_eq!(&ft.text[ft.range], "Second paragraph here.");
+
+    // 2. Select the word X (word boundary: ignores "catalog")
+    let mut c = init("The cat sat by the catalog.", 0..0, false);
+    let (out, asked) = c.say("select the word cat");
+    assert!(asked.is_none() && out.unwrap().ok);
+    let ft = c.state.borrow().text.clone().unwrap();
+    assert_eq!(&ft.text[ft.range], "cat");
+
+    // 3. Replace X by Y (rest of text and formatting stay)
+    let mut c = init("Send the draft tomorrow.", 0..0, false);
+    let (out, asked) = c.say("replace draft by final");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Send the final tomorrow.");
+    assert!(c.state.borrow().formatting_kept);
+
+    // 4. Insert X before/after Y
+    let mut c = init("Meet at noon.", 0..0, false);
+    let (out, asked) = c.say("insert \"sharp \" before \"noon\"");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Meet at sharp noon.");
+    assert!(c.state.borrow().formatting_kept);
+
+    let (out, asked) = c.say("insert \" today\" after \"noon\"");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Meet at sharp noon today.");
+
+    // 5. Make this upper case (only on non-empty selection)
+    let mut c = init("Hello quiet world.", 6..11, false);
+    let (out, asked) = c.say("make this upper case");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Hello QUIET world.");
+    assert!(c.state.borrow().formatting_kept);
+
+    // Empty selection -> left to model
+    let mut c = init("Hello quiet world.", 6..6, false);
+    assert!(c.say("make this upper case").1.is_some());
+    assert!(c.did().is_empty());
+
+    // Non-single match (2 matches or 0 matches) -> left to model
+    let mut c = init("cat and cat", 0..0, false);
+    assert!(c.say("select the word cat").1.is_some());
+    assert!(c.say("replace cat by dog").1.is_some());
+    assert!(c.say("insert big before cat").1.is_some());
+    assert!(c.say("replace wolf by dog").1.is_some());
+    assert!(c.did().is_empty());
+
+    // Password field -> never touched, left to model
+    let mut c = init("secret pass", 0..6, true);
+    assert!(c.say("select the word secret").1.is_some());
+    assert!(c.say("replace secret by open").1.is_some());
+    assert!(c.say("make this upper case").1.is_some());
+    assert!(c.did().is_empty());
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "secret pass");
+
+    // Unreadable range -> left to model
+    let mut c = Command::new();
+    assert!(c.say("replace draft by final").1.is_some());
+    assert!(c.did().is_empty());
+}
+
+#[test]
+fn text_edits_use_explicit_scope_and_undo_only_the_verified_edit() {
+    use crate::engine::session::FocusedText;
+    let mut c = Command::new();
+    c.state.borrow_mut().text = Some(FocusedText {
+        field: 1, text: "Tuesday and Tuesday. Next line.".into(), range: 0..0, secure: false, plain_edit: true,
+    });
+    for (command, expected) in [
+        ("change first Tuesday to Friday", "Friday and Tuesday. Next line."),
+        ("undo that", "Tuesday and Tuesday. Next line."),
+        ("change all Tuesday to Friday", "Friday and Friday. Next line."),
+        ("delete the phrase \"Next line.\"", "Friday and Friday. "),
+    ] {
+        let (out, asked) = c.say(command);
+        assert!(asked.is_none() && out.unwrap().ok, "{command}");
+        assert_eq!(c.state.borrow().text.as_ref().unwrap().text, expected);
+    }
+    c.state.borrow_mut().text.as_mut().unwrap().text.push('!');
+    assert!(c.say("undo that").1.is_some());
+    assert!(c.say("select the phrase Friday").1.is_some());
+    c.state.borrow_mut().text.as_mut().unwrap().range = 11..17;
+    assert!(c.say("change Friday to Tuesday").1.is_none());
+    c.state.borrow_mut().text.as_mut().unwrap().range = 0..18;
+    assert!(c.say("make the selection title case").1.is_none());
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Friday And Tuesday. !");
+    c.state.borrow_mut().text.as_mut().unwrap().plain_edit = false;
+    assert!(c.say("change Friday to Monday").1.is_some());
+    assert!(c.say("select the sentence \"Friday And Tuesday.\"").1.is_none());
+    let ft = c.state.borrow().text.clone().unwrap();
+    assert_eq!(&ft.text[ft.range], "Friday And Tuesday.");
+}
+
+#[test]
+fn tab_navigation_uses_listed_tabs_and_never_closes() {
+    let mut c = Command::new();
+    {
+        let mut s = c.state.borrow_mut();
+        s.tabs = vec!["Inbox - Mail".into(), "Roadmap - Docs".into(), "Weather".into(), "Notes - Docs".into()];
+        s.active_tab = 0;
+    }
+
+    // "go to the third tab"
+    let (out, asked) = c.say("go to the third tab");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().active_tab, 2);
+
+    // "back to the tab before" -> back to tab 0 ("Inbox - Mail")
+    let (out, asked) = c.say("back to the tab before");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().active_tab, 0);
+
+    // "the tab with X" -> unique match
+    let (out, asked) = c.say("the tab with Roadmap");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().active_tab, 1);
+
+    // "the last tab"
+    let (out, asked) = c.say("the last tab");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.state.borrow().active_tab, 3);
+
+    // Ambiguous "the tab with Docs" (matches Roadmap - Docs and Notes - Docs) -> left to model
+    let log_before = c.state.borrow().log.len();
+    assert!(c.say("the tab with Docs").1.is_some());
+    assert_eq!(c.state.borrow().log.len(), log_before);
+
+    // Never closes tabs (all go to model, nothing clicked)
+    for req in ["close the third tab", "close the last tab", "close the tab with Weather"] {
+        let before = c.state.borrow().log.len();
+        assert!(c.say(req).1.is_some(), "{req}");
+        assert_eq!(c.state.borrow().log.len(), before, "{req}");
+    }
+}
+
+#[test]
+fn scroll_followups_and_media_play_pause_require_known_state() {
+    // Before any scroll: follow-ups go to the model.
+    let mut c = Command::new();
+    for req in ["a bit back", "go on scrolling", "to the end", "a bit more"] {
+        assert!(c.say(req).1.is_some(), "should go to model before scroll: {req}");
+    }
+    assert!(c.did().is_empty());
+
+    // After scrolling down a bit more: follow-ups work without the model.
+    let (out, asked) = c.say("scroll down a bit more");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.did(), "scroll 1000"); // HALF = 1000
+
+    let (out, asked) = c.say("go on scrolling");
+    assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+    assert!(c.did().ends_with("scroll 1"), "{}", c.did());
+
+    let (out, asked) = c.say("a bit back");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert!(c.did().ends_with("scroll -1000"), "{}", c.did());
+
+    // After scrolling up, "a bit back" goes down again.
+    let (out, asked) = c.say("a bit back");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert!(c.did().ends_with("scroll 1000"), "{}", c.did());
+
+    // "to the end" jumps to the bottom.
+    let (out, asked) = c.say("to the end");
+    assert!(asked.is_none() && out.unwrap().ok);
+    let end_key = if cfg!(target_os = "macos") { "key cmd+down" } else { "key ctrl+end" };
+    assert!(c.did().ends_with(end_key), "{}", c.did());
+
+    let _ = c.say("play/pause");
+    let before = c.did();
+    assert!(c.say("a bit more").1.is_some());
+    assert_eq!(c.did(), before);
+
+    // Media play/pause toggle:
+    // 1. Default page has only "Play" (known paused) -> toggles Play.
+    let mut c = Command::new();
+    let (out, asked) = c.say("play/pause");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.did(), "click Play");
+
+    // 2. Only "Pause (k)" visible (known playing) -> toggles Pause.
+    let mut c = Command::new();
+    { let mut s = c.state.borrow_mut(); s.no_play = true; s.has.push("Pause (k)"); }
+    let (out, asked) = c.say("play/pause");
+    assert!(asked.is_none() && out.unwrap().ok);
+    assert_eq!(c.did(), "click Pause (k)");
+
+    // 3. Both "Play" and "Pause (k)" visible (ambiguous state) -> left to model.
+    let mut c = Command::new();
+    c.state.borrow_mut().has.push("Pause (k)");
+    assert!(c.say("play/pause").1.is_some());
+    assert!(c.did().is_empty());
+
+    let mut c = Command::new();
+    c.state.borrow_mut().has.push("Resume");
+    assert!(c.say("play/pause").1.is_some());
+    assert!(c.did().is_empty());
+
+    // 4. Neither playing nor paused (no Play/Pause button) -> left to model.
+    let mut c = Command::new();
+    c.state.borrow_mut().no_play = true;
+    assert!(c.say("play/pause").1.is_some());
+    assert!(c.say("toggle playback").1.is_some());
+    assert!(c.did().is_empty());
+}
+
+#[test]
+fn multilingual_switch_and_back_reuse_desktop_shortcuts() {
+    for req in ["Notes पर जाओ", "Notes par jao", "cambia a Notes", "passe à Notes", "wechsle zu Notes", "mude para Notes"] {
+        let mut c = Command::new();
+        assert!(c.say(req).1.is_none(), "{req}");
+        assert_eq!(c.did(), "app Notes", "{req}");
+    }
+    for req in ["वापस जाओ", "wapas jao", "ve atrás", "reviens en arrière", "geh zurück", "volte atrás"] {
+        let mut c = Command::new();
+        assert!(c.say(req).1.is_none(), "{req}");
+        assert_eq!(c.did(), if cfg!(target_os = "macos") { "key cmd+[" } else { "key alt+left" }, "{req}");
+    }
+}
+
+#[test]
+fn multilingual_search_and_play_pause_use_visible_controls() {
+    let mut c = Command::new();
+    let before = "open youtube";
+    crate::agent::with_history(&mut c.session, before, |s| route(s, &Allow, before, None, "stand-in", &[], None, false)).unwrap();
+    assert!(c.say("cherche Quartz").1.is_none());
+    assert!(c.did().ends_with("fill Search=Quartz, key enter"), "{}", c.did());
+    let mut c = Command::new();
+    assert!(c.say("play pause karo").1.is_none());
+    assert_eq!(c.did(), "click Play");
+    let mut c = Command::new();
+    { let mut s = c.state.borrow_mut(); s.no_play = true; s.has.push("Pause (k)"); }
+    assert!(c.say("mets en pause").1.is_none());
+    assert_eq!(c.did(), "click Pause (k)");
+}
+
+#[test]
+fn multilingual_simple_commands_run_without_model() {
+    // Open across all 5 languages (Hindi Dev & Latin, Spanish, French, German, Portuguese)
+    for req in ["Notes खोलो", "Notes kholo", "abre Notes", "ouvre Notes", "öffne Notes", "abrir Notes"] {
+        let mut c = Command::new();
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert_eq!(c.did(), "app Notes", "{req}");
+    }
+
+    // Close app across all 5 languages
+    for req in ["Calendar बंद करो", "Calendar band karo", "cierra Calendar", "ferme Calendar", "schließe Calendar", "fechar Calendar"] {
+        let mut c = Command::new();
+        c.state.borrow_mut().open.push("Calendar");
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert_eq!(c.did(), "quit Calendar", "{req}");
+    }
+
+    // Scroll down across all 5 languages
+    for req in ["नीचे स्क्रॉल करो", "niche scroll karo", "desplazar hacia abajo", "défiler vers le bas", "nach unten scrollen", "rolar para baixo"] {
+        let mut c = Command::new();
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert_eq!(c.did(), "scroll 1", "{req}");
+    }
+
+    // Click by name across all 5 languages
+    for req in ["Save पर क्लिक करो", "Save pe click karo", "haz clic en Save", "clique sur Save", "klicke auf Save", "clica em Save"] {
+        let mut c = Command::new();
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert_eq!(c.did(), "click Save", "{req}");
+    }
+
+    // Tabs across all 5 languages (new tab + third tab)
+    for req in ["नया टैब", "naya tab", "nueva pestaña", "nouvel onglet", "neuer Tab", "nova aba"] {
+        let mut c = Command::new();
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert_eq!(c.did(), cmd("t"), "{req}");
+    }
+    for req in ["तीसरा टैब", "teesra tab", "tercera pestaña", "troisième onglet", "dritter Tab", "terceira aba"] {
+        let mut c = Command::new();
+        c.state.borrow_mut().tabs = vec!["Mail".into(), "Docs".into(), "Weather".into()];
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert_eq!(c.state.borrow().active_tab, 2, "{req}");
+    }
+
+    // Volume across all 5 languages (macOS)
+    #[cfg(target_os = "macos")]
+    for req in ["आवाज़ बढ़ाओ", "awaz badhao", "subir el volumen", "augmenter le volume", "Lautstärke erhöhen", "aumentar o volume"] {
+        let mut c = Command::new();
+        c.state.borrow_mut().sound = "output volume:40, input volume:50, alert volume:100, output muted:false";
+        let (out, asked) = c.say(req);
+        assert!(asked.is_none() && out.as_ref().is_ok_and(|o| o.ok), "{req}: asked={asked:?} out={:?} did={}", out.as_ref().map(|o| (&o.message, o.ok)), c.did());
+        assert!(c.did().contains("set volume output volume 52"), "{req}: {}", c.did());
+    }
+
+    // Ambiguous words go to the model
+    for req in ["para", "band", "son", "auf", "chalu", "roko", "alto"] {
+        let mut c = Command::new();
+        assert!(c.say(req).1.is_some(), "ambiguous word should go to model: {req}");
+        assert!(c.did().is_empty(), "{req}");
+    }
+}
+
+#[test]
+fn tab_names_are_not_fragments_or_instructions() {
+    let mut c = Command::new();
+    c.state.borrow_mut().tabs = vec!["Today".into(), "Cartography".into(), "Show me the weather".into()];
+    for req in ["the tab with Art", "show me the weather tab", "preview the second tab"] {
+        let _ = c.ask(req);
+        assert!(c.did().is_empty(), "{req}");
+    }
+    c.state.borrow_mut().tabs = vec!["Same".into(), "Same".into()];
+    c.session.observe(None, &Allow).unwrap();
+    assert!(c.session.tab_nth(Some(2)).is_none());
+}
+
+#[test]
+fn failed_single_launch_is_not_replayed_by_a_model() {
+    let mut c = Command::new();
+    c.state.borrow_mut().broken = true;
+    let (out, prompt) = c.ask("Open Notes");
+    assert!(out.is_err() && prompt.is_none());
+}
+
+#[test]
+fn followup_crosses_runs() {
+    let mut c = Command::new();
+    for (words, expected) in [("scroll up 6", "scroll -6"), ("scroll little more", "scroll -2"), ("too much", "scroll 1"), ("the other way", "scroll -1000"), ("again", "scroll -1000"), ("much more", "scroll -1")] {
+        let (msg, calls, did) = c.with(words, &[], false);
+        assert_eq!((calls,did.as_str()), (0,expected), "{words}: {msg}");
+        let bytes = serde_json::to_vec(&c.session.history).unwrap();
+        c = Command::new();
+        c.session.history = serde_json::from_slice(&bytes).unwrap();
+    }
+    assert!(c.with("undo that", &[], false).1 > 0);
+    assert!(c.did().is_empty());
+    assert_eq!(c.with("more", &[], false).1, 1);
+    c.with("scroll down", &[], false);
+    c.state.borrow_mut().app = "Pine".into();
+    assert_eq!(c.with("more", &[], false).1, 1);
+}
+
+#[test]
+fn followup_tabs() {
+    let mut c = Command::new();
+    c.state.borrow_mut().tabs = vec!["Hill".into(), "Lake".into(), "Pine".into()];
+    for (words, expected) in [("go to the second tab",1), ("the next one",2), ("undo that",1)] {
+        let (msg, calls, did) = c.with(words, &[], false);
+        assert_eq!((calls,c.state.borrow().active_tab), (0,expected), "{words}: {msg} {did}");
+    }
+    c.state.borrow_mut().tabs.swap(0,1);
+    assert_eq!(c.with("the next one", &[], false).1, 1);
+}
+
+#[cfg(target_os="macos")]
+#[test]
+fn followup_volume() {
+    let mut c = Command::new();
+    for (words, state, to) in [("louder","output volume:50, output muted:false",62), ("a little more","output volume:62, output muted:false",66), ("undo that","output volume:66, output muted:false",62)] {
+        c.state.borrow_mut().sound = state;
+        let (msg,calls,did) = c.with(words, &[], false);
+        assert!(c.session.beside.is_none() && calls == 0 && did.ends_with(&format!("output volume {to}'")), "{words}: {msg} {did}");
+    }
+    c.state.borrow_mut().sound = "output volume:80, output muted:false";
+    assert_eq!(c.with("more", &[], false).1, 1);
+    assert!(!c.did().contains("set volume"));
+}
+
+#[test]
+fn followup_model_context() {
+    let mut c = Command::new();
+    c.with("scroll up 3", &[], false);
+    let (_, prompt) = c.ask("a touch more");
+    assert!(prompt.unwrap().contains("Last act (context only): Scroll -3"));
+    c.state.borrow_mut().app = "Pine".into();
+    assert!(!c.ask("a touch more").1.unwrap().contains("Last act (context only)"));
+}
+
+#[test]
+fn beside_only_after_uncertain_local_actions() {
+    use crate::cli::run::beside;
+    let mut calls = 0;
+    let mut c = Command::new();
+    for words in ["scroll down", "a bit more", "new tab", "click Save", "play/pause", "open Notes"] {
+        let (message, turns, did) = c.with(words, &[], false);
+        assert!(turns == 0 && !did.is_empty(), "{words}: {message}");
+        if let Some(check) = c.session.beside.take() {
+            calls += 1;
+            beside::fake(&check.prompt(&c.session), "ok");
+        }
+    }
+    assert_eq!(calls, 0);
+
+    // Without alternate hearings and with chosen == request, Proof::Actions cannot correct anything, so no check fires.
+    let mut c = Command::new();
+    let (_, turns, did) = c.with("open Calendar and open Notes", &[], false);
+    assert_eq!(turns, 0);
+    assert!(did.ends_with("app Notes"));
+    assert!(c.session.beside.is_none());
+    let undo_line = crate::engine::lines::parse("menu \"Edit > Undo Typing\"").unwrap().unwrap();
+    assert!(beside::Check::new(&c.session, "undo", "undo", beside::Proof::Actions(vec![], vec![undo_line])).is_none());
+
+    // With alternate hearings, Check::new DOES fire for multi-step local actions.
+    c.session.hearings = vec!["open Calculator and open Notes".into()];
+    let check = beside::Check::new(&c.session, "open Calendar and open Notes", "open Calendar and open Notes",
+        beside::Proof::Actions(vec![crate::agent::early::Certain::App("Calendar".into()), crate::agent::early::Certain::App("Notes".into())], vec![])).unwrap();
+    let prompt = check.prompt(&c.session);
+    assert!(prompt.to_lowercase().contains("notes") && prompt.contains("Calendar"), "{prompt}");
+    assert!(beside::fake(&prompt, "ok").is_none());
+    assert!(check.correct(&mut c.session, &Allow, "open Notes").is_none());
+    assert_eq!(c.did(), did);
+    c.session.hearings.clear();
+    c.with("tell me a story", &["done \"Once upon a time.\""], false);
+    assert!(c.session.beside.is_none());
+}
+
+#[test]
+fn named_fields_need_no_model() {
+    check(&[("fill in Comment Jade, Note jade@example.org and Search Lima", "fill Comment=Jade, fill Note=jade@example.org, fill Search=Lima", "")]);
+    let mut c = Command::new();
+    c.state.borrow_mut().filled.push(("Note".into(), "Old".into()));
+    assert!(c.say("fill in Comment Jade and Note Lime").1.is_some());
+    assert_eq!(c.did(), "");
+    assert!(c.say("fill in Comment Jade and Note with Lime").1.is_none());
+    assert_eq!(c.did(), "fill Comment=Jade, fill Note=Lime");
+    left_to_the_model(&["fill in Comment Jade and Missing Lima", "fill in Comment Jade and Comment Lime",
+        "fill in Comment Salt and Pepper, Note Blue", "fill in Comment Jade, Note Blue and submit"]);
+}
+
+#[test]
+fn several_words_in_each_field() {
+    check(&[("fill in Comment Mira Holt, Note New Delhi, Search the fifth of March", "fill Comment=Mira Holt, fill Note=New Delhi, fill Search=the fifth of March", "")]);
+    left_to_the_model(&[
+        "fill in Comment my full name, Note New Delhi",
+        "fill in Comment Mira Holt, Note New Delhi then submit",
+        "fill in Comment Mira Note New Delhi, Search Paris",
+        "fill in Comment Mira Holt, Comment New Delhi",
+        "fill in Note: with care, Comment: fast",
+        "fill in Comment is Mira Holt, Note New Delhi",
+    ]);
+}
+
+#[test]
+#[cfg(not(windows))]
+fn beside_corrects_only_the_current_setting() {
+    use crate::cli::run::beside::{self, Check, Proof};
+    let mut c = Command::new();
+    c.state.borrow_mut().sound = "ok";
+    let request = "turn on dark mode";
+    for newer in [true, false] {
+        c.session.user_request = request.into();
+        let wrong = crate::engine::lines::parse("run setting dark off").unwrap().unwrap();
+        let check = Check::new(&c.session, request, "turn off dark mode", Proof::Actions(vec![], vec![wrong])).unwrap();
+        let answer = beside::fake(&check.prompt(&c.session), request).unwrap();
+        if newer { c.session.user_request = "stop".into(); }
+        assert_eq!(check.correct(&mut c.session, &Allow, &answer).is_some(), !newer);
+    }
+    assert_eq!(c.did(), "setting dark on");
+}
+
+#[test]
+#[cfg(not(windows))]
+fn beside_reverts_wrong_secondary_hearing_and_skips_repeat() {
+    use crate::cli::run::beside::{self, Check, Proof};
+    let mut c = Command::new();
+    c.state.borrow_mut().sound = "ok";
+    // Wrong choice ran; model picks a hearing from s.hearings -> corrected.
+    c.session.user_request = "toggle dark mode".into();
+    c.session.hearings = vec!["turn on dark mode".into()];
+    let wrong = crate::engine::lines::parse("run setting dark off").unwrap().unwrap();
+    let check = Check::new(&c.session, "toggle dark mode", "turn off dark mode", Proof::Actions(vec![], vec![wrong])).unwrap();
+    let answer = beside::fake(&check.prompt(&c.session), "turn on dark mode").unwrap();
+    assert!(check.correct(&mut c.session, &Allow, &answer).is_some());
+    assert_eq!(c.did(), "setting dark on");
+
+    // Wrong secondary hearing ran (chosen is in s.hearings); model reverts to primary self.request -> corrected!
+    c.session.user_request = "turn off dark mode".into();
+    c.session.hearings = vec!["turn on dark mode".into()];
+    let wrong_secondary = crate::engine::lines::parse("run setting dark on").unwrap().unwrap();
+    let check = Check::new(&c.session, "turn off dark mode", "turn on dark mode", Proof::Actions(vec![], vec![wrong_secondary.clone()])).unwrap();
+    let answer = beside::fake(&check.prompt(&c.session), "turn off dark mode").unwrap();
+    assert!(check.correct(&mut c.session, &Allow, &answer).is_some());
+    assert!(c.did().ends_with("setting dark off"));
+
+    // Model repeats self.chosen (already ran) -> refused as no-op.
+    let check = Check::new(&c.session, "turn off dark mode", "turn on dark mode", Proof::Actions(vec![], vec![wrong_secondary])).unwrap();
+    let answer = beside::fake(&check.prompt(&c.session), "turn on dark mode").unwrap();
+    assert!(check.correct(&mut c.session, &Allow, &answer).is_none());
+}
+
+#[test]
+fn beside_skips_when_focus_moved_on() {
+    use crate::cli::run::beside::{self, Check, Proof};
+    use crate::agent::early::Certain;
+    struct Switchable { front: Rc<RefCell<bool>> }
+    impl Desktop for Switchable {
+        fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+        fn app(&self) -> String { "Notes".into() }
+        fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+        fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+        fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
+        fn in_front(&self) -> bool { *self.front.borrow() }
+    }
+    let front = Rc::new(RefCell::new(true));
+    let mut s = Session::new(Box::new(Switchable { front: front.clone() }), false);
+    let request = "open the home folder";
+    s.user_request = request.into();
+    s.hearings = vec!["open the pictures folder".into()];
+    let check = Check::new(&s, request, "open the pictures folder", Proof::Actions(vec![Certain::App("pictures folder".into())], vec![])).unwrap();
+    let answer = beside::fake(&check.prompt(&s), request).unwrap();
+    *front.borrow_mut() = false;
+    assert!(check.correct(&mut s, &Allow, &answer).is_none());
+}
+
+#[test]
+fn beside_corrects_a_folder() {
+    use crate::cli::run::beside::{self, Check, Proof};
+    use crate::agent::early::Certain;
+    let mut c = Command::new();
+    let request = "open the home folder";
+    c.session.user_request = request.into();
+    c.session.hearings = vec!["open the pictures folder".into()];
+    let check = Check::new(&c.session, request, "open the pictures folder", Proof::Actions(vec![Certain::App("pictures folder".into())], vec![])).unwrap();
+    let answer = beside::fake(&check.prompt(&c.session), request).unwrap();
+    assert!(check.correct(&mut c.session, &Allow, &answer).is_some());
+    assert_eq!(c.did(), "folder Home");
+}
+
+#[test]
+fn follow_verified_word_edit() {
+    let mut c = Command::new();
+    c.state.borrow_mut().text = Some(crate::engine::session::FocusedText {
+        field: 1, text: "Tuesday\nTuesday".into(), range: 0..0, secure: false, plain_edit: true,
+    });
+    for (command, expected) in [
+        ("change first Tuesday to Friday", "Friday\nTuesday"),
+        ("no, Thursday", "Thursday\nTuesday"),
+        ("I meant Friday", "Friday\nTuesday"),
+        ("do the same in the next paragraph", "Friday\nFriday"),
+        ("undo that", "Friday\nTuesday"),
+    ] {
+        let (out, asked) = c.ask(command);
+        assert!(asked.is_none() && out.unwrap().ok, "{command} {:?}", asked.as_ref().map(|a| a.chars().take(90).collect::<String>()));
+        assert_eq!(c.state.borrow().text.as_ref().unwrap().text, expected);
+    }
+}
+
+#[test]
+fn edit_across_processes() {
+    use std::{io::Write, process::Stdio};
+    let mut c = Command::new();
+    let child = std::env::var_os("OPENFALL_EDIT_FIXTURE").is_some();
+    c.state.borrow_mut().text = Some(crate::engine::session::FocusedText {
+        field: if child { 99 } else { 7 }, text: if child { "# Blue\nGreen" } else { "# Blue\nBlue" }.into(),
+        range: 7..11, secure: false, plain_edit: true,
+    });
+    if child {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        c.session.last_text_edit = LastTextEdit::unpack(line.strip_prefix("\u{1}edit ").unwrap());
+        assert!(c.session.last_text_edit.is_some());
+        let (result,asked) = c.ask("also in the title");
+        assert!(asked.is_none() && result.unwrap().ok);
+        assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "# Green\nGreen");
+        return;
+    }
+    assert!(c.ask("change Blue to Green").1.is_none());
+    let proof = c.session.last_text_edit.as_ref().unwrap().pack().unwrap();
+    assert!(!proof.contains("Blue"));
+    let mut next = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact",std::thread::current().name().unwrap()]).env("OPENFALL_EDIT_FIXTURE","1")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    writeln!(next.stdin.take().unwrap(),"\u{1}edit {proof}").unwrap();
+    let out = next.wait_with_output().unwrap();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),"{}",String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn edit_requires_fresh_unique_public_field() {
+    let mut c = Command::new();
+    c.state.borrow_mut().text = Some(crate::engine::session::FocusedText {
+        field: 7, text: "Blue".into(), range: 0..4, secure: false, plain_edit: true,
+    });
+    assert!(c.ask("change Blue to Green").1.is_none());
+    let ft = c.state.borrow().text.clone().unwrap();
+    assert!(c.session.verified_edit(&ft).is_some());
+    let i = c.session.nodes.iter().position(|n| n.focused).unwrap();
+    let mut duplicate = c.session.nodes[i].clone();
+    duplicate.focused = false;
+    c.session.nodes.push(duplicate);
+    assert!(c.session.verified_edit(&ft).is_none());
+    c.session.nodes.pop();
+    c.session.private_task = true;
+    assert!(c.session.remember_edit("Blue","Green",0..5,"Green").is_none());
+    c.session.private_task = false;
+    c.session.nodes[i].role = "securefield".into();
+    assert!(c.session.remember_edit("Blue","Green",0..5,"Green").is_none());
+    c.session.nodes[i].role = "textfield".into();
+    c.state.borrow_mut().app = "Browser — Private Window".into();
+    assert!(c.session.remember_edit("Blue","Green",0..5,"Green").is_none());
+    c.state.borrow_mut().app = "Paper".into();
+    c.session.last_text_edit.as_mut().unwrap().at -= std::time::Duration::from_secs(180);
+    assert!(c.session.verified_edit(&ft).is_none());
+    assert!(c.session.last_text_edit.as_ref().unwrap().pack().is_none());
+}
+
+#[test]
+fn follow_falls_back_when_text_changed_and_plain_stays_fast() {
+    let mut c = Command::new();
+    c.state.borrow_mut().text = Some(crate::engine::session::FocusedText {
+        field: 7, text: "Tuesday".into(), range: 0..0, secure: false, plain_edit: true,
+    });
+    assert!(c.ask("change Tuesday to Friday").1.is_none());
+    assert!(!c.state.borrow().log.iter().any(|s| s.starts_with("attempt")));
+    // Someone else edited the field: follow-ups and undo must not touch it.
+    c.state.borrow_mut().text.as_mut().unwrap().text = "Manual".into();
+    let (_, asked) = c.ask("undo that");
+    assert!(asked.is_some());
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Manual");
+    let (_, asked) = c.ask("no, Thursday");
+    assert!(asked.is_some());
+    assert_eq!(c.state.borrow().text.as_ref().unwrap().text, "Manual");
+}
+
+#[test]
+fn rich_edit_keeps_style_or_restores_the_selection() {
+    for path in ["selected", "typing", "page", "changed", "moved"] {
+        let mut c = Command::new();
+        {
+            let mut s = c.state.borrow_mut();
+            s.rich = path;
+            s.text = Some(crate::engine::session::FocusedText {
+                field: 3, text: "🌱 Blue".into(), range: 0..0, secure: false, plain_edit: false,
+            });
+        }
+        let (out, asked) = c.ask("change Blue to Green");
+        let s = c.state.borrow();
+        let success = !matches!(path, "changed" | "moved");
+        assert_eq!(asked.is_none(),success,"{path}");
+        if success { assert!(out.unwrap().ok); }
+        assert_eq!(s.text.as_ref().unwrap().text, if success { "🌱 Green" } else { "🌱 Blue" });
+        assert_eq!(s.formatting_kept, false);
+        assert_eq!(s.log.iter().filter(|s| s.starts_with("attempt")).count(), match path { "typing" | "changed" => 2, "page" => 3, _ => 1 });
+    }
 }

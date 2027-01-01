@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 pub const DEFAULT: &str = "gemini-3.1-flash-lite";
 
 pub struct Gemini {
+    careful: bool,
+    ponder: bool,
     model: String,
     system: String,
     header: String,
@@ -23,19 +25,21 @@ impl Gemini {
         if !model.starts_with("gemini-") || !model.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
             return Err("Invalid Gemini model".into());
         }
-        let key = std::env::var("GEMINI_API_KEY").ok().filter(|k| !k.trim().is_empty())
-            .or_else(|| providers::stored_key("gemini")).ok_or("Run openfall key gemini first.")?;
+        // On Android the app adds the key, which never comes here.
+        let key = if cfg!(target_os = "android") { String::new() } else { std::env::var("GEMINI_API_KEY").ok().filter(|k| !k.trim().is_empty())
+            .or_else(|| providers::stored_key("gemini")).ok_or("No Gemini key. Run `openfall key gemini` or set GEMINI_API_KEY.")? };
         Ok(Self {
             model: model.into(),
             system: system.into(),
             header: format!("x-goog-api-key: {key}"),
             history: vec![],
             image: None,
-            cut: false,
+            cut: false, careful: false, ponder: false,
         })
     }
 
     fn request(&mut self, user: &str) -> Value {
+        super::shorten_old_pages(&mut self.history);
         for message in &mut self.history {
             if let Some(parts) = message["parts"].as_array_mut() {
                 parts.retain(|part| part.get("inlineData").is_none());
@@ -77,6 +81,8 @@ fn parse(line: &str, usage: &mut usage::Request, cut: &mut bool) -> Result<Strin
 }
 
 impl Model for Gemini {
+    fn careful(&mut self, on: bool) { self.careful = on; }
+    fn ponder(&mut self, on: bool) { self.ponder = on; }
     fn label(&self) -> String {
         format!("Gemini {}", self.model)
     }
@@ -96,11 +102,23 @@ impl Model for Gemini {
     }
 
     fn turn(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
+        super::limit::begin(gate)?;
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
             self.model
         );
-        let body = self.request(user);
+        let mut body = self.request(user);
+        if self.model.starts_with("gemini-3") {
+            let level = if self.ponder { "medium" } else if self.careful || !self.model.contains("flash") { "low" } else { "minimal" };
+            body["generationConfig"] = json!({"thinkingConfig":{"thinkingLevel":level}});
+        }
+        if super::BRIEF.get() {
+            body["generationConfig"] = json!({"maxOutputTokens":128});
+            if self.model.starts_with("gemini-3") {
+                let level = if self.model.contains("flash") { "minimal" } else { "low" };
+                body["generationConfig"]["thinkingConfig"] = json!({"thinkingLevel":level});
+            }
+        }
         let mut text = String::new();
         let mut usage = usage::Request::default();
         let mut cut = false;
@@ -112,7 +130,7 @@ impl Model for Gemini {
             }
             Ok(())
         });
-        usage::record(&self.model, usage);
+        usage::record(&self.model, usage, true);
         self.cut = cut;
         if let Err(e) = result {
             if e != providers::EARLY {
@@ -137,7 +155,7 @@ fn multimodal_request() {
         header: "private".into(),
         history: vec![],
         image: Some("abc".into()),
-        cut: false,
+        cut: false, careful: false, ponder: false,
     };
     let body = g.request("look");
     assert_eq!(body["systemInstruction"]["parts"][0]["text"], "rules");
@@ -160,5 +178,13 @@ fn stream() {
         "data: {",
     ] {
         assert!(parse(line, &mut usage, &mut false).is_err());
+    }
+}
+
+#[test]
+fn missing_key_names_the_problem_and_the_way_out() {
+    let err = Gemini::new("", "rules").err().unwrap_or_default();
+    if !cfg!(target_os = "android") && std::env::var("GEMINI_API_KEY").ok().filter(|k| !k.trim().is_empty()).is_none() && providers::stored_key("gemini").is_none() {
+        assert!(err.contains("No Gemini key") && err.contains("openfall key gemini") && err.contains("GEMINI_API_KEY"), "{err}");
     }
 }

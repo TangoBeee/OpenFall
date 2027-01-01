@@ -2,15 +2,19 @@
 //! at 6 to call mum". When that is, is told from the words by code. It is kept in one private file on
 //! this computer, and the bar starts it when its time has come. Where a time may as well belong to the
 //! task itself ("tell Ana to come at 5") nobody guesses: the model tells, with the words of the person.
+mod events;
+pub use events::*;
+pub(crate) mod window_watch;
+pub use window_watch::*;
 use super::early::{trim_fillers, LOOK};
 use super::guard::DO;
 use crate::net::live::Here;
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Weekday};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Timelike, Weekday};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Where it was asked, for a task that speaks of "this" or "here".
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place { pub app: String, #[serde(default)] pub window: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub url: Option<String> }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -18,6 +22,20 @@ pub enum Every { Secs(i64), Day, Weekdays, Week }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<Event>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent: Vec<i64>,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    spoken: bool,
+    /// The next piece of the job (see `job`). It stays until the job is over or paused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub job: bool,
+    /// True while a piece is running on a lease, false while waiting between looks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) leased: bool,
     /// Seconds since 1970.
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,7 +115,7 @@ fn span(w: &[Word], i: usize) -> Option<(i64, usize)> {
     (secs >= 1.).then_some((secs as i64, used))
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Day { In(i64), On(Weekday) }
+enum Day { In(i64), On(Weekday), /** A day of a month, that of the next time it comes. */ Date(Option<u32>, u32), NextWeek }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Half { Am, Pm, Late }
 #[derive(Default, Clone, Copy, Debug)]
@@ -105,9 +123,52 @@ struct Clock { day: Option<Day>, time: Option<(u32, u32, bool)>, half: Option<Ha
 fn weekday(w: &str) -> Option<Weekday> {
     Some(match w.trim_end_matches("day").trim_end_matches("days") { "mon" => Weekday::Mon, "tues" | "tue" => Weekday::Tue, "wednes" | "wed" => Weekday::Wed, "thurs" | "thu" => Weekday::Thu, "fri" => Weekday::Fri, "satur" => Weekday::Sat, "sun" if w != "sun" => Weekday::Sun, _ => return None })
 }
-/// "6 pm", "18:30", "9:15", "6pm": hour, minute, whether that is one moment of the day; and words used.
+/// "31st": 31.
+fn ordinal(w: &str) -> Option<u32> {
+    ["st", "nd", "rd", "th"].iter().find_map(|e| w.strip_suffix(e)).and_then(|n| n.parse().ok()).filter(|n| (1..=31).contains(n))
+}
+fn month(w: &str) -> Option<u32> {
+    Some(match w { "january" | "jan" => 1, "february" | "feb" => 2, "march" => 3, "april" | "apr" => 4, "may" => 5, "june" | "jun" => 6, "july" | "jul" => 7, "august" | "aug" => 8, "september" | "sept" | "sep" => 9, "october" | "oct" => 10, "november" | "nov" => 11, "december" | "dec" => 12, _ => return None })
+}
+/// "January 2nd", "the 2nd of January", "2 January", "on the 31st"; and words used, from `k`.
+fn date(w: &[Word], k: usize) -> Option<(Day, usize)> {
+    let at = |k: usize| w.get(k).map_or("", |w| w.low.as_str());
+    let on = usize::from(at(k) == "on");
+    let the = usize::from(at(k + on) == "the");
+    let j = k + on + the;
+    let number = |w: &str| ordinal(w).or_else(|| w.parse().ok().filter(|n| (1..=31).contains(n)));
+    // With a year it may be one long ago.
+    let year = |k: usize| at(k).len() == 4 && at(k).parse::<u32>().is_ok();
+    if let (Some(m), Some(d)) = (month(at(j)), number(at(j + 1))) { return (!year(j + 2)).then_some((Day::Date(Some(m), d), j + 2 - k)); }
+    let d = number(at(j))?;
+    let of = usize::from(at(j + 1) == "of");
+    if let Some(m) = month(at(j + 1 + of)) { return (!year(j + 2 + of)).then_some((Day::Date(Some(m), d), j + 2 + of - k)); }
+    // "Click on the 2nd" and "on the 2nd page" are no days.
+    (on + the == 2 && ordinal(at(j)).is_some() && matches!(at(j + 1), "" | "at" | "to" | "that") && !(k > 0 && matches!(at(k - 1), "click" | "tap" | "press" | "turn" | "switch" | "put" | "it" | "focus")))
+        .then_some((Day::Date(None, d), 3))
+}
+/// "6 pm", "18:30", "9:15", "6pm", "half past six": hour, minute, whether that is one moment of the day; and words used.
 fn hour(w: &[Word], i: usize) -> Option<(u32, u32, bool, usize)> {
     let at = |k: usize| w.get(k).map_or("", |w| w.low.as_str());
+    let past = at(i + 1) == "past";
+    if let Some(m) = match at(i) { "half" if past => Some(30), "quarter" if past || at(i + 1) == "to" => Some(15), w if past => amount(w).filter(|m| (1. ..=29.).contains(m)).map(|m| m as i32), _ => None } {
+        let digits = at(i + 2).trim_end_matches(char::is_alphabetic);
+        let h = if digits.is_empty() { amount(at(i + 2)) } else { digits.parse().ok() }.filter(|h| (1.0..=12.0).contains(h))? as u32;
+        let glued = if digits.is_empty() { "" } else { &at(i + 2)[digits.len()..] };
+        let half = if glued.is_empty() { at(i + 3) } else { glued };
+        let (h, m) = if past { (h, m as u32) } else { ((h + 10) % 12 + 1, 60 - m as u32) };
+        let used = 3 + usize::from(glued.is_empty() && matches!(half, "am" | "pm"));
+        return match half { "am" => Some((h % 12, m, true, used)), "pm" => Some((h % 12 + 12, m, true, used)), _ => Some((h, m, false, used)) };
+    }
+    if i > 0 && at(i - 1) == "at" && at(i).starts_with(char::is_alphabetic) {
+        if let Some(h) = amount(at(i)).filter(|h| (1.0..=12.0).contains(h)) {
+            return match at(i + 1) {
+                "am" => Some((h as u32 % 12, 0, true, 2)),
+                "pm" => Some((h as u32 % 12 + 12, 0, true, 2)),
+                _ => Some((h as u32, 0, false, 1)),
+            };
+        }
+    }
     let (digits, tail) = { let s = at(i); let cut = s.find(|c: char| c.is_alphabetic()).unwrap_or(s.len()); s.split_at(cut) };
     let (h, m) = match digits.split_once([':', '.']) { Some((h, m)) if m.len() == 2 => (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?), Some(_) => return None, None => (digits.parse::<u32>().ok()?, 0) };
     if h > 23 || m > 59 { return None; }
@@ -128,6 +189,11 @@ fn clock(w: &[Word], i: usize) -> Option<(Clock, usize)> {
         // "In the evening".
         let j = k + usize::from(prep) + usize::from(at(k) == "in" && at(k + 1) == "the");
         let word = at(j);
+        if c.day.is_none() {
+            if let Some((d, used)) = date(w, k) { c.day = Some(d); k += used; continue; }
+            if word == "day" && at(j + 1) == "after" && matches!(at(j + 2), "tomorrow" | "tmrw" | "tomorow") { c.day = Some(Day::In(2)); k = j + 3; continue; }
+            if at(k) == "next" && word == "week" { c.day = Some(Day::NextWeek); k = j + 1; continue; }
+        }
         if let (None, Some(d)) = (c.day, match word { "today" | "aaj" => Some(Day::In(0)), "tomorrow" | "tmrw" | "tomorow" | "kal" => Some(Day::In(1)), "parso" => Some(Day::In(2)), _ => weekday(word).map(Day::On) }) { c.day = Some(d); k = j + 1; continue; }
         if word == "tonight" && c.day.is_none() { (c.day, c.half, c.plain) = (Some(Day::In(0)), Some(Half::Late), Some((21, 0))); k = j + 1; continue; }
         if let (None, Some((half, plain))) = (c.half, match word { "morning" | "subah" => Some((Half::Am, (9, 0))), "afternoon" | "dopahar" => Some((Half::Pm, (14, 0))), "evening" | "shaam" | "sham" => Some((Half::Pm, (18, 0))), "night" | "raat" => Some((Half::Late, (21, 0))), _ => None }) { (c.half, c.plain) = (Some(half), Some(plain)); k = j + 1; continue; }
@@ -166,9 +232,14 @@ fn resolve(c: Clock, now: DateTime<Local>) -> Option<DateTime<Local>> {
     let days: Vec<i64> = match c.day {
         Some(Day::In(n)) => vec![n + i64::from(late)],
         Some(Day::On(d)) => { let n = (d.num_days_from_monday() as i64 - today.weekday().num_days_from_monday() as i64).rem_euclid(7); vec![n, n + 7] }
+        Some(Day::NextWeek) => vec![7 - today.weekday().num_days_from_monday() as i64],
+        Some(Day::Date(m, d)) => (0..400).filter(|n| { let day = today + Duration::days(*n); day.day() == d && m.is_none_or(|m| day.month() == m) }).take(2).collect(),
         None => vec![0, 1],
     };
-    days.iter().flat_map(|d| times.iter().map(move |t| (*d, *t))).filter_map(|(d, (h, m))| local(today + Duration::days(d), NaiveTime::from_hms_opt(h, m, 0)?)).filter(|t| *t > now).min()
+    // "At 3", said in the afternoon, is no time of the coming night. Late in the evening it can be.
+    let sleeps = |t: &DateTime<Local>| t.hour() < 6 && matches!(c.time, Some((_, _, false))) && c.half.is_none()
+        && !((now.hour() >= 20 || now.hour() < 6) && *t - now <= Duration::hours(6));
+    days.iter().flat_map(|d| times.iter().map(move |t| (*d, *t))).filter_map(|(d, (h, m))| local(today + Duration::days(d), NaiveTime::from_hms_opt(h, m, 0)?)).filter(|t| *t > now && !sleeps(t)).min()
 }
 /// The time that begins with this word, how many words it takes, and whether it is so many hours from now.
 fn phrase(w: &[Word], i: usize, now: DateTime<Local>) -> Option<(When, usize, bool)> {
@@ -181,12 +252,18 @@ fn phrase(w: &[Word], i: usize, now: DateTime<Local>) -> Option<(When, usize, bo
         let (mut k, mut c, every);
         c = Clock::default();
         if daily || matches!(at(i + 1), "day" | "din" | "roz") { every = Every::Day; k = i + if daily { 1 } else { 2 }; }
+        else if matches!(at(i + 1), "other" | "second") && at(i + 2) == "day" { every = Every::Secs(2 * 86400); k = i + 3; }
         else if matches!(at(i + 1), "weekday" | "workday") { every = Every::Weekdays; k = i + 2; }
         else if let Some(d) = weekday(at(i + 1)) { every = Every::Week; c.day = Some(Day::On(d)); k = i + 2; }
         else if matches!(at(i + 1), "morning" | "evening" | "night" | "afternoon" | "subah" | "shaam" | "raat") { every = Every::Day; k = i + 1; }
         else {
             let (secs, used) = span(w, i + 1).or_else(|| unit(at(i + 1)).map(|u| (u, 1)))?;
             if secs < SOONEST { return None; }
+            // "Every 2 days at 9".
+            if secs % 86400 == 0 { if let Some((mut c, more)) = clock(w, i + 1 + used).filter(|(c, _)| c.day.is_none()) {
+                if let (Some((h, m, false)), None) = (c.time, c.half) { c.time = Some((awake(h), m, true)); }
+                return Some((When { at: resolve(c, now)?, every: Some(Every::Secs(secs)) }, 1 + used + more, false));
+            } }
             return Some((When { at: now + Duration::seconds(secs), every: Some(Every::Secs(secs)) }, 1 + used, true));
         }
         if let Some((more, used)) = clock(w, k) { let day = c.day; c = more; c.day = day.or(more.day.filter(|d| *d != Day::In(0))); k += used; }
@@ -211,8 +288,33 @@ fn phrase(w: &[Word], i: usize, now: DateTime<Local>) -> Option<(When, usize, bo
 /// Where the person is now.
 pub fn here(session: &crate::engine::session::Session) -> Place {
     let app = session.app_name();
-    let url = session.address().filter(|_| crate::platform::is_browser(&app)).map(|a| if a.contains("://") { a.to_string() } else { format!("https://{a}") });
-    Place { window: crate::engine::session::clip(&session.app(), 200), app, url }
+    // Only compare the place when it fires. Neither page addresses nor window titles go to disk.
+    signature(app, &crate::engine::session::clip(&session.app(), 200), session.address())
+}
+/// Where a watched window was when the watch was requested (app and title signature, without URL).
+pub fn window_place(session: &crate::engine::session::Session) -> Place {
+    let app = session.app_name();
+    signature(app, &crate::engine::session::clip(&session.app(), 200), None)
+}
+/// Whether an open window `(app, full_title)` matches a saved window `Place`.
+pub fn matches_window_place(place: &Place, app: &str, full_title: &str) -> bool {
+    if !place.app.is_empty() && !app.eq_ignore_ascii_case(&place.app) {
+        return false;
+    }
+    if place.window.is_empty() {
+        return true;
+    }
+    if place.window.starts_with('#') {
+        signature(place.app.clone(), &crate::engine::session::clip(full_title, 200), None).window == place.window
+    } else {
+        full_title == place.window
+    }
+}
+fn signature(app: String, window: &str, url: Option<&str>) -> Place {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (window, url).hash(&mut hash);
+    Place { app, window: format!("#{:016x}", hash.finish()), url: None }
 }
 /// Its time has come: back to where it was asked, for a task that speaks of "this" or "here". Not done
 /// anywhere else than there.
@@ -221,7 +323,9 @@ pub fn go_back(session: &mut crate::engine::session::Session, gate: &dyn crate::
     let step = match &place.url { Some(url) => Step::Goto { url: url.clone(), app: Some(place.app.clone()) }, None => Step::Open { app: place.app.clone() } };
     session.run(&step, gate).map_err(|e| { if super::over(&e) { e } else { format!("I could not get back to {}, where you asked for this, so I left it out.", place.app) } })?;
     // The app may show something else by now.
-    if session.app() != place.window { session.asked_in = Some(place.window); }
+    if place.window.starts_with('#') {
+        if here(session) != place { return Err("That window changed, so I left the task out.".into()); }
+    } else if session.app() != place.window { session.asked_in = Some(place.window); }
     Ok(())
 }
 /// Is there more in the request than what was put off with this line?
@@ -291,16 +395,26 @@ pub fn plan(request: &str, now: DateTime<Local>) -> Option<Plan> {
     if w.len() < 2 || low.ends_with('?') { return None; }
     // An app that keeps such things is named: then it goes there.
     let kept = w.iter().any(|w| matches!(w.low.as_str(), "calendar" | "alarm" | "alarms" | "clock" | "reminders" | "notion" | "todoist"));
-    let timer = w.iter().any(|w| w.low == "timer") && w.len() < 10 && ["set ", "start ", "timer ", "a timer ", "put ", "create "].iter().any(|b| low.starts_with(b));
+    let short = w.len() < 6 && w.last().is_some_and(|w| w.low == "timer") && span(&w, 0).is_some();
+    let timer = short || w.iter().any(|w| w.low == "timer") && w.len() < 10 && ["set ", "start ", "timer ", "a timer ", "put ", "create "].iter().any(|b| low.starts_with(b));
     if timer && !kept {
         let (i, (secs, used)) = (0..w.len()).find_map(|i| span(&w, i).map(|s| (i, s)))?;
         let what = w[i + used..].iter().map(|w| w.low.as_str()).skip_while(|w| matches!(*w, "timer" | "for" | "to")).collect::<Vec<_>>().join(" ");
         return Some(Plan { when: When { at: now + Duration::seconds(secs), every: None }, text: if what.is_empty() { "Time’s up!".into() } else { what }, remind: true });
     }
-    for start in ["remind me", "set a reminder", "set reminder", "reminder", "wake me up", "yaad dilana", "yaad dila dena"] {
+    for start in ["remind me", "set a reminder", "set reminder", "reminder", "wake me up", "wake me", "yaad dilana", "yaad dila dena"] {
         if !low.starts_with(start) { continue; }
         if kept { return None; }
-        return reminder(&text[start.len()..], now);
+        let rest = &text[start.len()..];
+        if !start.starts_with("wake") { return reminder(rest, now); }
+        let mut p = reminder(rest, now)?;
+        // People get up in the morning. A nap in the daytime is a short one.
+        let told = words(rest).iter().any(|w| w.low.ends_with("am") || w.low.ends_with("pm") || matches!(w.low.as_str(), "noon" | "afternoon" | "evening" | "night" | "tonight" | "in" | "after") || w.low.split([':', '.']).next().and_then(|h| h.parse::<u32>().ok()).is_some_and(|h| h > 12));
+        if !told && (16..24).contains(&p.when.at.hour()) && p.when.at - now > Duration::hours(3) {
+            if let Some(early) = reminder(&format!("{} in the morning", rest.trim_end_matches(['.', '!'])), now) { p.when = early.when; }
+        }
+        if p.text == "Time’s up!" || matches!(p.text.as_str(), "in the morning" | "up") { p.text = "Wake up!".into(); }
+        return Some(p);
     }
     if let Some((when, n, _)) = phrase(&w, 0, now) {
         let from = w.get(n)?.from;
@@ -313,6 +427,10 @@ pub fn plan(request: &str, now: DateTime<Local>) -> Option<Plan> {
     }
     let (i, (when, ..)) = (1..w.len()).find_map(|i| phrase(&w, i, now).filter(|p| i + p.1 == w.len()).map(|p| (i, p)))?;
     let task = neat(&text[..w[i - 1].to]);
+    // "Open the report from January 2nd" says which one.
+    if matches!(w[i - 1].low.as_str(), "from" | "of" | "for" | "since" | "until" | "till" | "by" | "before" | "after" | "about" | "between" | "to" | "dated") { return None; }
+    // "Open the calendar on Friday" may be the page of that day.
+    if matches!(w[0].low.as_str(), "open" | "show") && w[i..].iter().all(|w| w.low == "on" || weekday(&w.low).is_some()) { return None; }
     // "Play the match at 6" is one that begins then; so is anything with more than an order in it.
     let alone = AT_ONCE.contains(&w[0].low.as_str()) && !w[..i].iter().any(|w| ["tell", "say", "saying", "says", "that", "message", "event", "meeting", "invite", "table", "reservation", "ticket", "tickets", "flight", "show", "match", "write", "type", "starts", "starting", "begins", "is", "was", "are", "due", "and"].contains(&w.low.as_str()));
     (alone && orders(&task)).then_some(Plan { when, text: task, remind: false })
@@ -333,8 +451,17 @@ fn reminder(rest: &str, now: DateTime<Local>) -> Option<Plan> {
 /// What waits, in its file. Without one (practice, tests) it is only kept as long as the task runs.
 #[derive(Default, Debug)]
 pub struct Later { path: Option<PathBuf>, all: Vec<Task>, broken: bool }
+impl Task {
+    pub fn timer(&self) -> bool { self.spoken && self.event.is_none() && self.every.is_none() }
+    pub fn spoken_window_watch(&self) -> bool {
+        self.spoken && self.event.as_ref().is_some_and(|e| e.is_window() && !e.repeated())
+    }
+}
+
 impl Later {
-    pub fn load() -> Self { crate::providers::config_dir().map(|d| Self::at(d.join("later.json"))).unwrap_or_default() }
+    pub fn unopened() -> Self { Self { path: crate::providers::config_dir().map(|d| d.join("later.json")), ..Default::default() } }
+    pub fn load() -> Self { let mut l = Self::unopened(); l.read(); l }
+    #[cfg(test)]
     pub fn at(path: PathBuf) -> Self { let mut l = Self { path: Some(path), ..Default::default() }; l.read(); l }
     fn read(&mut self) {
         let Some(path) = &self.path else { return };
@@ -351,33 +478,107 @@ impl Later {
         if std::mem::take(&mut self.broken) { let _ = std::fs::rename(path, path.with_extension("unreadable")); }
         (|| -> std::io::Result<()> {
             std::fs::create_dir_all(path.parent().unwrap())?;
-            let next = path.with_extension("new");
+            let next = path.with_extension(format!("{}.new", std::process::id()));
             let mut open = std::fs::OpenOptions::new();
             open.write(true).create(true).truncate(true);
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
             open.open(&next)?.write_all(&serde_json::to_vec_pretty(&self.all)?)?;
             std::fs::rename(next, path)
-        })().map_err(|e| format!("Could not keep that for later: {e}"))
+        })().map_err(|e| format!("Could not keep that for later: {e}"))?;
+        #[cfg(target_os = "android")]
+        if std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+            eprintln!("\u{1}later-changed {}", self.next_reminder().unwrap_or(0));
+        }
+        Ok(())
     }
     pub fn all(&self) -> &[Task] { &self.all }
+    #[cfg(any(test, target_os = "android"))]
+    pub fn next_timed(&self) -> Option<i64> {
+        self.all.iter().filter(|t| !t.paused && t.event.is_none()).map(|t| t.at).min()
+    }
+    #[cfg(any(test, target_os = "android"))]
+    pub fn next_reminder(&self) -> Option<i64> {
+        self.all.iter().filter(|t| !t.paused && t.remind && t.event.is_none()).map(|t| t.at).min()
+    }
+    #[cfg(any(test, target_os = "android"))]
+    pub fn take_reminder(&mut self, now: DateTime<Local>) -> Option<Task> {
+        let _lock = crate::engine::acting_lock::transaction("later.lock").ok()?;
+        self.read();
+        let i = self.all.iter().position(|t| !t.paused && t.remind && t.event.is_none() && t.at <= now.timestamp())?;
+        let task = self.all[i].clone();
+        if let Some(every) = task.every {
+            self.all[i].at = next(task.at, every, now);
+        } else {
+            self.all.remove(i);
+        }
+        self.save().ok()?;
+        Some(task)
+    }
     /// Keep it. What the person is told.
+    #[cfg(test)]
     pub fn keep(&mut self, plan: Plan, place: Option<Place>, now: DateTime<Local>) -> Result<String, String> {
+        self.insert(plan, place, now, None, false)
+    }
+    pub fn requested(&mut self, plan: Plan, place: Option<Place>, now: DateTime<Local>, spoken: bool) -> Result<String, String> {
+        let timer = spoken && plan.when.every.is_none();
+        let told = self.insert(plan, place, now, None, timer)?;
+        if timer && std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}timer"); }
+        Ok(told)
+    }
+    fn insert(&mut self, plan: Plan, place: Option<Place>, now: DateTime<Local>, event: Option<Event>, spoken: bool) -> Result<String, String> {
+        if super::is_private() { return Err("Private work cannot be scheduled.".into()); }
+        let _lock = crate::engine::acting_lock::transaction("later.lock")?;
         self.read();
         if self.all.len() >= MOST { return Err(format!("{MOST} things are waiting already. Cancel some first.")); }
+        if plan.text.contains(char::is_control) { return Err("I can only keep a single line for later.".into()); }
         if plan.text.chars().count() > LONG { return Err("That is too long to keep for later.".into()); }
-        let place = place.filter(|p| !plan.remind && !p.app.is_empty() && words(&plan.text).iter().any(|w| matches!(w.low.as_str(), "this" | "here" | "it" | "that" | "these" | "those" | "them" | "current" | "ye" | "yeh" | "yahan" | "isko" | "ise")));
+        let is_win = event.as_ref().is_some_and(Event::is_window);
+        let place = place.filter(|p| !p.app.is_empty() && (is_win || !plan.remind && words(&plan.text).iter().any(|w| matches!(w.low.as_str(), "this" | "here" | "it" | "that" | "these" | "those" | "them" | "current" | "ye" | "yeh" | "yahan" | "isko" | "ise"))));
         let told = format!("Got it ⏰ {}: {}", told(&plan.when, now), crate::engine::session::clip(&plan.text, 90));
         let asleep = !plan.remind && plan.when.at - now >= Duration::minutes(10);
-        let id = self.all.iter().map(|t| t.id).max().unwrap_or(0) + 1;
-        self.all.push(Task { id, at: plan.when.at.timestamp(), every: plan.when.every, text: plan.text, remind: plan.remind, place });
+        let id = self.all.iter().map(|t| t.id).max().unwrap_or(0).saturating_add(1).max(Local::now().timestamp_micros() as u64);
+        self.all.push(Task { id, event, spoken, job: false, leased: false, paused: false, recent: vec![], at: plan.when.at.timestamp(), every: plan.when.every, text: plan.text, remind: plan.remind, place });
         self.save()?;
-        Ok(told + if asleep { ". The computer has to be awake and unlocked then." } else { "" })
+        #[cfg(target_os = "android")]
+        if plan.remind && std::env::var_os("OPENFALL_BAR_STATUS").is_some() {
+            eprintln!("\u{1}reminder-set");
+        }
+        Ok(told + if cfg!(target_os = "android") && !plan.remind { " (during an unlocked Openfall session)." }
+            else if asleep { " (while the computer is awake and unlocked)." } else { "" })
     }
-    /// After so many seconds it may not be wanted any more: then it is told and not done.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub const TOO_LATE: i64 = 1800;
+    /// When the job goes on, or that it does not for now.
+    pub fn job_at(&mut self, at: Option<i64>) -> Result<(), String> { self.job_arm(at, false, false) }
+    pub fn job_lease(&mut self, at: i64) -> Result<(), String> { self.job_arm(Some(at), true, false) }
+    /// Reschedule after a piece ends without undoing a stop that happened meanwhile.
+    pub fn job_reschedule(&mut self, at: Option<i64>) -> Result<(), String> { self.job_arm(at, false, true) }
+    fn job_arm(&mut self, at: Option<i64>, leased: bool, only_if_armed: bool) -> Result<(), String> {
+        let _lock = crate::engine::acting_lock::transaction("later.lock")?;
+        let id = self.all.iter().find(|t| t.job).map(|t| t.id);
+        self.read();
+        // A new job or an explicit restart owns its own timer, even at the same time.
+        if only_if_armed && id != self.all.iter().find(|t| t.job).map(|t| t.id) { return Ok(()); }
+        match (at, self.all.iter().position(|t| t.job)) {
+            (Some(at), Some(i)) => {
+                if leased { self.all[i].id = self.all.iter().map(|t| t.id).max().unwrap_or_default().saturating_add(1); }
+                self.all[i].at = at;
+                self.all[i].leased = leased;
+            }
+            (Some(_), None) if only_if_armed => return Ok(()),
+            (Some(at), None) => {
+                let id = self.all.iter().map(|t| t.id).max().unwrap_or(0).saturating_add(1).max(Local::now().timestamp_micros() as u64);
+                self.all.push(Task { id, event: None, spoken: true, job: true, leased, paused: false, recent: vec![], at, every: None, text: super::job::GO.into(), remind: false, place: None });
+            }
+            (None, Some(i)) => { self.all.remove(i); }
+            (None, None) => return Ok(()),
+        }
+        self.save()?;
+        if at.is_some() && std::env::var_os("OPENFALL_BAR_STATUS").is_some() { eprintln!("\u{1}timer"); }
+        Ok(())
+    }
+    pub fn job_next(&self) -> Option<i64> { self.all.iter().find(|t| t.job).map(|t| t.at) }
     pub fn cancel(&mut self, id: u64) -> bool {
+        let Ok(_lock) = crate::engine::acting_lock::transaction("later.lock") else { return false };
         self.read();
         let before = self.all.len();
         self.all.retain(|t| t.id != id);
@@ -386,43 +587,97 @@ impl Later {
     /// The first one whose time has come. It waits no more, or for its next time. Nothing is given out
     /// that could not be crossed off: it would be done again and again.
     pub fn take(&mut self, now: DateTime<Local>) -> Option<Task> {
-        self.read();
-        let i = self.all.iter().position(|t| t.at <= now.timestamp())?;
-        let task = self.all[i].clone();
-        match task.every {
-            Some(every) => self.all[i].at = next(task.at, every, now),
-            None => { self.all.remove(i); }
-        }
-        self.save().ok().map(|_| task)
+        self.claim_due(now, None)
     }
     /// What waits, for the person.
     pub fn show(&self, now: DateTime<Local>) -> String {
         if self.all.is_empty() { return "Nothing is waiting.".into(); }
-        self.all.iter().take(12).map(|t| format!("⏰ {}: {}", told(&When { at: moment(t.at), every: t.every }, now), crate::engine::session::clip(&t.text, 80))).collect::<Vec<_>>().join("\n")
+        self.all.iter().map(|t| format!("⏰ {}: {}", t.label(now), crate::engine::session::clip(&t.text, 80))).collect::<Vec<_>>().join("\n")
     }
     /// "What is scheduled?", "cancel the reminder": answered without a model.
+    #[cfg(test)]
     pub fn command(&mut self, text: &str, now: DateTime<Local>) -> Option<String> {
+        self.command_with_ticket(text, now, &mut None).unwrap()
+    }
+    pub fn command_with_ticket(&mut self, text: &str, now: DateTime<Local>, ticket: &mut Option<PathBuf>) -> Result<Option<String>, String> {
         let l = words(trim_fillers(text)).into_iter().map(|w| w.low).collect::<Vec<_>>();
         let kind = |w: &str| matches!(w, "scheduled" | "reminder" | "reminders" | "timer" | "timers" | "schedule" | "later" | "planned" | "pending" | "waiting" | "upcoming");
-        if l.len() > 14 || !l.iter().any(|w| kind(w)) { return None; }
+        if l.len() > 14 || !l.iter().any(|w| kind(w)) { return Ok(None); }
         const PLAIN: &[&str] = &["the", "a", "my", "all", "me", "is", "are", "what", "whats", "what's", "which", "do", "you", "have", "i", "of", "for", "task", "tasks", "thing", "things", "that", "this", "to", "any", "list", "show", "tell", "cancel", "delete", "remove", "clear", "stop", "forget", "it", "every", "everything", "them", "about", "at", "in", "anything", "openfall", "there", "one"];
         let own: Vec<&String> = l.iter().filter(|w| !PLAIN.contains(&w.as_str()) && !kind(w) && !w.is_empty()).collect();
         self.read();
         if matches!(l[0].as_str(), "cancel" | "delete" | "remove" | "clear" | "stop" | "forget") {
-            if self.all.is_empty() { return own.is_empty().then(|| "Nothing is waiting.".into()); }
+            if self.all.is_empty() { return Ok(own.is_empty().then(|| "Nothing is waiting.".into())); }
             let hits: Vec<u64> = self.all.iter().filter(|t| { let has = words(&format!("{} {}", t.text, told(&When { at: moment(t.at), every: t.every }, now))); own.iter().all(|o| has.iter().any(|h| h.low == **o)) })
                 .filter(|t| !(l.iter().any(|w| w.starts_with("reminder")) && !t.remind)).map(|t| t.id).collect();
             let every = l.iter().any(|w| matches!(w.as_str(), "all" | "everything" | "every"));
-            return match hits.len() {
+            return Ok(match hits.len() {
                 0 if !own.is_empty() => None,
                 0 => Some("Nothing like that is waiting.".into()),
-                n if n == 1 || every => { self.all.retain(|t| !hits.contains(&t.id)); Some(match self.save() { Ok(()) if n == 1 => "Cancelled 👍".into(), Ok(()) => format!("All {n} cancelled 👍"), Err(e) => e }) }
+                n if n == 1 || every => {
+                    crate::engine::session::Session::claim_ticket(ticket)?;
+                    self.all.retain(|t| !hits.contains(&t.id)); Some(match self.save() { Ok(()) if n == 1 => "Cancelled 👍".into(), Ok(()) => format!("All {n} cancelled 👍"), Err(e) => e }) }
                 n => Some(format!("Which of the {n}?\n{}", self.show(now))),
-            };
+            });
         }
-        (own.is_empty() && matches!(l[0].as_str(), "what" | "whats" | "what's" | "which" | "show" | "list" | "tell" | "do" | "any" | "anything" | "is" | "my" | "scheduled" | "reminders")).then(|| self.show(now))
+        Ok((own.is_empty() && matches!(l[0].as_str(), "what" | "whats" | "what's" | "which" | "show" | "list" | "tell" | "do" | "any" | "anything" | "is" | "my" | "scheduled" | "reminders")).then(|| self.show(now)))
     }
 }
+#[cfg(any(test, not(target_os = "macos")))]
+pub const TOO_LATE: i64 = 1800;
+
+#[cfg(any(test, not(target_os = "macos")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeginAction {
+    Remind(String),
+    Refuse(String),
+    AskLate { text: String, question: String },
+    Run { text: String, place: Option<String>, file_event: Option<String> },
+}
+
+/// Decide how to handle a due task or fired event, using the bar’s lateness rules.
+#[cfg(any(test, not(target_os = "macos")))]
+pub fn begin_action(
+    task: &Task,
+    when: &str,
+    late: i64,
+    auto_mode: bool,
+    built_in: bool,
+    file_id: Option<u64>,
+) -> BeginAction {
+    // It goes on where it was, however long the computer was off.
+    if task.job { return BeginAction::Run { text: task.text.clone(), place: None, file_event: None }; }
+    if task.remind {
+        let suffix = if late > 120 { format!(" (this was for {when})") } else { String::new() };
+        return BeginAction::Remind(format!("⏰ {}{suffix}", task.text));
+    }
+    let short: String = task.text.chars().take(120).collect();
+    if task.place.is_some() && (late > TOO_LATE || !built_in) {
+        return BeginAction::Refuse(format!(
+            "I could not do this at {when} “{short}”. Ask me again when you are there."
+        ));
+    }
+    if auto_mode && late > 4 * TOO_LATE {
+        return BeginAction::Refuse(format!(
+            "“{short}” was for {when}, and I could not do it then. Ask me again if you still want it."
+        ));
+    }
+    if !auto_mode && late > TOO_LATE {
+        return BeginAction::AskLate {
+            text: task.text.clone(),
+            question: format!("“{short}” was for {when}, and I could not do it then. Shall I do it now?"),
+        };
+    }
+    let place = task.place.as_ref().and_then(|p| serde_json::to_string(p).ok());
+    let file_event = match (&task.event, file_id) {
+        (Some(ev), Some(fid)) if ev.kind == "file" && fid != 0 => {
+            serde_json::to_string(&[&ev.name, &ev.suffix, &fid.to_string()]).ok()
+        }
+        _ => None,
+    };
+    BeginAction::Run { text: task.text.clone(), place, file_event }
+}
+
 pub fn moment(at: i64) -> DateTime<Local> { Local.timestamp_opt(at, 0).single().unwrap_or_else(Local::now) }
 /// The next time that is still to come. By the clock, also where the clocks are changed in between.
 fn next(at: i64, every: Every, now: DateTime<Local>) -> i64 {
@@ -485,7 +740,7 @@ mod tests {
             ("remember that after 5 hours send this message to Ana: hi", "24 18:42", "send this message to Ana: hi", false),
             ("After 5 hours, send hi to Ana", "24 18:42", "send hi to Ana", false), ("in 20 minutes open youtube", "24 14:02", "open youtube", false), ("in an hour and a half play some jazz", "24 15:12", "play some jazz", false),
             ("half an hour from now turn on dark mode", "24 14:12", "turn on dark mode", false), ("2 hours later approve PR 14", "24 15:42", "approve PR 14", false), ("in 1 hour 30 minutes check my mail", "24 15:12", "check my mail", false),
-            ("tomorrow at 9 open the news", "25 09:00", "open the news", false), ("at 6 pm send Ben the report", "24 18:00", "send Ben the report", false), ("at 6:30 play music", "24 18:30", "play music", false), ("at 1 open slack", "25 01:00", "open slack", false),
+            ("tomorrow at 9 open the news", "25 09:00", "open the news", false), ("at 6 pm send Ben the report", "24 18:00", "send Ben the report", false), ("at 6:30 play music", "24 18:30", "play music", false), ("at 1 open slack", "25 13:00", "open slack", false),
             ("tomorrow morning open gmail", "25 09:00", "open gmail", false), ("on monday at 10 am message Ana that I am back", "28 10:00", "message Ana that I am back", false), ("tonight at 11 lock the screen", "24 23:00", "lock the screen", false),
             ("open youtube at 9 pm", "24 21:00", "open youtube", false), ("pause the music in 10 minutes", "24 13:52", "pause the music", false), ("5 ghante baad Ana ko hi bhej dena", "24 18:42", "Ana ko hi bhej dena", false),
             ("remind me in 20 minutes to call mum", "24 14:02", "call mum", true), ("remind me to call mum at 6 pm", "24 18:00", "call mum", true), ("remind me tomorrow to pay the bill", "25 09:00", "pay the bill", true), ("in 10 min remind me to drink water", "24 13:52", "drink water", true),
@@ -521,6 +776,26 @@ mod tests {
         }
     }
     #[test]
+    fn window_place_cannot_schedule() {
+        let mut l = Later::default();
+        crate::agent::private_mode(true);
+        assert!(l.keep(plan("after 5 hours open board.example",now()).unwrap(),None,now()).is_err());
+        crate::agent::private_mode(false);
+    }
+
+    #[test]
+    fn concurrent_reminders() {
+        let path = std::env::temp_dir().join(format!("parallel-{}.json", std::process::id()));
+        std::thread::scope(|scope| {
+            for _ in 0..6 { scope.spawn(|| {
+                Later::at(path.clone()).keep(plan("remind me in 20 minutes to read", now()).unwrap(), None, now()).unwrap();
+            }); }
+        });
+        assert_eq!(Later::at(path.clone()).all().len(), 6);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn it_waits_in_one_private_file() {
         let path = std::env::temp_dir().join(format!("openfall-later-{}", std::process::id())).join("later.json");
         let mut l = Later::at(path.clone());
@@ -541,7 +816,12 @@ mod tests {
         let late = now() + Duration::days(3);
         assert_eq!((l.take(late).unwrap().place, l.take(late).unwrap().text), (Some(place), "open the news".to_string()));
         assert!(l.take(late).is_none() && moment(l.all()[0].at).format("%d %H:%M").to_string() == "28 09:00");
-        assert_eq!(l.command("cancel the scheduled task", now()).as_deref(), Some("Cancelled 👍"));
+        let mut ticket = Some(path.with_extension("ticket"));
+        assert!(l.command_with_ticket("show my reminders", now(), &mut ticket).unwrap().is_some() && ticket.is_some());
+        assert!(l.command_with_ticket("cancel the scheduled task", now(), &mut Some(path.clone())).is_err());
+        assert_eq!(l.command_with_ticket("cancel the scheduled task", now(), &mut ticket).unwrap().as_deref(), Some("Cancelled 👍"));
+        assert!(ticket.is_none());
+        std::fs::remove_file(path.with_extension("ticket")).unwrap();
         assert_eq!((l.command("show my reminders", now()).as_deref(), l.command("cancel my scheduled amazon order", now()), l.command("open my calendar", now())), (Some("Nothing is waiting."), None, None));
         std::fs::write(&path, "{").unwrap();
         l.keep(plan("in 20 minutes open youtube", now()).unwrap(), None, now()).unwrap();
@@ -556,4 +836,10 @@ mod tests {
         assert_eq!(next(nine(1).timestamp(), Every::Week, nine(24)), nine(29).timestamp());
         assert_eq!(next(nine(24).timestamp(), Every::Secs(3600), nine(24) + Duration::minutes(150)), (nine(24) + Duration::hours(3)).timestamp());
     }
+}
+
+pub(crate) fn task_seconds(s: &str) -> Option<u64> {
+    let w = words(s);
+    let (seconds, used) = span(&w, 0)?;
+    (used == w.len()).then_some(seconds as u64)
 }

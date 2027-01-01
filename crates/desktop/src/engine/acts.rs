@@ -37,6 +37,7 @@ const SMALL: &[&str] = &["filter", "filters", "label", "tag", "reaction", "react
 const ACTS: &[Known] = &[
     // Money.
     ("place order", "places an order", Any), ("place your order", "places an order", Any), ("place my order", "places an order", Any),
+    ("finish purchase", "places an order", Any), ("finish order", "places an order", Any), ("finalize purchase", "places an order", Any),
     ("complete order", "places an order", Any), ("submit order", "places an order", Any), ("confirm order", "places an order", Not(NAMES)),
     ("complete purchase", "makes a purchase", Any), ("confirm purchase", "makes a purchase", Any), ("proceed to buy", "makes a purchase", Any), ("buy now", "makes a purchase", Any),
     ("complete reservation", "makes a booking", Any), ("confirm reservation", "makes a booking", Any), ("complete booking", "makes a booking", Any), ("confirm booking", "makes a booking", Any), ("book now", "makes a booking", Any),
@@ -149,7 +150,7 @@ fn calm(label: &str, all: &[(&str, bool)], why: &str, word: &str) -> bool {
 const LEADS: &[Known] = &[
     ("reserve", "makes a booking", Only(&["it", "this", "and", "for", "room", "rooms", "seat", "seats", "table", "spot", "slot"])),
     ("book", "makes a booking", Only(&["it", "this", "and", "auto", "bike", "cab", "taxi", "appointment", "seat", "seats", "slot"])),
-    ("invite", "sends an invitation", Only(&[])), ("facetime", "starts a call", Only(&["audio", "video", "call"])),
+    ("invite", "sends an invitation", Only(&["member", "members", "guest", "guests", "selected"])), ("facetime", "starts a call", Only(&["audio", "video", "call"])),
     ("empty", "deletes permanently", Only(&[])), ("destroy", "deletes", Not(NAMES)), ("shred", "deletes", Not(NAMES)), ("purge", "deletes", Not(&["cache"])), ("wipe", "erases", Not(&["left", "right", "up", "down", "transition", "effect"])),
     ("terminate", "ends it for good", Not(&["task", "process", "terminal", "debug", "debugging", "thread"])), ("renew", "renews a subscription", Only(&["plan", "policy", "domain", "license"])),
     ("ban", "shuts someone out", Only(&["user", "member", "account", "from"])), ("trust", "lets it in", Only(&["this", "the", "author", "authors", "computer", "device", "workspace", "and"])),
@@ -161,6 +162,11 @@ const LEADS: &[Known] = &[
     ("grant", "grants a permission", Only(&["access", "permission", "permissions", "consent", "admin", "role", "full", "to"])),
     ("order", "places an order", Only(&["it", "this", "with", "for", "and", "today"])),
     ("pay", "makes a payment", Not(NAMES)), ("buy", "makes a purchase", Not(&["again"])),
+    ("change password", "changes your account", Any), ("update password", "changes your account", Any),
+    ("change passphrase", "changes your account", Any), ("update passphrase", "changes your account", Any),
+    ("change recovery", "changes your account", Only(&["email", "address", "phone"])),
+    ("update recovery", "changes your account", Only(&["email", "address", "phone"])),
+    ("forward now", "sends a message", Only(&[])),
     ("remove", "removes", Not(SMALL)), ("submit", "submits a form", Any), ("approve", "approves", Any),
     ("post", "publishes", Only(&["it", "this", "to", "as", "and", "reply", "comment", "update", "tweet", "review", "answer", "question", "message", "photo", "story", "anonymously"])),
     ("confirm", "confirms an action", Not(&[

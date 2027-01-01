@@ -13,6 +13,7 @@ use std::{
     thread,
 };
 
+pub(crate) mod client;
 pub(crate) mod join;
 mod schema;
 pub(crate) use schema::tools;
@@ -58,6 +59,9 @@ pub struct Control {
     cancelled: AtomicBool,
     pub closed: AtomicBool,
     pending: AtomicBool,
+    paused: AtomicBool,
+    away: AtomicBool,
+    refresh: AtomicBool,
     pub said: Mutex<Vec<String>>,
     pub hold: Mutex<Option<std::time::Instant>>,
     status: Mutex<Value>,
@@ -70,6 +74,33 @@ pub struct Control {
     asked: AtomicUsize,
     pub answer: Mutex<Option<(usize, Answer)>>,
 }
+impl Control {
+    pub(crate) fn desk_away(&self, away: bool) {
+        if !away { self.refresh.store(true, SeqCst); }
+        self.away.store(away, SeqCst);
+    }
+    pub(crate) fn set_paused(&self, on: bool) {
+        self.paused.store(on, SeqCst);
+    }
+    pub fn pause_in_words(&self, words: &str) -> Option<&'static str> {
+        let low = words.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+        match low.as_str() {
+            "pause" | "pause task" | "pause the task" | "pause work" => {
+                self.paused.store(true, SeqCst);
+                Some("Paused. Say go on to continue.")
+            }
+            "go on" | "resume" | "continue" | "resume task" if self.paused.swap(false, SeqCst) => Some("Continuing."),
+            _ => None,
+        }
+    }
+    pub fn deny_in_words(&self, words: &str) -> bool {
+        if !self.in_words.load(SeqCst) || !self.pending.load(SeqCst)
+            || crate::agent::words::approval(words.trim_end_matches(['.', '!', '।']).trim()) != Some(false) { return false; }
+        let n = self.asked.load(SeqCst);
+        (*self.answer.lock().unwrap(), *self.hold.lock().unwrap()) = (Some((n, Answer::No)), None);
+        true
+    }
+}
 /// What the person said to a question about a step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Answer { Yes, All, No }
@@ -78,7 +109,12 @@ impl Answer {
     pub fn read(line: &str) -> Option<(usize, Self)> {
         let mut words = line.strip_prefix('\u{1}')?.split_whitespace();
         let (word, n) = (words.next()?, words.next()?.parse().ok()?);
-        Some((n, match (word, words.next()) { ("yes", None) => Self::Yes, ("yes", Some("all")) => Self::All, ("no", None) => Self::No, _ => return None }))
+        Some((n, match (crate::agent::words::approval(word)?, words.next()) {
+            (true, None) => Self::Yes,
+            (false, None) => Self::No,
+            (true, Some("all")) if word == "yes" && words.next().is_none() => Self::All,
+            _ => return None,
+        }))
     }
 }
 /// Why a step was not done, and with it the request: they said no, or nothing.
@@ -139,7 +175,13 @@ impl Gate for Control {
         while self.speech.lock().unwrap().guess { self.talking(); self.sleep(std::time::Duration::from_millis(8))?; }
         self.check()
     }
+    fn woke(&self) -> bool { self.refresh.swap(false, SeqCst) }
     fn check(&self) -> Result<()> {
+        crate::providers::limit::task_check()?;
+        while (self.paused.load(SeqCst) || self.away.load(SeqCst)) && !self.closed.load(SeqCst) && !self.cancelled.load(SeqCst) && !crate::ui::show::stopped() {
+            thread::sleep(std::time::Duration::from_millis(40));
+            crate::providers::limit::task_check()?;
+        }
         if self.speech.lock().unwrap().changed.is_some() { return Err(CHANGED.into()); }
         if self.closed.load(SeqCst) || self.cancelled.load(SeqCst) {
             Err("Cancelled or disconnected".into())
@@ -330,10 +372,14 @@ pub fn serve(mut session: Session) {
         let id = &msg["id"];
         let name = params["name"].as_str().unwrap_or_default();
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
-        let result = call(&mut session, name, &args, control.as_ref());
-        if let Err(e) = &result {
-            session.show.end(&format!("Stopped: {e}"));
-        }
+        let result = {
+            let _privacy = crate::agent::Privacy::enter(&session.private, false);
+            let result = call(&mut session, name, &args, control.as_ref());
+            if let Err(e) = &result {
+                session.show.end(&format!("Stopped: {e}"));
+            }
+            result
+        };
         {
             let mut state = control.status.lock().unwrap();
             state["app"] = if session.attached() { json!(session.disclosure.mask(&session.app())) } else { Value::Null };
@@ -447,4 +493,18 @@ mod speech {
         c.speech.lock().unwrap().end("open boats");
         assert!(c.settle().unwrap_err() == CHANGED && c.check().is_err());
     }
+}
+
+#[test]
+fn long_task_pause() {
+    let gate = Control::default();
+    assert!(gate.pause_in_words("pause the song").is_none());
+    assert!(gate.pause_in_words("go on").is_none());
+    assert!(gate.pause_in_words("Pause!").is_some());
+    assert!(gate.paused.load(SeqCst));
+    assert!(gate.pause_in_words("go on").is_some());
+    assert!(!gate.paused.load(SeqCst));
+    gate.pause_in_words("pause");
+    gate.closed.store(true, SeqCst);
+    assert!(gate.check().is_err());
 }

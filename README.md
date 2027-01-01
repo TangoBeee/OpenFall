@@ -6,7 +6,7 @@
 
 Openfall is a free, open source computer agent for Mac, Windows and Linux. It lets the AI you already use work on your computer, with a cursor of its own that you can watch. You say or type what you want, and it does the clicking and typing in your real apps and your own browser.
 
-It is a small local program, free and open source. The thinking is done by the AI you choose: Codex or Claude Code with your own sign-in, your own OpenAI, Anthropic, Gemini or OpenRouter key, or a model on your computer through Ollama or LM Studio.
+It is a small local program, free and open source. The thinking is done by the AI you choose: your ChatGPT plan, Codex or Claude Code with your own sign-in, your own OpenAI, Anthropic, Gemini or OpenRouter key, or a model on your computer through Ollama or LM Studio.
 
 **[Download](../../releases/latest)** · [Website](https://openfall.app) · [Guide](docs/guide.md) · [Safety](SECURITY.md)
 
@@ -35,10 +35,12 @@ It is a small local program, free and open source. The thinking is done by the A
 - **Checked steps.** After every step it reads the app again and says what really changed.
 - **Your mouse stays yours.** On the Mac it works with its own pointer in most apps, and it stops when you take over.
 - **Asks when it matters.** Paying, wiping out a lot, or letting someone in needs your yes. An optional auto mode asks nothing.
+- **Several at once.** Give it more than one task, or say “at the same time”: each part gets its own agent with its own cursor.
 - **Later.** "Every weekday at 9 open my calendar", "remind me at 6 to call mum".
+- **A job for hours.** "Your job today is to sort my inbox and update the notes, until 6 pm". It works through it piece by piece and tells you what needs you.
 - **For other agents too.** `openfall mcp` gives any MCP agent the same hands.
 
-More in [What Openfall does](docs/features.md). What is still missing is in [Coverage and open gaps](docs/coverage.md), and measured times are in [Speed notes](docs/comparison.md).
+More in [What Openfall does](docs/features.md), with a table of [what works on which system](docs/features.md#on-which-system). An [Android version](docs/android.md) is being built. Optional extras: [browser extension](docs/extension.md) and [linked memory](docs/linked-memory.md). What is still missing is in [Coverage and open gaps](docs/coverage.md), and measured times are in [Speed notes](docs/comparison.md).
 
 ## Get started
 
@@ -48,7 +50,7 @@ More in [What Openfall does](docs/features.md). What is still missing is in [Cov
 | **Windows** | Run [`Openfall-Windows-Setup.exe`](../../releases/latest), or unpack the `.zip`. Microsoft has not checked it yet: if a warning comes up, choose **More info**, then **Run anyway**. |
 | **Linux** (x86-64) | Make the [`.AppImage`](../../releases/latest) executable and start it, or unpack the `.tar.gz`. |
 
-On the Mac, allow **Accessibility** and **Screen Recording** when it asks. Then press Option-Space and type what you want, or click the microphone. On Linux, desktop accessibility has to be on ([how](docs/guide.md#windows-and-linux)).
+On the Mac, allow **Accessibility** and **Screen Recording** when it asks. Then press Option-Space and speak when it says **Listening**, or start typing. On Linux, desktop accessibility has to be on ([how](docs/guide.md#windows-and-linux)).
 
 The [guide](docs/guide.md) has the rest: choosing a model, keys, use from other agents, and settings.
 
@@ -79,9 +81,13 @@ On Linux, first install `libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-
 
 ## Privacy and safety
 
-There is no account and no server of ours. What the AI you chose needs to see of your screen goes to that AI. Words that have to be looked up go to the search service. A downloaded version also asks GitHub once a day whether there is a newer one, which you can switch off in the menu. Everything else stays on your computer.
+There is no account and no server of ours. What the AI you chose needs to see of your screen goes to that AI. Words that have to be looked up go to the search service. A downloaded version also asks GitHub once a day whether there is a newer one, which you can switch off in the settings. Everything else stays on your computer.
 
 Openfall can act in your real apps, so please read [SECURITY.md](SECURITY.md) before you rely on it. It says what leaves your computer, what is asked first and where the limits are.
+
+To keep an app or site out of reach, say or type “never touch Paper” or “stay out of vault.example” in the bar. Use the app’s actual name or the site’s domain. You can also edit `keep-out` in the Openfall settings folder, one name or domain per line. Remove entries there yourself. The list is read again for each task. An absent or empty file leaves this off.
+
+Site rules include subdomains. Openfall stops in recognized browsers when it cannot verify the page address. Some actions such as opening folders, running shell commands and following web redirects are limited while protections are on. This cannot prevent another app from redirecting a link or showing embedded content.
 
 ## Contributing
 

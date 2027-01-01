@@ -24,6 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// May this program see the screen? Asking this shows nothing.
+pub(crate) fn screen_allowed() -> bool { unsafe { CGPreflightScreenCaptureAccess() } }
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;
@@ -33,6 +35,7 @@ extern "C" {
     fn CGEventCreateScrollWheelEvent(source: *const c_void, units: u32, count: u32, wheel1: i32, ...) -> *mut c_void;
     fn CGEventSetLocation(event: *mut c_void, point: CGPoint);
     fn CGEventSourceSecondsSinceLastEventType(state: u32, kind: u32) -> f64;
+    fn CGEventSourceButtonState(state: u32, button: u32) -> bool;
     fn CGWindowListCopyWindowInfo(option: u32, relative: u32) -> CFTypeRef;
     fn CGEventCreateMouseEvent(source: *const c_void, kind: u32, point: CGPoint, button: u32) -> *mut c_void;
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
@@ -158,6 +161,75 @@ fn windows_of(option: u32) -> Vec<Win> {
     }
     out
 }
+type RecordingEntry = (u32, i32, String, String, [f64; 4], bool, bool);
+
+#[derive(Default)]
+struct RecordingRules {
+    rules: crate::keep_out::Rules,
+    cache: std::collections::HashMap<(u32, i32, String, String, bool, bool), &'static str>,
+}
+
+impl RecordingRules {
+    fn inspect(&mut self, parent: i32, rules: crate::keep_out::Rules, entries: Vec<RecordingEntry>,
+               browser: impl Fn(&str) -> bool, site: impl Fn(i32, [f64; 4], &str) -> Option<String>) -> Vec<(u32, &'static str, i32)> {
+        let mut previous = std::mem::take(&mut self.cache);
+        if rules != self.rules { previous.clear(); }
+        self.rules = rules;
+        entries.into_iter().map(|(id, pid, name, title, rect, shared, normal)| {
+            let key = (id, pid, name, title, shared, normal);
+            let decision = previous.remove(&key).unwrap_or_else(|| {
+                if pid == parent || self.rules.app(&key.2).is_err() || !shared || crate::engine::session::place::private_words(&key.3) {
+                    "blocked"
+                } else if normal && self.rules.sites() && browser(&key.2) {
+                    match site(pid, rect, &key.3) {
+                        Some(url) if self.rules.url(&url).is_ok() => "allowed",
+                        Some(_) => "blocked",
+                        None => "unavailable",
+                    }
+                } else { "allowed" }
+            });
+            if decision != "unavailable" { self.cache.insert(key, decision); }
+            (id, decision, pid)
+        }).collect()
+    }
+}
+
+/// Each line includes apps without windows so the filter covers their first window too.
+pub(crate) fn recording_windows() -> std::result::Result<(), String> {
+    use std::io::Write;
+    let parent = unsafe { libc::getppid() };
+    let mut policy = RecordingRules::default();
+    for line in std::io::stdin().lines() {
+        let entries = serde_json::from_str(&line.map_err(|_| "Recording ended")?).map_err(|_| "Invalid window list")?;
+        let decisions = policy.inspect(parent, crate::keep_out::current(), entries, super::is_browser, tree::recording_site);
+        let mut out = std::io::stdout().lock();
+        if serde_json::to_writer(&mut out, &decisions).is_err() || writeln!(out).and_then(|()| out.flush()).is_err() { break; }
+    }
+    Ok(())
+}
+
+#[test]
+fn recording_rechecks_changed_tabs_and_retries_unknowns() {
+    let mut policy = RecordingRules::default();
+    let calls = std::cell::Cell::new(0);
+    let mut check = |rules: &str, title: &str, url: Option<&str>| {
+        let entries = vec![(1, 2, "Leaf".into(), title.into(), [0.; 4], true, true)];
+        policy.inspect(3, crate::keep_out::Rules::parse(rules), entries, |_| true, |_, _, _| {
+            calls.set(calls.get()+1);
+            url.map(str::to_owned)
+        })[0].1
+    };
+    assert_eq!(check("", "First", None), "allowed");
+    assert_eq!(check("Leaf", "First", None), "blocked");
+    assert_eq!(check("vault.example", "Private window", None), "blocked");
+    assert_eq!(calls.get(), 0);
+    assert_eq!(check("vault.example", "First", None), "unavailable");
+    assert_eq!(check("vault.example", "First", Some("https://paper.example")), "allowed");
+    assert_eq!(check("vault.example", "First", None), "allowed");
+    assert_eq!(calls.get(), 2);
+    assert_eq!(check("vault.example", "Next", Some("https://vault.example")), "blocked");
+}
+
 /// On-screen app windows front to back: (pid, owner name).
 fn windows() -> Vec<(i32, String)> {
     window_list().into_iter().filter(|w| w.layer == 0).map(|w| (w.pid, w.name)).collect()
@@ -176,13 +248,12 @@ pub fn has_window(name: &str) -> bool {
 fn contains(r: &[f64; 4], x: f64, y: f64) -> bool {
     x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]
 }
-fn frontmost() -> Option<i32> {
+fn everywhere() -> Option<Element> {
     let raw = unsafe { AXUIElementCreateSystemWide() };
-    if raw.is_null() {
-        return None;
-    }
-    let sys = Element(unsafe { CFType::wrap_under_create_rule(raw.cast()) });
-    Element::from(sys.get("AXFocusedApplication")?)?.pid()
+    (!raw.is_null()).then(|| Element(unsafe { CFType::wrap_under_create_rule(raw.cast()) }))
+}
+fn frontmost() -> Option<i32> {
+    Element::from(everywhere()?.get("AXFocusedApplication")?)?.pid()
 }
 /// Windows a real click goes through: Openfall's own, and the Dock's invisible
 /// full-screen layer (the Dock bar itself is a small window and still counts).
@@ -199,11 +270,31 @@ fn what_flies_over_the_screen_takes_no_click_and_the_island_does() {
     assert!(shown("Dock", 20, [0., 0., 1512., 982.]) && !shown("Dock", 20, [400., 900., 700., 80.]) && !shown("Notes", 1000, [0., 0., 900., 700.]));
 }
 /// Would a click of the real pointer at this point go to this app?
-fn on_top_of(pid: i32, (x, y): Point) -> bool {
-    window_list().into_iter()
-        .filter(|w| w.layer >= 0 && (w.layer < 25 || is_openfall(&w.name)) && !passes_clicks(w) && w.rect[2] > 1.)
+fn on_top_of(pid: i32, number: u32, at: Point) -> bool {
+    covered_by(pid, number, at).is_none()
+}
+/// The app whose window would get that click instead, by its name.
+fn covered_by(pid: i32, number: u32, at: Point) -> Option<String> {
+    let shared = crate::engine::acting_lock::shared();
+    let all = window_list();
+    let over = all.iter().find(|w| in_the_way(w) && contains(&w.rect, at.0, at.1)).map(|w| (w.name.clone(), w.layer, is_openfall(&w.name)));
+    if reaches(all, pid, number, at, shared) { return None; }
+    let (name, layer, own) = over.unwrap_or_default();
+    // Notifications and the like have windows far larger than what they show: the empty part takes no click. The
+    // system says what a click there would meet.
+    if layer > 0 && !own && everywhere().and_then(|e| e.under(at.0, at.1)).and_then(|e| e.pid()) == Some(pid)
+        && reaches(window_list().into_iter().filter(|w| w.layer <= 0 || is_openfall(&w.name)).collect(), pid, number, at, shared) { return None; }
+    Some(name)
+}
+fn covered(name: &str) -> String {
+    if name.is_empty() { "Another window covers that point".into() } else { format!("Another window covers that point: one of {}", name.chars().filter(|c| !c.is_control()).take(40).collect::<String>()) }
+}
+fn in_the_way(w: &Win) -> bool { w.layer >= 0 && (w.layer < 25 || is_openfall(&w.name)) && !passes_clicks(w) && w.rect[2] > 1. }
+fn reaches(windows: Vec<Win>, pid: i32, number: u32, (x, y): Point, shared: bool) -> bool {
+    windows.into_iter()
+        .filter(in_the_way)
         .find(|w| contains(&w.rect, x, y))
-        .is_some_and(|w| w.pid == pid)
+        .is_some_and(|w| w.pid == pid && (!shared || w.number == number))
 }
 fn is_openfall(name: &str) -> bool {
     name.to_lowercase().starts_with("openfall")
@@ -211,6 +302,7 @@ fn is_openfall(name: &str) -> bool {
 
 #[derive(Default)]
 pub struct Native {
+    changes: Option<changes::Changes>,
     modifiers: u64,
     pub(super) bound: Option<super::Identity>,
     secure: SecureFields,
@@ -219,6 +311,7 @@ pub struct Native {
     name: String,
     window: String,
     handles: Vec<(Element, bool)>,
+    active_tab: Option<Element>,
     /// Apps whose web accessibility this session switched on.
     flipped: Vec<i32>,
     web_wait: Option<Instant>,
@@ -272,7 +365,10 @@ impl Native {
         Ok(super::Identity::new(self.pid as u32, started, executable, format!("{}:{key}", win.number)))
     }
 
-    fn attach_pid(&mut self, pid: i32, name: String) -> Result<()> {
+    fn attach_pid(&mut self, pid: i32, name: String) -> Result<()> { self.bind_pid(pid, name, true) }
+    fn bind_pid(&mut self, pid: i32, name: String, restore: bool) -> Result<()> {
+        let list = crate::keep_out::rules();
+        if !name.is_empty() { list.app(&name)?; }
         // Its settings and its questions are for the person alone.
         if proc_info(pid).is_ok_and(|(_, path)| path.file_name().is_some_and(|f| is_openfall(&f.to_string_lossy()))) { return Err("Openfall does not operate its own windows. The person does that.".into()); }
         let app = Element::app(pid).ok_or("Cannot reach that app")?;
@@ -281,13 +377,17 @@ impl Native {
         if self.pid != pid {
             self.release_web();
         }
-        self.name = app.string("AXTitle").filter(|s| !s.is_empty()).unwrap_or(name);
+        let owner = app.string("AXTitle").filter(|s| !s.is_empty()).unwrap_or(name);
+        list.app(&owner)?;
+        self.name = owner;
         self.pid = pid;
         self.app = Some(app);
         self.secure = SecureFields::default();
         self.handles.clear();
+        self.active_tab = None;
         self.trunc = Truncation::default();
         self.page = None;
+        if list.sites() { list.document(&self.name, self.document_url())?; }
         self.enable_web();
         self.takes_own_mouse = web::own_mouse(pid);
         self.gecko = self.takes_own_mouse && web::gecko(pid);
@@ -298,7 +398,7 @@ impl Native {
             return Ok(());
         }
         // Only window minimized: bring it back before giving up.
-        if self.unminimize() {
+        if restore && self.unminimize() {
             let end = Instant::now() + Duration::from_millis(1200);
             while Instant::now() < end {
                 thread::sleep(Duration::from_millis(80));
@@ -322,6 +422,8 @@ impl Native {
     }
     /// To the front with a program that is running, and on in it.
     fn go_to(&mut self, pid: i32, name: String) -> Result<()> {
+        crate::keep_out::rules().app(&name)?;
+        if crate::engine::acting_lock::shared() { return self.bind_pid(pid, name, false); }
         activate_pid(pid);
         let end = Instant::now() + Duration::from_millis(1500);
         while frontmost() != Some(pid) && Instant::now() < end {
@@ -350,9 +452,31 @@ impl Native {
                     .and_then(|a| a.iter().next().and_then(|v| Element::from(unsafe { CFType::wrap_under_get_rule(*v) })))
             })
     }
-    /// Does a real click or scroll at this point reach the attached app? Browsers keep extra
-    /// transparent windows of their own over the page; those are the same app.
-    fn on_top(&self, at: Point) -> bool { on_top_of(self.pid, at) }
+    fn on_top(&self, at: Point) -> bool {
+        self.bound.as_ref().and_then(|id| id.place_id().2.parse().ok())
+            .is_some_and(|number| on_top_of(self.pid, number, at))
+    }
+
+    fn uncovered(&self, at: Point) -> Result<()> {
+        let number = self.bound.as_ref().and_then(|id| id.place_id().2.parse().ok()).ok_or("Attach first")?;
+        covered_by(self.pid, number, at).map_or(Ok(()), |name| Err(covered(&name)))
+    }
+
+    fn raise_bound(&self) -> Result<()> {
+        let id = self.bound.as_ref().ok_or("Attach first")?;
+        Self::raise_window(self.pid, self.app.as_ref().ok_or("Missing app")?, id)
+    }
+
+    fn raise_window(pid: i32, app: &Element, id: &super::Identity) -> Result<()> {
+        if proc_info(pid)?.0 != id.started { return Err("The app changed".into()); }
+        let (_, key) = id.window.split_once(':').ok_or("Missing window identity")?;
+        let window = app.elements("AXWindows").into_iter()
+            .find(|w| unsafe { CFHash(w.0.as_CFTypeRef()) }.to_string() == key)
+            .ok_or("The bound window is gone")?;
+        window.act("AXRaise");
+        window.set("AXMain", &CFBoolean::true_value().as_CFType());
+        Ok(())
+    }
     /// The attached app's front window as the window server knows it.
     fn front_window(&self) -> Option<Win> {
         let of_app = |all: Vec<Win>| -> Vec<Win> {
@@ -520,6 +644,7 @@ mod web;
 pub(crate) use web::release_for as release_apps;
 mod focus;
 
+pub(super) mod arrange;
 mod layout;
 pub use layout::*;
 
@@ -527,12 +652,13 @@ mod input;
 mod menus;
 
 mod capture;
+mod changes;
 mod hands;
 mod glide;
 use capture::*;
 
 mod apps;
-mod files;
+pub(super) mod files;
 mod install;
 mod resume;
 mod settings;
@@ -541,4 +667,19 @@ mod shell;
 pub(crate) use shell::run as run_line;
 pub use apps::*;
 
+mod apart;
+pub use apart::start_apart;
+mod landmarks;
 mod desktop;
+
+pub(crate) fn front_app() -> Option<String> {
+    Native::in_use().map(|(_, name)| name)
+}
+
+#[test]
+fn same_pid_cover_blocks_click() {
+    let windows = || vec![2,1].into_iter().map(|number| Win { pid: 7, number, name: "Desk".into(), title: String::new(), layer: 0, rect: [0.,0.,90.,90.] }).collect();
+    assert!(!reaches(windows(), 7, 1, (20.,20.), true));
+    assert!(reaches(windows(), 7, 2, (20.,20.), true));
+    assert!(reaches(windows(), 7, 1, (20.,20.), false));
+}

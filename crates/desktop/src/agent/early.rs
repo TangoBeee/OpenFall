@@ -43,7 +43,7 @@ const FILLERS: [&str; 16] = [
 ];
 const SEPARATORS: [&str; 6] = [" and then ", ", and ", " then ", " and ", ", ", "; "];
 
-pub(super) fn trim_fillers(s: &str) -> &str {
+pub(crate) fn trim_fillers(s: &str) -> &str {
     let mut s = s.trim().trim_start_matches(|c: char| c == ',' || c.is_whitespace());
     loop {
         let lower = s.to_ascii_lowercase();
@@ -170,7 +170,9 @@ fn site(text: &str, whole: bool, browser: Option<&str>, names: &dyn Names) -> Op
     if !over && matches!(word(next), "app" | "website" | "site") { over = w[next].1; next += 1; }
     // "On Amazon in Chrome": a browser that is named at the end counts just as much.
     let said = (next..w.len()).filter(|&i| matches!(word(i), "in" | "using")).find_map(|i| (1..=2).rev().find_map(|n| joined(i + 1, n).filter(|b| names.browser(b))));
-    let ends = if next >= w.len() { whole } else { over || AFTER.contains(&word(next)) || matches!(word(next), "in" | "using") && (whole || w.len() > next + 2) };
+    // "On example.com what is the …": the place comes first, and then what is wanted there.
+    let begins = last == 1 && matches!(one, "on" | "in") && (asks(word(next)) || matches!(word(next), "what" | "what's" | "whats" | "who" | "which" | "how" | "when" | "where"));
+    let ends = if next >= w.len() { whole } else { begins || over || AFTER.contains(&word(next)) || matches!(word(next), "in" | "using") && (whole || w.len() > next + 2) };
     let first = if last == 1 && matches!(one, "on" | "in" | "from") { word(next) } else { word(0) };
     let a_noun = |i: usize| i > 0 && matches!(word(i - 1), "a" | "an" | "the" | "my" | "first" | "last" | "latest" | "newest" | "next" | "top" | "new" | "recent");
     let elsewhere = (0..last).any(|i| HERE.contains(&word(i)) || WRITES.contains(&word(i)) && (one == "from" || !a_noun(i))
@@ -181,7 +183,7 @@ fn site(text: &str, whole: bool, browser: Option<&str>, names: &dyn Names) -> Op
         || one == "from" && ["order", "buy", "get", "take", "remove", "book", "add", "reorder", "cancel", "return", "play", "stream", "rent", "delete"].contains(&first);
     let looks = two.is_empty() && matches!(one, "search" | "check" | "browse");
     let own = OWN.contains(&word(next)) && (mine || matches!(word(next), "cart" | "basket" | "wishlist"));
-    if !asks(first) || elsewhere || !(ends && (place || looks) || own) { return None; }
+    if !(asks(first) || begins) || elsewhere || !(ends && (place || looks) || own) { return None; }
     let browser = said.or_else(|| browser.map(str::to_string));
     let app = name.strip_prefix("the ").unwrap_or(&name);
     if browser.is_none() && !spelled && names.app(app) { return Some(Certain::App(app.to_string())); }
@@ -242,6 +244,10 @@ fn goes_on(rest: &str, here: &Here) -> bool {
 /// Take the certain leading clauses. With `whole` false the text is still being spoken:
 /// the last clause may be unfinished ("open swig…"), so it is never taken.
 pub fn split(text: &str, whole: bool, names: &dyn Names) -> Split {
+    let show = super::guard::show_only(text);
+    if show || super::guard::wants_preview(text) || whole && super::guard::gathers(text) || !whole && text.to_lowercase().contains("show me ") {
+        return Split { done: vec![], rest: text.trim().to_string() };
+    }
     // Speech so far ends at a word: "open chrome and" has said its separator already.
     let padded;
     let text = if whole { text } else { padded = format!("{} ", text.trim_end()); padded.as_str() };
@@ -303,10 +309,168 @@ pub fn tidy<'a>(text: &'a str, names: &dyn Names) -> &'a str {
     if !s.done.is_empty() && s.rest.is_empty() { cut } else { text }
 }
 
-/// While the person is still speaking only opening an app or a site may start early:
-/// a misheard word must never press keys.
+/// The end of the sentence may still say which window a site belongs in.
 pub fn early_ok(c: &Certain) -> bool {
     matches!(c, Certain::App(_) | Certain::Site { .. })
+}
+
+/// A second foreground launch steals the first window. A browser and its address are one destination.
+pub(crate) fn first_destination(done: &[Certain], step: &Certain, front: Option<&str>) -> bool {
+    match (done, step) {
+        ([], Certain::App(a)) => !front.is_some_and(|f| opening::called(f) == opening::called(a)),
+        ([], Certain::Site { .. }) => true,
+        ([Certain::App(a)], Certain::Site { browser: Some(b), .. }) => opening::called(a) == opening::called(b),
+        _ => false,
+    }
+}
+
+/// Known installed apps or sites named in `words` in order, without any single-language verb list.
+/// The last word may still be unfinished ("google" of "google docs"), so a name counts only once
+/// another word has begun.
+pub fn mentions(words: &str, names: &dyn Names) -> Vec<Certain> {
+    let tokens: Vec<String> = words.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '.').to_string())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if tokens.len() < 2 { return vec![]; }
+    let mut out: Vec<Certain> = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() - 1 {
+        let max_len = 4.min(tokens.len() - 1 - at);
+        let mut step = 1;
+        for len in (1..=max_len).rev() {
+            let cand = tokens[at..at + len].join(" ");
+            let found = if cand.chars().count() > 2 && !cand.contains('.') && names.app(&cand) {
+                Some(Certain::App(cand))
+            } else if cand.chars().count() > 2 {
+                navigation::known(&cand).map(|host| Certain::Site { host: navigation::nearest(&host), browser: None })
+            } else {
+                None
+            };
+            if let Some(m) = found {
+                if !out.iter().any(|x| same(x, &m)) { out.push(m); }
+                step = len;
+                break;
+            }
+        }
+        at += step;
+    }
+    out
+}
+
+/// Asks the model (no picture, at most 2 per sentence) whether a mentioned app/site should open now,
+/// covering languages and phrasings where code has no verb list.
+#[derive(Default)]
+pub struct EarlyAsk {
+    asked: Vec<Certain>,
+    questions: usize,
+}
+
+impl EarlyAsk {
+    pub const MOST_QUESTIONS: usize = 2;
+    pub const INSTRUCTIONS: &'static str = "\
+The person is speaking a request to their computer assistant. Answer only \"yes\" or \"no\": \
+should the assistant open the named app or site right now as the first step? \
+Answer \"no\" if it is only mentioned, negated, wanted later, or not the first thing to open.";
+
+    pub(crate) fn next_question(
+        &mut self,
+        partial: &str,
+        names: &dyn Names,
+        done: &[Certain],
+        front: Option<&str>,
+    ) -> Option<(Certain, String)> {
+        let trimmed = partial.trim();
+        if trimmed.split_whitespace().count() < 3 { return None; }
+        if super::guard::asks(trimmed) || super::guard::asks(trim_fillers(trimmed)) { return None; }
+        for m in mentions(trimmed, names) {
+            if self.questions >= Self::MOST_QUESTIONS { break; }
+            if !first_destination(done, &m, front) || self.asked.iter().any(|x| same(x, &m)) { continue; }
+            self.asked.push(m.clone());
+            self.questions += 1;
+            let name = match &m {
+                Certain::App(a) => a.as_str(),
+                Certain::Site { host, .. } => host.as_str(),
+                Certain::Keys(_) => continue,
+            };
+            let q = format!("Target: {name}\nThey said so far: \"{}…\"", trimmed.chars().take(400).collect::<String>());
+            return Some((m, q));
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub fn hear(
+        &mut self,
+        partial: &str,
+        names: &dyn Names,
+        done: &[Certain],
+        front: Option<&str>,
+        ask: &mut dyn FnMut(&str) -> Option<bool>,
+    ) -> Option<Certain> {
+        while let Some((m, q)) = self.next_question(partial, names, done, front) {
+            if ask(&q) == Some(true) { return Some(m); }
+        }
+        None
+    }
+}
+
+#[test]
+fn speech_prepares_only_the_first_destination() {
+    let app = Certain::App("Birch".into());
+    let site = Certain::Site { host: "tree.example".into(), browser: Some("Birch".into()) };
+    assert!(first_destination(&[], &app, None));
+    assert!(!first_destination(&[], &app, Some("birch")));
+    assert!(!first_destination(std::slice::from_ref(&app), &app, None));
+    assert!(first_destination(&[app], &site, None));
+    assert!(!first_destination(&[site.clone()], &site, None));
+}
+
+#[test]
+fn mentions_work_across_languages_and_cap_questions() {
+    struct Apps;
+    impl Names for Apps {
+        fn app(&self, n: &str) -> bool { matches!(n.to_lowercase().as_str(), "notes" | "calendar" | "terminal" | "chrome") }
+    }
+    // Last word alone does not trigger; once another word follows, it is found without English verbs.
+    assert!(mentions("Notes", &Apps).is_empty());
+    assert_eq!(mentions("Notes खोलो और", &Apps), [Certain::App("Notes".into())]);
+    assert_eq!(mentions("abre Notes y escribe", &Apps), [Certain::App("Notes".into())]);
+
+    let mut asker = EarlyAsk::default();
+    let mut calls = 0;
+    // Already in front is skipped with zero model calls.
+    assert_eq!(asker.hear("abre Notes y escribe", &Apps, &[], Some("Notes"), &mut |_| { calls += 1; Some(true) }), None);
+    assert_eq!(calls, 0);
+    // Caps at 3 questions per sentence.
+    assert_eq!(asker.hear("Notes Calendar Terminal Chrome more", &Apps, &[], None, &mut |_| { calls += 1; Some(false) }), None);
+    assert_eq!(calls, EarlyAsk::MOST_QUESTIONS);
+}
+
+pub(crate) fn place_words(text: &str) -> bool {
+    crate::engine::session::place::private_words(text) || text.split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w.to_ascii_lowercase().as_str(), "window" | "tab" | "profile"))
+}
+
+pub(crate) fn site_ready(text: &str, placed: bool) -> bool {
+    if placed || place_words(text) { return false; }
+    let low = text.to_lowercase();
+    let clause = opening::front(trim_fillers(&low));
+    let mut words = clause.split_whitespace();
+    if !words.any(|w| matches!(w,"open" | "visit" | "launch" | "navigate" | "go" | "head" | "show")) {
+        return !next_clause(&low).2;
+    }
+    let mut rest = words.peekable();
+    if rest.peek() == Some(&"to") { rest.next(); }
+    if rest.next().is_none() { return false; }
+    while let Some(word) = rest.next() {
+        if matches!(word,"in" | "on" | "with" | "using" | "inside") {
+            let browser = rest.clone().take_while(|w| !matches!(*w, "and" | "then")).collect::<Vec<_>>().join(" ");
+            if !crate::platform::is_browser(&browser) && !crate::platform::the_browser(&browser) { return false; }
+        }
+        if matches!(word, "and" | "then") || super::guard::DO.contains(&word) { return true; }
+    }
+    false
 }
 
 /// Are these the same step? How a name is written makes no other app of it.
@@ -410,6 +574,19 @@ mod tests {
 
     #[test]
     fn slow_speech_opens_the_site_first() {
+        for t in ["open board.example and play", "open board.example then play", "open board.example play"] {
+            let s = split(t,false,&Mine);
+            assert!(site_ready(t,false), "{t}");
+            if t.contains(" and ") { assert!(s.done.iter().any(|c| matches!(c, Certain::Site { .. }) && early_ok(c))); }
+        }
+        for t in ["open board.example", "open board.example in a private window", "open a private window and go to board.example", "open board.example and play there in incognito"] {
+            assert!(!site_ready(t,false));
+        }
+        assert!(!site_ready("open board.example and play",true));
+        assert!(site_ready("open youtube in chrome and play",false));
+        for t in ["can you open board.example", "can you open board.example in", "can you open board.example and play in incognito"] {
+            assert!(!site_ready(t,false));
+        }
         let s = split("Open Amazon and", false, &Mine);
         assert_eq!(s.done.len(), 1);
         let whole = run("Open Amazon and order something for my Raspberry Pi for AI development");
@@ -463,7 +640,7 @@ mod tests {
         for (said, host) in [
             ("take the steel water bottle out of my amazon cart", "amazon.com"), ("remove the pen from my amazon cart", "amazon.com"), ("search amazon for a blue pen", "amazon.com"), ("search a pen in amazon", "amazon.com"),
             ("play some jazz on YouTube", "youtube.com"), ("order a biryani from swiggy under 300", "swiggy.com"), ("Openfall, what is in my Swiggy cart?", "swiggy.com"), ("empty the swiggy cart", "swiggy.com"),
-            ("find a cab on the uber eats app and book it", "ubereats.com"), ("check my gmail", "mail.google.com"), ("on amazon, find a pen and add it to my amazon cart", "amazon.com"),
+            ("find a cab on the uber eats app and book it", "ubereats.com"), ("check my gmail", "mail.google.com"), ("on quotes.toscrape.com go to page 3 and tell me who said the last quote there", "quotes.toscrape.com"), ("on amazon what is the cheapest kettle", "amazon.com"), ("on amazon, find a pen and add it to my amazon cart", "amazon.com"),
             ("find a pen and a pencil on amazon and tell Ana", "amazon.com"), ("find a pen on amazon and the same on flipkart", "amazon.com"), ("read the last email in gmail", "mail.google.com"),
             ("start a game with a bot on chess dot com", "chess.com"), ("what's new on hacker news", "news.ycombinator.com"),
         ] {

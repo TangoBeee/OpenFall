@@ -234,6 +234,7 @@ globalThis.__openfall = (function () {
       const dlg = c.el.closest('[role=dialog],[role=alertdialog],dialog[open],[aria-modal=true]');
       out.push({
         id, role, name, value: value(c.el, role), edit,
+        selected: c.el.getAttribute("aria-selected") === "true" || c.el.selected === true,
         focused: c.el === focus || (c.el.contains(focus) && edit),
         disabled: c.el.disabled === true || c.el.getAttribute('aria-disabled') === 'true',
         rect: [ox + c.r.left, oy + c.r.top, c.r.width, c.r.height],
@@ -255,6 +256,34 @@ globalThis.__openfall = (function () {
     const se = document.scrollingElement || document.documentElement;
     const more = se.scrollHeight > scrollY + vh + 40;
     return { title: document.title, url: location.href, rows: out, more, total: rows.length };
+  }
+
+  // What the page says from the top of the view on: paragraphs, list items and table rows.
+  function prose(max) {
+    const BLOCK = 'h1,h2,h3,h4,h5,h6,p,li,dt,dd,pre,blockquote,figcaption,caption';
+    const OUT = 'nav,footer,script,style,noscript,template,select,textarea,button,[aria-hidden=true]';
+    const seen = new Set(), lines = [];
+    const whole = (s) => (s || '').replace(/\s+/g, ' ').trim();
+    let size = 0;
+    const tw = document.createTreeWalker(document.body || document, NodeFilter.SHOW_TEXT);
+    while (tw.nextNode() && size < max) {
+      const t = tw.currentNode, el = t.parentElement;
+      if (!el || !t.nodeValue.trim() || el.closest(OUT)) continue;
+      const row = el.closest('tr');
+      const block = row && row.innerText.length <= 600 ? row : el.closest(BLOCK) || el;
+      if (seen.has(block)) continue;
+      seen.add(block);
+      let up = block.parentElement, inside = false;
+      while (up && !inside) { inside = seen.has(up); up = up.parentElement; }
+      if (inside) continue;
+      const r = block.getBoundingClientRect();
+      if (r.bottom <= 0 || r.width < 2 || r.height < 2 || getComputedStyle(block).visibility === 'hidden') continue;
+      const s = block.tagName === 'TR' ? [...block.cells].map((c) => whole(c.innerText)).join(' | ') : whole(block.innerText);
+      if (!s || s === lines[lines.length - 1]) continue;
+      lines.push(clip(s, 1200));
+      size += Math.min(s.length, 1200) + 1;
+    }
+    return clip(lines.join('\n'), max);
   }
 
   function find(needle) {
@@ -283,7 +312,12 @@ globalThis.__openfall = (function () {
 
   return function (a) {
     switch (a.op) {
-      case 'snap': return snap(a.limit || 150);
+      case 'snap': {
+        const page = snap(a.limit || 150);
+        if (a.prose) page.text = prose(a.prose);
+        return page;
+      }
+      case 'prose': return { text: prose(a.max || 6000) };
       case 'quiet': return { idle: performance.now() - S.mut, ready: document.readyState };
       case 'title': return { title: document.title, url: location.href };
       case 'origin': { const [x, y] = origin(); return { x, y, w: innerWidth, h: innerHeight }; }
@@ -329,6 +363,31 @@ globalThis.__openfall = (function () {
         el.dispatchEvent(new Event('change', { bubbles: true }));
         return { ok: true };
       }
+      case 'range': {
+        const el = deepActive();
+        if (!el || el.disabled || el.readOnly || kind(el)[0] === 'securefield' ||
+            getComputedStyle(el).webkitTextSecurity !== 'none') return null;
+        const id = idOf(el);
+        if (a.select && id !== a.id) return null;
+        if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+          if (el.selectionStart == null) return null;
+          if (a.select) el.setSelectionRange(...a.select);
+          return { id, text: el.value, start: el.selectionStart, end: el.selectionEnd, style: '' };
+        }
+        if (!el.isContentEditable) return null;
+        // One unambiguous run. Never flatten a rich document to set its value.
+        let node = el;
+        while (node.childNodes.length === 1) node = node.firstChild;
+        if (node.nodeType !== Node.TEXT_NODE || node.data !== el.innerText) return null;
+        const sel = document.getSelection();
+        if (!sel || sel.rangeCount !== 1) return null;
+        if (a.select) sel.setBaseAndExtent(node, a.select[0], node, a.select[1]);
+        const r = sel.getRangeAt(0);
+        if (r.startContainer !== node || r.endContainer !== node) return null;
+        const css = getComputedStyle(node.parentElement);
+        const style = [css.font, css.color, css.backgroundColor, css.textDecoration, css.verticalAlign, css.letterSpacing].join('|');
+        return { id, text: node.data, start: r.startOffset, end: r.endOffset, style };
+      }
       case 'value': {
         const el = a.id ? get(a.id) : deepActive();
         if (!el) return { gone: true };
@@ -336,7 +395,9 @@ globalThis.__openfall = (function () {
       }
       case 'edit': {
         const el = deepActive();
-        return { edit: !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable) };
+        const isEdit = !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+        const secure = !!el && (kind(el)[0] === 'securefield' || getComputedStyle(el).webkitTextSecurity !== 'none');
+        return { edit: isEdit, secure };
       }
       case 'at': {
         const t = deepAt(a.x, a.y);

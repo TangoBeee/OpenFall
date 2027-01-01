@@ -5,7 +5,7 @@ Everything goes online from `main`, by itself. What happens depends on what a pu
 | Changed | What runs | Result |
 |---|---|---|
 | `site/` | [Website](../.github/workflows/site.yml) | Checked, then put online at openfall.app. The app is not built. |
-| `crates/`, `native/`, `packaging/`, `scripts/`, Cargo files | [App](../.github/workflows/app.yml) | Tested on Mac, Windows and Linux, built there, and published as the next version. |
+| `android/`, `crates/`, `native/`, `packaging/`, `scripts/`, Cargo files | [App](../.github/workflows/app.yml) | Tested on Mac, Windows and Linux, built there, and published as the next version. |
 | Both | Both | Both |
 | Only texts such as the README or `docs/` | Nothing | |
 
@@ -36,7 +36,25 @@ The website takes its download links from `site/links.js`. While they are empty 
 
 **App**
 
-Nothing is needed for the first versions. The Mac app is not checked by Apple yet, so people have to allow it once by hand, and Windows shows a warning too.
+For the update button, updates are signed with a key of your own. Make it once, and keep a copy somewhere safe: without it, people have to install the next version by hand.
+
+```
+openssl genpkey -algorithm ed25519 -out openfall-update.pem
+openssl pkey -in openfall-update.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32
+```
+
+The file goes into the secret `OPENFALL_UPDATE_PRIVATE_KEY`, the line that is printed into the variable `OPENFALL_UPDATE_KEY`. Without them the app only links to a new version.
+
+The Android app is part of a release once its own permanent signing key is there. Make it once, and keep the file and its password somewhere safe: without them, everybody has to uninstall the app, and loses its settings, to get the next version.
+
+```
+keytool -genkeypair -keystore openfall-android.p12 -alias openfall -keyalg RSA -keysize 4096 -validity 20000 -dname "CN=Openfall"
+base64 -i openfall-android.p12
+```
+
+What the second line prints goes into the secret `OPENFALL_ANDROID_KEYSTORE`, the password into `OPENFALL_ANDROID_PASSWORD`.
+
+Otherwise nothing is needed for the first versions. The Mac app is not checked by Apple yet, so people have to allow it once by hand, and Windows shows a warning too.
 
 **Repository**
 

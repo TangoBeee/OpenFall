@@ -8,6 +8,19 @@ fn said_of(what: &str) -> Option<String> { described(&cached()?, what) }
 /// that is described as made for computers, it was done two to four times sooner on most jobs, just as right, and it
 /// reads pictures as well.
 pub fn usual() -> Option<String> { said_of("everyday work").or_else(|| said_of("computer use")) }
+/// The same for a list that came from somewhere else: what to offer, and which one is usual.
+#[cfg(any(feature = "realtime", target_os = "android"))]
+pub(crate) fn choice(bytes: &[u8]) -> (Vec<String>, Option<String>) {
+    let usual = described(bytes, "everyday work").or_else(|| described(bytes, "computer use")).or_else(|| parse(bytes).into_iter().next());
+    first(major(parse(bytes)), usual)
+}
+/// How much thinking this one offers.
+#[cfg(any(feature = "realtime", target_os = "android"))]
+pub(crate) fn levels(bytes: &[u8], model: &str) -> Option<Vec<String>> {
+    let data: Value = serde_json::from_slice(bytes).ok()?;
+    let row = data["models"].as_array()?.iter().find(|row| row["slug"] == model)?;
+    Some(row["supported_reasoning_levels"].as_array()?.iter().filter_map(|l| l["effort"].as_str().map(str::to_owned)).collect())
+}
 fn described(bytes: &[u8], what: &str) -> Option<String> {
     let offered = parse(bytes);
     let data: Value = serde_json::from_slice(bytes).ok()?;
@@ -114,6 +127,11 @@ pub fn locate(name: &str) -> Option<PathBuf> {
     }
     dirs.into_iter().filter(|d| d.is_absolute()).map(|d| d.join(&file)).find(|p| executable(p))
 }
+/// Its sign-in leaves a folder. Another well-known program, for building Java, is called ant too.
+fn signed_in_with_ant() -> bool {
+    [("HOME", ".config/anthropic"), ("USERPROFILE", ".config/anthropic"), ("XDG_CONFIG_HOME", "anthropic"), ("APPDATA", "anthropic")]
+        .iter().any(|(root, dir)| env::var_os(root).is_some_and(|r| PathBuf::from(r).join(dir).is_dir()))
+}
 fn installed(name: &str) -> bool {
     locate(name).is_some()
 }
@@ -138,10 +156,21 @@ fn everyone_can_see_what_default_means() {
     assert!(all.as_array().unwrap().iter().find(|a| a["id"] == "codex").unwrap()["usual"].is_null());
 }
 fn entries((codex, made): (Vec<String>, Option<String>), ollama: Vec<String>, lmstudio: Vec<String>, own: Vec<(String, Server)>) -> Value {
-    let ant = crate::providers::has_key("anthropic") || installed("ant");
-    let mut all = vec![
+    let ant = crate::providers::has_key("anthropic") || installed("ant") && signed_in_with_ant();
+    let mut all = vec![];
+    // First: who has a licence pays for it already.
+    if crate::providers::plan::address().is_some() {
+        all.push(json!({"id":"openfall","name":"Openfall plan","route":"builtin","available":crate::providers::has_key("openfall"),"models":[],
+            "hint":"The AI is included. Needs your Openfall licence."}));
+    }
+    #[cfg(feature = "realtime")]
+    all.push(json!({"id":"chatgpt","name":"ChatGPT","route":"builtin","available":crate::providers::has_key("chatgpt"),"models":crate::providers::chatgpt::models().0,
+        "hint":"Your own ChatGPT plan. Sign in once in your browser; what is done here counts towards the limits of that plan."}));
+    all.extend([
         json!({"id":"realtime","name":"OpenAI Realtime","route":"builtin","available":crate::providers::has_key("openai") && cfg!(feature = "realtime"),"models":["gpt-realtime-2.1-mini","gpt-realtime-2.1"],
          "hint":"Fastest: one live session, first step in about a second. Needs an OpenAI API key."}),
+        json!({"id":"gemini-live","name":"Gemini Live","route":"builtin","available":crate::providers::has_key("gemini") && cfg!(feature = "realtime"),"models":["gemini-live-1"],
+         "hint":"Live voice with your Gemini API key: one live session."}),
         json!({"id":"codex","name":"Codex","route":"builtin","available":installed("codex"),"models":codex,
          "hint":"Your own Codex with your ChatGPT sign-in. The default is its model for using a computer; a bigger one thinks better and is slower."}),
         json!({"id":"claude","name":"Claude Code","route":"builtin","available":installed("claude"),"models":["haiku","sonnet","opus"],
@@ -151,13 +180,13 @@ fn entries((codex, made): (Vec<String>, Option<String>), ollama: Vec<String>, lm
         json!({"id":"gemini","name":"Gemini","route":"builtin","available":crate::providers::has_key("gemini"),"models":[crate::providers::gemini::DEFAULT],"hint":"Use openfall key gemini."}),
         json!({"id":"openai","name":"OpenAI API","route":"builtin","available":crate::providers::has_key("openai"),"models":["gpt-6-luna","gpt-6-sol","gpt-6-astra"],
          "hint":"Your OpenAI key, or any compatible server via OPENAI_BASE_URL."}),
-        json!({"id":"openrouter","name":"OpenRouter","route":"builtin","available":crate::providers::has_key("openrouter"),"models":["anthropic/claude-haiku-5.5","google/gemini-3.1-flash-lite","openai/gpt-6-luna"],
+        json!({"id":"openrouter","name":"OpenRouter","route":"builtin","available":crate::providers::has_key("openrouter"),"models":[ROUTER_DEFAULT,"anthropic/claude-haiku-5.5","google/gemini-3.1-flash-lite","openai/gpt-6-luna"],
          "hint":"Your OpenRouter key."}),
         json!({"id":"ollama","name":"Ollama","route":"builtin","available":!ollama.is_empty(),"models":ollama,
          "hint":"Local models, nothing leaves this computer. Listed while Ollama runs. Needs a capable model (8B+ recommended)."}),
         json!({"id":"lmstudio","name":"LM Studio","route":"builtin","available":!lmstudio.is_empty(),"models":lmstudio,
          "hint":"Local models, nothing leaves this computer. Listed while its server runs."}),
-    ];
+    ]);
     all.extend(own.into_iter().map(|(name, server)| json!({"id":name,"name":name,"route":"builtin","available":true,"models":[server.model],
         "hint":format!("Your own server at {}.", server.base)})));
     all.extend([
@@ -189,6 +218,11 @@ fn concise_catalog() {
 
 use crate::engine::session::Result;
 
+
+/// True for every live voice service (OpenAI Realtime, Gemini Live).
+pub fn is_live(provider: &str) -> bool {
+    matches!(provider, "realtime" | "gemini-live")
+}
 
 pub fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len()) && !name.starts_with('-')
@@ -228,7 +262,7 @@ pub struct Server {
 }
 
 pub(crate) fn file(name: &str) -> Result<PathBuf> {
-    if !valid_name(name) || matches!(name,"auto"|"openai"|"anthropic"|"gemini"|"openrouter"|"realtime"|"local"|"lmstudio"|"ollama"|"codex"|"claude"|"agy") {
+    if !valid_name(name) || matches!(name,"auto"|"openai"|"anthropic"|"gemini"|"gemini-live"|"openrouter"|"realtime"|"local"|"lmstudio"|"ollama"|"codex"|"chatgpt"|"claude"|"agy"|"openfall") {
         return Err("Invalid or reserved server name".into());
     }
     Ok(crate::providers::config_dir().ok_or("No config folder")?.join("servers").join(format!("server-{name}.json")))
@@ -334,3 +368,5 @@ fn the_menu_starts_with_the_small_model() {
     let of = |id: &str| all.iter().find(|a| a["id"] == id).unwrap()["models"][0].clone();
     assert_eq!((of("anthropic"), of("openai")), (json!("claude-haiku-5-5"), json!("gpt-6-luna")));
 }
+
+pub(super) const ROUTER_DEFAULT: &str = "deepseek/deepseek-v4.1-flash-1214";

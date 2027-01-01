@@ -16,6 +16,9 @@ fn click_at_needs_a_screenshot_and_maps_its_pixels() {
     // 400x200 image over a 200x100 point window at (100, 50).
     assert!((x - 150.25).abs() < 1e-9 && (y - 80.25).abs() < 1e-9 && !borrow, "{x},{y}");
     assert!(s.run(&Step::ClickAt { x: 400, y: 10, label: String::new() }, &Allow).unwrap_err().contains("outside"));
+    s.drop_large_buffers();
+    assert!(s.take_image().is_none());
+    assert!(s.run(&Step::ClickAt { x: 100, y: 60, label: "Play".into() }, &Allow).unwrap_err().contains("look first"));
 }
 
 #[test]
@@ -203,6 +206,21 @@ fn what_was_allowed_by_position_goes_out_once() {
         assert_eq!((yes.1.borrow().len(), st.borrow().gestures.len(), st.borrow().lit.len()), (time, time, time - 1));
         assert!(!st.borrow().lent, "given back");
     }
+}
+
+#[test]
+fn gesture_without_own_gestures_goes_out_once() {
+    let st = Rc::new(RefCell::new(CanvasState { own_mouse: Some(false), ignores_background: true, no_own_gestures: true, ..Default::default() }));
+    let mut s = canvas(&st);
+    s.run(&Step::Look, &Allow).unwrap();
+    let v = s.run(&Step::GestureAt { kind: Gesture::DoubleClick, at: (100, 60), to: None, label: "Item".into() }, &Allow).unwrap();
+    assert_eq!((v["verified"].as_bool(), st.borrow().gestures.len()), (Some(false), 1), "{v}");
+
+    let st = Rc::new(RefCell::new(CanvasState { own_mouse: Some(false), ignores_background: true, ..Default::default() }));
+    let mut s = canvas(&st);
+    s.run(&Step::Look, &Allow).unwrap();
+    let v = s.run(&Step::GestureAt { kind: Gesture::DoubleClick, at: (100, 60), to: None, label: "Item".into() }, &Allow).unwrap();
+    assert_eq!((v["verified"].as_bool(), st.borrow().gestures.len()), (Some(false), 2), "{v}");
 }
 
 /// A list that draws itself: rows of irregular strokes, `down` of them pushed further down, and a dialog over it.

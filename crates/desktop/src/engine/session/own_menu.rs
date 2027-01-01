@@ -141,16 +141,23 @@ impl Session {
         }
         if let Ok(i) = self.index(id) {
             self.bring_into_view(i, gate)?;
-            thing = self.nodes[self.index(id)?].clone();
+            let fresh = &self.nodes[self.index(id)?];
+            thing.check_item(fresh)?;
+            thing = fresh.clone();
         }
         if thing.rect.is_none_or(|r| r[2] <= 1. || r[3] <= 1.) { return Err(format!("{} has no place on the screen. Scroll it into view first.", self.label(id))); }
         // One that is open already may be that of something else.
         if self.nodes.iter().any(|n| in_menu(n) && !n.toolbar && n.layer == Some("menu") && far(&n.name, want, false).is_some()) && !in_menu(&thing) {
-            self.desk.perform(None, &Op::Key("escape".into()))?;
+            self.deliver(None, &Op::Key("escape".into()))?;
             self.last_act = Some(Instant::now());
             gate.sleep(Duration::from_millis(150))?;
             let now = self.read(gate)?;
             self.adopt(now);
+            if thing.list_item() {
+                let fresh = &self.nodes[self.index(id)?];
+                thing.check_item(fresh)?;
+                thing = fresh.clone();
+            }
         }
         let first = self.nodes.clone();
         self.whose = Some(clip(&flat(thing.name.trim()), 60)).filter(|n| !n.is_empty());
@@ -199,9 +206,14 @@ impl Session {
         let mut e = "A menu of its own did not come up, neither by pointing at it nor by a right-click.".to_string();
         if !offered.is_empty() { e.push_str(&format!(" Pointing at it brought only: {}.", offered.join(", "))); }
         // One that stands near it all the time, where nothing proves that it is its own.
-        let near: Vec<String> = (0..self.nodes.len()).filter(|&i| more(&self.nodes[i]) && self.nodes[i].rect.zip(thing.rect).is_some_and(|(b, r)| b[1] + b[3] > r[1] - 90. && b[1] < r[1] + r[3] + 40.))
+        // A button in a line with words of its own belongs to that line.
+        let line = |a: [f64; 4], b: [f64; 4]| (a[1] + a[3] / 2. - b[1] - b[3] / 2.).abs() < a[3].min(b[3]) / 2.;
+        let others = |i: usize| self.nodes[i].rect.is_some_and(|at| !thing.rect.is_some_and(|r| line(at, r)) && self.nodes.iter().any(|n| n.role == "text" && !n.toolbar && !n.name.trim().is_empty() && n.rect.is_some_and(|r| line(at, r))));
+        let near: Vec<String> = (0..self.nodes.len()).filter(|&i| more(&self.nodes[i]) && !others(i) && self.nodes[i].rect.zip(thing.rect).is_some_and(|(b, r)| b[1] + b[3] > r[1] - 90. && b[1] < r[1] + r[3] + 40.))
             .take(3).map(|i| format!("#{} {:?}", self.node_ids[i], clip(&flat(&self.nodes[i].name), 40))).collect();
         if !near.is_empty() { e.push_str(&format!(" Near it is {}: with the id of the one that belongs to it, menu <id> {want:?} opens that one.", near.join(", "))); }
+        // Neither can it be opened, nor is there more of the page: what is wanted is nowhere here.
+        self.nowhere = !thing.click && offered.is_empty() && near.is_empty() && !self.truncation.truncated && self.truncation.above + self.truncation.below == 0;
         Err(e)
     }
 
@@ -271,7 +283,7 @@ impl Session {
             if !new.is_empty() && new.len() == last { break new; }
             if begun.elapsed() > Duration::from_millis(most) {
                 // Nobody was in that window before us, and it does not know of our pointer yet.
-                if !new.is_empty() || !self.desk.knock(at)? { break new; }
+                if !new.is_empty() || !{ self.input_target(None)?; self.desk.knock(at)? } { break new; }
                 self.point(at, gate)?;
                 (begun, most) = (Instant::now(), 700);
             }
@@ -299,20 +311,21 @@ impl Session {
         if let Some(other) = self.hidden_by(thing, at, gate)? { return Err(format!("It is covered by {:?}. Deal with that first.", clip(&flat(&other), 60))); }
         self.show.aim(part, text);
         self.show.pause();
+        let own = self.desk.own_gestures();
         for lent in [false, true] {
-            if lent && !self.may_borrow() { break; }
+            if lent && (!own || !self.may_borrow()) { break; }
             gate.check()?;
             self.check_instance()?;
             self.show.press(part);
-            self.desk.lend(lent);
-            let done = self.desk.gesture(Gesture::RightClick, at, None, gate);
+            self.desk.lend(lent || !own);
+            let done = self.guarded_gesture(Gesture::RightClick, at, None, gate);
             self.desk.lend(false);
             done.map_err(|e| format!("{UNKNOWN} ({e})"))?;
             self.last_act = Some(Instant::now());
             self.menu_open = true;
             let items = self.come_up(&was, thing, 700, gate)?;
             if items.is_empty() { continue; }
-            if !lent { self.reacted(); }
+            if !lent && own { self.reacted(); }
             let (browsers, own): (Vec<usize>, Vec<usize>) = items.into_iter().partition(|&i| self.nodes[i].toolbar);
             if !own.is_empty() && self.lies_at(thing, at) { return Ok(Way::Menu(own)); }
             if !own.is_empty() { self.put_away(first, gate)?; break; }
@@ -332,7 +345,7 @@ impl Session {
     fn point(&mut self, at: Point, gate: &dyn Gate) -> Result<()> {
         gate.check()?;
         self.check_instance()?;
-        self.desk.gesture(Gesture::Hover, at, None, gate).map_err(|e| format!("{UNKNOWN} ({e})"))?;
+        self.guarded_gesture(Gesture::Hover, at, None, gate).map_err(|e| format!("{UNKNOWN} ({e})"))?;
         self.last_act = Some(Instant::now());
         Ok(())
     }
@@ -347,7 +360,7 @@ impl Session {
         }
         gate.check()?;
         self.check_instance()?;
-        self.desk.perform(Some(at), &Op::Click).map_err(|e| format!("{UNKNOWN} ({e})"))?;
+        self.deliver(Some(at), &Op::Click).map_err(|e| format!("{UNKNOWN} ({e})"))?;
         self.last_act = Some(Instant::now());
         Ok(())
     }
@@ -388,7 +401,7 @@ impl Session {
         let now = self.read(gate)?;
         let open = |now: &[Node]| come(was, now, None).into_iter().any(|i| in_menu(&now[i]) || now[i].layer == Some("dialog"));
         if open(&now) {
-            self.desk.perform(None, &Op::Key("escape".into()))?;
+            self.deliver(None, &Op::Key("escape".into()))?;
             self.last_act = Some(Instant::now());
             for _ in 0..8 {
                 gate.sleep(Duration::from_millis(40))?;

@@ -225,10 +225,11 @@ final class Dictation: Writer {
   private let request = SFSpeechAudioBufferRecognitionRequest()
   private var task: SFSpeechRecognitionTask?
   /// nil when it is not available just now. `fresh`: with a new connection to the service.
-  init?(_ hints: [String], fresh: Bool, _ told: @escaping (_ words: String?, _ others: [String], _ final: Bool, _ failed: Bool) -> Void) {
+  init?(_ hints: [String], fresh: Bool, punctuation: Bool, _ told: @escaping (_ words: String?, _ others: [String], _ final: Bool, _ failed: Bool) -> Void) {
     if fresh || Self.recognizer == nil { Self.recognizer = Self.best() }
     guard let recognizer = Self.recognizer, recognizer.isAvailable else { return nil }
     request.requiresOnDeviceRecognition = true
+    if punctuation { request.addsPunctuation = true }
     request.shouldReportPartialResults = true
     request.contextualStrings = hints
     task = recognizer.recognitionTask(with: request) { partial, error in

@@ -17,6 +17,7 @@ pub const VERBS: &[&str] = &[
 
 /// A parse error for a line that never was a command (the model chatted).
 pub fn is_prose(line: &str, error: &str) -> bool {
+    if line.starts_with("invalid_call ") { return false; }
     // "Click the cheapest one and look at its page.": a sentence, though it starts like a command.
     if !line.contains(['"', '#']) && !line.contains(char::is_numeric) && line.split_whitespace().count() > 4 { return true; }
     if !error.starts_with("Unknown command") {
@@ -47,6 +48,16 @@ pub fn big_change(step: &Step, result: &Value) -> bool {
         || swapped
         || result["switched"] == true
         || c["added"].as_array().is_some_and(|a| a.iter().filter_map(Value::as_str).any(|r| r.contains("(in open dialog)")))
+}
+
+/// Did this press lead somewhere else, however small that page is? Its name is another one, or it has
+/// controls that were not there. Told by what is on the screen, never by words of one language.
+pub fn new_place(was: &str, now: &str, result: &Value) -> bool {
+    let control = |r: &&str| r.split_whitespace().nth(1).is_some_and(|role| !matches!(role, "text" | "heading" | "image" | "row" | "cell"));
+    let count = |k: &str| result["changes"][k].as_array().map_or(0, |a| a.iter().filter_map(Value::as_str).filter(control).count());
+    // The next page of a list keeps its buttons, and they belong to rows that are new. When a row goes, none is.
+    let rows = result["changes"]["added"].as_array().map_or(0, Vec::len);
+    was != now || result["changes"]["replaced"] == true || count("added") > 1 || rows > 1 && count("changed") > 2
 }
 
 /// Did something open on top of the page?
@@ -105,7 +116,7 @@ pub fn safe_after_change(line: &crate::engine::lines::Line) -> bool {
     use crate::engine::lines::{Line, Target};
     let Line::Act { verb, target, extra, text, .. } = line else { return true };
     match verb.as_str() {
-        "wait" | "find" | "run" | "web" => true,
+        "wait" | "sleep" | "find" | "run" | "web" => true,
         // The download that was just begun: whatever the page shows now, that is the file.
         "open" => text.as_deref().is_some_and(|t| crate::platform::files::installer(std::path::Path::new(t))),
         "scroll" | "menu" => !matches!(target, Some(Target::Id(_))),
@@ -122,12 +133,25 @@ pub fn safe_after_change(line: &crate::engine::lines::Line) -> bool {
 /// requests that ask for the same thing many times, are counted for each screen instead:
 /// "Next" on the next page is progress.
 #[derive(Default)]
-pub struct Loops { counts: std::collections::HashMap<(String, u64), u8>, known: std::collections::HashSet<String> }
+pub struct Loops { trail: std::collections::VecDeque<(u64, bool, u64)>, counts: std::collections::HashMap<(String, u64), u8>, known: std::collections::HashSet<String> }
 impl Loops {
     #[cfg(test)]
     pub fn check(&mut self, step: &Step, label: &str, screen: u64, many: bool) -> Verdict { self.allow(step, label, screen, many, 1) }
     /// `times` is how often the request itself asks for this very step: "put 3 of them in the cart".
     pub fn allow(&mut self, step: &Step, label: &str, screen: u64, many: bool, times: usize) -> Verdict {
+        let key = matches!(step, Step::Key { .. });
+        if times == 1 && !(many && matches!(step, Step::ClickAt { .. })) && (key || matches!(step, Step::Click { .. } | Step::ClickAt { .. })) {
+            let mut hash = DefaultHasher::new();
+            label.hash(&mut hash);
+            let here = (screen, key, hash.finish());
+            let n = self.trail.len();
+            for d in 2..=n / 2 {
+                if self.trail[n-d] == here && (1..d).any(|i| self.trail[n-i].1 != key)
+                    && (1..=d).all(|i| self.trail[n-i] == self.trail[n-d-i]) { return Verdict::Refuse; }
+            }
+            if n == 24 { self.trail.pop_front(); }
+            self.trail.push_back(here);
+        } else if !matches!(step, Step::Look | Step::Zoom(_) | Step::ZoomAt(_)) { self.trail.clear(); }
         if !matches!(step, Step::Click { .. } | Step::Focus { .. } | Step::Fill { .. }) {
             return Verdict::Fresh;
         }
@@ -156,7 +180,7 @@ fn goes_further(label: &str) -> bool {
 
 /// Does the request ask for the same thing for many items?
 pub fn many(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
+    let r = format!(" {} ", pointing_words(request));
     goes_on(request) || [" all ", " every ", " each ", " times ", " everything ", " rest "].iter().any(|k| r.contains(k))
 }
 
@@ -164,10 +188,13 @@ pub fn many(request: &str) -> bool {
 /// "open all of these"? What it wants of each, and whether links of any kind are meant. Not where one
 /// of them is looked for.
 pub fn each(request: &str) -> (Wants, bool) {
-    let r = format!(" {} ", request.to_lowercase().replace('\'', "").replace(|c: char| !c.is_alphanumeric(), " ").split_whitespace().collect::<Vec<_>>().join(" "));
+    let r = format!(" {} ", pointing_words(request));
     let any = |k: &[&str]| k.iter().any(|k| r.contains(&format!(" {k} ")));
     let clearly = any(&["each", "every", "all of", "all the", "both", "sab", "saare", "sabhi", "सब", "सभी", "सारे"]);
     let several = clearly || any(&["all", "these", "those", "them", "everything", "the rest", "the others", "one by one", "links", "urls", "pages", "websites", "sites"]) || any(THINGS) || super::which::ids(request).len() > 1;
+    // "Look up this and that, and write both into a document": those two are what was found, not things that stand here.
+    let found = ["write", "put", "type", "note", "enter", "list", "paste", "copy", "save", "add"].iter().any(|v| ["both", "them", "all", "each", "everything"].iter().any(|t| ["down", "in", "into", "to", "on", "together"].iter().any(|i| r.contains(&format!(" {v} {t} {i} ")))));
+    if found && from_reading(request) && !any(THINGS) && !any(&["link", "links", "urls", "pages", "sites", "websites", "tabs", "these", "those"]) { return (Wants::No, false); }
     if !several || !clearly && any(&["any of", "any one", "one of", "cheapest", "best", "top", "compare", "find some", "find me some", "some good", "a few", "couple of"]) { return (Wants::No, false); }
     // "Look through these and tell me which one is about the login": each is read for that.
     if !clearly && any(&["which"]) && !any(&["read", "review", "check", "look at", "look through", "go through", "look into"]) { return (Wants::No, false); }
@@ -279,7 +306,10 @@ pub fn unfinished(result: &str) -> bool {
 pub fn not_loaded(text: &str) -> bool {
     let t = format!(" {} ", text.to_lowercase().replace('’', "'"));
     let any = |k: &[&str]| k.iter().any(|k| t.contains(k));
-    any(&["still loading", "not loaded", "n't loaded", "not load", "n't load", "finished loading", "still blank", "still empty", "is blank", "to load"])
+    // "Your cart is still empty" tells what came of it, not that something is still on its way.
+    let bare = t.replace(", which", " which").split(['.', '!', ';', ',', '\n']).any(|p| ["still blank", "still empty", "is blank"].iter().any(|k| p.contains(k))
+        && !words(p).any(|w| CART.contains(&w) || matches!(w, "inbox" | "folder" | "calendar" | "list" | "trash" | "field" | "form" | "playlist" | "account")));
+    bare || any(&["still loading", "not loaded", "n't loaded", "not load", "n't load", "finished loading", "to load"])
         || any(&["page", "results", "site"]) && any(&["not change", "n't change", "not appear", "n't appear", "not open yet", "not opened yet", "n't opened yet", "not updated", "n't updated"])
         || any(&[" still "]) && any(&[" show", " display", " on ", " at "])
             && any(&["homepage", "home page", "front page", "start page", "main page", "landing page", "search page", "previous page", "old page", "same page", "instead of", "rather than"])
@@ -411,9 +441,13 @@ fn words_in_a_search_field_are_no_search_yet() {
 /// seconds rather than halfway"? Not where one thing instead of another is just what is wanted, and not where it
 /// was put right already.
 pub fn came_out_wrong(text: &str, request: &str) -> bool {
-    let (t, r) = (format!(" {} ", own(text)), format!(" {} ", request.to_lowercase()));
+    let (mut t, r) = (format!(" {} ", own(text)), format!(" {} ", request.to_lowercase()));
+    // "Tell me if you'd like it corrected" is an offer: it has not been put right.
+    if let Some(i) = [" tell me if", " let me know", " if you'd like", " if you’d like", " if you want", " want me to", " should i "].iter().filter_map(|k| t.find(k)).min() { t.truncate(i + 1); }
     let any = |t: &str, all: &[&str]| all.iter().any(|k| t.contains(k));
-    if asks(request) || any(&t, &[" again", " undid", " undone", " fixed", " corrected", " reverted", " put back", " took it back", " put it right", " moved it back"]) { return false; }
+    // A question may come with something to do: "how many are there? write it into a file".
+    let slip = any(&t, &[" i typed ", " i clicked ", " i wrote ", " i entered ", " i pressed ", " i put ", " i saved "]) && any(&t, &[" by mistake", " by accident", " mistakenly ", " accidentally "]);
+    if asks(request) && !slip || any(&t, &[" again", " undid", " undone", " fixed", " corrected", " reverted", " put back", " took it back", " put it right", " moved it back"]) { return false; }
     any(&t, &[" accidentally ", " by mistake", " by accident", " mistakenly ", " the wrong place", " the wrong position", " the wrong spot", " the wrong time"]) && !any(&r, &[" mistake", " wrong", " accident"])
         || t.split_once(" but ").is_some_and(|(_, but)| any(but, &[" rather than ", " instead of "])) && !any(&r, &[" rather", " instead"])
 }
@@ -423,6 +457,9 @@ fn what_came_out_differently_is_put_right() {
     for t in ["Sunset.mp4 is on Track 2, but the split landed at 0.10 seconds rather than halfway. I can’t call the requested halfway split complete.", "The clip is on Track 2 but starts at 4 s instead of 0.", "I accidentally deleted the clip.", "The title is there, but at the wrong place."] { assert!(came_out_wrong(t, split), "{t}"); }
     for t in ["Sunset.mp4 is on Track 2 and split in half.", "It landed at 0.10 seconds rather than halfway, but I undid that and cut it at 4 seconds.", "Split it at 4 seconds, but kept both halves.", "I accidentally opened Notes, but closed it again."] { assert!(!came_out_wrong(t, split), "{t}"); }
     assert!(!came_out_wrong("Added oat milk, but the large pack instead of the small one.", "add oat milk, the large pack instead of the small one"));
+    let sum = "how many hours does a normal year have? work it out in the calculator app and write the number into hours.txt";
+    assert!(came_out_wrong("A normal year has 8,760 hours, which the calculator shows as 840 after I typed 24 × 35 by mistake. I wrote 840 into hours.txt, so tell me if you'd like it corrected to 8760.", sum));
+    assert!(!came_out_wrong("A normal year has 8,760 hours. I typed 24 × 35 by mistake first, then corrected it.", sum));
     assert!(!came_out_wrong("The shop opens at 9, but at 10 rather than 9 on Sundays.", "when does the shop open?"));
 }
 
@@ -441,7 +478,8 @@ pub fn pending(text: &str) -> bool {
         // "One stroke remains after the second was undone" is how it was wanted.
         || !words(&t).any(|w| matches!(w, "undid" | "undone" | "removed" | "deleted" | "erased" | "cleared")) && [" remain.", " remains.", " remain ", " remains; "].iter().any(|k| t.contains(k))
         || t.trim_end().trim_end_matches('.').ends_with(" so far") || t.contains(" so far;") || t.contains(" so far, ")
-        || [" remains in ", " no changes made", " remains to ", " is still visible", " are still visible", " is still open", " still to do", " still to be "].iter().any(|k| t.contains(k))
+        || [" remains in ", " remains to ", " is still visible", " are still visible", " is still open", " still to do", " still to be "].iter().any(|k| t.contains(k))
+        || !t.contains("already") && t.contains(" no changes made")
 }
 #[test]
 fn what_is_still_to_come_is_no_end() {
@@ -452,12 +490,13 @@ fn what_is_still_to_come_is_no_end() {
 
 /// Does this result say that a message went out, or that something was posted?
 pub fn says_sent(text: &str) -> bool {
-    !undone(text) && !text.contains('?') && words(&own(text)).any(|w| matches!(w, "sent" | "messaged" | "replied" | "emailed" | "texted" | "posted" | "published" | "tweeted" | "commented" | "forwarded"))
+    let claim = last_question(text).and_then(|q| text.trim_end().strip_suffix(q)).unwrap_or(text);
+    !undone(text) && !claim.contains(['?', '？']) && words(&own(claim)).any(|w| matches!(w, "enviado" | "enviada" | "envié" | "respondí" | "sent" | "messaged" | "replied" | "emailed" | "texted" | "posted" | "published" | "tweeted" | "commented" | "forwarded"))
 }
 /// Is it to be written only, and sent by the person themselves?
 pub fn only_drafts(request: &str) -> bool {
     let low = request.to_lowercase().replace('’', "'");
-    ["don't send", "do not send", "dont send", "without sending", "not send", "draft", "don't post", "do not post", "i'll send", "i will send", "let me send", "before sending", "before you send"].iter().any(|k| low.contains(k))
+    ["don't send", "do not send", "dont send", "without sending", "not send", "draft", "borrador", "no enví", "sin enviar", "don't post", "do not post", "i'll send", "i will send", "let me send", "before sending", "before you send"].iter().any(|k| low.contains(k))
 }
 /// Does it say that something was ordered? A cart that waits for the order is no such thing.
 pub fn says_ordered(text: &str) -> bool {
@@ -465,7 +504,7 @@ pub fn says_ordered(text: &str) -> bool {
 }
 /// Does the request want a message to go out, or something to be posted?
 pub fn wants_sent(request: &str) -> bool {
-    let sends = |c: &String| matches!(first(c).as_str(), "send" | "message" | "text" | "reply" | "respond" | "email" | "mail" | "dm" | "tell" | "ping" | "forward" | "post" | "tweet" | "publish" | "comment")
+    let sends = |c: &String| matches!(first(c).as_str(), "send" | "message" | "text" | "reply" | "respond" | "email" | "mail" | "dm" | "tell" | "ping" | "forward" | "post" | "tweet" | "publish" | "comment" | "responde" | "envía" | "envia")
         || matches!(first(c).as_str(), "say" | "ask" | "wish" | "greet" | "inform") && !matches!(words(c).nth(1), Some("me" | "us") | None);
     !asks(request) && clauses(request).iter().any(sends)
 }
@@ -508,10 +547,18 @@ fn a_verdict_is_known() {
 /// The same without what it says was left alone since it was not meant: that is no part undone.
 pub fn spared(text: &str) -> String {
     let (mut t, mut kept) = (text.to_lowercase().replace('’', "'"), vec![]);
+    let already = t.contains("already");
     for cut in [" and ", " but ", ";", ",", ". ", "! ", "—", "(", ")", "\n"] { t = t.replace(cut, "\n"); }
     let alone = |part: &str| {
         let has = |k: &[&str]| words(part).any(|w| k.contains(&w));
-        has(&["untouched"]) || has(&["touch", "touched"]) && (part.contains("n't ") || has(&["not", "never"])) || has(&["left", "leave", "leaving"]) && has(&["alone", "unchanged", "out"])
+        let neg = part.contains("n't ") || has(&["not", "never", "no"]);
+        has(&["untouched"])
+            || has(&["touch", "touched"]) && neg
+            || has(&["left", "leave", "leaving"]) && has(&["alone", "unchanged", "out"])
+            || has(&["optional"]) && (neg || has(&["left", "blank", "empty", "skipped"]))
+            // "The first is already on, but I could not change the second" leaves something undone.
+            || already && neg && !has(&["could", "couldn't", "can", "can't", "cannot", "unable", "able", "failed"])
+                && (has(&["need", "another"]) || part.contains("have to") || has(&["change", "changed", "toggle", "toggled", "click", "press"]) && has(&["it", "anything", "them"]))
     };
     for part in t.lines() { if !alone(part) { kept.push(part); } }
     if kept.len() == t.lines().count() { text.to_string() } else { kept.join(", ") }
@@ -619,7 +666,38 @@ pub(super) fn clauses(request: &str) -> Vec<String> {
         let mut c = c.trim();
         for lead in ["please ", "can you ", "could you ", "will you ", "i want you to ", "i want to ", "i need to ", "now ", "just ", "also ", "hey ", "ok ", "so "] { c = c.strip_prefix(lead).unwrap_or(c); }
         c.to_string()
-    }).filter(|c| !c.is_empty()).collect()
+    }).filter(|c| !c.is_empty()).fold((vec![], false), taken_back).0
+}
+/// "Write plan, no wait, write ideas": the second takes the place of the first. "No wait, call it ideas" takes only the name back.
+fn taken_back((mut all, mut again): (Vec<String>, bool), clause: String) -> (Vec<String>, bool) {
+    const BACK: &[&str] = &["no wait", "wait no", "oh wait", "no actually", "actually no", "scratch that", "or rather", "i mean", "no", "wait", "sorry", "actually"];
+    let mut c = clause.trim_matches(|c: char| !c.is_alphanumeric());
+    let mut turned = false;
+    while let Some(rest) = BACK.iter().find_map(|b| c.strip_prefix(b).filter(|r| !r.starts_with(char::is_alphanumeric))) {
+        c = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
+        turned = true;
+    }
+    if c.is_empty() { return (all, turned || again); }
+    if !turned && !again { all.push(clause); return (all, false); }
+    if let Some(before) = all.last_mut() {
+        if ["call it ", "name it ", "make it "].iter().any(|k| c.starts_with(k)) {
+            if let Some(at) = [" called ", " named ", " titled "].iter().find_map(|k| before.find(k)) { before.truncate(at); }
+        } else if first(before) == first(c) && DO.contains(&first(c).as_str()) { all.pop(); }
+    }
+    again = false;
+    all.push(if turned { c.to_string() } else { clause });
+    (all, again)
+}
+#[test]
+fn what_was_taken_back_is_no_part() {
+    let is = |r: &str, c: &[&str]| assert_eq!(clauses(r), c, "{r}");
+    is("open a new document and write plan, no wait, write ideas in it", &["open a new document", "write ideas in it"]);
+    is("make a folder called plan ... no wait, call it ideas", &["make a folder", "call it ideas"]);
+    is("send hi to Ana, actually no, send hi to Ben", &["send hi to ben"]);
+    // Something else is done besides; and "not now" or "note" is no such word.
+    is("open the shop, wait, close this tab first", &["open the shop", "close this tab first"]);
+    is("write a note, write a song", &["write a note", "write a song"]);
+    is("press no thanks, notify Ana", &["press no thanks", "notify ana"]);
 }
 fn words(s: &str) -> impl Iterator<Item = &str> { s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) }
 fn first(s: &str) -> String { words(s).next().unwrap_or_default().to_string() }
@@ -677,6 +755,18 @@ pub fn translates(request: &str) -> bool {
         && LEADS.iter().find(starts).is_some_and(|lead| !["this", "that", "it", "these", "those", "them", "the", "my", "his", "her", "their", "our", "what", "everything", "all", "selected", "page", "text"].contains(&phrase[lead.len()].as_str()))
 }
 
+/// "How does wifi work", "explain how passwords work": the thing as such, and not the one on this computer.
+fn how_a_thing_works(w: &[String]) -> bool {
+    let w = match w { [lead, rest @ ..] if lead == "explain" || lead == "about" => rest, _ => w };
+    let end = w.iter().rposition(|w| !["exactly", "actually", "really", "simply", "please"].contains(&w.as_str())).map_or(0, |i| i + 1);
+    let thing = match &w[..end] {
+        [how, does, thing @ .., work] if how == "how" && ["does", "do", "did"].contains(&does.as_str()) && work == "work" => thing,
+        [how, thing @ .., works] if how == "how" && (works == "works" || works == "work") => thing,
+        _ => return false,
+    };
+    (1..=5).contains(&thing.len()) && !thing.iter().any(|w| ["the", "this", "that", "these", "those", "it", "its", "my", "our", "your", "his", "her", "their", "you", "i", "we", "they", "he", "she", "here", "to", "not"].contains(&w.as_str()))
+}
+
 /// Some where anybody could have asked it, and whether it says what it is about.
 fn anybodys(request: &str) -> Option<bool> {
     // By themselves these mean the thing in front.
@@ -692,7 +782,7 @@ fn anybodys(request: &str) -> Option<bool> {
     const ONLY_OF: &[&str] = &["form", "symbol", "point", "speed", "area", "author", "writer", "director", "founder", "inventor", "currency", "language", "languages", "history", "summary", "types", "kinds", "formula", "definition", "birthplace"];
     let r = question(request);
     let w = said(r);
-    if translates(r) { return Some(true); }
+    if translates(r) || how_a_thing_works(&w) { return Some(true); }
     // "Do you know Akta?", "have you heard of black holes": who or what that is.
     let lead = request[..r.as_ptr() as usize - request.as_ptr() as usize].to_lowercase();
     let knows = ["do you know", "heard of", "heard about", "know about", "know anything about"].iter().any(|k| lead.trim_end().ends_with(k)) && !w.first().is_some_and(|w| WHAT.contains(&w.as_str()));
@@ -729,12 +819,12 @@ fn only_what_anybody_could_ask_is_searched_for() {
         "iphone 17 price in india", "how do you boil an egg", "how long does it take to boil an egg?", "is it safe to eat raw eggs", "how many countries are there in africa", "should i take paracetamol for fever", "where can i see tigers in india", "what does ubiquitous mean", "tell me about black holes", "define ubiquitous",
         "steps to change a flat tyre", "difference between http and https", "full form of nasa", "symptoms of dengue", "tips for better sleep", "calories in a banana", "pros and cons of electric cars", "boiling point of water",
         "translate good morning to spanish", "translate i am hungry to hindi", "how do you say \"I love you\" in french?", "what is नमस्ते in english", "say see you tomorrow in german", "delhi to jaipur distance by road", "who is beyoncé", "what happened in delhi this week", "do you know who invented the telephone", "is it true that the great wall is visible from space", "capital of mongolia", "find out who won the last formula 1 race",
-        "What is Q do?", "what does Q do", "what is x", "what's AI", "what's Akta?", "who is al", "what does R do?", "what is 5g", "what is on tv tonight", "do you know Akta?", "have you heard of the kardashev scale", "what do you know about black holes", "Do you know what Akta is?"] { assert!(of_the_world(q), "{q}"); }
+        "What is Q do?", "what does Q do", "what is x", "what's AI", "what's Akta?", "who is al", "what does R do?", "what is 5g", "what is on tv tonight", "do you know Akta?", "have you heard of the kardashev scale", "what do you know about black holes", "Do you know what Akta is?", "how does wifi work", "explain how passwords work", "how do bluetooth headphones actually work"] { assert!(of_the_world(q), "{q}"); }
     for q in ["is mum's dinner on Friday?", "when is my next meeting?", "what does this page say?", "did Ana reply?", "how many things are in my cart?", "which mail is from the bank?", "who called 9876543210 yesterday?", "what is ana@example.com for?",
         "open the door", "why?", "is there an unread message from Ravi", "मेरा अगला मैच कब है?", "what is the price", "who is the author?", "how much does shipping cost", "what does that mean", "who is she", "what do i have today", "can you open the door", "show me the news", "search for petrol price in delhi",
         "steps to change my password", "point to the save button", "history in chrome", "timer for 5 minutes", "alarm for 7 am", "videos of cats", "summary of this page", "brush size to 10", "playback speed to 2x", "write tips for better sleep in notes",
         "translate this", "translate this page to english", "translate my notes to hindi", "translate the selected text to french", "what's wrong", "sort by price", "price low to high", "who won", "how much is it", "find the cheapest pen in this shop", "what should i do next", "set a price alert for gold", "explain this error", "is it done", "buy milk", "add the next match to my calendar",
-        "what is it", "what's playing", "who's calling", "what's new", "what do i do", "what is up", "what is this q thing", "what does it do", "is it on", "do you know my name?", "do you know if it is open", "do you know the price", "have you heard of my brother", "do you know that", "do you know how"] { assert!(!of_the_world(q), "{q}"); }
+        "what is it", "what's playing", "who's calling", "what's new", "what do i do", "what is up", "what is this q thing", "what does it do", "is it on", "do you know my name?", "do you know if it is open", "do you know the price", "have you heard of my brother", "do you know that", "do you know how", "how does this wifi work", "how does it work", "how does my password work"] { assert!(!of_the_world(q), "{q}"); }
     assert!(of_the_world_too("who won the last race?") && !of_the_world_too("when is my next meeting?") && !of_the_world_too("sort by price"));
     assert_eq!([question("Hey, can you please tell me who won?"), question("Tell Ana that I am late"), question("can you")], ["who won", "Tell Ana that I am late", "can you"]);
 }
@@ -816,7 +906,11 @@ fn talk_and_questions_that_go_on() {
 
 /// Is this about files or the computer itself, and not about what is in front? A command finds that out.
 pub fn of_the_computer(request: &str) -> bool {
-    cfg!(target_os = "macos") && crate::engine::shell::about(request) && !of_the_world(request) && !words(&request.to_lowercase()).any(|w| matches!(w, "page" | "site" | "website" | "screen" | "tab" | "tabs" | "window" | "article" | "browser" | "this" | "cart" | "mail" | "email" | "message" | "messages" | "chat"
+    !cfg!(target_os = "android") && computer_words(request)
+}
+
+pub(crate) fn computer_words(request: &str) -> bool {
+    crate::engine::shell::about(request) && !of_the_world(request) && !words(&request.to_lowercase()).any(|w| matches!(w, "page" | "site" | "website" | "screen" | "tab" | "tabs" | "window" | "article" | "browser" | "this" | "cart" | "mail" | "email" | "message" | "messages" | "chat"
         | "today" | "tomorrow" | "meeting" | "price" | "buy" | "order"))
 }
 #[test]
@@ -841,24 +935,127 @@ pub fn left_others(text: &str) -> bool {
     text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "leaving" | "untouched" | "except" | "excluded"))
 }
 
+/// Does this button give a verdict to somebody, where the request is only to take something away?
+pub fn another_verdict(request: &str, button: &str) -> bool {
+    const VERDICTS: &[&str] = &["approve", "accept", "decline", "reject", "deny"];
+    let asked = said(request);
+    VERDICTS.contains(&first(&button.to_lowercase()).as_str()) && asked.iter().any(|w| matches!(w.as_str(), "delete" | "remove" | "erase"))
+        && !asked.iter().any(|w| VERDICTS.iter().any(|v| w.starts_with(&v[..v.len() - 1])) || matches!(w.as_str(), "no" | "refuse" | "agree" | "yes" | "allow"))
+}
+pub fn only_another(request: &str, text: &str) -> bool { (gave_up(text) || none(text)) && words(&text.to_lowercase()).any(|w| another_verdict(request, w)) }
+/// "Shall I decline it instead?" where it was to be deleted: only they can say that.
+pub fn another_offered(question: &str, request: &str) -> bool {
+    let q = question.to_lowercase();
+    let q = q.rsplit(['.', '!', '\n', ':']).find(|s| s.contains('?')).unwrap_or_default();
+    let offered = words(q).any(|w| another_verdict(request, w));
+    offered
+}
+#[test]
+fn declining_is_not_deleting() {
+    assert!(!own_call("There is no delete here. Do you want me to decline Asha's request instead?", "delete Asha's request") && own_call("Shall I delete it?", "delete Asha's request"));
+    assert!(another_verdict("delete Asha's request", "Decline") && another_verdict("remove that one", "Reject request"));
+    for (r, b) in [("decline Asha's request", "Decline"), ("delete Asha's request", "Delete"), ("delete the rejected ones and accept the rest", "Accept"), ("reject the cookies and remove the banner", "Reject all"), ("get rid of the popup", "Decline")] { assert!(!another_verdict(r, b), "{r} {b}"); }
+}
+
+/// The words by which one thing is told from another.
+fn telling(s: &str) -> Vec<String> {
+    const EVERY: &[&str] = &["that", "this", "them", "then", "with", "from", "have", "here", "there", "into", "your", "please", "what", "when", "will", "just", "some", "more", "page", "button", "screen", "list", "the", "and", "for", "but", "can", "not", "are", "you"];
+    let plain = s.replace("’s", "").replace("'s", "");
+    words(&plain).filter(|w| w.chars().count() > 3 || w.chars().count() == 3 && w.starts_with(char::is_uppercase) || !w.is_ascii() && w.chars().count() > 1)
+        .filter(|w| !EVERY.contains(&w.to_lowercase().as_str())).map(str::to_string).collect()
+}
+fn stem(w: &str) -> String { let w = w.to_lowercase(); w.strip_suffix('s').filter(|w| w.len() > 3).map_or(w.clone(), str::to_string) }
+/// Is this word on the screen?
+pub fn stands_in(name: &str, rows: &[String]) -> bool { let name = stem(name); rows.iter().any(|r| words(r).any(|w| stem(w) == name)) }
+/// "There is no request from Meera": what was asked for by name, is said to be missing, and stands nowhere on the screen.
+pub fn not_here(request: &str, text: &str, rows: &[String]) -> Option<String> {
+    if !gave_up(text) && !none(text) { return None; }
+    let said: Vec<String> = telling(text).iter().map(|w| stem(w)).collect();
+    let all: Vec<String> = telling(request).into_iter().filter(|w| said.contains(&stem(w)) && !stands_in(w, rows)).collect();
+    // A name tells more than any other word, but not the one that only begins the sentence.
+    let named = |w: &str| w.starts_with(char::is_uppercase) && !request.starts_with(w);
+    // The one that is meant is here: then only what is to be done with it can be missing.
+    let here = telling(request).iter().any(|w| named(w) && said.contains(&stem(w)) && stands_in(w, rows));
+    all.iter().find(|w| named(w)).or_else(|| all.iter().find(|w| !here || DO.contains(&w.to_lowercase().as_str()))).cloned()
+}
+/// "I don't see a Chess entry", and "Allow for Chess" stands there to be pressed: the name, where nothing
+/// else that was asked for is missing beside it.
+pub fn overlooked(request: &str, text: &str, rows: &[String]) -> Option<String> {
+    let pressable: Vec<String> = rows.iter().filter(|r| matches!(r.split_whitespace().nth(1), Some("switch" | "checkbox" | "button" | "link" | "radio" | "menuitem" | "tab" | "row" | "cell")) && !r.contains("disabled")).cloned().collect();
+    text.split(['.', '!', '\n', ';', ',']).flat_map(|s| s.split(" but ")).flat_map(|s| s.split(" so ")).find_map(|part| {
+        let low = part.to_lowercase().replace('’', "'");
+        if !["don't see", "do not see", "couldn't find", "could not find", "can't find", "cannot find", "not listed", "isn't listed", "not found", "there is no ", "there's no ", "there isn't a"].iter().any(|k| low.contains(k)) { return None; }
+        let said: Vec<String> = words(&low).map(stem).collect();
+        let named: Vec<String> = telling(request).into_iter().filter(|w| said.contains(&stem(w)) && !DO.contains(&w.to_lowercase().as_str())).collect();
+        // "There is no delete button for Asha": what is missing is the deed, and that is true.
+        if words(&request.to_lowercase()).any(|w| DO.contains(&w) && said.contains(&stem(w))) || named.iter().any(|w| !stands_in(w, &pressable)) { return None; }
+        // Words like "notifications" are everywhere; a name stands in few places.
+        named.into_iter().find(|w| { let name = stem(w); pressable.iter().filter(|r| words(r).any(|x| stem(x) == name)).count() == 1 })
+    })
+}
+#[test]
+fn what_stands_there_was_overlooked() {
+    let rows = ["1 heading \"Notifications\"", "2 switch \"Allow for Mail\"=\"on\"", "3 switch \"Allow for Chess\"=\"on\"", "4 text \"Asha: three days off\"", "5 button \"Approve\"", "6 button \"Add red mug\""].map(String::from);
+    let of = |r: &str, t: &str| overlooked(r, t, &rows);
+    assert_eq!(of("turn on dark mode and stop notifications from chess", "Dark mode is on now 🌙 I checked the notifications list but I don't see a Chess entry there, so I haven't changed anything for it.").as_deref(), Some("chess"));
+    assert_eq!(of("stop chess from sending me anything", "I don't see a Chess entry there.").as_deref(), Some("chess"));
+    for (r, t) in [("delete Asha's request", "There is no delete button for Asha's request."), ("add a blue mug", "I couldn't find a blue mug, only a red one."), ("stop notifications from chess", "Chess is off now."), ("stop notifications from zoom", "I don't see Zoom in the list.")] { assert_eq!(of(r, t), None, "{t}"); }
+}
+#[test]
+fn what_is_not_here_is_told_by_its_name() {
+    let rows = ["3 text \"Asha: three days off\"", "4 button \"Approve\"", "5 button \"Decline\""].map(String::from);
+    for (request, text, name) in [("approve Meera's request", "There is no request from Meera here.", "Meera"), ("delete Asha's request", "There's no delete button for Asha's request, only approve and decline.", "delete"), ("export the list as a file", "I couldn't find an export button here.", "export")] {
+        assert_eq!(not_here(request, text, &rows).as_deref(), Some(name), "{text}");
+    }
+    for (request, text) in [("approve Asha's request", "There is no request from Asha."), ("approve Meera's request", "Approved Meera's request."), ("approve Meera's request", "I can't press anything here.")] { assert_eq!(not_here(request, text, &rows), None, "{text}"); }
+}
+
 /// Does this answer say that there is nothing like it? True only once all of it was looked at.
 pub fn none(text: &str) -> bool {
     let t = format!(" {}", own(text).trim_start());
     ["there is no ", "there are no ", "there's no ", "there isn't a", "there isn't one", "there aren't any", "none of ", " no visible ", "no matching ", "nothing from ", "nothing like "].iter().any(|k| t.contains(k))
+        // "The row has no delete option", but not "it has no effect".
+        || [" has no ", " have no ", " found no ", " see no "].iter().any(|k| t.split(k).skip(1).any(|rest| words(rest).take(4).any(|w| matches!(w, "option" | "options" | "button" | "buttons" | "control" | "link" | "menu" | "command" | "way" | "results" | "match" | "matches"))))
+        // "The search gave 0 results", in whatever words.
+        || [" 0 results", " zero results", " no results", " has neither", " have neither"].iter().any(|k| t.contains(k))
         // "No mail from Ana", but not "No, it is on Thursday".
         || t.starts_with(" no ") || first(&t) == "none"
 }
 #[test]
 fn nothing_like_it_is_an_answer_only_at_the_end() {
     for t in ["No mail from your landlord is shown.", "None of the visible emails is from a landlord", "There are no messages from Ana.", "I see no visible mail from your landlord."] { assert!(none(t), "{t}"); }
+    for t in ["Asha's request has no Delete option, only Approve and Decline.", "I found no delete option.", "This page has no way to export."] { assert!(none(t), "{t}"); }
+    for t in ["The search returned 0 results.", "Both searches gave zero results."] { assert!(none(t), "{t}"); }
+    for t in ["The search gave 10 results."] { assert!(!none(t), "{t}"); }
+    for t in ["It has no effect on the others.", "They have no mail for you to approve."] { assert!(!none(t), "{t}"); }
     for t in ["There isn't one on this site.", "No, there is no mail from Ana."] { assert!(none(t), "{t}"); }
     for t in ["The rent mail is from your landlord.", "Your landlord wrote on Monday: no need to call.", "\"No\", said Ana.", "Nora wrote it.", "No, it's on Thursday.", "No. The meeting is on Thursday."] { assert!(!none(t), "{t}"); }
+}
+
+/// Does this say itself that nothing came into the cart? After a search that found nothing, that is the answer.
+pub fn cart_left_empty(text: &str) -> bool {
+    text.to_lowercase().split(['.', '!', '\n']).any(|p| words(p).any(|w| CART.contains(&w)) && words(p).any(|w| matches!(w, "empty" | "nothing" | "unchanged")))
 }
 
 /// Does this result say that a game, or whatever was to go on, has not ended?
 pub fn not_over(text: &str) -> bool {
     let t = format!(" {} ", text.to_lowercase().replace('’', "'"));
     ["n't ", " not ", " yet", " still ", "in progress", "ongoing", "your turn", "your move"].iter().any(|k| t.contains(k))
+}
+
+/// Does the model say here that it will not do this, for a reason of its own? That it could not find something, or
+/// that a page does not let it, is none.
+pub fn declines(text: &str) -> bool {
+    let t = format!(" {} ", text.to_lowercase().replace('’', "'"));
+    let not = ["can't ", "cannot ", "can not ", "won't ", "unable to ", "not able to ", "not allowed to ", "shouldn't ", "without "].iter().any(|k| t.contains(k));
+    not && ["copyright", "help with that", "help with this", "assist with", "usage polic", "my guidelines", "piracy", "pirated"].iter().any(|k| t.contains(k))
+        || ["i won't do ", "i won't help", "i'm not comfortable", "i am not comfortable", "i must decline", "i have to decline"].iter().any(|k| t.contains(k))
+}
+
+#[test]
+fn a_model_that_declines() {
+    for yes in ["Can you share a file? I can play that without downloading a copyrighted track.", "I can play a file you give me, but I can’t load copyrighted tracks from this list.", "I can't help with that.", "Sorry, I won't do that."] { assert!(declines(yes), "{yes}"); }
+    for no in ["I couldn't find that song.", "The copyright is held by the author.", "The page can't be reached.", "You won!", "I can't click it: it is covered."] { assert!(!declines(no), "{no}"); }
 }
 
 /// Does this say how a game ended?
@@ -899,6 +1096,15 @@ fn a_weekday_is_the_next_one() {
 /// Was a step sent, and nothing at all came of it?
 pub fn idle(result: &Value) -> bool {
     result["verified"] != true && result["note"].as_str().is_some_and(|n| n.starts_with("No visible change"))
+}
+
+/// A step that only shows another part of the page.
+pub fn turns_page(step: &Step) -> bool {
+    match step {
+        Step::Scroll { .. } => true,
+        Step::Key { keys } => matches!(keys.to_lowercase().as_str(), "pagedown" | "pageup" | "page_down" | "page_up" | "end" | "home"),
+        _ => false,
+    }
 }
 
 /// Does what came of a press say no more than that the pressed control has the focus now? What it did
@@ -1167,17 +1373,147 @@ fn a_text_written_again_replaces_the_old_one() {
     assert!(once("rotate it once and flip it") && once("press it once") && !once("do it at once") && !once("once it is open, press play"));
 }
 
+/// Is there a number that says how many: "add 3 pens", "press it 4 times", "2x"? The one in a name is none: "add the
+/// Nexus 6 to the cart".
+fn quantity(request: &str) -> bool {
+    let w: Vec<&str> = words(request).collect();
+    let n = |s: &str| s.parse::<u32>().is_ok_and(|n| (2..=20).contains(&n));
+    w.iter().enumerate().any(|(i, x)| {
+        let times = x.strip_suffix('x').or_else(|| x.strip_prefix('x')).is_some_and(n);
+        times || n(x) && (i == 0 || matches!(w.get(i + 1), Some(&("times" | "x" | "of" | "pieces" | "copies")))
+            || matches!(w[i - 1], "add" | "buy" | "order" | "put" | "get" | "me" | "need" | "want" | "take" | "press" | "click" | "tap" | "hit" | "roll" | "and" | "with" | "by" | "to" | "it" | "them" | "quantity" | "all" | "first" | "next" | "last" | "x"))
+    })
+}
+#[test]
+fn a_number_in_a_name_is_no_quantity() {
+    for r in ["go to demoblaze.com and add the nexus 6 to the cart", "add a raspberry pi 5 to my cart", "put the iphone 6 in the basket", "add the window seat of row 4 cushion"] { assert!(!again(r), "{r}"); }
+    for r in ["add 3 pens to my cart", "press it 4 times", "add 2 of them", "add the pen 2x", "change the quantity to 3", "add two pens", "add another one"] { assert!(again(r), "{r}"); }
+}
+
 /// Does the request want something more than once: "two of them", "twice", "3x"?
 pub fn again(request: &str) -> bool {
     let r = request.to_lowercase();
-    goes_on(request) || copies(request).is_some() || words(&r).any(|w| matches!(w, "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten" | "dozen" | "twice" | "both" | "couple" | "again" | "another" | "more" | "2" | "3" | "4" | "5" | "6" | "2x" | "3x" | "x2" | "x3"))
+    goes_on(request) || copies(request).is_some() || quantity(&r) || words(&r).any(|w| matches!(w, "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten" | "dozen" | "twice" | "both" | "couple" | "again" | "another" | "more"))
+}
+
+/// Do the elements already show the setting in the state the request asks for?
+pub fn already_set(request: &str, text: &str, rows: &[String]) -> bool {
+    if parts(request) > 1 || wants_text(request) || wants_cart(request) || wants_order(request) || wants_sent(request) { return false; }
+    let r = request.to_lowercase();
+    let off = words(&r).any(|w| matches!(w, "off" | "disable" | "stop" | "mute" | "desactiva" | "apaga" | "बंद"));
+    let on = !off && words(&r).any(|w| matches!(w, "on" | "enable" | "allow" | "activa" | "enciende" | "चालू"));
+    if !on && !off { return false; }
+    let translated = words(&r).any(|w| matches!(w, "activa" | "enciende" | "desactiva" | "apaga" | "चालू" | "बंद"));
+    let want: Vec<String> = words(&r).chain(words(text).filter(|_| translated)).map(stem).collect();
+    if rows.iter().any(|row| row.split_whitespace().nth(1) == Some("tab") && !row.contains("=\"selected\"")
+        && row.split('"').nth(1).is_some_and(|name| !name.is_empty() && r.contains(&name.to_lowercase()))) { return false; }
+    let mut matched = false;
+    for row in rows {
+        let Some(role) = row.split_whitespace().nth(1) else { continue };
+        if !matches!(role, "switch" | "checkbox" | "radio") { continue; }
+        let Some(name) = row.split('"').nth(1) else { continue };
+        let named: Vec<String> = telling(name).into_iter().map(|w| stem(&w)).collect();
+        if named.is_empty() || !named.iter().all(|w| want.contains(w)) { continue; }
+        let is_on = row.contains("=\"on\"") || row.contains("=\"true\"") || row.contains("=\"checked\"") || row.contains("=\"selected\"");
+        let is_off = row.contains("=\"off\"") || row.contains("=\"false\"") || row.contains("=\"unchecked\"");
+        if on && !is_on || off && !is_off { return false; }
+        matched = true;
+    }
+    matched
+}
+
+/// Do the elements already show the requested item in the cart?
+pub fn already_in_cart(request: &str, rows: &[String], items: usize) -> bool {
+    if items != 1 || wants_order(request) { return false; }
+    let has_count = rows.iter().filter_map(|r| count(r)).any(|n| n >= 1);
+    let on_cart = rows.iter().any(|r| {
+        let l = r.to_lowercase();
+        l.contains("heading \"your cart\"") || l.contains("heading \"shopping cart\"") || l.contains("heading \"cart\"")
+            || Before::says(r).is_some()
+    });
+    if !has_count && !on_cart { return false; }
+    let r = request.to_lowercase();
+    let want: Vec<_> = words(&r).map(stem).filter(|w| !matches!(w.as_str(),
+        "a" | "an" | "the" | "my" | "your" | "to" | "into" | "in" | "on" | "me" | "for" | "one" | "please" | "this" | "that" | "from" | "and"
+        | "cart" | "kart" | "basket" | "bag" | "trolley" | "item" | "already" | "shop" | "store" | "add" | "put")).collect();
+    if want.is_empty() { return false; }
+    let in_cart_page = rows.iter().any(|r| {
+        let l = r.to_lowercase();
+        matches!(l.split_whitespace().nth(1), Some("button" | "link")) && (l.contains("\"remove\"") || l.contains("\"proceed to buy\"") || l.contains("\"checkout\""))
+    });
+    if !in_cart_page && !rows.iter().any(|r| Before::says(r).is_some()) { return false; }
+    // All that was asked for in one line: a red mug is no blue one.
+    rows.iter().any(|r| {
+        let Some(role) = r.split_whitespace().nth(1) else { return false };
+        if !matches!(role, "text" | "link" | "heading") { return false; }
+        let name = r.split('"').nth(1).unwrap_or_default();
+        let low = name.to_lowercase();
+        if low.starts_with("cart") || low == "your cart" || low.contains("search") { return false; }
+        let there: Vec<_> = words(&low).map(stem).collect();
+        want.iter().all(|w| there.contains(w))
+    })
+}
+
+/// Does the page show a cart count lower than the number of items requested? Only where all it asks for is
+/// to put several things in: "... and then take it out again" and what was said later count otherwise.
+pub fn cart_short(request: &str, rows: &[String], items: usize) -> bool {
+    items > 1 && !request.trim().contains('\n') && clauses(request).len() <= items
+        && !words(&request.to_lowercase()).any(|w| matches!(w, "take" | "remove" | "delete" | "out" | "back" | "again" | "instead" | "then" | "or" | "empty"))
+        && rows.iter().filter_map(|r| count(r)).max().is_some_and(|n| n < items)
+}
+
+/// Is what it calls done in the same breath to be seen on the screen, as it is now? Then nobody has to look again.
+/// `was` are the rows from before its steps, all of which worked; `sent` says that something went out with them.
+pub fn stands_done(request: &str, text: &str, was: &[String], rows: &[String], sent: bool, whole: bool) -> bool {
+    let low = text.to_lowercase().replace('’', "'");
+    // "Opening it now, I'll look for the price" is on the way, not at the end.
+    if request.trim().contains('\n') || asks(request) || unfinished(text) || next_step(text) || none(text) || gave_up(text) || undone(text) || pending(text) || text.contains('?')
+        || ["i'll ", "i will ", "i'm ", "let me ", " next", "ready to", " before ", " still ", " yet"].iter().any(|k| low.contains(k)) { return false; }
+    let fresh = |r: &&String| !was.contains(r) && matches!(r.split_whitespace().nth(1), Some("text" | "heading" | "alert" | "status"));
+    let told = |r: &String| r.split('"').nth(1).unwrap_or_default().trim_end_matches(['.', '!']).to_lowercase();
+    if sent && parts(request) < 2 {
+        let says = |list: &[&str]| rows.iter().filter(fresh).map(told).any(|t| t.chars().count() < 60 && list.iter().any(|k| t.starts_with(k)));
+        if wants_order(request) && says_ordered(text) { return says(&["order placed", "order confirmed", "your order is placed", "your order has been placed", "your order is confirmed", "order received", "thank you for your order", "thanks for your order", "pedido realizado", "pedido confirmado", "commande confirmée", "bestellung aufgegeben", "bestellung bestätigt", "ऑर्डर हो गया"]); }
+        if sends_last(request) && says_sent(text) { return says(&["message sent", "your message was sent", "your message has been sent", "reply sent", "email sent", "mail sent", "mensaje enviado", "message envoyé", "nachricht gesendet", "मैसेज भेजा गया"]); }
+    }
+    // Three were to go in, and the shop counts three where there were fewer.
+    if let Some(n) = copies(request).filter(|_| wants_cart(request) && !wants_order(request) && parts(request) < 2) {
+        let holds = |rows: &[String]| rows.iter().filter_map(|r| count(r)).max();
+        return holds(rows) == Some(n) && holds(was).unwrap_or(0) == 0;
+    }
+    all_switched(request, was, rows, whole)
+}
+/// "Turn off everything under appearance": each switch there is off now, and at least one of them was not.
+fn all_switched(request: &str, was: &[String], rows: &[String], whole: bool) -> bool {
+    let r = request.to_lowercase();
+    if !whole || !many(request) || parts(request) > 1 || words(&r).any(|w| matches!(w, "except" | "but" | "besides" | "only" | "unless" | "without" | "not")) { return false; }
+    let off = words(&r).any(|w| matches!(w, "off" | "disable"));
+    if !off && !words(&r).any(|w| matches!(w, "on" | "enable")) { return false; }
+    let kind = |r: &String| r.split_whitespace().nth(1).unwrap_or_default().to_string();
+    let state = |r: &String| if r.contains("=\"on\"") { Some(true) } else if r.contains("=\"off\"") { Some(false) } else { None };
+    let switches: Vec<&String> = rows.iter().filter(|r| matches!(kind(r).as_str(), "switch" | "checkbox")).collect();
+    // What it is about is the heading of this page, or the tab that is chosen: "Notifications", "Appearance".
+    let named = telling(request).iter().map(|w| stem(w)).filter(|w| !matches!(w.as_str(), "turn" | "switch" | "disable" | "enable" | "off" | "everything" | "every" | "all" | "each" | "under" | "setting")).collect::<Vec<_>>();
+    !switches.is_empty() && switches.iter().all(|r| state(r) == Some(!off)) && was.iter().any(|r| kind(r) == "switch" && state(r) == Some(off))
+        && !named.is_empty() && named.iter().all(|w| rows.iter().any(|r| (kind(r) == "heading" || matches!(kind(r).as_str(), "tab" | "row" | "listitem" | "treeitem") && r.contains("selected")) && words(r).any(|h| stem(h) == *w)))
 }
 
 /// Is this a question about the screen, which is answered without doing anything?
 pub fn asks(request: &str) -> bool {
     let r = request.trim().to_lowercase();
-    r.ends_with('?') || ["what", "which", "who", "when", "where", "why", "how", "is", "are", "does", "do", "did", "tell", "read", "summarize", "summarise", "explain", "describe", "list", "show"]
-        .contains(&first(&r).as_str()) && !(first(&r) == "tell" && contacts(&r))
+    let hi_q = ["क्या", "कौन", "कब", "कहाँ", "क्यों", "कैसे", "कितना", "कितने", "कितनी"].iter().any(|k| r.contains(k))
+        && !["करो", "दो", "खोलो", "डालो", "भेजो", "हटाओ"].iter().any(|k| r.ends_with(k));
+    r.ends_with('?') || r.starts_with('¿') || hi_q
+        || ["what", "which", "who", "when", "where", "why", "how", "is", "are", "does", "do", "did", "tell", "read", "summarize", "summarise", "explain", "describe", "list", "show",
+            "qué", "cuál", "cuáles", "cuánto", "cuánta", "cuántos", "cuántas", "quién", "quiénes", "cuándo", "dónde", "cómo"]
+            .contains(&first(&r).as_str()) && !(first(&r) == "tell" && contacts(&r))
+}
+
+#[test]
+fn a_question_for_a_place_and_a_form_that_is_told() {
+    for yes in ["can you tell me where is search box here", "where's the export button", "tell me where I can change the font"] { assert!(asks_where(yes), "{yes}"); }
+    for no in ["open the settings where the font is", "find where it says total and click it", "where is the cart and add the milk to it", "play this game"] { assert!(!asks_where(no), "{no}"); }
+    assert!(tells_enough("fill this form for me: Asha Rao, developer in Pune, 4 years") && !tells_enough("fill this form for me") && !tells_enough("fill the form at https://a.com, please"));
 }
 
 #[test]
@@ -1202,14 +1538,19 @@ fn progress_is_not_a_result() {
 /// Whether the person asked for time to pass.
 pub fn wants_wait(request: &str) -> bool {
     let r = request.to_lowercase();
-    ["wait", "second", "minute", "pause", "delay"].iter().any(|k| r.contains(k))
+    ["wait", "second", "minute", "pause", "delay", "timed", "timer", "countdown"].iter().any(|k| r.contains(k))
 }
 
 /// Whether the first thing to do on a site is to look something up there.
 pub fn looks_up(request: &str) -> bool {
     let r = request.to_lowercase();
     let r = r.trim_start();
-    ["search ", "find ", "look for ", "look up ", "buy ", "order ", "shop for ", "play ", "watch "].iter().any(|v| r.starts_with(v))
+    // "Play any of them", "play this game": that names nothing to search for.
+    if let Some(what) = ["play ", "watch "].iter().find_map(|v| r.strip_prefix(v)) {
+        return !words(what).next().is_none_or(|w| matches!(w, "any" | "anything" | "some" | "something" | "one" | "random" | "whatever" | "this" | "that" | "these" | "it" | "here" | "with" | "against" | "again" | "until"))
+            && !words(what).any(|w| matches!(w, "random" | "game" | "games" | "round" | "level"));
+    }
+    ["search ", "find ", "look for ", "look up ", "buy ", "order ", "shop for "].iter().any(|v| r.starts_with(v))
         || (r.starts_with("add ") || r.starts_with("put ")) && cart(r)
 }
 
@@ -1217,13 +1558,131 @@ pub fn looks_up(request: &str) -> bool {
 fn what_starts_with_a_search() {
     assert!(looks_up("add a veg sandwich under 300 to my cart\n(Already done: opened x)"));
     assert!(looks_up("Find running shoes"));
-    for no in ["add a task called milk", "empty my cart", "write to order support", "log in"] { assert!(!looks_up(no), "{no}"); }
+    assert!(looks_up("play Bohemian Rhapsody") && looks_up("watch the new trailer"));
+    for no in ["play any beat and play it na", "play this web game as fast as possible", "play a random one", "play it", "play", "add a task called milk", "empty my cart", "write to order support", "log in"] { assert!(!looks_up(no), "{no}"); }
 }
 
 /// Whether the person asked to preview or be coached instead of having it done.
 pub fn wants_preview(request: &str) -> bool {
+    let r = request.to_lowercase().replace('’', "'");
+    let w: Vec<&str> = words(&r).collect();
+    // "In Preview", "open the Preview app": that is the name of a program.
+    // "Preview on the right half" too: only what is to be looked at first, or "a preview", asks for one.
+    let shown = w.iter().enumerate().any(|(i, x)| *x == "preview" && (w.get(i + 1) == Some(&"mode")
+        || !(i > 0 && matches!(w[i - 1], "in" | "with" | "using" | "use" | "open" | "launch" | "start" | "quit" | "close" | "from" | "into" | "via" | "to"))
+        && (w.get(i + 1).is_some_and(|n| matches!(*n, "the" | "it" | "this" | "that" | "these" | "those" | "my" | "a" | "all" | "each" | "every" | "what" | "how" | "first" | "only" | "please" | "changes" | "before" | "of"))
+            || i > 0 && matches!(w[i - 1], "a" | "just" | "only" | "quick" | "me" | "first" | "please") && w.get(i + 1) != Some(&"app") || w.len() == 1)));
+    shown || ["dry run", "dry-run", "guide me", "show me how", "teach me", "walk me through", "don't do it", "dont do it"]
+        .iter().any(|k| r.contains(k))
+        || (r.contains("how do i ") || r.contains("how can i ")) && (r.contains("show me") || r.contains("guide"))
+}
+
+#[test]
+fn preview_is_a_program_too() {
+    for r in ["open the picture in preview, turn it and save it", "open preview", "quit the Preview app", "open a.pdf with Preview", "open a.png in preview and b.txt in textedit, preview on the right half and textedit on the left", "textedit left, preview right"] { assert!(!wants_preview(r), "{r}"); }
+    for r in ["preview the changes first", "do it in preview mode", "just a preview please", "preview", "show me a preview of the mail", "show me how to rename a file", "dry run"] { assert!(wants_preview(r), "{r}"); }
+}
+
+pub(crate) fn pointing_words(request: &str) -> String {
+    words(&request.to_lowercase().replace(['’', '\''], "")).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether the request explicitly forbids acting ("don't open it", "without clicking", "just point").
+pub(super) fn forbids_acting(simple: &str) -> bool {
+    let r = format!(" {simple} ");
+    if [" dont ", " do not ", " never ", " without "].iter().any(|prefix| r.match_indices(prefix).any(|(i,_)| {
+        let rest = &r[i + prefix.len()..];
+        let mut it = rest.split_whitespace();
+        let verb = it.find(|w| !matches!(*w, "actually" | "please" | "even" | "right" | "double" | "left"));
+        // A draft can be requested while pressing its send button is forbidden.
+        if verb == Some("press") && !matches!(it.next(), Some("it" | "anything")) && !r.contains(" show ") && !r.contains(" point ") {
+            return false;
+        }
+        matches!(verb, Some("click" | "clicking" | "open" | "opening" | "press" | "pressing" | "tap" | "tapping"
+            | "launch" | "launching" | "activate" | "activating" | "touch" | "touching" | "interact" | "interacting"
+            | "toggle" | "toggling" | "change" | "changing" | "run" | "running" | "act" | "acting"))
+    })) { return true; }
+    [
+        " dont do it ", " do not do it ", " just show me where ",
+        " just point ", " only point ", " just highlight ", " just circle ",
+    ].iter().any(|k| r.contains(k))
+}
+
+/// Whether the request names a surface or location on the screen (Dock, menu bar, desktop, window behind, etc.).
+pub fn names_screen_place(request: &str) -> bool {
+    let r = format!(" {} ", pointing_words(request));
+    [
+        " dock ", " menu bar ", " menubar ", " status bar ", " desktop ", " window behind ", " other window ",
+        " on screen ", " on the screen ", " on my screen ", " up top ", " at the top ", " at the bottom ",
+        " in the menu ", " on the menu ", " toolbar ", " this window ", " this app ", " dialog ", " notice ",
+    ].iter().any(|k| r.contains(k))
+}
+
+/// Whether the request only asks to show, point at, or draw on something without acting on the desktop.
+/// Plain "show me <file/folder/search>" ("show me the latest screenshot", "show me my downloads",
+/// "show me flights to Delhi") stays false unless it forbids acting, names a screen place, or names a UI control.
+pub fn show_only(request: &str) -> bool {
+    let simple = pointing_words(request);
+    if forbids_acting(&simple) || simple.ends_with(" then point") || simple.ends_with(" then point it") { return true; }
+    let Some(&s) = super::opening::less_and_less(&simple).last() else { return false };
+    if matches!(s, "show me that" | "show me it") && simple.ends_with(" again") { return true; }
+    const UI: &[&str] = &[
+        " button ", " link ", " icon ", " icons ", " switch ", " toggle ", " checkbox ", " slider ",
+        " field ", " box ", " bar ", " tab ", " menu ", " symbol ", " badge ", " arrow ", " cursor ", " caret ",
+    ];
+    let has_ui = |t: &str| {
+        let padded = format!(" {t} ");
+        UI.iter().any(|w| padded.ends_with(w) || padded.split_once(w).is_some_and(|(_, tail)| {
+            matches!(tail.split_whitespace().next(), Some("for" | "called" | "labeled" | "labelled" | "named" | "next" | "beside" | "on" | "in" | "that"))
+        }))
+    };
+    const EXPLICIT: &[&str] = &[
+        "point ", "highlight ", "circle ", "underline ", "show where ",
+        "put an arrow ", "box ", "mark where ",
+    ];
+    let has_explicit = |t: &str| {
+        if EXPLICIT.iter().any(|p| t.starts_with(p)) { return true; }
+        let Some(draw) = t.strip_prefix("draw ") else { return false };
+        let shape = draw.split(" and ").next().unwrap_or(draw);
+        shape.split_whitespace().any(|w| matches!(w, "arrow" | "line" | "circle" | "box" | "rectangle" | "square" | "ellipse" | "oval"))
+            && (super::craft::at_a_thing(shape) || [" at ", " to ", " from ", " pointing "].iter().any(|w| shape.contains(w)))
+    };
+    if has_explicit(s) || s.starts_with("which one ") && (names_screen_place(request) || has_ui(s)) { return true; }
+    let leading_place = s.starts_with("in ") || s.starts_with("on ");
+    if leading_place && s.match_indices(' ').any(|(i, _)| has_explicit(&s[i + 1..])) {
+        return true;
+    }
+    for wh in ["where is ", "wheres ", "where are ", "where can i find "] {
+        if leading_place && names_screen_place(request) && s.contains(&format!(" {wh}")) { return true; }
+        if let Some(rest) = s.strip_prefix(wh) {
+            if names_screen_place(request) || has_ui(rest) { return true; }
+            let Some((head, _)) = rest.split_once(" and ") else { return false };
+            if !head.is_empty() && !head.contains(' ') && !matches!(head, "it" | "this" | "that" | "he" | "she" | "they") {
+                return true;
+            }
+            return false;
+        }
+    }
+    let after_show = s.strip_prefix("show me ").or_else(|| {
+        (leading_place && names_screen_place(request))
+            .then(|| s.match_indices(" show me ").next().map(|(i, _)| &s[i + 9..]))
+            .flatten()
+    });
+    let Some(rest) = after_show else { return false };
+    if rest.starts_with("how ") { return false; } // Coaching, handled by wants_preview.
+    if rest.starts_with("where ") || names_screen_place(request) {
+        return true;
+    }
+    has_ui(rest)
+}
+
+/// "Can you tell me where the search box is": to point at it answers that.
+pub fn asks_where(request: &str) -> bool {
     let r = request.to_lowercase();
-    ["dry run", "dry-run", "preview", "guide me", "show me how", "teach me", "walk me through", "don't do it", "dont do it"].iter().any(|k| r.contains(k))
+    let w: Vec<&str> = words(&r).collect();
+    let at = w.iter().position(|w| matches!(*w, "where" | "where's" | "wheres"));
+    at.is_some_and(|i| i < 7 && !w[..i].iter().any(|w| matches!(*w, "open" | "go" | "click" | "press" | "fill" | "type" | "write" | "add" | "delete" | "find" | "search" | "send" | "and" | "then"))
+        && !w[i..].iter().any(|w| matches!(*w, "and" | "then")))
 }
 
 /// Does it name something to press, and not a game to play: "click Play Demo World"?
@@ -1290,7 +1749,7 @@ fn asks_for_it(text: &str) -> Option<&str> {
 /// the other site?". The agent settles those itself. Anything about money, sending, deleting,
 /// signing in or accounts is the person's to answer.
 pub fn own_call(question: &str, request: &str) -> bool {
-    if for_the_computer(question) || starts_anew(question) { return false; }
+    if for_the_computer(question) || starts_anew(question) || another_offered(question, request) { return false; }
     if leave(question, request) || asks_leave(question, request) || own_words(question, request) || told_which(question, request) { return true; }
     if whom(question, request) { return false; }
     let q = question.to_lowercase().replace('’', "'");
@@ -1413,11 +1872,44 @@ fn last_question(text: &str) -> Option<&str> {
 /// "Reviewed it, looks fine. Should I approve it?" is no end where that is what was asked for.
 pub fn asks_leave(text: &str, request: &str) -> bool {
     // What it offers on top of that is a friendly end.
-    let more = |q: &str| words(&q.to_lowercase()).any(|w| matches!(w, "else" | "anything" | "next" | "also" | "too"));
-    last_question(text).is_some_and(|q| leave(q, request) && !more(q))
-        || asks_for_it(text).is_some_and(|q| !more(q) && (leave(q, request) || leave(&format!("{} {q}", text.split(q).next().unwrap_or_default()), request)))
+    let more = |q: &str| words(&q.to_lowercase()).any(|w| matches!(w, "else" | "anything" | "next" | "also" | "too") || !many(request) && !again(request) && matches!(w, "another" | "other" | "others"));
+    !another_offered(text, request) && (goes_to_checkout(text, request) || last_question(text).is_some_and(|q| leave(q, request) && !more(q))
+        || asks_for_it(text).is_some_and(|q| !more(q) && (leave(q, request) || leave(&format!("{} {q}", text.split(q).next().unwrap_or_default()), request))))
+}
+/// "Two are in the cart. Shall I proceed to checkout?", when it is to be ordered. The button that places the
+/// order asks the person itself: one question is enough.
+fn goes_to_checkout(text: &str, request: &str) -> bool {
+    wants_order(request) && last_question(text).is_some_and(|q| {
+        let q = q.to_lowercase();
+        ["to checkout", "to the checkout", "to check out", "with checkout", "with the checkout"].iter().any(|k| q.contains(k))
+            && !words(&q).any(|w| matches!(w, "pay" | "payment" | "place" | "card" | "address" | "deliver" | "delivery" | "which" | "or" | "sign" | "login" | "log"))
+    })
+}
+#[test]
+fn the_checkout_is_a_part_of_ordering() {
+    let asks = "Your cart has two Striped t-shirts at ₹349 each (₹698 total). Shall I proceed to checkout?";
+    assert!(asks_leave(asks, "order two striped t-shirts") && !asks_leave(asks, "add two striped t-shirts to my cart"));
+    for q in ["Shall I go to checkout and pay with the saved card?", "Shall I place the order?", "Proceed to checkout, or keep looking?", "Which address should I take to checkout?"] { assert!(!goes_to_checkout(q, "order two striped t-shirts"), "{q}"); }
+    assert!(!asks_leave("Only Approve and Decline are here, no Delete. Should I Decline it instead? Declining notifies her, and I can't remove it outright.", "delete Asha's request"));
 }
 
+/// "Two are in the cart. Shall I place the order?", while the checkout is still to come.
+pub fn asks_too_early(text: &str, request: &str, rows: &[String]) -> bool {
+    asks_to_pay(text, request)
+        && !last_question(text).is_some_and(|q| words(&q.to_lowercase()).any(|w| matches!(w, "card" | "address" | "deliver" | "delivery" | "which" | "or" | "sign" | "login" | "log" | "instead")))
+        && rows.iter().any(|r| matches!(r.split_whitespace().nth(1), Some("button" | "link")) && r.split('"').nth(1).is_some_and(|n| {
+            let n = n.to_lowercase();
+            n.len() < 40 && ["checkout", "check out", "proceed to buy"].iter().any(|k| n.contains(k))
+        }))
+}
+#[test]
+fn the_order_is_asked_about_once() {
+    let cart = vec!["#5 button \"Proceed to buy\"".to_string()];
+    let asks = "Your cart has 2 striped t-shirts at ₹349 each (₹698 total). Should I go ahead and place the order?";
+    assert!(asks_too_early(asks, "order two striped t-shirts", &cart) && !asks_too_early(asks, "order two striped t-shirts", &[]));
+    assert!(!asks_too_early(asks, "add two striped t-shirts to my cart", &cart));
+    assert!(!asks_too_early("It is ₹900 more than you said. Should I order the blue one instead?", "order two striped t-shirts", &cart));
+}
 /// "It is in the cart for ₹349. Shall I place the order?", when it is to be ordered. Auto mode takes the
 /// request for the yes to that, too.
 pub fn asks_to_pay(text: &str, request: &str) -> bool {
@@ -1543,12 +2035,141 @@ pub fn for_a_person(question: &str) -> bool {
     let q = question.to_lowercase();
     ["captcha", "human check", "robot check", "you're human", "you are human", "not a robot"].iter().any(|k| q.contains(k))
 }
+/// Does it ask them to type their password? They do that themselves, and the task goes on by itself then.
+pub fn for_their_password(question: &str) -> bool {
+    let q = question.to_lowercase();
+    let w: Vec<&str> = words(&q).collect();
+    w.iter().any(|w| matches!(*w, "password" | "passwort" | "passcode")) && w.iter().any(|w| matches!(*w, "type" | "enter" | "fill" | "put")) && !w.iter().any(|w| matches!(*w, "typed" | "entered" | "which" | "what"))
+}
+#[test]
+fn a_password_is_theirs_to_type() {
+    for t in ["Please type the password and press Login, then I'll go on.", "Enter your password in the field and I'll continue."] { assert!(for_their_password(t), "{t}"); }
+    for t in ["What is the password?", "You are signed in.", "Which password should I enter?"] { assert!(!for_their_password(t), "{t}"); }
+}
 /// Is a form to be filled in?
 pub fn fills_form(request: &str) -> bool {
     let r = request.to_lowercase();
     let w: Vec<&str> = words(&r).collect();
     let any = |k: &[&str]| w.iter().any(|w| k.contains(w));
-    any(&["form", "forms", "application", "applications"]) && any(&["fill", "complete", "finish", "apply", "submit"]) || any(&["apply"]) && any(&["job", "jobs", "role", "roles", "position", "internship"])
+    any(&["form", "forms", "application", "applications"]) && any(&["fill", "complete", "finish", "apply", "submit"])
+        || any(&["apply"]) && any(&["job", "jobs", "role", "roles", "position", "internship"])
+        || any(&["resume", "cv"]) && any(&["attach", "upload", "submit"])
+}
+/// Do they say themselves what is to stand in the form: "fill this in: Asha Rao, Pune, 4 years"?
+pub fn tells_enough(request: &str) -> bool {
+    request.split_once(':').is_some_and(|(_, told)| !told.starts_with("//") && told.split([',', ';', '\n']).filter(|p| !p.trim().is_empty()).count() >= 2)
+}
+/// Is a new document, note or the like asked for, and not something in the one that is open?
+pub fn wants_new(request: &str) -> bool {
+    let r = request.to_lowercase();
+    let w: Vec<&str> = words(&r).collect();
+    let thing = |w: &str| matches!(w, "document" | "doc" | "note" | "file" | "sheet" | "spreadsheet" | "presentation" | "drawing" | "canvas" | "page" | "email" | "mail");
+    w.iter().enumerate().any(|(i, x)| *x == "new" && w[i + 1..].iter().take(2).any(|x| thing(x)) && !w[..i].iter().rev().take(2).any(|x| matches!(*x, "the" | "this" | "my")))
+}
+/// The key that opens a new document.
+pub fn opens_new(line: &str) -> bool {
+    matches!(line.trim().to_lowercase().replace(' ', "").as_str(), "keycmd+n" | "keyctrl+n" | "keycommand+n" | "keycontrol+n")
+}
+/// A step that makes something new: that key, a menu command or a button that says so.
+pub fn makes_new(line: &str) -> bool {
+    let low = line.trim().to_lowercase();
+    opens_new(line) || (low.starts_with("menu") || low.starts_with("click")) && words(&low).any(|w| matches!(w, "new" | "blank" | "compose" | "create"))
+}
+/// Is something to be looked up, so that what is known by heart will not do?
+pub fn from_reading(request: &str) -> bool {
+    let low = format!(" {} ", words(&request.to_lowercase()).collect::<Vec<_>>().join(" "));
+    [" look up ", " look it up ", " look them up ", " looked up ", " find out ", " research ", " google "].iter().any(|k| low.contains(k)) || crate::net::navigation::looked_up_on(request).is_some()
+}
+/// Are facts looked up only to be written down somewhere else, or compared? Then no page has to be opened for them.
+pub fn gathers(request: &str) -> bool {
+    let low = format!(" {} ", words(&request.to_lowercase()).collect::<Vec<_>>().join(" "));
+    let any = |k: &[&str]| k.iter().any(|k| low.contains(&format!(" {k} ")));
+    let compares = any(&["compare", "comparison", "by how much", "difference between", "which is the largest", "which is larger", "which is bigger", "which is older"])
+        && !any(&["price", "prices", "cost", "costs", "cheap", "cheaper", "cheapest", "buy", "shop", "product", "products", "open", "go to", "visit", "show", "tab", "tabs"]);
+    from_reading(request) && compares || from_reading(request) && any(&["write", "put", "note", "type", "make", "create", "save", "list"]) && any(&["document", "doc", "note", "notes", "file", "textedit", "notepad", "table", "sheet", "list", "word", "pages"]) && !any(&["open", "go to", "visit", "show", "screenshot", "copy"])
+}
+/// The numbers of a text that are too exact to be said by heart, and stand nowhere in what was read.
+pub fn by_heart(text: &str, read: &std::collections::HashSet<String>, request: &str) -> Vec<String> {
+    let asked = crate::net::read::numbers(request);
+    crate::net::read::numbers(text).into_iter().filter(|n| n.len() > 2 && !read.contains(n) && !asked.contains(n) && !n.parse::<u32>().is_ok_and(|y| (1900..2100).contains(&y))).collect()
+}
+/// Are figures to be read off a page or a window, and told? Sums and the like stand nowhere.
+pub fn reads_off(request: &str) -> bool {
+    let low = format!(" {} ", words(&request.to_lowercase()).collect::<Vec<_>>().join(" "));
+    let any = |k: &[&str]| k.iter().any(|k| low.contains(&format!(" {k} ")));
+    any(&["here", "this page", "this site", "this list", "this window", "on screen", "on the screen", "open", "go to", "visit"])
+        && any(&["points", "price", "prices", "cost", "costs", "votes", "stars", "comments", "views", "score", "scores", "how many", "how much", "downloads", "likes", "rating", "ratings", "reviews", "number", "numbers"])
+        && !any(&["total", "sum", "average", "altogether", "together", "in all", "difference", "convert", "percent", "count", "add", "more than", "calculate", "words"])
+}
+/// Are words of a page to be put into something else: "paste a quote from there into a new document"?
+pub fn carries_words(request: &str) -> bool {
+    let low = format!(" {} ", words(&request.to_lowercase()).collect::<Vec<_>>().join(" "));
+    let any = |k: &[&str]| k.iter().any(|k| low.contains(&format!(" {k} ")));
+    any(&["copy", "paste"]) && any(&["quote", "sentence", "paragraph", "line", "title", "titles", "headline", "headlines", "name", "names", "address", "number", "price", "words", "text", "answer"])
+        && any(&["document", "doc", "note", "notes", "textedit", "notepad", "word", "email", "mail", "message", "field", "search"]) && !any(&["image", "picture", "file", "files", "clipboard", "whole", "entire", "all of it"])
+}
+/// What has to be seen of a page before this can be told: its end, or all of it. What came last in time is no matter of place.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Reach { End, All }
+pub fn reaches(request: &str) -> Option<Reach> {
+    let low = request.to_lowercase();
+    let w: Vec<&str> = words(&low).collect();
+    let has = |k: &[&str]| w.iter().any(|w| k.contains(w));
+    let things = &["quote", "comment", "item", "entry", "row", "line", "link", "paragraph", "section", "book", "product", "result", "name", "word", "sentence", "answer", "question", "reply", "step", "chapter", "picture", "image", "heading", "one"];
+    let here = has(&["here", "there", "page", "list", "category", "table", "site"]);
+    let asks = has(&["tell", "what", "what's", "which", "who", "who's", "how", "read", "find"]);
+    if !here || !asks { return None; }
+    if w.windows(2).any(|p| matches!(p[0], "last" | "final" | "bottom") && things.contains(&p[1])) || low.contains("at the bottom") || low.contains("at the end of the") { return Some(Reach::End); }
+    let most = has(&["cheapest", "dearest", "highest", "lowest", "longest", "shortest", "biggest", "largest", "oldest", "newest", "fewest"]) || low.contains("most expensive") || low.contains("least expensive");
+    let count = low.contains("how many") && w.windows(3).any(|p| matches!(p, ["on", "this", "page"] | ["in", "this", "list"] | ["on", "the", "page"] | ["in", "this", "category"] | ["in", "this", "table"]));
+    (most && !has(&["price", "prices"]) || most && has(&["this", "category", "list", "page"]) || count).then_some(Reach::All)
+}
+/// Is it asked for that something is kept in a file?
+pub fn keeps(request: &str) -> bool {
+    words(&request.to_lowercase()).any(|w| ["save", "saving", "export", "store", "keep", "file", "folder", "call", "name", "desktop", "documents", "pdf", "docx", "txt", "csv"].contains(&w) || w.starts_with("saved") || w.starts_with("called") || w.starts_with("named"))
+}
+/// A step that saves what stands in front.
+pub fn saves(line: &str) -> bool {
+    let low = line.trim().to_lowercase();
+    matches!(low.replace([' ', '"', '\''], "").as_str(), "keycmd+s" | "keyctrl+s" | "keycommand+s" | "keycontrol+s") || low.starts_with("menu") && low.trim_end_matches(['"', '…', '.']).rsplit('>').next().is_some_and(|l| matches!(l.trim(), "save" | "save as"))
+}
+#[test]
+fn what_is_known_by_heart_is_not_looked_up() {
+    assert_eq!(each("look up the population of Iceland and of Malta on Wikipedia and write both into a new TextEdit document").0, Wants::No);
+    assert_ne!(each("look up the links in Ana's message and write them down").0, Wants::No);
+    let read = crate::net::read::numbers("Population 394,324 in 2026, area 103125").into_iter().collect();
+    assert!(gathers("look up the population of Malta on Wikipedia and write it into a new document") && !gathers("open Wikipedia and look up Malta") && !gathers("look up a pen on Amazon"));
+    assert!(from_reading("look up the population of Iceland") && from_reading("get it from wikipedia") && !from_reading("write a list of three fruits"));
+    assert_eq!(by_heart("Iceland: about 395,000 (2026)", &read, "look it up"), ["395000"]);
+    assert!(by_heart("Iceland: 394,324 (2026), 12 towns, 250 g", &read, "250 g").is_empty());
+    assert!(gathers("compare the populations of Norway, Sweden and Denmark on Wikipedia and tell me which is the largest") && !gathers("compare the prices of kettles on Amazon") && !gathers("open Wikipedia and compare Norway and Sweden"));
+    assert!(carries_words("find a quote by Albert Einstein and paste it into a new TextEdit document") && !carries_words("copy the picture into the document") && !carries_words("copy this text"));
+    assert_eq!(reaches("on quotes.toscrape.com go to page 3 and tell me who said the last quote there"), Some(Reach::End));
+    assert_eq!(reaches("what is the cheapest book on this page?"), Some(Reach::All));
+    assert_eq!(reaches("how many books are on this page"), Some(Reach::All));
+    for r in ["who won the last race", "read my last email", "open the last link here", "what was the last word of the king", "what is the oldest city in Europe", "play the last game here"] { assert_eq!(reaches(r), None, "{r}"); }
+    assert!(reads_off("open Hacker News and tell me the title and points of the top three stories") && reads_off("how many comments does the third story here have"));
+    assert!(!reads_off("what is the total price of the things here") && !reads_off("how many people live in Malta") && !reads_off("open the calculator"));
+    assert!(missing_from_result("make a small table with both in a new document", &[], "Made the table.", None, true).is_empty());
+    assert!(saves("key \"cmd+s\"") && saves("key cmd+s") && saves("menu \"File > Save…\"") && !saves("menu \"File > New\"") && !saves("click \"Save\""));
+    assert!(keeps("write a list and save it") && keeps("in a new file called plan") && !keeps("make a small table in a new TextEdit document"));
+}
+/// Text for where the cursor is.
+pub fn types_on(line: &crate::engine::lines::Line) -> bool {
+    matches!(line, crate::engine::lines::Line::Act { verb, target: None, .. } if verb == "type")
+}
+#[test]
+fn a_new_document_is_not_the_one_that_is_open() {
+    for r in ["open textedit, make a new document and write a list", "create a new google doc about cats", "start a new blank page", "new note: buy milk"] { assert!(wants_new(r), "{r}"); }
+    for r in ["write in the new document", "what is new in this file", "open a new tab", "add milk to the note"] { assert!(!wants_new(r), "{r}"); }
+    assert!(makes_new("menu \"File > New\"") && makes_new("click \"New note\"") && makes_new("key cmd+n") && !makes_new("type \"new\"") && !makes_new("open \"TextEdit\""));
+    assert!(opens_new("key cmd+n") && opens_new("key Ctrl+N") && !opens_new("key cmd+t"));
+}
+/// A form that wants a resume, not just an address.
+pub fn wants_resume(request: &str) -> bool {
+    let r = request.to_lowercase();
+    let found = words(&r).any(|w| matches!(w, "resume" | "cv" | "job" | "jobs" | "apply" | "career" | "careers" | "internship" | "vacancy"));
+    found
 }
 /// "Fill the form but don't submit": the end is a form that is filled in and stays there.
 pub fn never_submits(request: &str) -> bool {
@@ -1631,6 +2252,7 @@ pub fn theirs(question: &str) -> bool {
 fn some_good_ones_are_not_all_of_them() {
     for r in ["check my profile and based on it find some good jobs for me and fill their job forms but dont apply", "find me some links about rust"] { assert!(matches!(each(r).0, Wants::No), "{r}"); }
     assert!(!matches!(each("approve all the PRs in that message").0, Wants::No));
+    assert!(wants_resume("apply for this role") && fills_form("attach my resume here") && !wants_resume("fill this form with my address") && !fills_form("add my new job to my resume"));
     assert!(fills_form("find some good jobs and fill their job forms but dont apply") && never_submits("fill the form but don't submit") && !fills_form("what is this form about"));
 }
 #[test]
@@ -1760,18 +2382,24 @@ fn a_cart_is_heard_in_many_ways() {
 
 /// A game or a "keep going until" request needs many small steps: no fixed count fits it.
 pub fn goes_on(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
+    let r = format!(" {} ", pointing_words(request));
     plays(request) || [" keep going ", " until "].iter().any(|k| r.contains(k))
 }
 /// They ask for playing something, and it is no song: then what is called Start begins a game.
 pub fn to_play(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
+    let r = format!(" {} ", pointing_words(request));
     let any = |k: &[&str]| k.iter().any(|k| r.contains(k));
     live(request) || any(&[" play ", " playing "]) && !any(&[" song", " music ", " video", " playlist", " movie", " film ", " episode", " podcast", " album ", " trailer", " radio ", " spotify ", " audio ", " netflix ", " youtube "])
 }
 /// Nothing but that is asked for, besides the way to it.
 pub fn only_plays(request: &str) -> bool {
     to_play(request) && clauses(request).iter().all(|c| { let c = format!(" {} ", c.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " ")); [" play ", " playing ", " open ", " go to ", " goto ", " start ", " do ", " take ", " draw "].iter().any(|k| c.contains(k)) })
+}
+/// Is what is to be played somewhere else, and has to be opened first?
+pub fn opens_first(request: &str) -> bool {
+    let r = request.to_lowercase();
+    let first = words(&r).any(|w| matches!(w, "open" | "launch" | "goto" | "visit" | "com" | "io" | "org")) || r.contains("go to ");
+    first
 }
 /// "Play this test", "play it", "can you play this game for me": what is to be played is what is in front, and
 /// nothing else is asked for. Any word that could name something else, and it is not that.
@@ -1804,7 +2432,7 @@ pub fn play_button(n: &crate::engine::session::Node) -> bool {
 /// Words that ask for playing a game, for drawing or for a typing test: the things that quick hands
 /// are for. Playing music or a film is something else.
 pub fn live(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
+    let r = format!(" {} ", pointing_words(request));
     let any = |k: &[&str]| k.iter().any(|k| r.contains(k));
     // A game that is to be fetched is not there to be played yet.
     if any(&[" download ", " install ", " set up ", " setup ", " uninstall "]) && !any(&[" play ", " playing "]) { return false; }
@@ -1844,7 +2472,7 @@ fn what_quick_hands_are_for() {
 
 /// A game: it ends when somebody has won, and not because something was not found.
 pub fn plays(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
+    let r = format!(" {} ", pointing_words(request));
     let any = |k: &[&str]| k.iter().any(|k| r.contains(k));
     any(&[" keep playing "]) || any(&[" play ", " playing ", " win ", " beat "]) && any(&[" game ", " games ", " chess ", " checkers ", " puzzle ", " sudoku ", " solitaire ", " bot ", " level ", " match ", " win ", " opponent "])
 }
@@ -1854,17 +2482,47 @@ pub fn by_turns(text: &str) -> bool {
     let t = text.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " ");
     let w: Vec<&str> = t.split_whitespace().collect();
     w.iter().any(|w| matches!(*w, "chess" | "schach" | "ajedrez" | "échecs" | "scacchi" | "xadrez" | "шахматы" | "शतरंज" | "checkers" | "draughts" | "reversi" | "othello" | "backgammon" | "sudoku" | "wordle" | "crossword" | "minesweeper" | "solitaire" | "patience" | "freecell" | "mahjong"
-        | "2048" | "nonogram" | "hangman" | "battleship" | "battleships" | "ludo" | "uno" | "poker" | "blackjack" | "rummy" | "cards" | "puzzle" | "puzzles" | "quiz" | "gomoku" | "tictactoe" | "xiangqi" | "shogi" | "bot"))
+        | "2048" | "nonogram" | "hangman" | "battleship" | "battleships" | "ludo" | "uno" | "poker" | "blackjack" | "rummy" | "cards" | "puzzle" | "puzzles" | "quiz" | "gomoku" | "connect4" | "tictactoe" | "xiangqi" | "shogi" | "bot"))
         || [["tic", "tac"], ["connect", "four"], ["connect", "4"], ["board", "game"], ["card", "game"], ["noughts", "and"], ["memory", "game"], ["my", "move"], ["best", "move"], ["next", "move"], ["one", "move"]].iter().any(|p| w.windows(2).any(|q| q == p))
+        || w.windows(4).any(|q| matches!(q, ["4" | "four" | "5" | "five", "in", "a", "row" | "line"]))
 }
 /// Whether it is surely one, whatever else moves on the page: snow that falls, an advert, a talking face.
 pub fn surely_by_turns(text: &str) -> bool {
     let t = text.to_lowercase().replace(|c: char| !c.is_alphanumeric() && !('\u{900}'..='\u{97f}').contains(&c), " ");
     t.split_whitespace().any(|w| !matches!(w, "patience" | "cards" | "puzzle" | "puzzles" | "quiz" | "bot" | "uno") && by_turns(w)) || ["tic tac", "connect four", "connect 4", "board game", "noughts and"].iter().any(|p| t.split_whitespace().collect::<Vec<_>>().join(" ").contains(p))
 }
+/// Words at the end of a game that name who won by a colour or a name: "Red wins!" does not say whether that was
+/// oneself, as "You win" does.
+pub fn names_a_winner(text: &str) -> bool {
+    let t = format!(" {} ", text.to_lowercase().replace('’', "'").replace(|c: char| !c.is_alphanumeric() && c != '\'', " ").split_whitespace().collect::<Vec<_>>().join(" "));
+    [" wins ", " won ", " has won ", " is the winner "].iter().any(|k| t.contains(k)) && ![" you win ", " you won ", " you lost ", " you lose ", " you have won ", " you've won ", " your win "].iter().any(|k| t.contains(k))
+}
+#[test]
+fn who_has_won_is_not_always_oneself() {
+    for t in ["Red wins!", "BLUE WON", "The winner: White has won", "Computer wins"] { assert!(names_a_winner(t), "{t}"); }
+    for t in ["You win!", "You lost. Red wins", "Game over", "Your turn", "It's a draw"] { assert!(!names_a_winner(t), "{t}"); }
+    for t in ["play connect4.html", "Play 4 In A Line!", "five in a row"] { assert!(by_turns(t), "{t}"); }
+    assert!(!by_turns("play level 4 in this game"));
+}
 /// Whether it is one with another side that moves after every own move, on a board of eight by eight.
 pub fn against(text: &str) -> bool {
     text.to_lowercase().split(|c: char| !c.is_alphanumeric() && !('\u{900}'..='\u{97f}').contains(&c)).any(|w| matches!(w, "chess" | "schach" | "ajedrez" | "échecs" | "scacchi" | "xadrez" | "шахматы" | "शतरंज" | "checkers" | "draughts" | "reversi" | "othello" | "bot" | "bots" | "opponent"))
+}
+/// "Play chess with me", "your turn now": the other side is the person, on the same screen. They take the time they need,
+/// and their hand on the mouse is their move.
+pub fn with_person(request: &str) -> bool {
+    let r = format!(" {} ", request.to_lowercase().replace(['’', '\''], "").replace(|c: char| !c.is_alphanumeric(), " ").split_whitespace().collect::<Vec<_>>().join(" "));
+    let any = |k: &[&str]| k.iter().any(|k| r.contains(k));
+    if [" against ", " vs ", " versus "].iter().any(|side| r.rsplit_once(side).is_some_and(|(_, who)|
+        matches!(who.trim_start_matches("the ").trim_start_matches("a ").split_whitespace().next(), Some("computer" | "bot" | "ai" | "cpu")))) { return false; }
+    (any(&[" play ", " playing ", " game ", " match "]) && any(&[" with me ", " against me ", " vs me ", " versus me ", " me vs ", " me versus ", " me against you ", " you and me ", " you and i ", " me and you ",
+        " with us ", " against us ", " both of us ", " the two of us ", " i am white ", " im white ", " i am black ", " im black ", " i play white ", " i play black ", " ill play white ", " ill play black ", " ill be ", " i go first ", " ill go first ", " ill start ", " i start ", " you go first ", " you start ", " take turns ", " my turn ", " your turn "]))
+        || any(&[" lets play ", " let us play "]) && (by_turns(&r) || against(&r))
+}
+#[test]
+fn a_game_with_the_person() {
+    for r in ["play chess with me", "let's play chess", "open chess and play against me", "Let’s play tic tac toe", "play checkers, I'll go first", "play this game, me vs you", "play chess, you are black and I am white"] { assert!(with_person(r), "{r}"); }
+    for r in ["play chess", "play chess and try to win", "play chess against the computer", "play the song you and me", "play 2048 until you get 512", "let's play some music", "message Ana to play with me"] { assert_eq!(with_person(r), r.contains("Ana") || r.contains("song"), "{r}"); }
 }
 /// "Keep playing", "until you win": then nothing but a win is its end, and nothing in between stops it.
 pub fn keeps_on(request: &str) -> bool {
@@ -1900,6 +2558,7 @@ pub fn enough_of_it(request: &str) -> bool {
 }
 /// One sentence said during a game: does it end that? "Close it", "leave the game", "I'm done playing".
 pub fn gives_up(last: &str) -> bool {
+    if super::words::is_stop(last) { return true; }
     let plain = format!(" {} ", last.to_lowercase().replace(['’', '\''], "").replace(|c: char| !c.is_alphanumeric(), " ").split_whitespace().collect::<Vec<_>>().join(" "));
     let any = |k: &[&str]| k.iter().any(|k| plain.contains(k));
     if any(&[" dont play anymore ", " dont play any more ", " dont want to play ", " dont wanna play ", " not play anymore ", " no more playing ", " no more games ", " dont keep playing "]) { return true; }
@@ -1947,7 +2606,7 @@ pub fn several_games(request: &str) -> bool {
 }
 /// All there are, not some.
 pub fn wants_all_games(request: &str) -> bool {
-    let r = format!(" {} ", request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
+    let r = format!(" {} ", pointing_words(request));
     several_games(request) && [" all ", " every ", " each ", " rest ", " remaining "].iter().any(|k| r.contains(k))
 }
 #[test]
@@ -1971,13 +2630,32 @@ pub fn to_the_end(request: &str) -> bool {
     }
     plays && all && !several_games(request) && !enough_of_it(request)
 }
+/// How many moves of a game they want, where they say so: "about 15 moves".
+pub fn moves_asked(request: &str) -> Option<usize> {
+    let r = request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " ");
+    let w: Vec<&str> = r.split_whitespace().filter(|w| !matches!(*w, "more" | "other" | "further" | "quick")).collect();
+    let n = |s: &str| s.parse().ok().or_else(|| ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"].iter().position(|k| *k == s).map(|i| i + 1)).or((s == "twenty").then_some(20));
+    w.windows(2).filter(|p| matches!(p[1], "move" | "moves" | "swipe" | "swipes")).find_map(|p| n(p[0])).filter(|n| (1..1000).contains(n))
+}
+/// One move of a game that is played with keys.
+pub fn key_move(line: &str) -> bool {
+    line.trim().to_lowercase().strip_prefix("key ").is_some_and(|k| matches!(k.trim(), "left" | "right" | "up" | "down" | "w" | "a" | "s" | "d" | "space"))
+}
 /// Does it name a part of a game: one move, ten minutes?
 fn some_of_it(request: &str) -> bool {
     let r = request.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " ");
     let w: Vec<&str> = r.split_whitespace().filter(|w| !matches!(*w, "more" | "other" | "further" | "quick")).collect();
     let some = |s: &str| s.bytes().all(|b| b.is_ascii_digit()) || matches!(s, "one" | "two" | "three" | "four" | "five" | "six" | "ten" | "few" | "some" | "a" | "an" | "single" | "first" | "next" | "another" | "best" | "this" | "that" | "my" | "half" | "couple" | "of");
     let part = |s: &str| matches!(s, "move" | "moves" | "turn" | "turns" | "minute" | "minutes" | "min" | "mins" | "second" | "seconds" | "hour" | "hours" | "round" | "rounds" | "while" | "bit");
-    w.windows(2).any(|p| some(p[0]) && part(p[1])) || w.contains(&"once")
+    w.windows(2).any(|p| some(p[0]) && part(p[1])) || w.contains(&"once") || names_moves(request)
+}
+/// Moves of chess that they say themselves, and no more than those: "play e4, then e5", "knight to f3".
+fn names_moves(request: &str) -> bool {
+    let square = |b: &[u8]| b.len() == 2 && (b'a'..=b'h').contains(&b[0]) && (b'1'..=b'8').contains(&b[1]);
+    let r = request.to_lowercase();
+    let w: Vec<&str> = r.split(|c: char| !c.is_alphanumeric()).collect();
+    let more = |w: &&str| matches!(*w, "win" | "wins" | "beat" | "keep" | "until" | "till" | "finish" | "end" | "game" | "games" | "against" | "bot" | "computer" | "start" | "begin" | "opening" | "first" | "continue" | "rest");
+    !w.iter().any(more) && w.iter().map(|w| w.as_bytes()).any(|b| square(b) || b.len() == 3 && b"nbrqk".contains(&b[0]) && square(&b[1..]))
 }
 /// What stands on a page when a test or a round is through: one may begin again, or keep the result.
 pub fn offers_another(text: &str) -> bool {
@@ -1999,9 +2677,16 @@ pub fn shows_the_end(text: &str) -> bool {
 }
 
 #[test]
+fn as_many_moves_as_they_say() {
+    assert_eq!(moves_asked("open 2048 and play for a bit, about 15 moves"), Some(15));
+    assert_eq!((moves_asked("make three more moves"), moves_asked("play one move"), moves_asked("play 2048"), moves_asked("play 2048 and win"), moves_asked("play for 5 minutes")), (Some(3), Some(1), None, None, None));
+    assert!(key_move("key left") && key_move("key W") && !key_move("key cmd+w") && !key_move("key enter") && !key_move("click 4"));
+}
+#[test]
 fn played_until_somebody_has_won() {
     for r in ["play a chess game with a bot", "Play with a bot on chess", "Keep playing.", "You play whatever?", "Open chess.com and play with it.", "play tic tac toe and win"] { assert!(to_the_end(r), "{r}"); }
-    for r in ["play one move in the chess game", "make the best move", "play for 5 minutes", "play the chess game for a while", "play a round of the game", "open chess.com"] { assert!(!to_the_end(r), "{r}"); }
+    for r in ["play one move in the chess game", "make the best move", "play for 5 minutes", "play the chess game for a while", "play a round of the game", "open chess.com", "open lichess.org/analysis and play e4 for white, then e5 for black", "play knight to f3", "open chess and play e4"] { assert!(!to_the_end(r), "{r}"); }
+    for r in ["play chess against the computer, start with e4", "play chess and win, e4 first", "play é4 €"] { assert!(!names_moves(r), "{r}"); }
     assert!(by_turns("Play Chess vs Computer") && by_turns("play tic-tac-toe") && by_turns("make the best move") && by_turns("Play with a bot"));
     assert!(surely_by_turns("Play Chess vs Computer") && surely_by_turns("play tic-tac-toe") && surely_by_turns("शतरंज खेलो") && surely_by_turns("solve the sudoku") && !surely_by_turns("Play with a bot") && !surely_by_turns("solve the puzzle") && !surely_by_turns("have patience"));
     assert!(against("play chess on chess.com") && against("Checkers | Play it online") && against("play against a bot") && !against("solve the sudoku") && !against("play minesweeper"));
@@ -2058,4 +2743,290 @@ fn text_requests() {
     assert!(wants_text("open swiggy and search for biryani"));
     assert!(!wants_text("click the Save button"));
     assert!(!wants_text("open notes"));
+}
+
+pub fn method(step: &Step) -> &'static str {
+    match step {
+        Step::Key { .. } => "shortcut",
+        Step::Menu { .. } => "menu command",
+        Step::ClickAt { .. } | Step::GestureAt { .. } => "picture",
+        Step::Click { .. } | Step::Focus { .. } | Step::Gesture { .. } => "controls",
+        _ => "another place",
+    }
+}
+
+#[derive(Default)]
+pub struct Attempts {
+    // Everything up to this index failed in an earlier round.
+    spent: usize,
+    pub tried: Vec<&'static str>,
+    pub count: usize,
+}
+impl Attempts {
+    pub fn exhausted(&self, method: &str) -> bool { self.tried[..self.spent].contains(&method) }
+    pub fn failed(&mut self, method: &'static str) {
+        if !self.tried.contains(&method) {
+            self.tried.push(method);
+            if self.count >= 3 { self.count = 0; }
+        }
+        self.count += 1;
+        if self.count == 3 { self.spent = self.tried.len(); }
+    }
+    pub fn choices(&self, menu: bool, sees: bool) -> String {
+        [("menu command", menu), ("shortcut", true), ("picture", sees), ("controls", true), ("another place", true)]
+            .into_iter().filter_map(|(way, available)| (available && !self.tried.contains(&way)).then_some(way)).collect::<Vec<_>>().join(" or ")
+    }
+}
+
+#[test]
+fn change_approach_after_three_misses() {
+    let mut a = Attempts::default();
+    for _ in 0..3 { a.failed("controls"); }
+    assert!(a.exhausted("controls"));
+    assert_eq!(a.choices(false, false), "shortcut or another place");
+    a.failed("controls");
+    assert_eq!(a.count, 4);
+    a.failed("shortcut");
+    assert_eq!(a.count, 1);
+    assert!(a.exhausted("controls"));
+    a.failed("controls");
+    a.failed("shortcut");
+    assert!(a.exhausted("controls"));
+    a.failed("another place");
+    assert!(a.choices(false, false).is_empty());
+}
+
+#[test]
+fn keys_and_clicks_must_return_to_the_same_screens() {
+    let mut loops = Loops::default();
+    let key = Step::Key { keys: "enter".into() };
+    let click = Step::Click { id: 1, expect: None };
+    for page in 1..8 {
+        assert!(matches!(loops.check(&key, "enter", page, true), Verdict::Fresh));
+        loops.check(&click, "next", page + 1, true);
+    }
+    for _ in 0..2 {
+        loops.check(&key, "enter", 20, true);
+        loops.check(&click, "next", 21, true);
+    }
+    assert!(matches!(loops.check(&key, "enter", 20, true), Verdict::Refuse));
+}
+
+#[test]
+fn many_picture_steps() {
+    let mut loops = Loops::default();
+    for _ in 0..4 {
+        assert!(matches!(loops.check(&Step::ClickAt { x: 30, y: 40, label: "slide".into() }, "slide", 1, true), Verdict::Fresh));
+        assert!(matches!(loops.check(&Step::Key { keys: "right".into() }, "right", 1, true), Verdict::Fresh));
+    }
+}
+
+/// Compare what was done and what `done` claims against the request (tool used, requested length,
+/// requested features after "with ..."). Returns what is still missing or unconfirmed.
+pub fn missing_from_result(request: &str, did: &[String], done_text: &str, bound_tool: Option<&str>, used_tool: bool) -> Vec<String> {
+    let mut missing = vec![];
+    let done_low = done_text.to_lowercase().replace('’', "'");
+    let did_low = did.join("\n").to_lowercase();
+    let honest_gap = |item: &str| {
+        let stem: String = item.chars().take(4).collect();
+        ["missing", "without", "not added", "couldn't", "could not", "unable to", "no ", "instead", "skipped", "outside", "different app", "not in "]
+            .iter().any(|k| done_low.contains(k)) && (stem.len() < 3 || done_low.contains(&stem))
+    };
+    if let Some(tool) = bound_tool.filter(|_| !used_tool) {
+        let tool_low = tool.to_lowercase();
+        let confessed = ["instead", "not in ", "couldn't use", "could not use", "outside", "different app", "did not open", "has not shown", "missing"]
+            .iter().any(|k| done_low.contains(k)) && (done_low.contains(&tool_low) || done_low.contains("tool") || done_low.contains("editor") || done_low.contains("app"));
+        if !confessed {
+            missing.push(format!("made in {tool}"));
+        }
+    }
+    let req_low = request.to_lowercase().replace('’', "'");
+    let creates = creates_work(&req_low);
+    if !creates { return missing; }
+    // Check explicit requested duration (e.g. "15-second", "15 seconds", "2-minute").
+    let tokens: Vec<&str> = req_low.split(|c: char| !c.is_alphanumeric() && c != '-').filter(|t| !t.is_empty()).collect();
+    for i in 0..tokens.len() {
+        let (num, unit) = if let Some((a, b)) = tokens[i].split_once('-') {
+            (a, b)
+        } else if i + 1 < tokens.len() {
+            (tokens[i], tokens[i + 1])
+        } else { continue };
+        if num.chars().all(|c| c.is_ascii_digit()) && !num.is_empty() && matches!(unit, "second" | "seconds" | "sec" | "secs" | "minute" | "minutes" | "min" | "mins") {
+            let short_unit = if unit.starts_with('m') { "minute" } else { "second" };
+            let confirmed_in_did = did_low.contains(num) && (did_low.contains(short_unit) || did_low.contains(&format!("{num}s")));
+            let confirmed_in_done = done_low.contains(num) && (done_low.contains(short_unit) || done_low.contains(&format!("{num}s")) || done_low.contains("sec") || done_low.contains("min"));
+            if !confirmed_in_did && !confirmed_in_done && !honest_gap("length") && !honest_gap("duration") && !honest_gap(short_unit) {
+                missing.push(format!("{num}-{short_unit} length"));
+            }
+            break;
+        }
+    }
+    // Check explicit additions after "with " (e.g. "with music, animations and effects").
+    if !wants_shell_task(request) {
+        if let Some((_, after_with)) = req_low.split_once(" with ") {
+            let cut = after_with.split(['.', '!', '?', ';', '\n']).next().unwrap_or(after_with);
+            let cut = [" that ", " which ", " in ", " on ", " to ", " for ", " from ", " using ", " about "]
+                .iter().filter_map(|sep| cut.find(sep)).min().map_or(cut, |i| &cut[..i]);
+            let stop_words = ["it", "both", "all", "each", "these", "those", "two", "three", "one", "everything", "me", "them", "my", "this", "that", "you", "your", "our", "their", "a", "an", "the", "some", "any", "nothing", "no"];
+            for raw in cut.split(',').flat_map(|p| p.split(" and ")) {
+                let mut item = raw.trim();
+                for art in ["a ", "an ", "the ", "some ", "good ", "nice ", "cool "] {
+                    if let Some(rest) = item.strip_prefix(art) { item = rest.trim(); }
+                }
+                let item = item.trim_matches(|c: char| !c.is_alphanumeric() && c != ' ' && c != '-');
+                let wc = item.split_whitespace().count();
+                if item.len() < 3 || wc == 0 || wc > 3 || stop_words.contains(&item) { continue; }
+                let main = item.split_whitespace().last().unwrap_or(item);
+                let stem: String = main.chars().take(4).collect();
+                if stem.len() < 3 { continue; }
+                let in_did = did_low.contains(&stem);
+                let in_done = done_low.contains(&stem);
+                if !in_did && !in_done && !honest_gap(main) {
+                    missing.push(item.to_string());
+                }
+            }
+        }
+    }
+    missing
+}
+
+/// Does the request ask to create, edit, or produce creative work?
+pub fn creates_work(request: &str) -> bool {
+    let low = request.to_lowercase().replace('’', "'");
+    let found = words(&low).any(|w| matches!(w, "create" | "make" | "edit" | "build" | "design" | "generate" | "export" | "render" | "produce" | "compose" | "draw"));
+    found
+}
+
+/// "Draw a house in the paint website", "make a table with the numbers app": the work has a place of its own.
+fn names_another_place(low: &str) -> bool {
+    let w: Vec<&str> = words(low).collect();
+    w.iter().enumerate().any(|(i, x)| matches!(*x, "in" | "on" | "at" | "with" | "using" | "into")
+        && w[i + 1..].iter().take(6).position(|e| matches!(*e, "app" | "application" | "program" | "website" | "site" | "webpage"))
+            .is_some_and(|n| n > 0 && !matches!(w[i + 1], "this" | "that" | "same" | "it") && !w[i + 1..i + 1 + n].iter().any(|m| matches!(*m, "this" | "that" | "same" | "current"))))
+}
+
+/// Does this follow-up request belong inside the previously opened `tool`?
+/// When in doubt it is unrelated: file/shell/sum/volume/lookup/other-app requests go on at once.
+pub fn belongs_in_tool(request: &str, tool: &str) -> bool {
+    if wants_shell_task(request) || asks(request) { return false; }
+    let low = request.to_lowercase().replace('’', "'");
+    let tool_low = tool.trim().to_lowercase();
+    let tool_bare = tool_low.strip_prefix("www.").unwrap_or(&tool_low);
+    let tool_stem = tool_bare.split('.').next().unwrap_or(tool_bare);
+    let names_tool = (!tool_low.is_empty() && low.contains(&tool_low))
+        || (tool_stem.len() >= 3 && words(&low).any(|w| w == tool_stem));
+    let trimmed = super::early::trim_fillers(&low);
+    let starts_other = ["open ", "go to ", "visit ", "switch to ", "look up ", "search ", "google "]
+        .iter().any(|p| trimmed.starts_with(p))
+        || super::opening::wish(request).is_some();
+    if starts_other && !names_tool { return false; }
+    if names_tool { return true; }
+    if names_another_place(&low) { return false; }
+    let refers_back = ["in it", "in there", "in this tool", "in this app", "in this editor", "using it", "with it"]
+        .iter().any(|p| low.contains(p));
+    refers_back || creates_work(&low)
+}
+
+/// Did the request explicitly name `target` (an app name or a URL/host) to switch to?
+pub fn names_target(request: &str, target: &str, is_url: bool) -> bool {
+    let req_low = request.to_lowercase().replace('’', "'");
+    let tgt_low = target.trim().to_lowercase();
+    if tgt_low.is_empty() { return false; }
+    if req_low.contains(&tgt_low) { return true; }
+    if is_url {
+        let host = crate::net::navigation::normalize_url(&tgt_low).ok().map(|u| u.host).unwrap_or_else(|| tgt_low.clone());
+        let host = host.strip_prefix("www.").unwrap_or(&host);
+        if !host.is_empty() && req_low.contains(host) { return true; }
+        let skip = ["com", "org", "net", "io", "co", "gov", "edu", "app", "dev", "www", "example"];
+        host.split('.').any(|part| part.len() >= 3 && !skip.contains(&part) && words(&req_low).any(|w| w == part))
+    } else {
+        if crate::platform::is_browser(target) && (crate::platform::names_browser(&req_low) || words(&req_low).any(|w| w == "browser")) {
+            return true;
+        }
+        tgt_low.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3 && !matches!(*w, "app" | "the" | "new" | "mac" | "for"))
+            .any(|w| words(&req_low).any(|rw| rw == w))
+    }
+}
+
+/// "Hey, so listen", "listen up": pure attention-getter with no task yet.
+pub fn listening_cue(request: &str) -> bool {
+    let low = request.to_lowercase().replace('’', "'");
+    let w: Vec<&str> = words(&low)
+        .filter(|w| !matches!(*w, "hey" | "hi" | "hello" | "openfall" | "ok" | "okay" | "so" | "well" | "um" | "uh" | "wait" | "yo" | "please" | "there" | "just" | "actually"))
+        .collect();
+    matches!(w.join(" ").as_str(), "listen" | "listen up" | "listen to me" | "hear me out" | "are you listening")
+}
+
+/// Bare "continue", "go on", "keep going", "resume" with no target of its own.
+pub fn bare_continue(request: &str) -> bool {
+    let low = request.to_lowercase().replace('’', "'");
+    let w: Vec<&str> = words(&low)
+        .filter(|w| !matches!(*w, "hey" | "hi" | "openfall" | "ok" | "okay" | "so" | "please" | "just" | "now" | "can" | "you"))
+        .collect();
+    matches!(w.join(" ").as_str(), "continue" | "go on" | "keep going" | "carry on" | "resume")
+}
+
+/// Did the request explicitly ask for a computer/file/shell task (not creative work inside an open tool)?
+pub fn wants_shell_task(request: &str) -> bool {
+    if asks(request) && of_the_computer(request) { return true; }
+    let low = request.to_lowercase();
+    let explicit = words(&low).any(|w| matches!(w, "folder" | "folders" | "directory" | "disk" | "storage" | "battery" | "volume" | "terminal" | "script" | "shell" | "command" | "trash" | "zip" | "unzip" | "archive" | "desktop" | "downloads" | "documents"));
+    let file_task = words(&low).any(|w| matches!(w, "find" | "locate" | "list" | "newest" | "largest" | "oldest" | "recent" | "rename" | "move" | "delete" | "count"))
+        && words(&low).any(|w| matches!(w, "file" | "files"));
+    explicit || file_task
+}
+
+/// Did the request ask to write, type, send, or reply in a chat or message box?
+pub fn asks_to_write_in_chat(request: &str) -> bool {
+    if wants_text(request) || wants_sent(request) || sends_last(request) || super::stands::stands(request).is_some() { return true; }
+    let low = request.to_lowercase().replace('’', "'");
+    let asked = words(&low).any(|w| matches!(w, "type" | "write" | "send" | "reply" | "respond" | "answer" | "message" | "text" | "chat" | "tell" | "say" | "ask" | "draft" | "comment" | "post" | "dm" | "ping" | "prompt" | "thank" | "greet" | "wish" | "inform" | "congratulate"));
+    asked
+}
+#[test]
+fn already_so_does_not_hide_what_failed() {
+    let kept = |t: &str| spared(t).contains("second") || spared(t).contains("bluetooth") || spared(t).contains("Bluetooth");
+    assert!(kept("The first is already on, but I could not change the second."));
+    assert!(kept("Wi-Fi is already on, but I didn't change Bluetooth."));
+    assert!(!spared("Dark mode is already on, so I didn't need to toggle it.").contains("need"));
+}
+#[test]
+fn what_stands_there_needs_no_second_look() {
+    let v = |r: &[&str]| r.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+    let done = |req: &str, say: &str, was: &[&str], now: &[&str], sent: bool| stands_done(req, say, &v(was), &v(now), sent, true);
+    let on = ["#1 heading \"Notifications\"", "#2 switch \"Mail\" =\"on\"", "#3 switch \"Chess\" =\"on\""];
+    let off = ["#1 heading \"Notifications\"", "#2 switch \"Mail\" =\"off\"", "#3 switch \"Chess\" =\"off\""];
+    let half = ["#1 heading \"Notifications\"", "#2 switch \"Mail\" =\"off\"", "#3 switch \"Chess\" =\"on\""];
+    let said = "All notifications are off now.";
+    assert!(done("turn off all notifications", said, &on, &off, false));
+    assert!(!done("turn off all notifications", said, &on, &half, false));
+    assert!(!done("turn off all notifications except chess", said, &on, &off, false));
+    assert!(!done("turn off all notifications", "Turning them off now.", &on, &off, false));
+    // Another page than the one that was meant, one that goes on below, and what was so all along.
+    assert!(!done("turn off everything under appearance", "All off.", &on, &off, false));
+    assert!(!stands_done("turn off all notifications", said, &v(&on), &v(&off), false, false));
+    assert!(!done("turn off all notifications", said, &off, &off, false));
+    let paid = ["#4 text \"Order placed\""];
+    assert!(done("buy the raspberry pi board", "Your board is ordered.", &["#1 button \"Place order\""], &paid, true));
+    // Nothing went out, it stood there before, it only says that it is on its way, or more was asked for.
+    assert!(!done("buy the raspberry pi board", "Your board is ordered.", &["#1 button \"Place order\""], &paid, false));
+    assert!(!done("buy the raspberry pi board", "Your board is ordered.", &paid, &paid, true));
+    assert!(!done("buy the raspberry pi board", "Your board is ordered.", &["#1 button \"Place order\""], &["#4 text \"Processing your payment\""], true));
+    assert!(!done("buy the raspberry pi board and send ana the receipt", "Your board is ordered.", &[], &paid, true));
+    let (two, three) = (["#7 link \"Cart, 2 items\""], ["#7 link \"Cart, 3 items\""]);
+    assert!(done("put 3 usb-c cables in my cart", "Added 3 cables.", &["#7 link \"Cart, 0 items\""], &three, false));
+    assert!(!done("put 3 usb-c cables in my cart", "Added 3 cables.", &["#7 link \"Cart, 0 items\""], &two, false));
+    // There was something else in it before: three may be one of that and two of these.
+    assert!(!done("put 3 usb-c cables in my cart", "Added 3 cables.", &["#7 link \"Cart, 1 items\""], &three, false));
+    let rows = v(&["#7 link \"Cart, 0 items\""]);
+    assert!(cart_short("add a cable and a sandwich to my cart", &v(&["#7 link \"Cart, 1 items\""]), 2));
+    assert!(!cart_short("put a chicken sandwich in my cart and then take it out again", &rows, 2) && !cart_short("put a t-shirt in my cart\nno wait, make it the black one", &rows, 2));
+}
+#[test]
+fn a_cart_that_is_still_empty_is_no_page_that_loads() {
+    for t in ["I couldn't add a pineapple pizza: the search returned 0 results. Your cart is still empty.", "Nothing was archived, so the trash folder is still empty.", "This shop has no food, so nothing went into your cart, which is still empty."] { assert!(!not_loaded(t), "{t}"); }
+    for t in ["This store has neither, so nothing went into your cart.", "Your cart is still empty."] { assert!(cart_left_empty(t), "{t}"); }
+    for t in ["The cable is in your cart.", "The page is empty.", "Nothing else was changed. The cart holds the cable."] { assert!(!cart_left_empty(t), "{t}"); }
+    for t in ["The page is still empty.", "The window is blank.", "It is still loading; your cart is not shown."] { assert!(not_loaded(t), "{t}"); }
 }

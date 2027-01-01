@@ -4,6 +4,7 @@ use crate::platform::{Mouse, Point};
 /// A pretend game: boxes come from the right, and one on the left jumps when space goes down.
 struct World {
     log: Vec<(f64, String)>,
+    block: Option<(mpsc::Sender<()>,mpsc::Receiver<()>)>,
     begun: Instant,
     jumped: Option<Instant>,
     crashed: bool,
@@ -22,7 +23,7 @@ struct Stage(Arc<Mutex<World>>);
 const PLACE: [f64; 4] = [100., 50., 960., 600.];
 
 fn stage(kind: Kind) -> Stage {
-    Stage(Arc::new(Mutex::new(World { log: vec![], begun: Instant::now(), jumped: None, crashed: false, down: vec![], gone: None, kind, paddle: 250., view: (0., 0.), lit: None })))
+    Stage(Arc::new(Mutex::new(World { log: vec![], block: None, begun: Instant::now(), jumped: None, crashed: false, down: vec![], gone: None, kind, paddle: 250., view: (0., 0.), lit: None })))
 }
 fn speckle(x: i64, y: i64) -> u8 {
     let n = ((x.div_euclid(6) * 7919) ^ (y.div_euclid(6) * 104_729)) as u32;
@@ -69,7 +70,14 @@ impl World {
 }
 impl Hands for Stage {
     fn place(&self) -> [f64; 4] { PLACE }
-    fn frame(&mut self, _: usize) -> Result<Rgb> { Ok(self.0.lock().unwrap().picture()) }
+    fn frame(&mut self, _: usize) -> Result<Rgb> {
+        let mut world = self.0.lock().unwrap();
+        if let Some((entered,resume)) = world.block.take() {
+            entered.send(()).unwrap();
+            let _ = resume.recv_timeout(Duration::from_secs(3));
+        }
+        Ok(world.picture())
+    }
     fn key(&mut self, key: &str, down: bool) -> Result<()> {
         let mut w = self.0.lock().unwrap();
         w.note(format!("{} {key}", if down { "down" } else { "up" }));
@@ -278,6 +286,21 @@ fn the_pointer_is_there_when_the_button_goes_down() {
     let way: Vec<(f64, bool)> = told.iter().filter(|e| e.1["ev"] == "at").map(|e| (e.1["x"].as_f64().unwrap(), e.1["down"] == true)).collect();
     assert!(way.len() > 15 && way.iter().filter(|w| w.1).count() + 1 >= way.len() && way.windows(2).all(|w| w[1].0 <= w[0].0), "{way:?}");
 }
+/// A slow computer comes to the second click when the first one should have been let go long ago.
+#[test]
+fn a_late_click_does_not_call_the_pointer_back() {
+    let s = stage(Kind::Still);
+    let told = Arc::new(Mutex::new(vec![]));
+    let mut body = Body::new(Box::new(s.clone()), vec![], true);
+    body.pointer = crate::ui::show::Pointer::logged(told.clone());
+    body.size = (480., 300.);
+    for (at, late) in [((50., 60.), 0.07), ((400., 250.), 0.), ((90., 200.), 0.07)] {
+        body.approach(at).and_then(|_| body.click(None, false)).unwrap();
+        nap(late);
+    }
+    let evs: Vec<_> = told.lock().unwrap().iter().filter(|e| e.1["ev"] != "aim").map(|e| e.1["ev"].clone()).collect();
+    assert_eq!(evs, ["click"; 3], "the pointer went somewhere else in between");
+}
 /// An answer goes into its field and is handed in, wherever the cursor is; nowhere when no field is for that.
 #[test]
 fn a_guess_is_written_and_handed_in() {
@@ -367,4 +390,76 @@ fn a_button_that_went_is_not_clicked_again() {
     let r = until(&live, 3., |r| !r.tells.is_empty());
     assert_eq!(r.tells, ["through"]);
     assert_eq!(s.log().iter().filter(|l| l.starts_with("Down")).count(), 1, "{:?}", s.log());
+}
+
+#[test]
+fn finished_report_survives_a_slow_frame() {
+    let s = stage(Kind::Still);
+    let live = s.live();
+    live.program("note", "tell('ready')");
+    until(&live, 2., |r| r.finished);
+    let pause = || {
+        let (entered, inside) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        s.0.lock().unwrap().block = Some((entered,blocked));
+        inside.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume
+    };
+    let resume = pause();
+    let during = live.report();
+    live.heard();
+    resume.send(()).unwrap();
+    assert!(during.finished);
+    assert_eq!(during.tells, ["ready"]);
+    let resume = pause();
+    assert!(live.report().tells.is_empty());
+    resume.send(()).unwrap();
+}
+
+/// The same stage behind glass: a finger is all there is, and a press lets the runner jump.
+struct Glass(Stage);
+impl Hands for Glass {
+    fn place(&self) -> [f64; 4] { PLACE }
+    fn touch(&self) -> bool { true }
+    fn frame(&mut self, most: usize) -> Result<Rgb> { self.0.frame(most) }
+    fn key(&mut self, key: &str, down: bool) -> Result<()> { if down { Err(format!("no key {key}")) } else { Ok(()) } }
+    fn mouse(&mut self, what: Mouse, right: bool, at: Point) -> Result<()> {
+        self.0.mouse(what, right, at)?;
+        let mut w = self.0.0.lock().unwrap();
+        if what == Mouse::Down && w.jumped.is_none_or(|j| j.elapsed().as_secs_f64() > 0.55) { w.jumped = Some(Instant::now()); }
+        Ok(())
+    }
+    fn turn(&mut self, _: i32, _: i32) -> Result<()> { Err("no".into()) }
+    fn wheel(&mut self, _: i32) -> Result<()> { Ok(()) }
+    fn free(&mut self) -> Result<()> { Ok(()) }
+}
+
+#[test]
+fn on_glass_keys_are_taps_and_swipes() {
+    let s = stage(Kind::Still);
+    let live = Live::start(Box::new(Glass(s.clone())), vec![], false);
+    until(&live, 2., |r| r.picture.is_some());
+    for act in [Act::Tap("space".into()), Act::Tap("left".into()), Act::Tap("left".into()), Act::Hold("up".into(), Some(0.3)), Act::Tap("x".into())] { live.act(act, None); }
+    let r = until(&live, 4., |r| r.left == 0. && r.held.is_empty() && !r.tells.is_empty());
+    assert!(r.gone.is_none() && r.tells[0].contains("no key \"x\""), "{r:?}");
+    drop(live);
+    let log = s.log();
+    let place = |l: &String| { let (x, y) = l.rsplit_once(' ').unwrap().1.split_once(',').unwrap(); (x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap()) };
+    let touches: Vec<Vec<&String>> = log.split(|l| l.starts_with("Down")).skip(1).map(|t| t.iter().filter(|l| l.starts_with("Up")).collect()).collect();
+    let downs: Vec<_> = log.iter().filter(|l| l.starts_with("Down")).map(place).collect();
+    let ups: Vec<_> = touches.iter().map(|t| { assert_eq!(t.len(), 1, "{log:?}"); place(t[0]) }).collect();
+    let mid = (PLACE[0] + PLACE[2] / 2., PLACE[1] + PLACE[3] / 2.);
+    assert!(downs.len() == 4 && downs.iter().all(|d| (d.0 - mid.0).abs() < 3. && (d.1 - mid.1).abs() < 3.), "{log:?}");
+    assert!(ups[0] == downs[0] && ups[1].0 < mid.0 - 50. && ups[2].0 < mid.0 - 50. && ups[3].1 < mid.1 - 50. && (ups[3].0 - mid.0).abs() < 3., "{log:?}");
+}
+
+#[test]
+fn on_glass_a_program_jumps_on_time() {
+    let s = stage(Kind::Runner);
+    let live = Live::start(Box::new(Glass(s.clone())), vec![], false);
+    live.program("jump", "function frame(t) { if (eta(90, 215, 380, 30, \"left\") < 0.16) tap(\"space\") }");
+    nap(3.);
+    let r = live.report();
+    drop(live);
+    assert!(!s.0.lock().unwrap().crashed && r.running && s.log().iter().filter(|l| l.starts_with("Down")).count() >= 2, "{r:?} {:?}", s.log());
 }

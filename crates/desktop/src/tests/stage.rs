@@ -136,7 +136,7 @@ for (const e of document.querySelectorAll('body *')) {
   const value = e.tagName === 'SELECT' ? e.selectedOptions[0]?.text : /^(checkbox|radio)$/.test(e.type) ? (e.checked ? 'on' : 'off') : e.getAttribute('aria-pressed') === 'true' || e.getAttribute('aria-selected') === 'true' || e.getAttribute('aria-checked') === 'true' ? 'on' : e.isContentEditable ? (e.querySelector('img') ? pictures(e) : e.innerText) : /^(INPUT|TEXTAREA)$/.test(e.tagName) ? e.value : '';
   e.__key ??= 'k' + (window.__keys = (window.__keys || 0) + 1);
   const modal = e.closest('dialog[open],[role=dialog],[aria-modal=true]');
-  out.push({ key: e.__key, role, name: say(label) || own, value: edit ? (value || '').slice(0, 5000) : say(value), click, edit, focused: document.activeElement === e, enabled: !e.disabled, rect: [r.left, r.top, r.width, r.height], dialog: !!modal });
+  out.push({ key: e.__key, role, name: say(label) || own, value: edit ? (value || '').slice(0, 5000) : say(value), click, edit, focused: document.activeElement === e, selected: e.getAttribute("aria-selected") === "true" || e.selected === true, enabled: !e.disabled, rect: [r.left, r.top, r.width, r.height], dialog: !!modal });
 } return { title: document.title, url: location.href, all: out, more: document.scrollingElement.scrollHeight - H - scrollY > 4 }; })(false)"#;
 
 struct Stage { page: Page, url: String, title: String, nodes: Vec<Node>, view: [f64; 4], more: bool }
@@ -144,7 +144,7 @@ impl Stage {
     fn list(v: &Value) -> Vec<Node> {
         let text = |n: &Value, k: &str| n[k].as_str().unwrap_or_default().to_string();
         v["all"].as_array().map(|a| a.iter().map(|n| Node {
-            click: n["click"] == true, edit: n["edit"] == true, focused: n["focused"] == true, enabled: n["enabled"] == true, layer: (n["dialog"] == true).then_some("dialog"),
+            click: n["click"] == true, edit: n["edit"] == true, focused: n["focused"] == true, selected: n["selected"] == true, enabled: n["enabled"] == true, layer: (n["dialog"] == true).then_some("dialog"),
             rect: Some([0, 1, 2, 3].map(|i| n["rect"][i].as_f64().unwrap_or(0.))),
             ..Node::new(text(n, "key"), &text(n, "role"), &text(n, "name"), &text(n, "value"))
         }).collect()).unwrap_or_default()
@@ -163,6 +163,7 @@ impl Stage {
     }
 }
 impl Desktop for Stage {
+    fn can_play(&self) -> bool { true }
     fn hands(&mut self) -> Result<Box<dyn Hands>> { Ok(Box::new(Reach { page: Page::open(&self.url), film: Film::of(&self.url), view: self.view, down: None })) }
     fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
     fn app(&self) -> String { format!("Google Chrome — {}", self.title) }
@@ -180,6 +181,10 @@ impl Desktop for Stage {
         let Some(n) = Self::list(&v).into_iter().filter(|n| want(n)).nth(nth) else { return Ok(None) };
         let there = self.page.js(&format!("(() => {{ const e = [...document.querySelectorAll('*')].find(e => e.__key === {}); e?.scrollIntoView({{block: 'center'}}); return !!e }})()", json!(n.key)));
         Ok(Some(there == true))
+    }
+    fn every(&mut self, want: &dyn Fn(&Node) -> bool, most: usize) -> Result<(Vec<Node>, bool)> {
+        let v = self.page.js(&READER.replace("})(false)", "})(true)"));
+        Ok((Self::list(&v).into_iter().filter(|n| want(n)).take(most).collect(), true))
     }
     fn perform(&mut self, i: Option<usize>, op: &Op) -> Result<()> {
         match op {

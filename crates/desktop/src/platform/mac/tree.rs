@@ -3,9 +3,9 @@ use super::{rules::*, *};
 use crate::engine::session::{Truncation, MANY};
 use std::collections::HashSet;
 
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 13] = [
     "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPosition", "AXSize", "AXFocused",
-    "AXPlaceholderValue", "AXEnabled", "AXHelp", "AXURL",
+    "AXPlaceholderValue", "AXEnabled", "AXHelp", "AXURL", "AXSelected",
 ];
 const ACTIONABLE: [&str; 17] = [
     "button", "link", "textfield", "textarea", "searchfield", "combobox", "checkbox", "switch", "radio", "tab", "popup",
@@ -21,6 +21,7 @@ struct Raw {
     value: String,
     enabled: bool,
     focused: bool,
+    selected: bool,
     editable: bool,
     secure: bool,
     window_frame: bool,
@@ -57,6 +58,7 @@ impl Raw {
             value,
             enabled: v[9].is_none() || truth(&v[9]),
             focused: truth(&v[7]),
+            selected: truth(&v[12]),
             editable,
         })
     }
@@ -68,6 +70,51 @@ impl Raw {
     }
 }
 
+/// The windows of a program that lie exactly there, whatever is in front: one, or several on top of each other.
+pub(super) fn watched(pid: i32, rect: [f64; 4], title: &str) -> Vec<Element> {
+    let Some(app) = Element::app(pid) else { return vec![] };
+    unsafe { AXUIElementSetMessagingTimeout(app.raw(), 0.3) };
+    let mut there: Vec<_> = app.elements("AXWindows").into_iter()
+        .filter(|e| e.rect().is_some_and(|r| r.iter().zip(rect).all(|(a, b)| (a - b).abs() < 3.))).collect();
+    if there.len() > 1 && there.iter().any(|e| e.string("AXTitle").as_deref() == Some(title)) {
+        there.retain(|e| e.string("AXTitle").as_deref() == Some(title));
+    }
+    there
+}
+/// Where the password fields of such a window are. None: it cannot be told, so no picture may go out.
+pub(super) fn secret_fields(pid: i32, rect: [f64; 4], title: &str) -> Option<Vec<[f64; 4]>> {
+    let mut stack = watched(pid, rect, title);
+    if stack.is_empty() { return None; }
+    let (_, most, time) = budget(true);
+    let (keys, until, mut seen, mut out) = (CFArray::from_CFTypes(&KEYS.map(CFString::new)), Instant::now() + time, 0, vec![]);
+    while let Some(el) = stack.pop() {
+        seen += 1;
+        if seen > most || Instant::now() > until { break; }
+        if Raw::parse(&el.many(&keys, KEYS.len())).is_some_and(|raw| raw.secure) { out.push(el.rect()?); continue; }
+        stack.extend(el.children());
+    }
+    Some(out)
+}
+
+pub(super) fn recording_site(pid: i32, rect: [f64; 4], title: &str) -> Option<String> {
+    let roots = watched(pid, rect, title);
+    let [root] = roots.as_slice() else { return None };
+    root.string("AXDocument").filter(|url| !url.is_empty())
+}
+
+pub(super) fn visible_names(window: Element, until: Instant, visible: &dyn Fn([f64;4]) -> bool, out: &mut Vec<Node>) {
+    let keys = CFArray::from_CFTypes(&KEYS.map(CFString::new));
+    let mut stack = vec![window];
+    while let Some(el) = stack.pop() {
+        if Instant::now() >= until || out.len() >= crate::engine::session::LIMIT { break; }
+        let Some(raw) = Raw::parse(&el.many(&keys, KEYS.len())) else { continue };
+        if raw.secure { continue; }
+        if !raw.leaf() { stack.extend(el.children()); }
+        if raw.name.is_empty() || !raw.rect.is_some_and(visible) { continue; }
+        out.push(Node { rect: raw.rect, ..Node::new("", raw.kind, &raw.name, "") });
+    }
+}
+
 /// Tells an element from all others of its app.
 fn number(el: &Element) -> usize { unsafe { CFHash(el.0.as_CFTypeRef()) } }
 
@@ -75,9 +122,14 @@ fn node_of(el: &Element, raw: &Raw, web: bool, layer: Option<&'static str>) -> N
     let key = format!("{}:{}", number(el), raw.role);
     // The value of a heading is its level. Behind "Delhi, sunny" a 3 reads like the temperature.
     let mut n = Node::new(key, raw.kind, &raw.name, if matches!(raw.kind, "text" | "heading") { "" } else { &raw.value });
-    n.click = !raw.editable && !matches!(raw.kind, "text" | "heading" | "image");
-    n.edit = raw.editable && (web || el.settable("AXValue"));
+    // A number field of a page is written into like any other. Some browsers say "nan" of an empty
+    // one and of each part of a date, and tell what stands there in words.
+    if raw.kind == "stepper" && n.value.trim().eq_ignore_ascii_case("nan") { n.value = el.string("AXValueDescription").unwrap_or_default(); }
+    let writes = raw.editable || web && raw.kind == "stepper" && el.settable("AXValue");
+    n.click = !writes && !matches!(raw.kind, "text" | "heading" | "image");
+    n.edit = writes && (web || el.settable("AXValue"));
     n.focused = raw.focused;
+    n.selected = raw.selected;
     n.enabled = raw.enabled;
     n.layer = layer;
     n.rect = raw.rect;
@@ -203,6 +255,9 @@ impl Native {
             }
             break scan;
         };
+        self.active_tab = scan.nodes.iter().zip(&scan.handles)
+            .find(|(n, _)| n.toolbar && n.role == "tab" && n.value == "selected")
+            .map(|(_, (el, _))| el.clone());
         self.handles = scan.handles;
         self.trunc = scan.info;
         self.page = scan.page;
@@ -221,6 +276,7 @@ impl Native {
         let wpos: CGPoint = axvalue(&wv[5], kAXValueTypeCGPoint).unwrap_or_default();
         let wsize: CGPoint = axvalue(&wv[6], kAXValueTypeCGSize).unwrap_or_default();
         let bounds = [wpos.x, wpos.y, wpos.x + wsize.x.max(1.), wpos.y + wsize.y.max(1.)];
+        let browser = crate::platform::is_browser(&self.name);
         let window_layer = layer_of(&text(&wv[0]).unwrap_or_default(), text(&wv[1]).as_deref());
 
         // Popped last-in first: dialogs, sheets and menus are read before page content.
@@ -280,6 +336,7 @@ impl Native {
                 info.loading = el.get("AXLoadingProgress").and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_f64()).map(|part| part < 1.);
             }
             let web = cx.web || raw.role == "AXWebArea";
+            if browser && !web && notice_bar(&raw.role, raw.rect, Some([bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]])) { raw.layer = None; }
             let layer = cx.layer.or(raw.layer);
             let mut view = within.view;
             if raw.role == "AXWebArea" {
@@ -288,7 +345,8 @@ impl Native {
             }
             let cx = Ctx { web, layer };
             let place = raw.rect.map_or(Side::In, |r| side(r, view));
-            let leaf = raw.leaf();
+            // The day, month and year of a date in a page are fields of their own.
+            let leaf = raw.leaf() && !(web && raw.kind == "datefield");
             // Some browsers report what is scrolled out of view as a line along the page's edge.
             let place = if web && leaf && !raw.focused && raw.rect.is_some_and(squashed) && !raw.rect.is_some_and(|r| joined(r, if raw.name.is_empty() { &raw.value } else { &raw.name }, view)) { Side::Above } else { place };
             // Its own place says nothing about what is in it.
@@ -362,11 +420,13 @@ impl Native {
         }
 
         // Outside any web page: in a browser these are the browser's own bars (see Session::filtered).
-        let browser = crate::platform::is_browser(&self.name);
         for (_, web, n) in items.iter_mut() {
             n.toolbar = own_bar(browser, *web);
         }
-        let ranks: Vec<Rank> = items.iter().map(|(_, _, n)| Rank { layer: n.layer.is_some(), actionable: n.click || n.edit, enabled: n.enabled }).collect();
+        let ranks: Vec<Rank> = items.iter().enumerate().map(|(i, (_, _, n))| Rank {
+            layer: n.layer.is_some(), actionable: n.click || n.edit, enabled: n.enabled,
+            holder: items.get(i + 1).is_some_and(|(_, _, next)| n.only_holds(next)),
+        }).collect();
         let keep = select(&ranks, limit);
         if keep.len() < items.len() {
             info.truncated = true;
@@ -377,7 +437,7 @@ impl Native {
         let mut lookups = 0;
         for i in keep {
             let Some((el, web, mut n)) = slots[i].take() else { continue };
-            if n.name.is_empty() && wants_child_name(&n.role) && lookups < 40 && named.elapsed() < Duration::from_millis(300) {
+            if n.name.is_empty() && (wants_child_name(&n.role) || n.selected && matches!(n.role.as_str(), "row" | "cell")) && lookups < 40 && named.elapsed() < Duration::from_millis(300) {
                 lookups += 1;
                 if let Some(s) = descendant_label(&el, 3) {
                     n.name = crate::engine::session::shorten(&s, crate::engine::session::NAME);
@@ -401,6 +461,7 @@ impl Native {
         let mut stack: Vec<(Element, Ctx, usize)> = window.children().into_iter().rev().map(|c| (c, Ctx { web: false, layer: None }, 0)).collect();
         stack.extend(app.children().into_iter().filter(|c| c.string("AXRole").as_deref() == Some("AXMenu")).map(|c| (c, Ctx { web: false, layer: Some("menu") }, 0)));
         let browser = crate::platform::is_browser(&self.name);
+        let frame = window.rect();
         let started = Instant::now();
         let (mut visited, mut lookups, mut boxes) = (0, 0, vec![]);
         while let Some((el, cx, depth)) = stack.pop() {
@@ -411,8 +472,9 @@ impl Native {
             if raw.secure {
                 continue;
             }
+            if browser && !cx.web && notice_bar(&raw.role, raw.rect, frame) { raw.layer = None; }
             let cx = Ctx { web: cx.web || raw.role == "AXWebArea", layer: cx.layer.or(raw.layer) };
-            if !raw.leaf() {
+            if !raw.leaf() || cx.web && raw.kind == "datefield" {
                 let kids = el.children();
                 if icon(&el, &raw, cx.web, &kids) {
                     raw.kind = "button";
@@ -476,7 +538,11 @@ impl Native {
         let Some(el) = here.iter().chain(&beside).nth(nth) else { return Ok(None) };
         let begun = Instant::now();
         let told = |shown: bool, what: &str| { crate::agent::trace(begun, what); Ok(Some(shown)) };
-        if el.act("AXScrollToVisible") != 0 { return told(false, "the app does not scroll there"); }
+        let scrolled = {
+            let _turn = self.guard(input::Input::Target)?;
+            el.act("AXScrollToVisible") == 0
+        };
+        if !scrolled { return told(false, "the app does not scroll there"); }
         // In view and standing still: pages scroll with an animation.
         let (mut last, view) = (None, seen_through(el, [x, y, x + w, y + h]));
         for _ in 0..10 {

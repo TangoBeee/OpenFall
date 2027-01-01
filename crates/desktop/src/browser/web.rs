@@ -9,7 +9,7 @@
 //! The page is read by `page.js` in an isolated world and acted on with the protocol's
 //! own input events: trusted clicks and typing that need no real pointer, cannot be
 //! blocked by another window on top, and work while the window is in the background.
-use crate::engine::session::{Node, Op, Result};
+use crate::engine::session::{FocusedText, Node, Op, Result, TextFormat};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -79,9 +79,10 @@ pub fn default_browser() -> Option<String> {
     }
 }
 
-/// Any installed Chromium browser (tests).
-#[cfg(test)]
-fn any_chromium() -> Option<String> {
+/// Any installed Chromium browser: for pages nobody looks at, and tests.
+pub(crate) fn any_chromium() -> Option<String> {
+    // OPENFALL_WEB_BROWSER names the one to take, like OPENFALL_WEB_DIR its place.
+    if let Ok(named) = std::env::var("OPENFALL_WEB_BROWSER") { return executable(&named).map(|_| named); }
     ["Google Chrome", "Google Chrome for Testing", "Microsoft Edge", "Brave Browser", "Chromium"]
         .iter().find(|n| executable(n).is_some()).map(|n| n.to_string())
 }
@@ -120,8 +121,40 @@ fn socket(port: u16, path: &str) -> Option<WebSocket<TcpStream>> {
     Some(ws)
 }
 
+enum Wire {
+    Tcp(WebSocket<TcpStream>),
+    #[cfg(test)]
+    Fake(std::sync::mpsc::Sender<String>, std::sync::mpsc::Receiver<String>),
+}
+
+impl Wire {
+    fn send_text(&mut self, text: String) -> std::result::Result<(), ()> {
+        match self {
+            Self::Tcp(ws) => ws.send(Message::Text(text.into())).map_err(|_| ()),
+            #[cfg(test)]
+            Self::Fake(tx, _) => tx.send(text).map_err(|_| ()),
+        }
+    }
+    fn read_text(&mut self) -> std::result::Result<Option<String>, ()> {
+        match self {
+            Self::Tcp(ws) => match ws.read() {
+                Ok(Message::Text(t)) => Ok(Some(t.to_string())),
+                Ok(_) => Ok(None),
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => Ok(None),
+                Err(_) => Err(()),
+            },
+            #[cfg(test)]
+            Self::Fake(_, rx) => match rx.recv_timeout(Duration::from_millis(30)) {
+                Ok(t) => Ok(Some(t)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+            },
+        }
+    }
+}
+
 pub struct Web {
-    ws: WebSocket<TcpStream>,
+    ws: Wire,
     seq: u64,
     session: String,
     target: String,
@@ -130,6 +163,7 @@ pub struct Web {
     loading: bool,
     navigated: bool,
     new_tab: Option<String>,
+    owned_tabs: Vec<String>,
     closed: bool,
     dialog: Option<String>,
     /// Page ids of the last read, in order: index → id.
@@ -140,11 +174,52 @@ pub struct Web {
     pub pid: Option<i32>,
     /// See `Desktop::soft_breaks`.
     pub soft: bool,
+    /// Background mode: own tab / headless window, never steals focus or activates window.
+    pub background: bool,
+    /// Started for background tasks only, without a window: closes with the last of them.
+    unseen: bool,
+    /// The part of the page that the preview shows, or none when it cannot be drawn.
+    frame_clip: Option<Value>,
+    /// When a preview did not come.
+    blind: Option<Instant>,
+    /// Current top-frame URL as last navigated or reported by DevTools.
+    url: String,
+    /// Original user request (used to enforce no hidden Google requests).
+    request: String,
+}
+
+impl Drop for Web {
+    fn drop(&mut self) {
+        if self.background && !self.target.is_empty() {
+            // A popup may replace the active tab, or several may open before the next read.
+            for tab in std::mem::take(&mut self.owned_tabs).into_iter().rev() {
+                if self.send("Target.closeTarget", json!({"targetId": tab}), false).is_err() { return; }
+            }
+            if self.unseen {
+                let others = self.call_browser("Target.getTargets", json!({})).ok().is_none_or(|t| {
+                    t["targetInfos"].as_array().into_iter().flatten()
+                        .any(|t| t["type"] == "page" && t["targetId"] != self.target.as_str() && t["url"] != "about:blank")
+                });
+                if !others { let _ = self.send("Browser.close", json!({}), false); }
+            }
+        }
+    }
+}
+
+fn checks_site(method: &str) -> bool {
+    method.starts_with("Runtime.") || method.starts_with("Input.") || matches!(method, "Page.navigate" | "Page.createIsolatedWorld")
+}
+
+#[test]
+fn keep_out_before_isolated_world() {
+    assert!(checks_site("Page.createIsolatedWorld"));
 }
 
 impl Web {
     /// Reconnect to Openfall's window of this browser, or start it (on `url`).
     pub fn open(name: &str, url: &str) -> Result<Self> {
+        crate::keep_out::rules().app(name)?;
+        crate::keep_out::rules().url(url)?;
         let exe = executable(name).ok_or_else(|| format!("{name} is not installed"))?;
         let dir = profile(name)?;
         if let Some(mut w) = endpoint(&dir).and_then(|(p, path)| socket(p, &path)).and_then(|ws| Self::start(ws, name).ok()) {
@@ -154,18 +229,11 @@ impl Web {
         let _ = fs::remove_file(dir.join("DevToolsActivePort"));
         let mut arg = std::ffi::OsString::from("--user-data-dir=");
         arg.push(&dir);
-        let mut cmd = Command::new(&exe);
-        cmd.arg(arg)
-            .args(["--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check"])
-            .args(std::env::var_os("OPENFALL_WEB_HEADLESS").map(|_| "--headless=new"))
-            .arg(url)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        // Its own process group: the window stays when Openfall exits or is stopped.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let child = cmd.spawn().map_err(|_| format!("{name} did not start"))?;
-        let pid = child.id() as i32;
-        drop(child);
+        let mut args = vec![arg];
+        args.extend(["--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check"].map(Into::into));
+        args.extend(std::env::var_os("OPENFALL_WEB_HEADLESS").map(|_| "--headless=new".into()));
+        args.push(url.into());
+        let pid = start_apart(&exe, &args).map_err(|_| format!("{name} did not start"))?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
             thread::sleep(Duration::from_millis(50));
@@ -179,11 +247,95 @@ impl Web {
         Err(format!("{name} started but did not answer"))
     }
 
-    fn start(ws: WebSocket<TcpStream>, name: &str) -> Result<Self> {
+    /// Reconnect to Openfall's window of this browser, or start it (on `url`), in background mode.
+    /// Creates a dedicated background tab if the browser is already running, or starts it headless.
+    pub fn open_background(name: &str, url: &str, request: &str) -> Result<Self> {
+        crate::keep_out::rules().app(name)?;
+        super::background::check_background_url(url, request, crate::keep_out::rules()).into_result()?;
+        let exe = executable(name).ok_or_else(|| format!("{name} is not installed"))?;
+        // Openfall's own window, when it is open: a tab behind the others, with its sign-ins.
+        // Otherwise a windowless browser with a profile of its own. Sharing one would make the
+        // next ordinary task open its pages in a browser that nobody can see.
+        let dir = profile(&format!("{name} background"))?;
+        // Only the first worker starts the profile. Release it before waiting for any page.
+        let opening = crate::engine::acting_lock::transaction("background-start.lock")?;
+        for (dir, unseen) in [(profile(name)?, false), (dir.clone(), true)] {
+            if let Some(ws) = endpoint(&dir).and_then(|(p, path)| socket(p, &path)) {
+                let Ok(mut w) = Self::start_background(ws, name, url, request) else { continue };
+                w.unseen = unseen;
+                return Ok(w);
+            }
+        }
+        let _ = fs::remove_file(dir.join("DevToolsActivePort"));
+        let mut arg = std::ffi::OsString::from("--user-data-dir=");
+        arg.push(&dir);
+        let mut args = vec![arg];
+        args.extend(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
+            "--window-size=1280,900", "--mute-audio", "--use-mock-keychain", "--password-store=basic", "about:blank"].map(Into::into));
+        let pid = start_apart(&exe, &args).map_err(|_| format!("{name} did not start"))?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) {
+            thread::sleep(Duration::from_millis(50));
+            if let Some(ws) = endpoint(&dir).and_then(|(p, path)| socket(p, &path)) {
+                drop(opening);
+                let mut w = Self::start_background(ws, name, url, request)?;
+                w.pid = w.pid.or(Some(pid));
+                w.unseen = true;
+                return Ok(w);
+            }
+        }
+        Err(format!("{name} started but did not answer"))
+    }
+
+    pub(crate) fn start_background(ws: WebSocket<TcpStream>, name: &str, url: &str, request: &str) -> Result<Self> {
+        Self::start_background_wire(Wire::Tcp(ws), name, url, request)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_background_fake(
+        tx: std::sync::mpsc::Sender<String>,
+        rx: std::sync::mpsc::Receiver<String>,
+        name: &str,
+        url: &str,
+        request: &str,
+    ) -> Result<Self> {
+        Self::start_background_wire(Wire::Fake(tx, rx), name, url, request)
+    }
+
+    fn start_background_wire(ws: Wire, name: &str, url: &str, request: &str) -> Result<Self> {
+        super::background::check_background_url(url, request, crate::keep_out::rules()).into_result()?;
         let mut w = Self {
             ws, seq: 0, session: String::new(), target: String::new(), frame: String::new(), world: None,
-            loading: false, navigated: false, new_tab: None, closed: false, dialog: None, ids: vec![],
+            loading: false, navigated: false, new_tab: None, owned_tabs: vec![], closed: false, dialog: None, ids: vec![],
             title: String::new(), name: name.to_string(), pid: None, soft: false,
+            background: true, unseen: false, frame_clip: None, blind: None, url: String::new(), request: request.to_string(),
+        };
+        w.call_browser("Target.setDiscoverTargets", json!({"discover":true}))?;
+        let info = w.call_browser("SystemInfo.getProcessInfo", json!({})).ok();
+        w.pid = info.and_then(|i| i["processInfo"].as_array()?.iter()
+            .find(|p| p["type"] == "browser")?["id"].as_i64()).map(|p| p as i32);
+        let target = w.call_browser("Target.createTarget", json!({"url": url, "background": true}))?["targetId"]
+            .as_str().ok_or(LOST)?.to_string();
+        w.url = url.to_string();
+        w.owned_tabs.push(target.clone());
+        w.target = target.clone();
+        w.attach(&target)?;
+        // A tab behind others is otherwise slowed down and never drawn.
+        let _ = w.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
+        let v = w.call("Page.getLayoutMetrics", json!({})).unwrap_or_default()["cssVisualViewport"].clone();
+        if let (Some(width), Some(height)) = (v["clientWidth"].as_f64().filter(|w| *w > 0.), v["clientHeight"].as_f64().filter(|h| *h > 0.)) {
+            w.frame_clip = Some(json!({"width": width, "height": height, "scale": (520. / width).min(1.)}));
+        }
+        w.wait_load(Duration::from_secs(10));
+        Ok(w)
+    }
+
+    fn start(ws: WebSocket<TcpStream>, name: &str) -> Result<Self> {
+        let mut w = Self {
+            ws: Wire::Tcp(ws), seq: 0, session: String::new(), target: String::new(), frame: String::new(), world: None,
+            loading: false, navigated: false, new_tab: None, owned_tabs: vec![], closed: false, dialog: None, ids: vec![],
+            title: String::new(), name: name.to_string(), pid: None, soft: false,
+            background: false, unseen: false, frame_clip: None, blind: None, url: String::new(), request: String::new(),
         };
         w.call_browser("Target.setDiscoverTargets", json!({"discover":true}))?;
         let info = w.call_browser("SystemInfo.getProcessInfo", json!({})).ok();
@@ -203,7 +355,17 @@ impl Web {
         Ok(w)
     }
 
+    fn allowed(&mut self, target: &str) -> Result<()> {
+        let list = crate::keep_out::rules();
+        if list.sites() {
+            let info = self.call_browser("Target.getTargetInfo", json!({"targetId":target}))?;
+            list.url(info["targetInfo"]["url"].as_str().unwrap_or_default())?;
+        }
+        Ok(())
+    }
+
     fn attach(&mut self, target: &str) -> Result<()> {
+        self.allowed(target)?;
         let a = self.call_browser("Target.attachToTarget", json!({"targetId":target,"flatten":true}))?;
         self.session = a["sessionId"].as_str().ok_or(LOST)?.to_string();
         self.target = target.to_string();
@@ -211,16 +373,39 @@ impl Web {
         self.call("Page.enable", json!({}))?;
         self.frame = self.call("Page.getFrameTree", json!({}))?["frameTree"]["frame"]["id"]
             .as_str().unwrap_or_default().to_string();
-        let _ = self.call_browser("Target.activateTarget", json!({"targetId":target}));
+        if !self.background {
+            let _ = self.call_browser("Target.activateTarget", json!({"targetId":target}));
+        }
         Ok(())
+    }
+
+    pub fn url(&self) -> Option<String> {
+        (!self.url.is_empty()).then(|| self.url.clone())
+    }
+
+    pub fn capture_preview(&mut self) -> Result<Vec<u8>> {
+        if self.blind.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) { return Err("No preview".into()); }
+        let mut clip = self.frame_clip.clone().ok_or("No preview")?;
+        let at = self.call("Page.getLayoutMetrics", json!({}))?["cssVisualViewport"].clone();
+        clip["x"] = json!(at["pageX"].as_f64().unwrap_or(0.));
+        clip["y"] = json!(at["pageY"].as_f64().unwrap_or(0.));
+        if crate::keep_out::rules().sites() { self.allowed(&self.target.clone())?; }
+        let id = self.send("Page.captureScreenshot", json!({"format":"jpeg","quality":60,"clip":clip,"optimizeForSpeed":true}), true)?;
+        // The work matters, not the preview: one that does not come soon is left out, and tried again later.
+        let shot = self.wait_reply_for(id, Duration::from_millis(1200));
+        let r = shot.inspect_err(|_| self.blind = Some(Instant::now()))?;
+        let data = r["data"].as_str().ok_or("No screenshot data")?;
+        super::decode(data)
     }
 
     pub fn alive(&mut self) -> bool {
         !self.closed && self.call_browser("Browser.getVersion", json!({})).is_ok()
     }
 
-    /// Bring this window to the front.
+    /// Bring this window to the front. Never called in background mode.
     pub fn front(&mut self) {
+        if self.background { return; }
+        if crate::keep_out::rules().sites() && self.allowed(&self.target.clone()).is_err() { return; }
         let _ = self.call_browser("Target.activateTarget", json!({"targetId":self.target}));
         if let Some(pid) = self.pid {
             crate::platform::activate_pid(pid);
@@ -228,6 +413,10 @@ impl Web {
     }
 
     pub fn navigate(&mut self, url: &str) -> Result<()> {
+        crate::keep_out::rules().url(url)?;
+        if self.background {
+            super::background::check_background_url(url, &self.request, crate::keep_out::rules()).into_result()?;
+        }
         self.follow()?;
         self.loading = true;
         let r = self.call("Page.navigate", json!({"url":url}))?;
@@ -235,8 +424,11 @@ impl Web {
         if let Some(e) = r["errorText"].as_str().filter(|e| !e.is_empty() && *e != "net::ERR_HTTP_RESPONSE_CODE_FAILURE") {
             return Err(format!("The page did not open ({e})"));
         }
+        self.url = url.to_string();
         self.world = None;
-        self.front();
+        if !self.background {
+            self.front();
+        }
         self.wait_load(Duration::from_secs(10));
         Ok(())
     }
@@ -245,8 +437,11 @@ impl Web {
         let start = Instant::now();
         // The first paint of a page is enough: the snapshot reads what is there, and the
         // settle loop waits for the rest.
+        let mut shown = Instant::now();
         while start.elapsed() < cap {
             let _ = self.pump();
+            // A page that takes long is seen while it comes.
+            if self.background && shown.elapsed() > Duration::from_millis(600) { self.card_frame(); shown = Instant::now(); }
             if !self.loading && start.elapsed() > Duration::from_millis(100) {
                 break;
             }
@@ -307,17 +502,16 @@ impl Web {
         if scoped {
             msg["sessionId"] = json!(self.session);
         }
-        self.ws.send(Message::Text(msg.to_string().into())).map_err(|_| { self.closed = true; LOST })?;
+        self.ws.send_text(msg.to_string()).map_err(|_| { self.closed = true; LOST })?;
         Ok(self.seq)
     }
 
     /// Read one message (30 ms at most) and note the events that matter.
     fn read_one(&mut self) -> Result<Option<Value>> {
-        let msg = match self.ws.read() {
-            Ok(Message::Text(t)) => serde_json::from_str::<Value>(&t).map_err(|_| LOST)?,
-            Ok(_) => return Ok(None),
-            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => return Ok(None),
-            Err(_) => {
+        let msg = match self.ws.read_text() {
+            Ok(Some(t)) => serde_json::from_str::<Value>(&t).map_err(|_| LOST)?,
+            Ok(None) => return Ok(None),
+            Err(()) => {
                 self.closed = true;
                 return Err(LOST.into());
             }
@@ -336,9 +530,13 @@ impl Web {
             }
             Some("Page.frameNavigated") if ours && p["frame"].get("parentId").is_none() => {
                 self.frame = p["frame"]["id"].as_str().unwrap_or_default().to_string();
+                if let Some(u) = p["frame"]["url"].as_str().filter(|u| !u.is_empty()) {
+                    self.url = u.to_string();
+                }
                 self.world = None;
             }
             Some("Page.javascriptDialogOpening") if ours => {
+                crate::keep_out::rules().url(p["url"].as_str().unwrap_or_default())?;
                 // Alerts are acknowledged; a confirm or prompt is declined, never accepted.
                 let kind = p["type"].as_str().unwrap_or("");
                 self.dialog = Some(format!("{} ({})", p["message"].as_str().unwrap_or(""), if kind == "alert" { "closed" } else { "declined" }));
@@ -347,11 +545,19 @@ impl Web {
             }
             Some("Target.targetCreated") => {
                 let t = &p["targetInfo"];
-                if t["type"] == "page" && t["openerId"] == self.target.as_str() {
-                    self.new_tab = t["targetId"].as_str().map(str::to_owned);
+                if t["type"] == "page" {
+                    if let (Some(parent), Some(tab)) = (t["openerId"].as_str(), t["targetId"].as_str()) {
+                        if self.background && self.owned_tabs.iter().any(|id| id == parent) && !self.owned_tabs.iter().any(|id| id == tab) {
+                            self.owned_tabs.push(tab.into());
+                        }
+                        if !parent.is_empty() && parent == self.target { self.new_tab = Some(tab.into()); }
+                    }
                 }
             }
-            Some("Target.targetDestroyed") if p["targetId"] == self.target.as_str() => self.closed = true,
+            Some("Target.targetDestroyed") => {
+                if p["targetId"] == self.target.as_str() { self.closed = true; }
+                self.owned_tabs.retain(|id| p["targetId"] != id.as_str());
+            }
             Some("Target.detachedFromTarget") if p["sessionId"] == self.session.as_str() => self.closed = true,
             _ => {}
         }
@@ -363,9 +569,10 @@ impl Web {
         Ok(())
     }
 
-    fn wait_reply(&mut self, id: u64) -> Result<Value> {
+    fn wait_reply(&mut self, id: u64) -> Result<Value> { self.wait_reply_for(id, Duration::from_secs(12)) }
+    fn wait_reply_for(&mut self, id: u64, most: Duration) -> Result<Value> {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(12) {
+        while start.elapsed() < most {
             if let Some(m) = self.read_one()? {
                 if m["id"] == id {
                     return m.get("result").cloned().ok_or_else(|| {
@@ -378,6 +585,9 @@ impl Web {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        if crate::keep_out::rules().sites() && checks_site(method) {
+            self.allowed(&self.target.clone())?;
+        }
         let id = self.send(method, params, true)?;
         self.wait_reply(id)
     }
@@ -404,6 +614,7 @@ impl Web {
             }));
             match r {
                 Ok(r) if r.get("exceptionDetails").is_none() => return Ok(r["result"]["value"].clone()),
+                Err(e) if e == crate::keep_out::BLOCKED => return Err(e),
                 // The document changed under us: install again in the new one.
                 _ => self.world = None,
             }
@@ -413,7 +624,22 @@ impl Web {
 
     // ---- input ----
 
+    fn card_frame(&mut self) {
+        let Some(id) = std::env::var("OPENFALL_TASK").ok().filter(|_| std::env::var_os("OPENFALL_BAR_STATUS").is_some()) else { return };
+        // So little is a page with nothing on it yet.
+        let Some(jpeg) = self.capture_preview().ok().filter(|j| j.len() > 4000) else { return };
+        eprintln!("\u{1}bg update {}", json!({"id":id,"step":"","url":"","frame":crate::capture::shot::base64(&jpeg)}));
+    }
+    fn card_cursor(&self, x:f64, y:f64) {
+        let Some(clip) = &self.frame_clip else { return };
+        let (Some(w),Some(h)) = (clip["width"].as_f64(),clip["height"].as_f64()) else { return };
+        if let Ok(id) = std::env::var("OPENFALL_TASK") {
+            eprintln!("\u{1}bg cursor {}",json!({"id":id,"x":(x/w).clamp(0.,1.),"y":(y/h).clamp(0.,1.)}));
+        }
+    }
+
     fn click_point(&mut self, x: f64, y: f64) -> Result<()> {
+        self.card_cursor(x,y);
         self.call("Input.dispatchMouseEvent", json!({"type":"mouseMoved","x":x,"y":y}))?;
         self.call("Input.dispatchMouseEvent", json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1}))?;
         self.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}))?;
@@ -493,7 +719,47 @@ impl Web {
         Ok(())
     }
 
+    fn range_state(&mut self, args: Value) -> Option<(FocusedText,TextFormat)> {
+        let state = self.eval(args).ok()?;
+        let id = state["id"].as_u64()?;
+        let text = state["text"].as_str()?;
+        let at = |key: &str| {
+            let mut units = state[key].as_u64()? as usize;
+            for (i,c) in text.char_indices() {
+                if units == 0 { return Some(i); }
+                units = units.checked_sub(c.len_utf16())?;
+            }
+            (units == 0).then_some(text.len())
+        };
+        let range = at("start")?..at("end")?;
+        let field = ((self.world? << 32) | id) as usize;
+        let style = state["style"].as_str()?;
+        let format = if style.is_empty() { TextFormat::Unavailable } else { TextFormat::Style(style.into()) };
+        Some((FocusedText { field, text: text.into(), range, plain_edit: false, secure: false }, format))
+    }
+    pub fn focused_range(&mut self) -> Option<(FocusedText,TextFormat)> {
+        self.range_state(json!({"op":"range"}))
+    }
+    pub fn select_range(&mut self, before: &FocusedText, range: std::ops::Range<usize>) -> Result<()> {
+        if self.focused_range().as_ref().map(|s| &s.0) != Some(before) { return Err("Page selection changed.".into()); }
+        let offsets = [range.start,range.end].map(|i| before.text[..i].encode_utf16().count());
+        let selected = self.range_state(json!({"op":"range","id":before.field as u32,"select":offsets}));
+        if !selected.is_some_and(|(f,_)| f.field == before.field && f.text == before.text && f.range == range) {
+            return Err("Page selection changed.".into());
+        }
+        Ok(())
+    }
+    pub fn insert_selection(&mut self, before: &FocusedText, with: &str) -> Result<bool> {
+        if self.focused_range().as_ref().map(|s| &s.0) != Some(before) { return Err("Page selection changed.".into()); }
+        self.call("Input.insertText", json!({"text":with}))?;
+        Ok(true)
+    }
+
     fn insert(&mut self, text: &str) -> Result<()> {
+        if self.background {
+            // Enter can submit the form. Only an explicit key step may do that.
+            return self.call("Input.insertText", json!({"text":text})).map(|_| ());
+        }
         // Line breaks as Enter so forms and chat boxes see them; the rest as one input.
         for (i, part) in text.split('\n').enumerate() {
             if i > 0 {
@@ -513,12 +779,40 @@ impl Web {
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(1500) {
             let _ = self.pump();
-            if self.eval(json!({"op":"edit"})).is_ok_and(|r| r["edit"] == true) {
-                return Ok(());
+            if let Ok(r) = self.eval(json!({"op":"edit"})) {
+                if r["secure"] == true {
+                    return Err("Openfall never types into password, card or code fields. Type it yourself.".into());
+                }
+                if r["edit"] == true {
+                    return Ok(());
+                }
             }
             thread::sleep(Duration::from_millis(30));
         }
         Err("Clicking it did not open a text field to type in".into())
+    }
+
+    /// Where a link or a redirect really led. The rules hold there too, not only for typed addresses.
+    fn strayed(&mut self) -> Result<Option<String>> {
+        if !self.background { return Ok(None); }
+        let info = self.call_browser("Target.getTargetInfo", json!({"targetId": self.target}))?;
+        if let Some(u) = info["targetInfo"]["url"].as_str().filter(|u| !u.is_empty()) { self.url = u.to_string(); }
+        Ok(super::background::check_background_url(&self.url, &self.request, crate::keep_out::rules()).into_result().err())
+    }
+
+    fn check_typing_safe(&mut self, text: &str) -> Result<()> {
+        if !self.background { return Ok(()); }
+        if super::background::contains_secret_key(text) {
+            return Err("Openfall never types passwords or keys.".into());
+        }
+        let r = self.eval(json!({"op":"edit"}))?;
+        if r["secure"] == true {
+            return Err("Openfall never types into password, card or code fields. Type it yourself.".into());
+        }
+        if r["secure"] != false || r["edit"] != true {
+            return Err("Check the focused field before typing.".into());
+        }
+        Ok(())
     }
 
     fn id_at(&self, index: Option<usize>) -> Result<Option<u64>> {
@@ -533,10 +827,23 @@ impl Web {
 
     pub fn read(&mut self) -> Result<Vec<Node>> {
         self.follow()?;
-        let snap = self.eval(json!({"op":"snap","limit":150}))?;
+        if let Some(why) = self.strayed()? {
+            self.ids = vec![0];
+            return Ok(vec![Node::new("wrule", "text", &format!("This page is not shown: {why} Go to another address."), "")]);
+        }
+        let mut args = json!({"op":"snap","limit":150});
+        if self.background { args["prose"] = json!(crate::engine::session::PAGE_TEXT); }
+        let snap = self.eval(args)?;
         self.title = snap["title"].as_str().unwrap_or_default().to_string();
         let mut nodes = vec![];
         self.ids.clear();
+        if self.background {
+            // Nothing else reads the words of a page that is out of sight.
+            if let Some(text) = snap["text"].as_str().filter(|t| !t.is_empty()) {
+                nodes.push(Node::new("wprose", "page text", text, ""));
+                self.ids.push(0);
+            }
+        }
         for r in snap["rows"].as_array().into_iter().flatten() {
             let id = r["id"].as_u64().unwrap_or(0);
             let role = r["role"].as_str().unwrap_or("button");
@@ -544,6 +851,7 @@ impl Web {
             n.edit = r["edit"] == true;
             n.click = role != "text";
             n.focused = r["focused"] == true;
+            n.selected = r["selected"] == true;
             n.enabled = r["disabled"] != true;
             n.layer = (r["layer"] == "dialog").then_some("dialog");
             n.rect = r["rect"].as_array().and_then(|a| {
@@ -566,6 +874,7 @@ impl Web {
 
     pub fn perform(&mut self, index: Option<usize>, op: &Op) -> Result<()> {
         self.follow()?;
+        if let Some(why) = self.strayed()? { return Err(why); }
         let id = self.id_at(index)?.filter(|i| *i != 0);
         match op {
             Op::Click => self.click_id(id.ok_or("Click needs a target")?)?,
@@ -574,6 +883,9 @@ impl Web {
                 if r["gone"] == true { return Err("That element is gone. Look again.".into()); }
             }
             Op::Fill(text) => {
+                if self.background && super::background::contains_secret_key(text) {
+                    return Err("Openfall never types passwords or keys.".into());
+                }
                 let id = id.ok_or("Fill needs a target")?;
                 let picked = self.eval(json!({"op":"option","id":id,"text":text}))?;
                 if picked["ok"] == true {
@@ -585,6 +897,7 @@ impl Web {
                     // Click like a person (opens search overlays), select what is there, type.
                     self.click_id(id)?;
                     self.wait_field()?;
+                    self.check_typing_safe(text)?;
                     self.eval(json!({"op":"selectall"}))?;
                     if text.is_empty() {
                         self.keys("delete")?;
@@ -594,10 +907,14 @@ impl Web {
                 }
             }
             Op::Type(text) => {
+                if self.background && super::background::contains_secret_key(text) {
+                    return Err("Openfall never types passwords or keys.".into());
+                }
                 if let Some(id) = id {
                     self.click_id(id)?;
                     self.wait_field()?;
                 }
+                self.check_typing_safe(text)?;
                 self.insert(text)?;
             }
             Op::Key(combo) => self.keys(combo)?,
@@ -611,6 +928,7 @@ impl Web {
                         (p["x"].as_f64(), p["y"].as_f64())
                     } { x = px; y = py; }
                 }
+                self.card_cursor(x,y);
                 self.call("Input.dispatchMouseEvent", json!({"type":"mouseWheel","x":x,"y":y,"deltaX":0,"deltaY":crate::engine::session::pages(*pages) * h * 0.8}))?;
             }
         }
@@ -647,6 +965,45 @@ impl Web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real hidden browser on a public page: run by hand with OPENFALL_WEB_DIR on an empty folder.
+    #[test]
+    #[ignore]
+    fn a_hidden_browser_reads_a_page_draws_it_and_goes_away() {
+        let name = "Google Chrome for Testing";
+        let t = Instant::now();
+        let mut w = Web::open_background(name, "https://example.com/", "read a page in the background").unwrap();
+        eprintln!("open {:?}", t.elapsed());
+        let nodes = w.read().unwrap();
+        assert!(nodes.iter().any(|n| n.name.contains("This domain is for use")), "{:?}", nodes.iter().map(|n| &n.name).collect::<Vec<_>>());
+        for _ in 0..3 {
+            let t = Instant::now();
+            let jpeg = w.capture_preview().unwrap();
+            eprintln!("preview {} bytes {:?}", jpeg.len(), t.elapsed());
+            assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        }
+        let second = Web::open_background(name, "https://example.org/", "read a page in the background").unwrap();
+        assert!(second.unseen && second.pid == w.pid, "one hidden browser for all background tasks");
+        // A page that moves itself to an address of this computer is not shown.
+        let _ = w.eval(json!({"op":"quiet"}));
+        w.call("Runtime.evaluate", json!({"expression": "location.href = 'http://127.0.0.1:9/'"})).unwrap();
+        thread::sleep(Duration::from_millis(700));
+        let shown = w.read().unwrap();
+        assert!(shown.len() == 1 && shown[0].name.contains("not shown"), "{:?}", shown.iter().map(|n| &n.name).collect::<Vec<_>>());
+        let table = "<h1>Laptops</h1><table><tr><th>Model</th><th>Battery</th></tr><tr><td>Alpha</td><td>18 h</td></tr></table><ul><li>Light <p>and thin</p></li></ul><p style='display:none'>hidden words</p><nav>Menu</nav><p>%long% the end</p>".replace("%long%", &"word ".repeat(200));
+        w.navigate("https://example.com/").unwrap();
+        w.call("Runtime.evaluate", json!({"expression": format!("document.body.innerHTML = {table:?}")})).unwrap();
+        let page = w.read().unwrap();
+        assert!(page[0].role == "page text" && page[0].name.contains("Alpha | 18 h") && page[0].name.contains("Light and thin") && page[0].name.contains("the end"));
+        assert!(!page[0].name.contains("hidden words") && !page[0].name.contains("Menu"));
+        drop(second);
+        let dir = profile(&format!("{name} background")).unwrap();
+        let port = endpoint(&dir).unwrap();
+        assert!(socket(port.0, &port.1).is_some(), "still there for the other task");
+        drop(w);
+        thread::sleep(Duration::from_millis(1500));
+        assert!(socket(port.0, &port.1).is_none(), "closed with the last one");
+    }
     #[test]
     fn chromium_names() {
         for n in ["Google Chrome", "Google Chrome for Testing", "Microsoft Edge", "Brave Browser", "Chromium"] {
@@ -744,5 +1101,20 @@ document.getElementById('fake').addEventListener('click', e => {
         fs::write(d.join("DevToolsActivePort"), "4321\nws://evil\n").unwrap();
         assert_eq!(endpoint(&d), None);
         let _ = fs::remove_dir_all(d);
+    }
+}
+
+/// Start a browser that stands on its own: its window stays when Openfall exits or is stopped, and the system asks
+/// about it by its own name. Otherwise a browser that renews itself looks as if Openfall changed another app.
+fn start_apart(exe: &std::path::Path, args: &[std::ffi::OsString]) -> std::io::Result<i32> {
+    #[cfg(target_os = "macos")]
+    return crate::platform::start_apart(exe, args);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = Command::new(exe);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        Ok(cmd.spawn()?.id() as i32)
     }
 }

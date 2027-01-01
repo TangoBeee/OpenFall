@@ -17,6 +17,16 @@ fn bare(s: &str) -> String {
     let s = OPENS.iter().fold(s.trim(), |s, t| s.strip_suffix(t).unwrap_or(s).trim_end());
     s.trim_matches(marks).split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
+/// Does what a list shows carry this name: "Large" for "Large (5 m)", and not "United" for "United Kingdom"?
+fn names(shown: &str, asked: &str) -> bool {
+    shown == asked || !asked.is_empty() && shown.strip_prefix(asked).is_some_and(|r| r.trim_start().starts_with(['(', '[', '-', '–', '—', ',', ':', '/', '|', '·']))
+}
+/// Is this field the day (0), the month (1) or the year (2) of a date?
+fn part(n: &Node) -> Option<usize> {
+    let first = n.name.split_whitespace().next()?.to_lowercase();
+    [["day", "tag", "jour", "día", "dia", "giorno", "dag", "दिन", "日"], ["month", "monat", "mois", "mes", "mês", "mese", "maand", "महीना", "月"], ["year", "jahr", "année", "año", "ano", "anno", "jaar", "वर्ष", "年"]]
+        .iter().position(|w| w.contains(&first.as_str())).filter(|_| n.role == "stepper" && n.edit && !n.toolbar)
+}
 /// Is this about a day, by its name or by what it holds?
 fn dated(n: &Node) -> bool {
     let all = format!("{} {}", n.name, n.value).to_lowercase();
@@ -60,6 +70,8 @@ pub(super) fn kind(n: &Node, to: &str) -> Option<Kind> {
     // Many pages draw their lists as plain words with such a sign behind them.
     let opens = n.name.chars().count() < 80 && OPENS.iter().any(|t| n.name.trim_end().ends_with(t)) && !bare(&n.name).is_empty();
     match n.role.as_str() {
+        // One part of a date, and the whole date for it.
+        "stepper" if n.edit && part(n).is_some() && to.trim().parse::<f64>().is_err() && day() => Some(Kind::Day),
         _ if n.edit => None,
         "checkbox" | "switch" | "radio" => Some(Kind::Switch),
         "slider" | "stepper" => Some(Kind::Number),
@@ -78,7 +90,7 @@ pub(super) fn unchosen(n: &Node) -> bool {
     n.role == "combobox" && (matches!(v.as_str(), "none" | "select" | "choose" | "any" | "not selected" | "nothing selected") || ["select ", "choose ", "please select", "please choose", "pick "].iter().any(|k| v.starts_with(k)))
 }
 /// Is it a field to search with, or for whom a message is? What such a one offers is not the same as what was written.
-fn searches(n: &Node) -> bool {
+pub(super) fn searches(n: &Node) -> bool {
     n.name.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "search" | "find" | "to" | "cc" | "bcc" | "recipient" | "recipients" | "ask" | "query"))
 }
 /// Shown to the model as something it can `fill`.
@@ -189,6 +201,7 @@ impl Session {
         if self.mode != Mode::Run { return None; }
         let id = self.follow(id)?;
         if let Some(v) = self.give_file(id, to, gate) { return Some(v); }
+        if let Some(v) = self.save_as(id, to, text, gate) { return Some(v); }
         let n = self.nodes[self.index(id).ok()?].clone();
         if !n.edit && kind(&n, to).is_none() && n.role == "text" && !super::targets::boxy(&n) {
             return match self.stands_for(&n, to, gate) {
@@ -261,6 +274,34 @@ impl Session {
         Ok(())
     }
 
+    /// A file window that closes gives way to the window it belonged to: the same app, taken hold of anew.
+    pub(super) fn again_after_picker(&mut self, gate: &dyn Gate) -> Result<()> {
+        let began = std::time::Instant::now();
+        loop {
+            match self.again_now(gate) {
+                Err(_) if !gate.waiting() && self.desk.in_front() && began.elapsed() < std::time::Duration::from_secs(2) => {
+                    gate.check()?;
+                    self.desk.rebind()?;
+                    let live = self.desk.instance()?;
+                    self.check_place(live.as_ref())?;
+                    if self.instance.as_ref().zip(live.as_ref()).is_some_and(|(a, b)| a.window_moved(b)) { self.instance = live; }
+                    gate.sleep(std::time::Duration::from_millis(40))?;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// A named switch must report its state. A plain button with the same name makes it ambiguous.
+    pub fn named_switch(&self, name: &str) -> Option<usize> {
+        if self.truncation.truncated || name.is_empty() { return None; }
+        let mut hits = self.nodes.iter().enumerate().filter(|(_, n)| (n.click || n.edit) && n.name.trim().to_lowercase() == name);
+        let (i, n) = hits.next()?;
+        if hits.next().is_some() || !n.enabled || n.edit || !matches!(n.role.as_str(), "switch" | "checkbox") { return None; }
+        truth(&n.value)?;
+        Some(self.node_ids[i])
+    }
+
     fn switch(&mut self, id: usize, n: &Node, to: &str, gate: &dyn Gate) -> Result<Value> {
         let before = self.nodes.clone();
         let (id, n) = match truth(to) {
@@ -325,6 +366,7 @@ impl Session {
         for w in wants {
             want = w;
             let i = self.still(n).ok_or("That control is gone from the screen.")?;
+            self.input_target(Some(i))?;
             if self.desk.adjust(i, want).is_ok() { at = self.moved(n, at, 400, gate)?; }
             if !close(at, want) { at = self.by_keys(n, at, want, gate)?; }
             if !close(at, want) { at = self.by_track(n, at, want, gate)?; }
@@ -339,10 +381,10 @@ impl Session {
     /// With the arrow keys: one press tells how far each goes.
     fn by_keys(&mut self, n: &Node, mut at: f64, want: f64, gate: &dyn Gate) -> Result<f64> {
         let (i, _) = self.holds(n, gate)?;
-        if self.desk.perform(Some(i), &Op::Focus).is_err() { return Ok(at); }
+        if self.deliver(Some(i), &Op::Focus).is_err() { return Ok(at); }
         self.again_now(gate)?;
         if self.nodes.iter().any(|x| x.focused && x.edit) { return Ok(at); }
-        let press = |s: &mut Self, key: &str| -> Result<()> { gate.check()?; s.desk.perform(None, &Op::Key(key.into())) };
+        let press = |s: &mut Self, key: &str| -> Result<()> { gate.check()?; s.deliver(None, &Op::Key(key.into())) };
         for (up, down) in [("right", "left"), ("up", "down")] {
             press(self, up)?;
             let v = self.moved(n, at, 250, gate)?;
@@ -371,7 +413,7 @@ impl Session {
         for _ in 0..8 {
             gate.check()?;
             let (px, py) = spot(p);
-            if self.desk.click_at(px, py, self.desk.own_mouse().is_none()).is_err() { break; }
+            if self.press_at(px, py, self.desk.own_mouse().is_none()).is_err() { break; }
             at = self.moved(n, at, 300, gate)?;
             if close(at, want) { break; }
             let next = match last { None => 0.7, Some((p0, v0)) if (at - v0).abs() > 1e-9 => p + (want - at) * (p - p0) / (at - v0), _ => break };
@@ -401,10 +443,16 @@ impl Session {
     fn choose(&mut self, id: usize, n: &Node, to: &str, gate: &dyn Gate) -> Result<Value> {
         let before = self.nodes.clone();
         let old: HashSet<String> = before.iter().map(|n| n.key.clone()).collect();
-        let shows = |x: &Node| { let v = bare(if x.value.trim().is_empty() { &x.name } else { &x.value }); v == bare(to) || v.ends_with(&format!(": {}", bare(to))) };
+        let shows = |x: &Node| { let v = bare(if x.value.trim().is_empty() { &x.name } else { &x.value }); names(&v, &bare(to)) || v.ends_with(&format!(": {}", bare(to))) };
         if shows(n) { return Ok(self.outcome(&before, true, Some("It was so already.".into()))); }
         let mut hit = self.choice(to, n, &old);
+        // The list of a page that the browser draws: what is typed is chosen while the list stays
+        // closed. Quicker than opening it, and some browsers tell nothing of an open one.
+        if hit.is_none() && matches!(n.role.as_str(), "popup" | "combobox") && !n.edit && !n.toolbar && !n.value.trim().is_empty() && crate::platform::is_browser(&self.app_name()) {
+            if let Some(v) = self.choose_closed(n, to, &shows, &before, gate)? { return Ok(v); }
+        }
         if hit.is_none() {
+            let id = self.still(n).map_or(id, |i| self.node_ids[i]);
             self.run(&Step::Click { id, expect: None }, gate)?;
             let came = |s: &Self| s.nodes.iter().any(|x| !old.contains(&x.key));
             let begun = Instant::now();
@@ -427,15 +475,20 @@ impl Session {
                 hit = self.bring(&|x| x.key != n.key && !x.edit && !old.contains(&x.key) && bare(&x.name) == bare(to), gate)?;
             } else if hit.is_none() && matches!(n.role.as_str(), "popup" | "combobox") && !self.writing() {
                 // The system draws this list itself. The one that begins with what is typed gets chosen.
-                self.desk.perform(None, &Op::Type(to.into()))?;
+                self.deliver(None, &Op::Type(to.into()))?;
                 gate.sleep(Duration::from_millis(120))?;
-                self.again_now(gate)?;
-                if self.still(n).is_some_and(|i| shows(&self.nodes[i])) {
-                    self.last_act = Some(Instant::now());
-                    self.run(&Step::Key { keys: "enter".into() }, gate)?;
-                    let ok = self.still(n).is_some_and(|i| shows(&self.nodes[i]));
-                    return Ok(self.outcome(&before, ok, None));
-                }
+                // An open list takes it with Return. Only there: where none stands open, that sends the whole form off.
+                self.last_act = Some(Instant::now());
+                let open = |s: &Self| s.still(n).and_then(|i| s.desk.unfolded(i)) == Some(true);
+                if open(self) {
+                    self.deliver(None, &Op::Key("return".into()))?;
+                    gate.sleep(Duration::from_millis(120))?;
+                    self.again_now(gate)?;
+                    if open(self) { self.deliver(None, &Op::Key("escape".into()))?; gate.sleep(Duration::from_millis(80))?; self.again_now(gate)?; }
+                } else { self.run(&Step::Key { keys: "tab".into() }, gate)?; }
+                let ok = self.still(n).is_some_and(|i| shows(&self.nodes[i]));
+                let says = self.still(n).map(|i| clip(&self.disclosure.mask(&self.nodes[i].value), 60)).unwrap_or_default();
+                return Ok(self.outcome(&before, ok, (!ok).then(|| format!("{to:?} was typed at its list; it says {says:?} now. Perhaps it is called something else there: look."))));
             }
         }
         let Some(hit) = hit else {
@@ -451,19 +504,87 @@ impl Session {
         Ok(self.outcome(&before, ok, (!ok).then(|| format!("{to:?} was clicked in its list; the control says {says:?} now."))))
     }
 
+    /// None: typing did not choose it, and the list has to be opened.
+    fn choose_closed(&mut self, n: &Node, to: &str, shows: &dyn Fn(&Node) -> bool, before: &[Node], gate: &dyn Gate) -> Result<Option<Value>> {
+        let verdict = self.with_held(risk::assess(&Op::Click, Some(n), &self.nodes, &self.desk.app(), self.ordered() && !self.own()));
+        self.allowed(verdict, Some(n), "", format!("Set {} to {}", review_target(n)?, visible(to)), "", gate)?;
+        let Some(i) = self.still(n) else { return Ok(None) };
+        if self.deliver(Some(i), &Op::Focus).is_err() { return Ok(None); }
+        let begun = Instant::now();
+        loop {
+            self.again_now(gate)?;
+            // Typed only into the list itself: a page may take letters for shortcuts.
+            if self.still(n).is_some_and(|i| self.nodes[i].focused) { break; }
+            if begun.elapsed() > Duration::from_millis(250) { return Ok(None); }
+            gate.sleep(Duration::from_millis(25))?;
+        }
+        if let Some((r, true)) = self.goal(n, false) { self.show.aim(r, ""); self.show.press(r); self.show.release(); }
+        self.deliver(None, &Op::Type(to.into()))?;
+        let begun = Instant::now();
+        loop {
+            gate.sleep(Duration::from_millis(40))?;
+            self.again_now(gate)?;
+            let Some(i) = self.still(n) else { return Ok(None) };
+            if shows(&self.nodes[i]) { break; }
+            // What was typed before has to be forgotten, or the next letters are added to it.
+            if begun.elapsed() > Duration::from_millis(400) { gate.sleep(Duration::from_millis(700))?; return Ok(None); }
+        }
+        self.last_act = Some(Instant::now());
+        self.fresh = self.read_at;
+        Ok(Some(self.outcome(before, true, None)))
+    }
+
     fn shows_day(&self, n: &Node, day: NaiveDate) -> bool {
         self.still(n).is_some_and(|i| { let x = &self.nodes[i]; dates::shows(&x.value, day) || dates::shows(&x.name, day) })
     }
+    /// Day, month and year of the date field this is, or is a part of.
+    fn date_parts(&self, n: &Node) -> Option<[Node; 3]> {
+        if n.role != "datefield" && part(n).is_none() { return None; }
+        let [x, y, w, h] = n.rect?;
+        let far = |m: &Node| m.rect.map_or(f64::MAX, |r| if (r[1] + r[3] / 2. - y - h / 2.).abs() > h.max(12.) / 2. + 4. { f64::MAX } else { (r[0] + r[2] / 2. - x - w / 2.).abs() });
+        let one = |k: usize| self.nodes.iter().filter(|m| part(m) == Some(k) && far(m) < w.max(220.)).min_by(|a, b| far(a).total_cmp(&far(b))).cloned();
+        Some([one(0)?, one(1)?, one(2)?])
+    }
     fn pick_day(&mut self, id: usize, n: &Node, to: &str, day: NaiveDate, text: &str, gate: &dyn Gate) -> Result<Value> {
         let (before, today) = (self.nodes.clone(), today());
+        let mut changed = false;
+        // The browser's own field for a date: its parts are written one by one.
+        if let Some(parts) = self.date_parts(n) {
+            let want = [day.day() as f64, day.month() as f64, day.year() as f64];
+            for (p, w) in parts.iter().zip(want) {
+                let id = self.still(p).map(|i| self.node_ids[i]).ok_or("That field is gone from the screen.")?;
+                self.run(&Step::Fill { id, text: format!("{w:.0}") }, gate)?;
+            }
+            self.again_now(gate)?;
+            let ok = parts.iter().zip(want).all(|(p, w)| self.still(p).and_then(|i| number(&self.nodes[i].value)) == Some(w));
+            return Ok(self.outcome(&before, ok, (!ok).then(|| "The day, month and year do not all show it. Look at them, and fill the one that is wrong.".into())));
+        }
         if n.edit {
             // Written first, the way the field asks for it.
-            let typed = [&n.value, &n.name].into_iter().find_map(|s| dates::written(s, day)).unwrap_or_else(|| to.into());
+            let known = [&n.value, &n.name].into_iter().find_map(|s| dates::written(s, day));
+            // A page that does not say how it wants its dates makes another day of it once the field is left.
+            let doubtful = known.is_none() && n.role == "textfield" && !n.toolbar && dated(n) && crate::platform::is_browser(&self.app_name());
+            let typed = known.unwrap_or_else(|| to.into());
             // Many of these only open a calendar and take no text.
             self.hurried = true;
             let v = self.run_inner(&Step::Fill { id, text: typed }, text, gate);
             self.hurried = false;
             let mut v = v?;
+            changed = doubtful && self.shows_day(n, day);
+            if changed {
+                self.deliver(None, &Op::Key("tab".into()))?;
+                gate.sleep(Duration::from_millis(150))?;
+                self.again_now(gate)?;
+                if self.shows_day(n, day) { return Ok(self.outcome(&before, true, None)); }
+                // Emptied, so that its calendar begins at today.
+                let id = self.still(n).map(|i| self.node_ids[i]).ok_or("That field is gone from the screen.")?;
+                self.hurried = true;
+                let gone = self.run_inner(&Step::Fill { id, text: String::new() }, text, gate);
+                self.hurried = false;
+                gone?;
+                self.again_now(gate)?;
+                v["verified"] = json!(false);
+            }
             if v["verified"] == true { return Ok(v); }
             if self.shows_day(n, day) { v["verified"] = json!(true); v["note"] = Value::Null; return Ok(v); }
             if !dated(n) && months(&self.nodes, today, CALENDAR).is_empty() { return Ok(v); }
@@ -477,12 +598,13 @@ impl Session {
             while !ready(self) && !self.shows_day(n, day) && begun.elapsed() < Duration::from_millis(900) { gate.sleep(Duration::from_millis(50))?; self.again_now(gate)?; }
             if !ready(self) && self.shows_day(n, day) { return Ok(self.outcome(&before, true, None)); }
         }
+        let unread = if changed { "The page made another date of it, so it is empty now. Write it in the page's own way, such as 03/31/2027 or 31.03.2027." } else { "No calendar came that can be read. Look at the window." };
         let said = day.format("%-d %B %Y").to_string();
         let (mut turns, mut brought) = (0, 0);
         // What it opened may hang over the end of the window: a few of its days are enough now.
         let open = |s: &Self| months(&s.nodes, today, if ready(s) { CALENDAR } else { 1 });
         if !ready(self) && turner(&self.nodes, &open(self), true).is_none() {
-            return Ok(self.outcome(&before, false, Some("No calendar came that can be read. Look at the window.".into())));
+            return Ok(self.outcome(&before, false, Some(unread.into())));
         }
         loop {
             let shown = open(self);
@@ -494,7 +616,7 @@ impl Session {
             }
             let want = day.year() * 12 + day.month0() as i32;
             let Some((first, last)) = shown.first().map(|m| m.which).zip(shown.last().map(|m| m.which)) else {
-                return Ok(self.outcome(&before, false, Some("No calendar came that can be read. Look at the window.".into())));
+                return Ok(self.outcome(&before, false, Some(unread.into())));
             };
             // The month is there, and this day of it out of view.
             if (first..=last).contains(&want) && brought < 4 {
@@ -529,6 +651,15 @@ impl Session {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_choice_and_a_date_are_known_by_their_parts() {
+        assert!(names("large (5 m)", "large") && names("india", "india") && !names("united kingdom", "united") && !names("larger", "large"));
+        let seg = |name: &str| { let mut n = Node::new(name, "stepper", name, ""); n.edit = true; n };
+        assert_eq!([part(&seg("Day")), part(&seg("Month Date of birth")), part(&seg("Jahr")), part(&seg("Days off"))], [Some(0), Some(1), Some(2), None]);
+        assert_eq!(kind(&seg("Day"), "14 February 2027"), Some(Kind::Day));
+        assert_eq!(kind(&seg("Day"), "14"), None);
+        assert_eq!(kind(&seg("Number of chairs"), "6"), None);
+    }
     #[test]
     fn numbers_in_what_controls_say() {
         for (s, v) in [("20%", 20.), ("-81", -81.), ("−12", -12.), ("3 nights", 3.), ("1,200", 1200.), ("0,75", 0.75), ("0.5", 0.5), (".5", 0.5), ("₹1,20,000", 120000.), ("1:30", 90.), ("1:02:03", 3723.), ("+20", 20.), ("50.", 50.)] {

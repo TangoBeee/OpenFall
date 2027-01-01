@@ -64,7 +64,9 @@ fn cut(page: Area, window: Area) -> Option<Area> {
 fn within(r: &Area, (x, y): (f64, f64)) -> bool { x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3] }
 
 impl Quick {
-    fn front(&self) -> Result<()> { if self.x.front() { Ok(()) } else { Err(AWAY.into()) } }
+    fn front(&self) -> Result<()> {
+        if self.x.front() || (crate::engine::acting_lock::shared() && self.x.bring_front()) { Ok(()) } else { Err(AWAY.into()) }
+    }
     /// Our own pointer is the person's: it goes back to where it was in the end.
     fn put(&mut self, p: (i16, i16)) -> Result<()> {
         if self.back.is_none() { self.back = self.x.pointer(); }
@@ -99,6 +101,7 @@ impl Hands for Quick {
         Ok(img)
     }
     fn key(&mut self, key: &str, down: bool) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         let sym = match key {
             "shift" => 0xffe1, "ctrl" | "control" => 0xffe3, "alt" | "option" => 0xffe9,
             _ => symbol(&keys::parse(&key.to_lowercase())?.key)?,
@@ -110,27 +113,33 @@ impl Hands for Quick {
         self.x.send(if down { 2 } else { 3 }, code, (0, 0))
     }
     fn mouse(&mut self, what: Mouse, right: bool, at: Point) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         // Whatever else there is: a button that is down has to come up again.
         if what == Mouse::Up { return self.let_go(); }
         // Outside of its own window there is nothing for it.
         if !within(&self.x.at, at) { return Err("That point is outside the window".into()); }
         self.front()?;
         let p = (at.0.round() as i16, at.1.round() as i16);
-        if what != Mouse::Down { return self.put(p); }
+        if what != Mouse::Down {
+            crate::platform::check_pointer(what, || self.x.covered_by(p.0, p.1), || {})?;
+            return self.put(p);
+        }
         // A game that holds the pointer takes the button where it is. Moving it would turn the view.
         let ours = self.pointer.placed() || !self.x.no_pointer();
         if ours { self.put(p)?; }
         let Some((x, y)) = self.x.pointer().filter(|now| !ours || now.0.abs_diff(p.0) < 3 && now.1.abs_diff(p.1) < 3) else { return Err("The pointer does not get to that point".into()) };
-        if !self.x.seen_at(x, y) { return Err("Another window covers that point".into()); }
+        crate::platform::check_pointer(what, || self.x.covered_by(x, y), || self.x.raise_for_pointer())?;
         self.button = Some(right);
         self.x.send(4, if right { 3 } else { 1 }, (0, 0))
     }
     fn turn(&mut self, dx: i32, dy: i32) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         self.front()?;
         self.pointer.lose();
         self.x.send(6, 1, (dx.clamp(-9999, 9999) as i16, dy.clamp(-9999, 9999) as i16))
     }
     fn wheel(&mut self, lines: i32) -> Result<()> {
+        let _turn = crate::engine::acting_lock::focus(true)?;
         self.front()?;
         // It goes to what is under the pointer.
         if self.x.pointer().is_some_and(|(x, y)| !within(&self.part, (x.into(), y.into()))) && !self.x.no_pointer() {

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 /// A web of a few pages, and a note of what was asked of it. Without a screen nobody may look at it.
 #[derive(Default)]
-pub(crate) struct Wire { pub seen: Rc<RefCell<Vec<String>>>, pub pages: Vec<(&'static str, String)>, pub screen: Option<Vec<Node>>, pub real: bool }
+pub(crate) struct Wire { pub seen: Rc<RefCell<Vec<String>>>, pub pages: Vec<(&'static str, String)>, pub screen: Option<Vec<Node>>, pub real: bool, pub redirect: Option<(&'static str, &'static str)> }
 impl Desktop for Wire {
     fn attach(&mut self, _: Option<&str>) -> Result<()> { if self.screen.is_some() { Ok(()) } else { Err("No app window to work in".into()) } }
     fn app(&self) -> String { "Notes — List".into() }
@@ -16,7 +16,7 @@ impl Desktop for Wire {
     fn read_web(&mut self, urls: &[String], time: Duration, enough: usize, stop: &dyn Fn() -> bool) -> Vec<Result<Got>> {
         self.seen.borrow_mut().extend(urls.iter().cloned());
         if self.real { return crate::net::fetch::all(urls, time, enough, stop); }
-        urls.iter().map(|u| self.pages.iter().find(|(at, _)| u.contains(at)).map(|(_, body)| Got { url: u.clone(), body: body.clone() }).ok_or_else(|| format!("{} does not let programs read it", search::site(u)))).collect()
+        urls.iter().map(|u| self.pages.iter().find(|(at, _)| u.contains(at)).map(|(_, body)| Got { url: self.redirect.filter(|(from, _)| u.contains(from)).map_or_else(|| u.clone(), |(_, to)| to.into()), body: body.clone() }).ok_or_else(|| format!("{} does not let programs read it", search::site(u)))).collect()
     }
 }
 pub(crate) struct Yes(pub RefCell<Vec<String>>);
@@ -48,7 +48,7 @@ impl Person {
     fn new(pages: Vec<(&'static str, String)>) -> Self { Self::before(pages, None) }
     fn before(pages: Vec<(&'static str, String)>, screen: Option<Vec<Node>>) -> Self {
         let seen = Rc::new(RefCell::new(vec![]));
-        Self { session: Session::new(Box::new(Wire { seen: seen.clone(), pages, screen, real: false }), false), seen, open: None, heard: false }
+        Self { session: Session::new(Box::new(Wire { seen: seen.clone(), pages, screen, ..Default::default() }), false), seen, open: None, heard: false }
     }
     /// What came of it, and what the model was asked. `replies` is None where no model may be needed.
     fn ask(&mut self, text: &str, replies: Option<Vec<&'static str>>) -> (Result<Outcome>, Vec<String>) {
@@ -194,6 +194,7 @@ fn nothing_is_done_about_talk_before_the_agent_says_that_it_was_meant() {
     const MINE: &str = "think \"to me\"";
     let waiting = |p: &mut Person| {
         let plan = crate::agent::later::plan("remind me in 5 hours to call Ana", Local::now()).unwrap();
+        p.session.starts = crate::agent::later::Starts::On;
         p.session.later.keep(plan, None, Local::now()).unwrap();
     };
     let row = || vec![Node::new("a", "text", "A page", "")];
@@ -376,7 +377,7 @@ fn questions_by_a_model() {
         // As said, and not typed.
         p.session.spoken = std::env::var("SPOKEN").is_ok();
         if let Some(t) = last { std::thread::sleep(room.saturating_sub(t.elapsed())); }
-        let warm = std::thread::spawn(|| crate::providers::connect(&std::env::var("BENCH").unwrap_or("openai".into()), "", crate::agent::SYSTEM, &Allow));
+        let warm = std::thread::spawn(|| crate::providers::connect(&std::env::var("BENCH").unwrap_or("openai".into()), &std::env::var("BENCH_MODEL").unwrap_or_default(), crate::agent::SYSTEM, &Allow));
         while !warm.is_finished() { std::thread::sleep(Duration::from_millis(5)); }
         let begun = Instant::now();
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::agent::with_history(&mut p.session, text, |s| route(s, &Allow, text, Some(warm), "openai", &[], None, false))));
@@ -385,5 +386,52 @@ fn questions_by_a_model() {
         let went: Vec<String> = seen.borrow().iter().map(|u| search::site(u).to_string()).collect();
         if went.iter().any(|w| w == DDG) { last = Some(Instant::now()); }
         println!("{took:4.1} s | {line} | {said} | {} | {}", p.session.source_of(&said, text).unwrap_or_default(), went.join(" "));
+        // The pictures that came with them, for `scripts/check-mac-bar.sh film`.
+        if let (Ok(to), Some(scene)) = (std::env::var("SCENES"), &p.session.pictured) {
+            use std::io::Write;
+            println!("  + {}", scene["pages"].as_array().unwrap().iter().map(|p| p["alt"].as_str().unwrap_or("")).collect::<Vec<_>>().join(" | "));
+            writeln!(std::fs::OpenOptions::new().create(true).append(true).open(to).unwrap(), "{scene}").unwrap();
+        }
     }
+}
+
+#[test]
+fn what_is_explained_comes_with_a_picture() {
+    let drawn = |p: &Person| p.session.pictured.as_ref().map_or(0, |s| s["pages"].as_array().unwrap().len());
+    let mut p = Person::new(vec![]);
+    let (done, asked) = p.ask("explain why and who invented gravity and how", Some(vec!["picture timeline \"Who found out about gravity\" \"1589: Galileo drops balls; 1687: Newton writes the law\"\npicture sketch \"The pull\" \"circle 25 30 14 blue Earth; circle 78 30 6 grey Moon; arrow 70 30 42 30 pull\"\ndone \"Nobody invented it: Newton explained it in 1687 \u{1f34e}\""]));
+    assert!(done.unwrap().message.starts_with("Nobody invented it"));
+    assert!(asked[0].contains("picture KIND") && asked.len() == 1);
+    assert_eq!(drawn(&p), 2);
+    // A plain question is asked as before, and the picture of the last one is gone.
+    let (done, asked) = p.ask("who wrote the odyssey", Some(vec!["done \"Homer\""]));
+    assert!(done.unwrap().message.starts_with("Homer") && !asked[0].contains("picture KIND"));
+    assert_eq!(drawn(&p), 0);
+    // One that cannot be read takes nothing from the answer.
+    let (done, _) = p.ask("how does a fridge work", Some(vec!["picture sketch \"Fridge\" \"star 1 2\"\ndone \"It moves the heat out.\""]));
+    assert!(done.unwrap().message.starts_with("It moves") && drawn(&p) == 0);
+}
+
+#[test]
+fn a_chart_shows_only_numbers_that_were_found() {
+    let pages = || vec![("duckduckgo", found(&["people.example"])), ("people.example", "<title>People</title><main><p>Russia has 17098 thousand square km and Canada has 9985 thousand square km. That is all of their land.</p></main>".repeat(3))];
+    const RIGHT: &str = "picture bars \"People\" \"Russia 17098; Canada 9985\"\ndone \"Russia is larger.\"";
+    const WRONG: &str = "picture bars \"People\" \"Russia 18777; Canada 9985\"\ndone \"Russia is larger.\"";
+    // From memory: it looks first.
+    let mut p = Person::new(pages());
+    let (done, asked) = p.ask("difference in area between russia vs canada", Some(vec![WRONG, RIGHT]));
+    assert!(done.unwrap().ok && asked.len() == 2 && asked[1].contains("17098"), "{asked:?}");
+    assert!(p.session.pictured.is_some());
+    // Told in millions, or asked for as something to draw: the same.
+    let mut p = Person::new(vec![("duckduckgo", found(&["people.example"])), ("people.example", "<title>People</title><main><p>India has 1,476,625,576 people and China has 1.412 billion people. That is what was counted there.</p></main>".repeat(3))]);
+    let (done, _) = p.ask("draw me a graph of the people in india and china", Some(vec!["bars \"Millions\" \"India 1477; China 1412\"\ndone \"India has more.\"", "bars \"Millions\" \"India 1477; China 1412\"\ndone \"India has more.\""]));
+    assert!(done.unwrap().ok && p.session.pictured.is_some());
+    // Still another number: the words come without it.
+    let mut p = Person::new(pages());
+    let (done, _) = p.ask("difference in area between russia vs canada", Some(vec![WRONG, WRONG]));
+    assert!(done.unwrap().ok && p.session.pictured.is_none());
+    // Numbers of the question itself need no web.
+    let mut p = Person::new(vec![]);
+    let (done, asked) = p.ask("show me a bar chart of apples 12 and pears 30", Some(vec!["picture bars \"Fruit\" \"Apples 12; Pears 30\"\ndone \"More pears.\""]));
+    assert!(done.unwrap().ok && asked.len() == 1 && p.session.pictured.is_some());
 }

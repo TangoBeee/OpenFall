@@ -55,6 +55,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dictation_has_the_same_duration_in_mono_and_stereo() {
+        for rate in [44100, 48000, 96000] {
+            for channels in [1, 2] {
+                let mut r = To24k::with_rate(rate, 16000);
+                let input = vec![0.5; rate as usize * channels];
+                let out: Vec<_> = input.chunks(127 * channels).flat_map(|c| r.push(&mono(c, channels))).collect();
+                assert!(out.len().abs_diff(16000) <= 1);
+                assert!(out[1..].iter().all(|&v| v == 16383));
+            }
+        }
+    }
+
+    #[test]
     fn resamples_any_rate_to_24k_across_chunks() {
         for rate in [16_000u32, 24_000, 44_100, 48_000] {
             let mut r = To24k::new(rate);

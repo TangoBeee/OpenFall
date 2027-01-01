@@ -499,3 +499,21 @@ fn seats_with_two_states_are_no_game() {
     assert!(out.is_ok_and(|o| o.ok) && hall.borrow().1.len() == 1, "{:?}", hall.borrow().1);
     assert!(model.prompts[1].contains("(on) b2"), "{}", model.prompts[1]);
 }
+
+/// The person plays the other side with their own hand: that is a move and no reason to stop, and a win of theirs ends it.
+#[test]
+fn the_person_plays_the_other_side() {
+    let (end, p, g, _) = play_it(Chess { mate: 3, thinks: 1500, ..Chess::new(MATE) }, "play chess with me, you are white", &Allow, vec![
+        "move e2 e4\nwait turn", "move d1 h5\nwait turn", "move f1 c4", "done \"It is over, White won\"",
+    ]);
+    let all = p.join("\n---\n");
+    assert!(matches!(&end, Ok(End::Done(_))), "{:?}\n{all}", end.is_ok());
+    assert!(p[0].contains("The person plays the other side") && p[1].contains("They: black pawn e7 → e5. It is your turn."), "{all}");
+    assert_eq!(g.borrow().presses.join(" "), "e2 e4 d1 h5 f1 c4", "{all}");
+}
+
+#[test]
+fn lets_play_against_the_computer_does_not_wait_for_the_person() {
+    let (_, p, ..) = play_it(Chess { mate: 1, ..Chess::new(MATE) }, "let's play chess against the computer", &Allow, vec!["move e2 e4", "done \"I won\""]);
+    assert!(!p[0].contains("The person plays the other side"));
+}

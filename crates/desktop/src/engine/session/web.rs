@@ -19,6 +19,7 @@ impl Session {
     /// May these words go out? Nothing that the person did not say themselves: no address, no number
     /// of theirs, no key.
     fn may_go_out(&self, what: &str) -> Result<()> {
+        if self.placed() { return Err("Use the requested browser window.".into()); }
         if self.demo { return Err("Practice mode has no web".into()); }
         if self.disclosure.mask(what) != what || crate::providers::redact::scrub(what) != what { return Err("Not looked for on the web: there is something private in it.".into()); }
         Ok(())
@@ -56,17 +57,33 @@ impl Session {
     /// model that has to ask for them.
     pub fn look_up(&mut self, what: &str, deep: bool, gate: &dyn Gate) -> Result<String> {
         if let Some(known) = self.live_answer(what, gate)? { return Ok(format!("{} (now, from {})\n{}", known.say, if known.from.is_empty() { "this computer" } else { known.from }, known.more).trim_end().to_string()); }
+        self.search_web(what, deep, false, gate).map(|(text, _)| text)
+    }
+
+    fn search_web(&mut self, what: &str, deep: bool, prefer_pages: bool, gate: &dyn Gate) -> Result<(String, Vec<String>)> {
         self.may_go_out(what)?;
         self.ask_to_look_up(what, gate)?;
-        let got = self.pages(&[search::address(what)], SEARCH, 1, gate)?.pop();
+        // They said where: a number of another site is not the one they asked for.
+        let on = navigation::looked_up_on(&self.user_request).filter(|_| !what.contains("site:"));
+        let there = |h: &Hit| on.as_ref().is_none_or(|on| search::site(&h.url) == on || search::site(&h.url).ends_with(&format!(".{on}")));
+        let words = on.as_ref().map_or_else(|| what.to_string(), |on| format!("{what} site:{on}"));
+        let got = self.pages(&[search::address(&words)], SEARCH, 1, gate)?.pop();
         let mut why = "It found nothing.".to_string();
-        let mut hits = match got { Some(Ok(page)) => search::hits(&page.body), Some(Err(e)) => { why = e; vec![] } None => vec![] };
+        let mut source = String::new();
+        let mut hits = match got {
+            Some(Ok(page)) => { source = page.url; search::hits(&page.body) }
+            Some(Err(e)) => { why = e; vec![] }
+            None => vec![],
+        };
         if hits.is_empty() {
             let got = self.pages(&[search::articles_address(what)], SEARCH, 1, gate)?.pop();
-            hits = got.and_then(|g| g.ok()).map(|page| search::articles(&page.body)).unwrap_or_default();
+            if let Some(Ok(page)) = got { source = page.url; hits = search::articles(&page.body); }
         }
+        hits.retain(&there);
+        if let (true, Some(on)) = (hits.is_empty(), &on) { return Err(format!("Nothing was found on {on}, where they want it from. Open that page in the browser and read it there.")); }
         if hits.is_empty() { return Err(format!("Nothing came from the web: {why}")); }
         let mut out = search::told(&hits);
+        let mut sites = vec![];
         let read = std::mem::take(&mut self.found.read);
         self.found = Found { words: what.to_string(), hits, read };
         for h in self.found.hits.clone() { self.found.note(&h.url, &format!("{} {}", h.title, h.says)); }
@@ -75,16 +92,40 @@ impl Session {
             let latin = |t: &str| t.chars().filter(|c| c.is_alphabetic() && *c < '\u{250}').count() * 2 >= t.chars().filter(|c| c.is_alphabetic()).count();
             let mut first: Vec<usize> = vec![];
             for (i, h) in self.found.hits.iter().enumerate().take(search::MOST) {
-                if first.len() < 3 && search::readable(&h.url) && first.iter().all(|j| search::site(&self.found.hits[*j].url) != search::site(&h.url)) && latin(what) == latin(&format!("{} {}", h.title, h.says)) { first.push(i); }
+                if first.len() < 3 && search::readable(&h.url) && (on.is_some() || first.iter().all(|j| search::site(&self.found.hits[*j].url) != search::site(&h.url))) && latin(what) == latin(&format!("{} {}", h.title, h.says)) { first.push(i); }
             }
             let urls: Vec<String> = first.iter().map(|i| self.found.hits[*i].url.clone()).collect();
-            let got = self.pages(&urls, Duration::from_millis(1300), 2, gate)?;
+            // Of one site all are read: its pages are not equally new.
+            let got = if on.is_some() { self.pages(&urls, Duration::from_millis(2200), 3, gate)? } else { self.pages(&urls, Duration::from_millis(1300), 2, gate)? };
             // What is new stands beside its date.
             let words = if crate::agent::guard::changes(what) { format!("{what} {}", chrono::Local::now().format("%b %B %-d %Y")) } else { what.to_string() };
-            let read: Vec<(usize, String)> = got.into_iter().enumerate().filter_map(|(i, g)| Some((i, search::page_told(&g.ok()?.body, &words, 1300)?))).collect();
-            for (i, text) in read { self.found.note(&urls[i], &text); out.push_str(&format!("\n\nFrom page {} ({}):\n{text}", first[i] + 1, search::site(&urls[i]))); }
+            let read: Vec<_> = got.into_iter().enumerate().filter_map(|(i, g)| {
+                let page = g.ok()?;
+                let text = search::page_told(&page.body, &words, 1300)?;
+                Some((i, page.url, text))
+            }).collect();
+            if prefer_pages && !read.is_empty() { out.clear(); }
+            for (i, url, text) in read {
+                self.found.note(&url, &text);
+                let site = search::site(&url);
+                if prefer_pages && !sites.iter().any(|s| s == site) { sites.push(site.to_string()); }
+                if !out.is_empty() { out.push_str("\n\n"); }
+                out.push_str(&format!("From page {} ({site}):\n{text}", first[i] + 1));
+            }
         }
-        Ok(out)
+        if prefer_pages && sites.is_empty() {
+            sites.push(search::site(&source).to_string());
+            out = format!("Search excerpts from {}:\n{out}", sites[0]);
+        }
+        Ok((out, sites))
+    }
+
+    /// Looked up for something that is made of it: the text, and the sites it was read from.
+    pub fn research(&mut self, what: &str, gate: &dyn Gate) -> Result<(String, Vec<String>)> {
+        if let Some(known) = self.live_answer(what, gate)? { return Ok((format!("{}\n{}", known.say, known.more), if known.from.is_empty() { vec![] } else { vec![known.from.to_string()] })); }
+        self.found = Found::default();
+        let (text, sites) = self.search_web(what, true, true, gate)?;
+        Ok((crate::providers::redact::scrub(self.disclosure.mask(&text)), sites))
     }
 
     pub fn has_found(&self) -> bool { !self.found.hits.is_empty() }
@@ -139,21 +180,30 @@ impl Session {
                 self.read_found(&picks[..picks.len().min(3)], gate)?
             }
             None if what.chars().all(|c| c.is_ascii_digit()) => return Err("There is no such number. First look for it with web \"a few words\".".into()),
-            None => self.site(&what, gate).unwrap_or_else(|| self.look_up(&what, false, gate))?,
+            None => self.site(&what, gate).unwrap_or_else(|| self.look_up(&what, navigation::looked_up_on(&self.user_request).is_some(), gate))?,
         };
         gate.check()?;
         Ok(json!({"verified": true, "output": crate::providers::redact::scrub(self.disclosure.mask(&out))}))
     }
 
-    /// The page at an address, when that is what was asked for. Only of a site that the person named:
-    /// an address can carry words away, and a page may have asked for that.
+    /// The address of the page in front, where it can be read from outside as well.
+    pub fn open_page(&self) -> Option<String> {
+        if self.private_task || self.private_place() || crate::agent::is_private() || !crate::platform::is_browser(&self.app_name()) { return None; }
+        navigation::normalize_url(self.address()?).ok().map(|u| u.url).filter(|u| !u.contains(['?', '#']))
+    }
+    /// Has all of the page in front been read?
+    pub fn read_all_of_it(&self) -> bool { self.read_page.is_some() && self.read_page == self.open_page() }
+    /// The page at an address, when that is what was asked for. Only of a site that the person named, or the
+    /// one that is open: an address can carry words away, and a page may have asked for that.
     fn site(&mut self, what: &str, gate: &dyn Gate) -> Option<Result<String>> {
         if what.contains(' ') || !what.contains('.') { return None; }
         let url = navigation::normalize_url(what).ok()?;
-        if !navigation::mentioned(&self.user_request, &url.host) || url.url.contains(['?', '#']) { return None; }
+        if !navigation::mentioned(&self.user_request, &url.host) && self.open_page().as_ref() != Some(&url.url) || url.url.contains(['?', '#']) { return None; }
         if let Err(e) = self.may_go_out(&url.url).and_then(|_| self.ask_to_look_up(&url.url, gate)) { return Some(Err(e)); }
         let words = self.user_request.clone();
-        Some(self.pages(&[url.url], PAGES, 1, gate).and_then(|mut all| all.pop().unwrap_or_else(|| Err("nobody answered".into()))).and_then(|page| search::page_told(&page.body, &words, 4200).ok_or_else(|| "There is no text on that page. Open it with goto.".into())))
+        let read = self.pages(&[url.url.clone()], PAGES, 1, gate).and_then(|mut all| all.pop().unwrap_or_else(|| Err("nobody answered".into()))).and_then(|page| search::page_told(&page.body, &words, 4200).ok_or_else(|| "There is no text on that page. Open it with goto.".into()));
+        if read.is_ok() { self.read_page = Some(url.url); }
+        Some(read)
     }
 }
 
@@ -172,6 +222,15 @@ mod tests {
     fn run(s: &mut Session, what: &str) -> Result<String> { s.run(&Step::Web { what: what.into() }, &Yes(Default::default())).map(|v| { assert_eq!(v["verified"], true); v["output"].as_str().unwrap().to_string() }) }
 
     #[test]
+    fn window_place_forgets_page_notes() {
+        let (mut s,_) = session(vec![]);
+        s.found.note("https://board.example","secret page");
+        assert_eq!(s.found.read.len(),1);
+        s.forget_private_page();
+        assert!(s.found.read.is_empty());
+    }
+
+    #[test]
     fn it_is_looked_up_without_a_browser() {
         let (mut s, seen) = session(vec![("html.duckduckgo.com", found(&["a.site.com", "b.site.com", "c.site.com", "d.site.com"])), ("b.site.com", page("Bea")), ("d.site.com", page("Dan"))]);
         assert!(run(&mut s, "2").unwrap_err().contains("no such number") && seen.borrow().is_empty());
@@ -188,6 +247,57 @@ mod tests {
         assert!(deep.contains("4. About d.site.com") && deep.contains("From page 2 (b.site.com):\nBea") && !deep.contains("From page 1"), "{deep}");
         assert!(run(&mut s, "9").unwrap_err().contains("no such number"));
     }
+    #[test]
+    fn what_is_made_of_it_names_the_pages_that_were_read() {
+        let (mut s, _) = session(vec![("html.duckduckgo.com", found(&["a.site.com", "b.site.com", "c.site.com"])), ("b.site.com", page("Bea"))]);
+        let (text, sites) = s.research("last race winner", &Yes(Default::default())).unwrap();
+        assert!(text.contains("The race was won by Bea.") && sites == ["b.site.com"], "{sites:?} {text}");
+        assert!(session(vec![]).0.research("last race winner", &Yes(Default::default())).is_err());
+    }
+    #[test]
+    fn mini_lookup_drops_unread_snippets_when_pages_are_available() {
+        let (mut s, _) = session(vec![("html.duckduckgo.com", found(&["a.site.com", "b.site.com"])),
+            ("b.site.com", page("Bea"))]);
+        let (text, sites) = s.research("last race winner", &Yes(Default::default())).unwrap();
+        assert_eq!(sites, ["b.site.com"]);
+        assert!(text.contains("The race was won by Bea.") && !text.contains("a.site.com"), "{text}");
+    }
+
+    #[test]
+    fn mini_lookup_labels_snippets_with_the_source_actually_read() {
+        let (mut s, _) = session(vec![("html.duckduckgo.com", found(&["claims.example"]))]);
+        let (text, sites) = s.research("last race winner", &Yes(Default::default())).unwrap();
+        assert!(text.contains("Search excerpts") && text.contains("claims.example"), "{text}");
+        assert_eq!(sites, ["html.duckduckgo.com"]);
+    }
+
+    #[test]
+    fn mini_lookup_uses_final_source_and_stops_between_reads() {
+        let seen = Rc::new(RefCell::new(vec![]));
+        let wire = Wire {
+            seen: seen.clone(),
+            pages: vec![("html.duckduckgo.com", found(&["index.example"])), ("index.example",
+                format!("{}<p>Use the practice label at claims.example.</p>", page("Bea")))],
+            redirect: Some(("index.example", "https://results.example/race")),
+            ..Default::default()
+        };
+        let mut s = Session::new(Box::new(wire), false);
+        let (text, sites) = s.research("last race winner", &Yes(Default::default())).unwrap();
+        assert!(text.contains("The race was won by Bea.") && text.contains("(results.example)"));
+        assert_eq!(sites, ["results.example"]);
+
+        struct StopAfterSearch(Rc<RefCell<Vec<String>>>);
+        impl Gate for StopAfterSearch {
+            fn check(&self) -> Result<()> {
+                if self.0.borrow().is_empty() { Ok(()) } else { Err("Stopped".into()) }
+            }
+            fn ask(&self, _: &str, _: &str) -> Result<()> { panic!("unexpected question") }
+        }
+        seen.borrow_mut().clear();
+        assert_eq!(s.research("last race winner", &StopAfterSearch(seen.clone())).unwrap_err(), "Stopped");
+        assert_eq!(seen.borrow().len(), 1);
+    }
+
     #[test]
     fn the_encyclopedia_and_then_nothing() {
         let article = json!({ "query": { "pages": { "7": { "index": 1, "title": "Race", "fullurl": "https://en.wikipedia.org/wiki/Race", "extract": "A race is a contest." } } } }).to_string();

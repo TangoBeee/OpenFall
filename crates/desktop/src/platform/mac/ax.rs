@@ -61,7 +61,10 @@ impl Element {
         (code == 0 && !out.is_null()).then(|| Self(unsafe { CFType::wrap_under_create_rule(out.cast()) }))
     }
     pub(super) fn children(&self) -> Vec<Self> {
-        let Some(array) = self.get("AXChildren").and_then(|v| v.downcast_into::<CFArray>()) else {
+        self.elements("AXChildren")
+    }
+    pub(super) fn elements(&self, name: &str) -> Vec<Self> {
+        let Some(array) = self.get(name).and_then(|v| v.downcast_into::<CFArray>()) else {
             return vec![];
         };
         array
@@ -80,6 +83,51 @@ impl Element {
     }
     /// Is this something to write into?
     pub(super) fn writes(&self) -> bool { matches!(self.string("AXRole").as_deref(), Some("AXTextField" | "AXTextArea" | "AXComboBox")) }
+    pub(super) fn format_at(&self, text: &str, range: std::ops::Range<usize>) -> Result<crate::engine::session::TextFormat> {
+        use crate::engine::session::TextFormat;
+        extern "C" {
+            fn CFAttributedStringGetTypeID() -> usize;
+            fn CFAttributedStringGetLength(s: CFTypeRef) -> isize;
+            fn CFAttributedStringGetAttributes(s: CFTypeRef, index: isize, effective: *mut isize) -> CFTypeRef;
+        }
+        let mut names = ptr::null();
+        if unsafe { AXUIElementCopyParameterizedAttributeNames(self.raw(), &mut names) } != 0 || names.is_null() {
+            return Err("Cannot check text attributes.".into());
+        }
+        let names: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(names) };
+        if !names.iter().any(|n| *n == "AXAttributedStringForRange") { return Ok(TextFormat::Unavailable); }
+        let prefix = &text[..range.start];
+        let sample = if range.is_empty() {
+            if let Some((at,_)) = prefix.char_indices().next_back() { at..range.start }
+            else { 0..text.chars().next().ok_or("No text run.")?.len_utf8() }
+        } else { range };
+        let raw = [text[..sample.start].encode_utf16().count() as isize, text[sample].encode_utf16().count() as isize];
+        let key = CFString::new("AXAttributedStringForRange");
+        unsafe {
+            let v = AXValueCreate(4, raw.as_ptr().cast());
+            if v.is_null() { return Err("Cannot check text range.".into()); }
+            let param = CFType::wrap_under_create_rule(v.cast());
+            let mut out = ptr::null();
+            if AXUIElementCopyParameterizedAttributeValue(self.raw(), key.as_concrete_TypeRef(), param.as_CFTypeRef(), &mut out) != 0 || out.is_null() {
+                return Err("Cannot check text attributes.".into());
+            }
+            let value = CFType::wrap_under_create_rule(out);
+            if value.type_of() != CFAttributedStringGetTypeID() || CFAttributedStringGetLength(out) != raw[1] {
+                return Err("Incomplete text attributes.".into());
+            }
+            let mut run = [0isize; 2];
+            let attrs = CFAttributedStringGetAttributes(out, 0, run.as_mut_ptr());
+            if attrs.is_null() || run != [0,raw[1]] { return Err("Selection has mixed formatting.".into()); }
+            Ok(TextFormat::Attributes(CFType::wrap_under_get_rule(attrs)))
+        }
+    }
+    pub(super) fn plain_text_field(&self) -> bool {
+        if self.string("AXRole").as_deref() != Some("AXTextField") || !self.settable("AXSelectedText") { return false; }
+        let mut out: core_foundation::array::CFArrayRef = ptr::null();
+        if unsafe { AXUIElementCopyParameterizedAttributeNames(self.raw(), &mut out) } != 0 || out.is_null() { return false; }
+        let names: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(out) };
+        !names.iter().any(|n| n.to_string().contains("AttributedString") || *n == "AXRTFForRange")
+    }
     /// Does it say that it can be pressed?
     pub(super) fn presses(&self) -> bool {
         let mut out: core_foundation::array::CFArrayRef = ptr::null();
@@ -87,6 +135,7 @@ impl Element {
         let names: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(out) };
         names.iter().any(|n| *n == "AXPress")
     }
+    pub(super) fn is(&self, name: &str) -> bool { self.get(name).and_then(|v| v.downcast::<core_foundation::boolean::CFBoolean>()).is_some_and(bool::from) }
     pub(super) fn settable(&self, name: &str) -> bool {
         let mut set = 0;
         let key = CFString::new(name);

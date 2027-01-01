@@ -25,9 +25,80 @@ import QuartzCore
 
 let persistent = CommandLine.arguments.contains("--persistent")
 let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-let tintTop = CGColor(srgbRed: 0.25, green: 0.55, blue: 1.0, alpha: 1)
-let tintBottom = CGColor(srgbRed: 0.60, green: 0.30, blue: 1.0, alpha: 1)
-let inkDefault = CGColor(srgbRed: 1.0, green: 0.30, blue: 0.12, alpha: 1)
+
+struct LookStyle {
+  var colorName: String = "usual"
+  var sizeName: String = "usual"
+  var speedName: String = "usual"
+
+  static let swatches: [String: (Double, Double, Double, Bool)] = [
+    "orange": (1.0, 122.0 / 255.0, 69.0 / 255.0, false),
+    "blue": (29.0 / 255.0, 100.0 / 255.0, 232.0 / 255.0, true),
+    "green": (46.0 / 255.0, 204.0 / 255.0, 89.0 / 255.0, false),
+    "red": (217.0 / 255.0, 45.0 / 255.0, 45.0 / 255.0, true),
+    "purple": (138.0 / 255.0, 63.0 / 255.0, 214.0 / 255.0, true),
+    "teal": (32.0 / 255.0, 196.0 / 255.0, 184.0 / 255.0, false),
+    "yellow": (245.0 / 255.0, 196.0 / 255.0, 30.0 / 255.0, false),
+  ]
+
+  var colorTop: CGColor {
+    guard colorName != "usual", let c = Self.swatches[colorName] else {
+      return CGColor(srgbRed: 0.25, green: 0.55, blue: 1.0, alpha: 1)
+    }
+    return CGColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: 1)
+  }
+  var colorBottom: CGColor {
+    guard colorName != "usual", let c = Self.swatches[colorName] else {
+      return CGColor(srgbRed: 0.60, green: 0.30, blue: 1.0, alpha: 1)
+    }
+    return CGColor(srgbRed: max(0, c.0 * 0.82), green: max(0, c.1 * 0.82), blue: max(0, c.2 * 0.82), alpha: 1)
+  }
+  var ink: CGColor {
+    guard colorName != "usual", let c = Self.swatches[colorName] else {
+      return CGColor(srgbRed: 1.0, green: 0.30, blue: 0.12, alpha: 1)
+    }
+    return CGColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: 1)
+  }
+  var badgeInk: NSColor {
+    guard colorName != "usual", let c = Self.swatches[colorName] else { return .white }
+    return c.3 ? .white : NSColor(srgbRed: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0, alpha: 1)
+  }
+  var wordPoints: CGFloat {
+    switch sizeName {
+    case "small": return 13
+    case "large": return 21
+    default: return 16
+    }
+  }
+  var speedFactor: Double {
+    switch speedName {
+    case "calm": return 1.8
+    case "fast": return 0.45
+    default: return 1.0
+    }
+  }
+
+  static func from(_ dict: [String: Any]) -> LookStyle {
+    var out = LookStyle()
+    if let c = (dict["color"] as? String)?.lowercased(), c == "usual" || Self.swatches[c] != nil { out.colorName = c }
+    if let s = (dict["size"] as? String)?.lowercased(), ["small", "usual", "large"].contains(s) { out.sizeName = s }
+    if let sp = (dict["speed"] as? String)?.lowercased(), ["calm", "usual", "fast"].contains(sp) { out.speedName = sp }
+    return out
+  }
+
+  static func load() -> LookStyle {
+    guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return LookStyle() }
+    let url = support.appendingPathComponent("openfall/look.json")
+    guard let data = try? Data(contentsOf: url),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return LookStyle() }
+    return from(obj)
+  }
+}
+
+var lookStyle = LookStyle.load()
+var tintTop: CGColor { lookStyle.colorTop }
+var tintBottom: CGColor { lookStyle.colorBottom }
+var inkDefault: CGColor { lookStyle.ink }
 let clearNote = Notification.Name("app.openfall.drawings.clear")
 let badgeCenter = CGPoint(x: 22, y: -28)  // the state badge, relative to the pointer tip
 
@@ -44,6 +115,17 @@ func screenRect(_ any: Any?) -> CGRect? {
   guard let r = any as? [Double], r.count == 4, r[2] >= 0, r[3] >= 0 else { return nil }
   return CGRect(x: r[0], y: primaryHeight() - r[1] - r[3], width: r[2], height: r[3])
 }
+// Keep the stroke and the whole label on the display containing the target.
+func markFrames(_ target: CGRect, _ label: CGSize, _ screen: CGRect) -> (CGRect, CGRect) {
+  let safe = screen.insetBy(dx: 4, dy: 4)
+  let ring = target.insetBy(dx: -5, dy: -5).intersection(safe)
+  let above = ring.maxY + 8
+  let y = above + label.height <= safe.maxY ? above : ring.minY - 8 - label.height
+  let plate = CGRect(x: max(safe.minX, min(ring.midX - label.width / 2, safe.maxX - label.width)),
+                     y: max(safe.minY, min(y, safe.maxY - label.height)), width: label.width, height: label.height)
+  return (ring, plate)
+}
+
 func desktopFrame() -> CGRect { NSScreen.screens.reduce(CGRect.null) { $0.union($1.frame) } }
 func backingScale() -> CGFloat { NSScreen.screens.map(\.backingScaleFactor).max() ?? 2 }
 func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(b.x - a.x, b.y - a.y) }
@@ -102,6 +184,8 @@ func parseColor(_ any: Any?) -> CGColor? {
   let named: [String: (Double, Double, Double)] = [
     "red": (1.0, 0.23, 0.19), "blue": (0.16, 0.48, 1.0), "green": (0.18, 0.80, 0.35),
     "yellow": (1.0, 0.84, 0.04), "orange": (1.0, 0.58, 0.0), "purple": (0.69, 0.32, 0.87),
+    "teal": (32.0 / 255.0, 196.0 / 255.0, 184.0 / 255.0),
+    "pink": (1.0, 0.41, 0.71), "gray": (0.56, 0.56, 0.58), "grey": (0.56, 0.56, 0.58),
     "white": (1, 1, 1), "black": (0.05, 0.05, 0.06),
   ]
   if let c = named[s] { return CGColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: 1) }
@@ -257,6 +341,7 @@ final class Pointer {
   let fill = CAGradientLayer()
   let edge = CAShapeLayer()
   let badge: StateBadge
+  let taskName = CATextLayer()
 
   init(scale: CGFloat) {
     badge = StateBadge(scale: scale)
@@ -271,6 +356,15 @@ final class Pointer {
     root.addSublayer(tilt)
     tilt.addSublayer(body)
     root.addSublayer(badge.root)
+    taskName.frame = CGRect(x: 32, y: -21, width: 118, height: 16)
+    taskName.contentsScale = scale
+    taskName.fontSize = 11
+    taskName.truncationMode = .end
+    taskName.alignmentMode = .center
+    taskName.backgroundColor = NSColor.black.withAlphaComponent(0.72).cgColor
+    taskName.cornerRadius = 6
+    taskName.isHidden = true
+    root.addSublayer(taskName)
 
     glow.path = shape
     glow.fillColor = tintBottom
@@ -298,6 +392,15 @@ final class Pointer {
 
     for l in [glow, fill, edge] as [CALayer] { body.addSublayer(l) }
     for l in [glow, fill, mask, edge] as [CALayer] { l.contentsScale = scale }
+  }
+
+  func applyLook() {
+    quiet {
+      glow.fillColor = tintBottom
+      glow.shadowColor = tintBottom
+      fill.colors = [tintTop, tintBottom]
+      badge.spinner.strokeColor = tintBottom
+    }
   }
 
   func setVisible(_ on: Bool, duration: CFTimeInterval) {
@@ -350,11 +453,19 @@ func until(_ any: Any?) -> Double? { (any as? Double).map { $0 - Date().timeInte
 /// in proportion. Used when an event does not say when to land.
 func flightTime(_ d: Double) -> Double { 0.11 + 0.05 * log2(d / 20 + 1) }
 
+/// Visual flight duration in seconds: never exceeds a landing time; "calm" only slows flights without one.
+func scaledFlightDuration(base: Double, hasLand: Bool, speedFactor: Double) -> Double {
+  let clamped = min(2.0, max(0.03, base))
+  let factor = hasLand ? min(1.0, speedFactor) : speedFactor
+  return min(hasLand ? clamped : 2.0, max(0.03, clamped * factor))
+}
+
 /// The panel's content. `world` uses global AppKit coordinates, so screen
 /// changes only move the window, never the things drawn in it.
 final class Stage: NSView {
   let world = CALayer()
   let sketches = CALayer()
+  let sampleLayer = CALayer()
   let marks = CALayer()
   var pointer: Pointer
   var pos = CGPoint.zero
@@ -379,7 +490,7 @@ final class Stage: NSView {
     wantsLayer = true
     world.anchorPoint = .zero
     world.position = .zero
-    for l in [sketches, marks, pointer.root] { world.addSublayer(l) }
+    for l in [sketches, sampleLayer, marks, pointer.root] { world.addSublayer(l) }
     layer!.addSublayer(world)
   }
   required init?(coder: NSCoder) { nil }
@@ -555,8 +666,9 @@ final class Stage: NSView {
     // Nor by the same amount: two trips never look alike.
     if Double.random(in: 0..<1) < 0.65 { side = -side }
     let bow = min(d * CGFloat.random(in: 0.02...0.085), 42) * side
-    flight = (pos, CGPoint(x: -dy * bow, y: dx * bow), speed, p, CACurrentMediaTime(),
-      lands.map { min(2, max(0.03, $0)) } ?? flightTime(Double(d)), dx)
+    let baseDur = lands.map { min(2, max(0.03, $0)) } ?? flightTime(Double(d))
+    let visualDur = scaledFlightDuration(base: baseDur, hasLand: lands != nil, speedFactor: lookStyle.speedFactor)
+    flight = (pos, CGPoint(x: -dy * bow, y: dx * bow), speed, p, CACurrentMediaTime(), visualDur, dx)
     pointer.breathe(false)
     link?.isPaused = false
   }
@@ -673,7 +785,7 @@ final class Stage: NSView {
       setShadow(pill, opacity: 0.3, radius: 2)
       let label = CATextLayer()
       label.string = NSAttributedString(string: text, attributes: [
-        .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold), .foregroundColor: NSColor.white,
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold), .foregroundColor: lookStyle.badgeInk,
       ])
       label.alignmentMode = .center
       label.frame = CGRect(x: 0, y: 2, width: w, height: 14)
@@ -704,9 +816,11 @@ final class Stage: NSView {
         p.move(to: a)
         p.addLine(to: b)
         add(stroke(p, color, width))
+        if !label.isEmpty { add(note(label, color: s["color"] == nil ? nil : color, bottomLeft: CGPoint(x: (a.x + b.x) / 2, y: max(a.y, b.y) + 6))) }
       case "arrow":
         guard let a = screenPoint(s["from"]), let b = screenPoint(s["to"]), distance(a, b) > 1 else { continue }
         arrow(from: a, to: b, color, width)
+        if !label.isEmpty { add(note(label, color: s["color"] == nil ? nil : color, bottomLeft: CGPoint(x: a.x, y: a.y + 6))) }
       case "rect", "ellipse":
         guard let r = screenRect(s["rect"]) else { continue }
         let p = s["kind"] as? String == "rect"
@@ -723,6 +837,7 @@ final class Stage: NSView {
         let pts = (s["points"] as? [Any] ?? []).compactMap { screenPoint($0) }
         guard pts.count >= 2 else { continue }
         add(stroke(smoothPath(pts), color, width))
+        if !label.isEmpty, let first = pts.first { add(note(label, color: s["color"] == nil ? nil : color, bottomLeft: CGPoint(x: first.x, y: first.y + 6))) }
       default: continue
       }
     }
@@ -772,7 +887,7 @@ final class Stage: NSView {
   /// A readable label on a soft dark plate. Anchored by its top-left or bottom-left corner.
   func note(_ text: String, color: CGColor?, topLeft: CGPoint? = nil, bottomLeft: CGPoint? = nil) -> CALayer {
     let attr = NSAttributedString(string: text, attributes: [
-      .font: NSFont.systemFont(ofSize: 16, weight: .semibold), .foregroundColor: NSColor.white,
+      .font: NSFont.systemFont(ofSize: lookStyle.wordPoints, weight: .semibold), .foregroundColor: NSColor.white,
     ])
     let size = attr.boundingRect(with: CGSize(width: 520, height: 4000), options: [.usesLineFragmentOrigin, .usesFontLeading]).size
     let w = ceil(size.width) + 2, h = ceil(size.height)
@@ -807,11 +922,80 @@ final class Panel: NSPanel {
 
 final class Overlay: NSObject, NSApplicationDelegate {
   var panel: Panel!
+  var mark: Panel? {
+    willSet {
+      if mark != nil {
+        cancelMenus(markedMenus)
+        markedMenus.removeAll()
+      }
+    }
+  }
+  var markedMenus = [AXUIElement]()
+
+  func cancelMenus(_ menus: [AXUIElement]) {
+    for menu in menus { AXUIElementPerformAction(menu, kAXCancelAction as CFString) }
+  }
+
+  // Keep the actual menus under the mark. Escape could reach a different window by now.
+  func menusUnderMark(_ shape: [String: Any]) -> [AXUIElement] {
+    guard let pid = shape["menuPid"] as? Int32, let r = shape["rect"] as? [Double], r.count == 4 else { return [] }
+    let app = AXUIElementCreateApplication(pid)
+    guard AXUIElementSetMessagingTimeout(app, 0.2) == .success else { return [] }
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(app, Float(r[0]+r[2]/2),
+      Float(r[1]+r[3]/2), &hit) == .success, var item = hit else { return [] }
+    var menus = [AXUIElement]()
+    for _ in 0..<16 {
+      guard AXUIElementSetMessagingTimeout(item, 0.2) == .success else { break }
+      var role: CFTypeRef?
+      guard AXUIElementCopyAttributeValue(item, kAXRoleAttribute as CFString, &role) == .success else { break }
+      if role as? String == "AXMenu" { menus.append(item) }
+      if role as? String == "AXMenuBarItem" { break }
+      var parent: CFTypeRef?
+      guard AXUIElementCopyAttributeValue(item, kAXParentAttribute as CFString, &parent) == .success,
+            let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
+      item = parent as! AXUIElement
+    }
+    return menus
+  }
+  var sketchWindow: [Double]?
+  var sketchWatch: Timer?
   var stage: Stage!
+  private var workers = [String:Stage]()
+
+  private func roster(_ jobs: [[String:Any]]) {
+    let active = Set(jobs.compactMap { $0["id"] as? String })
+    for id in Array(workers.keys) where !active.contains(id) {
+      let old = workers.removeValue(forKey: id)
+      old?.link?.invalidate()
+      old?.removeFromSuperview()
+    }
+    stage.pointer.root.isHidden = !active.isEmpty
+    for (i,job) in jobs.enumerated() {
+      guard let id = job["id"] as? String, workers[id] == nil, let rgb = job["rgb"] as? [Double], rgb.count == 3 else { continue }
+      let view = Stage(frame: stage.bounds)
+      stage.addSubview(view)
+      view.fit(desktopFrame())
+      let p = view.pointer
+      let color = NSColor(srgbRed: rgb[0], green: rgb[1], blue: rgb[2], alpha: 1).cgColor
+      p.fill.colors = [color,color]
+      p.glow.fillColor = color
+      p.glow.shadowColor = color
+      p.taskName.foregroundColor = color
+      p.taskName.backgroundColor = NSColor(white: 0.08, alpha: 0.96).cgColor
+      p.taskName.string = job["label"] as? String
+      p.taskName.isHidden = false
+      let origin = stage.startPoint()
+      view.place(CGPoint(x: origin.x - 60, y: origin.y - CGFloat(i)*36))
+      view.show()
+      workers[id] = view
+    }
+  }
   var lastEscape = Date.distantPast
   var ended = false        // "end" received (and nothing since)
   var inputClosed = false  // stdin closed
   var taskActive = false   // between the first busy event and the next "end"
+  var sampleToken = 0
   var badgesUntil = Date.distantPast
   var monitor: Any?
   /// Escape twice stops only a task that is actually running.
@@ -819,10 +1003,8 @@ final class Overlay: NSObject, NSApplicationDelegate {
   /// A single Escape clears drawings only when nothing is running.
   var running: Bool { persistent ? taskActive && !inputClosed : !ended && !inputClosed }
 
-  func applicationDidFinishLaunching(_ n: Notification) {
-    signal(SIGPIPE, SIG_IGN)
-    let frame = desktopFrame()
-    panel = Panel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+  func layerPanel(_ frame: CGRect) -> Panel {
+    let panel = Panel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     panel.isOpaque = false
     panel.backgroundColor = .clear
     panel.hasShadow = false
@@ -832,6 +1014,49 @@ final class Overlay: NSObject, NSApplicationDelegate {
     // Hidden from screenshots and recordings so models never see it, unless a demo asks.
     panel.sharingType = ProcessInfo.processInfo.environment["OPENFALL_OVERLAY_IN_CAPTURES"] == "1" ? .readOnly : .none
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    return panel
+  }
+
+  // A window spanning separate Spaces may be clipped to one screen. Give this
+  // mark its own panel wholly on the target screen, independent of the cursor.
+  func locate(_ shape: [String: Any]) -> Bool {
+    let menus = menusUnderMark(shape)
+    guard let r = screenRect(shape["rect"]),
+          let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: r.midX, y: r.midY)) }) else { cancelMenus(menus); return false }
+    let markColor = parseColor(shape["color"]) ?? inkDefault
+    let plate = stage.note(shape["text"] as? String ?? "", color: markColor, bottomLeft: .zero)
+    let (ring, label) = markFrames(r, plate.bounds.size, screen.frame)
+    guard !ring.isNull else { cancelMenus(menus); return false }
+    let frame = ring.union(label).insetBy(dx: -4, dy: -4).integral.intersection(screen.frame)
+    let panel = layerPanel(frame)
+    let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
+    let layer = CALayer()
+    view.layer = layer
+    view.wantsLayer = true
+    panel.contentView = view
+    let box = ring.offsetBy(dx: -frame.minX, dy: -frame.minY)
+    let path = shape["kind"] as? String == "ellipse" ? CGPath(ellipseIn: box, transform: nil)
+      : CGPath(roundedRect: box, cornerWidth: 5, cornerHeight: 5, transform: nil)
+    layer.addSublayer(stage.stroke(path, CGColor(gray: 0, alpha: 0.8), 7))
+    layer.addSublayer(stage.stroke(path, markColor, 4))
+    plate.frame = label.offsetBy(dx: -frame.minX, dy: -frame.minY)
+    layer.addSublayer(plate)
+    mark?.orderOut(nil)
+    mark = panel
+    markedMenus = menus
+    panel.orderFrontRegardless()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self, weak panel] in
+      guard let self, let panel, self.mark === panel else { return }
+      panel.orderOut(nil)
+      self.mark = nil
+    }
+    return panel.isVisible
+  }
+
+  func applicationDidFinishLaunching(_ n: Notification) {
+    signal(SIGPIPE, SIG_IGN)
+    let frame = desktopFrame()
+    panel = layerPanel(frame)
     stage = Stage(frame: NSRect(origin: .zero, size: frame.size))
     panel.contentView = stage
     fitScreens()
@@ -839,7 +1064,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
 
     monitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
       guard let self, e.keyCode == 53 else { return }
-      if !self.running && self.stage.hasSketches {
+      if !self.running && (self.stage.hasSketches || self.mark != nil) {
         self.clearDrawings(broadcast: false)
         return
       }
@@ -878,6 +1103,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
     panel.setFrame(frame, display: false)
     stage.frame = NSRect(origin: .zero, size: frame.size)
     stage.fit(frame)
+    for view in workers.values { view.frame = stage.bounds; view.fit(frame) }
   }
 
   func applicationDidChangeScreenParameters(_ notification: Notification) {
@@ -886,11 +1112,18 @@ final class Overlay: NSObject, NSApplicationDelegate {
 
   func handle(_ e: [String: Any]) {
     let ev = e["ev"] as? String ?? ""
+    if ev == "workers" { roster(e["jobs"] as? [[String:Any]] ?? []); return }
+    let stage: Stage = (e["worker"] as? String).flatMap { workers[$0] } ?? self.stage
     if let w = screenRect(e["window"]) { stage.windowRect = w }
     let state = (e["state"] as? String).flatMap(Mood.init(rawValue:))
     let starts = ["status", "step", "aim", "click", "at"].contains(ev)
       || (ev == "state" && state != nil && ![.idle, .done, .error].contains(state!))
     if starts { taskActive = true }
+    if ["aim","click","at","step","end","home"].contains(ev) {
+      let name = e["task"] as? String
+      stage.pointer.taskName.string = name
+      stage.pointer.taskName.isHidden = name == nil
+    }
     if persistent {
       if ev != "end" && ev != "home" && ev != "leave" && inputClosed == false { stage.show() }
       if starts { ended = false }
@@ -921,9 +1154,11 @@ final class Overlay: NSObject, NSApplicationDelegate {
       default: break
       }
     case "aim":
+      stage.sampleLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
       stage.setMood(.working)
       if let r = screenRect(e["rect"]) { stage.fly(to: CGPoint(x: r.midX, y: r.midY), lands: until(e["land"])) }
     case "click":
+      stage.sampleLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
       stage.setMood(.working)
       if let r = screenRect(e["rect"]) {
         stage.click(at: CGPoint(x: r.midX, y: r.midY), down: until(e["down"]), up: until(e["up"]))
@@ -935,7 +1170,41 @@ final class Overlay: NSObject, NSApplicationDelegate {
       badgesUntil = rects.isEmpty ? .distantPast : Date().addingTimeInterval(20)
       stage.badges(rects)
     case "draw":
-      stage.draw((e["shapes"] as? [Any] ?? []).compactMap { $0 as? [String: Any] })
+      var drew = false, located = false
+      let count = stage.sketches.sublayers?.count ?? 0
+      for shape in e["shapes"] as? [[String: Any]] ?? [] {
+        if shape["locate"] as? Bool == true { located = locate(shape) || located } else { stage.draw([shape]); drew = true }
+      }
+      if let receipt = e["receipt"] as? String, located || (stage.sketches.sublayers?.count ?? 0) > count {
+        print("marked " + receipt)
+        fflush(stdout)
+      }
+      if drew {
+        if let w = e["window"] as? [Double], w.count == 4 { sketchWindow = w }
+        watchSketchWindow()
+      }
+    case "look":
+      lookStyle = LookStyle.from(e)
+      stage.pointer.applyLook()
+      if e["sample"] as? Bool == true && !taskActive {
+        sampleToken += 1
+        let token = sampleToken
+        stage.show()
+        let screen = NSScreen.screens.first?.frame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let center = CGPoint(x: screen.midX, y: screen.midY)
+        let start = CGPoint(x: center.x - 110, y: center.y - 24)
+        stage.sampleLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        quiet { stage.place(start) }
+        stage.fly(to: center, lands: nil)
+        let ring = CGPath(ellipseIn: CGRect(x: center.x - 22, y: center.y - 22, width: 44, height: 44), transform: nil)
+        stage.sampleLayer.addSublayer(stage.stroke(ring, inkDefault, 4))
+        stage.sampleLayer.addSublayer(stage.note("Openfall", color: inkDefault, bottomLeft: CGPoint(x: center.x + 28, y: center.y - 12)))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+          guard let self, self.sampleToken == token else { return }
+          self.stage.sampleLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+          if !self.taskActive, let home = self.stage.home { self.stage.fly(to: home, lands: nil) }
+        }
+      }
     case "clear":
       clearDrawings(broadcast: true)
     case "end":
@@ -955,7 +1224,7 @@ final class Overlay: NSObject, NSApplicationDelegate {
     inputClosed = true
     taskActive = false
     stage.pointer.hold(false)
-    let wait = max(1.5, badgesUntil.timeIntervalSinceNow)
+    let wait = max(mark == nil ? 1.5 : 6, badgesUntil.timeIntervalSinceNow)
     if !stage.leaving { stage.hide(after: ended ? 1.2 : 0) }
     DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
       guard let self else { return }
@@ -968,7 +1237,35 @@ final class Overlay: NSObject, NSApplicationDelegate {
     }
   }
 
+  func watchSketchWindow() {
+    sketchWatch?.invalidate()
+    guard sketchWindow != nil else { return }
+    sketchWatch = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+      guard let self, self.stage.hasSketches, let w = self.sketchWindow else {
+        self?.sketchWatch?.invalidate()
+        self?.sketchWatch = nil
+        return
+      }
+      let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+      guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return }
+      let stillThere = list.contains { info in
+        guard (info[kCGWindowLayer as String] as? Int ?? 1) == 0,
+              let b = info[kCGWindowBounds as String] as? [String: Any],
+              let x = b["X"] as? Double, let y = b["Y"] as? Double,
+              let bw = b["Width"] as? Double, let bh = b["Height"] as? Double else { return false }
+        return abs(x - w[0]) <= 4 && abs(y - w[1]) <= 4 && abs(bw - w[2]) <= 4 && abs(bh - w[3]) <= 4
+      }
+      if !stillThere { self.clearDrawings(broadcast: false) }
+    }
+    sketchWatch?.tolerance = 0.25
+  }
+
   func clearDrawings(broadcast: Bool) {
+    sketchWatch?.invalidate()
+    sketchWatch = nil
+    sketchWindow = nil
+    mark?.orderOut(nil)
+    mark = nil
     stage.clearSketches()
     if broadcast {
       DistributedNotificationCenter.default().postNotificationName(clearNote, object: nil, userInfo: nil, deliverImmediately: true)
@@ -985,6 +1282,8 @@ final class Overlay: NSObject, NSApplicationDelegate {
   }
 
   func quit() {
+    mark?.orderOut(nil)
+    mark = nil
     stage.badges([])
     stage.hide(after: 0)
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { NSApp.terminate(nil) }

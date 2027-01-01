@@ -12,6 +12,26 @@ fn unkeyed(name: &str) -> &str {
         .or_else(|| name.rsplit_once(' ').filter(|(_, k)| k.contains(['⌘', '⇧', '⌥', '⌃']) && keys(k)).map(|(n, _)| n));
     less.filter(|n| !n.trim().is_empty()).unwrap_or(name)
 }
+/// Which of the controls with the same name is it? A list to choose from and the field in it, both called
+/// "File name:", are one for the person: the field is meant.
+fn meant(hits: &[(&Node, &usize)]) -> Option<usize> {
+    let holds = |a: &Node, b: &Node| a.rect.zip(b.rect).is_some_and(|(a, b)| a != b && b[0] >= a[0] && b[1] >= a[1] && b[0] + b[2] <= a[0] + a[2] && b[1] + b[3] <= a[1] + a[3]);
+    match *hits {
+        [(_, id)] => Some(*id),
+        [(a, _), (b, id)] if a.edit && b.edit && holds(a, b) => Some(*id),
+        [(a, id), (b, _)] if a.edit && b.edit && holds(b, a) => Some(*id),
+        _ => None,
+    }
+}
+#[test]
+fn a_field_in_its_own_list_is_one() {
+    let at = |x: f64, w: f64| Node { edit: true, rect: Some([x, 10., w, 20.]), ..Node::new("n", "field", "File name:", "") };
+    let (list, field, other) = (at(0., 300.), at(2., 270.), at(400., 300.));
+    assert_eq!(meant(&[(&list, &4), (&field, &5)]), Some(5));
+    assert_eq!(meant(&[(&field, &4), (&list, &5)]), Some(4));
+    assert_eq!(meant(&[(&list, &4), (&other, &5)]), None);
+    assert_eq!(meant(&[(&list, &4), (&list, &5)]), None);
+}
 #[test]
 fn keys_behind_a_name_are_no_part_of_it() {
     for (name, bare) in [("Pause (k)", "Pause"), ("Next (SHIFT+n)", "Next"), ("Mute keyboard shortcut m", "Mute"), ("Save ⌘S", "Save"), ("Bold (⌘B)", "Bold"), ("Inbox (3 new)", "Inbox (3 new)"), ("Terms (PDF)", "Terms (PDF)"), ("C++", "C++"), ("Plan B", "Plan B"), ("(k)", "(k)"), ("Google+ (beta)", "Google+ (beta)")] { assert_eq!(unkeyed(name), bare, "{name}"); }
@@ -25,18 +45,35 @@ fn short(full: &str) -> &str {
 }
 
 impl Session {
+    pub(crate) fn harmless_click(&self, id: usize) -> bool {
+        self.index(id).is_ok_and(|i| {
+            let node = &self.nodes[i];
+            node.click && !node.edit && self.with_held(risk::assess(&Op::Click, Some(node), &self.nodes, &self.desk.app(), self.ordered())) == Risk::Safe
+        })
+    }
+
     /// The one control that carries exactly this label. None when there are two, or when only a
     /// part of a name, a place in a list or words in a picture fit: a model has to judge those.
     pub fn only(&self, label: &str, field: bool) -> Option<usize> {
         // "Save…" is called "save", and "Name:" is called "name".
         let called = |s: &str| norm(unkeyed(s).trim_matches(|c: char| !c.is_alphanumeric()));
         let full = called(label);
-        for said in [full.as_str(), short(&full)].into_iter().filter(|s| !s.is_empty()) {
-            let mut hits = self.nodes.iter().zip(&self.node_ids)
-                .filter(|(n, _)| n.enabled && (n.edit || n.click && !field) && called(&n.name) == said);
-            if let Some((_, id)) = hits.next() { return hits.next().is_none().then_some(*id); }
-        }
-        None
+        if full.is_empty() { return None; }
+        let bare = short(&full);
+        let fits = |n: &Node| match full.rsplit_once(' ').map(|p| p.1) {
+            Some("button") => matches!(n.role.as_str(), "button" | "menubutton" | "popup"),
+            Some("link") => n.role == "link",
+            Some("tab") => n.role == "tab",
+            Some("field") => n.edit,
+            _ => true,
+        };
+        // Count literal names and descriptions together. "Save button" can itself be a label.
+        let hits: Vec<_> = self.nodes.iter().zip(&self.node_ids).filter(|(n, _)| {
+            if !n.enabled || !(n.edit || n.click && !field) { return false; }
+            let name = called(&n.name);
+            name == full || !bare.is_empty() && name == bare && fits(n)
+        }).collect();
+        meant(&hits)
     }
     /// The one button, link or tab whose whole name was said and nothing else. "Yes" and "OK" are for a
     /// question that is open.
@@ -55,10 +92,39 @@ impl Session {
         let plays = |n: &str| matches!(n, "play" | "pause" | "resume" | "mute" | "unmute");
         (plays(names[0]) || one("play").is_some() != one("pause").is_some()).then_some(id)
     }
+    /// Play/pause toggle only when something is unambiguously known to be playing (Pause visible) or paused (Play/Resume visible).
+    pub fn media_toggle(&self) -> Option<usize> {
+        let mut hits = self.nodes.iter().zip(&self.node_ids).filter(|(n,_)| n.enabled && n.click && !n.edit
+            && matches!(norm(unkeyed(&n.name)).as_str(), "play" | "pause" | "resume"));
+        let (_, id) = hits.next()?;
+        hits.next().is_none().then_some(*id)
+    }
     /// Is the cursor in a text field of the app or page, not in the browser's own bar?
     pub fn writing(&self) -> bool {
         let browser = crate::platform::is_browser(&self.app_name());
         self.nodes.iter().any(|n| n.edit && n.focused && !(browser && n.toolbar))
+    }
+    /// Is the cursor in a text of its own app that something is written in already?
+    pub fn focused_holds_text(&self) -> bool {
+        self.writing() && !crate::platform::is_browser(&self.app_name()) && self.nodes.iter().any(|n| n.edit && n.focused && matches!(n.role.as_str(), "textarea" | "textbox" | "document") && !n.value.trim().is_empty())
+    }
+    /// Text and selection range of the focused non-password field, when readable.
+    pub fn focused_text(&mut self) -> Option<FocusedText> {
+        if self.nodes.iter().any(|n| n.focused && n.role == "securefield") { return None; }
+        let ft = self.desk.focused_text()?;
+        (!ft.secure && ft.range.start <= ft.range.end && ft.range.end <= ft.text.len()
+            && ft.text.is_char_boundary(ft.range.start) && ft.text.is_char_boundary(ft.range.end)).then_some(ft)
+    }
+    pub(crate) fn field_label(&self, label: &str) -> bool {
+        let label = norm(label);
+        !label.is_empty() && self.nodes.iter().any(|n| n.edit && norm(n.name.trim_end_matches([':', '*', ' '])) == label)
+    }
+    pub(crate) fn plain_field(&self, label: &str, replace: bool) -> Option<usize> {
+        let label = norm(label);
+        let mut hits = self.nodes.iter().zip(&self.node_ids).filter(|(n, _)| n.edit && norm(n.name.trim_end_matches([':', '*', ' '])) == label);
+        let (n, &id) = hits.next()?;
+        (hits.next().is_none() && n.enabled && !n.toolbar && matches!(n.role.as_str(), "textfield" | "textarea" | "textbox")
+            && !crate::engine::risk::secret(n) && (replace || n.value.is_empty())).then_some(id)
     }
     pub fn holds_text(&self, id: usize) -> bool {
         self.index(id).is_ok_and(|i| !self.nodes[i].value.trim().is_empty())
@@ -161,6 +227,32 @@ impl Session {
     }
 }
 impl Session {
+    /// Count only controls with the stated name and kind, in the order the app gives them.
+    pub fn numbered_name(&self, label: &str) -> Option<usize> {
+        if self.truncation.truncated || self.truncation.above > 0 || self.truncation.below > 0 { return None; }
+        let full = norm(label);
+        let words = full.strip_prefix("the ").unwrap_or(&full);
+        let (first, rest) = words.split_once(' ')?;
+        let (name, role) = rest.rsplit_once(' ')?;
+        if !matches!(role, "button" | "link" | "checkbox" | "tab") || name.is_empty() { return None; }
+        let number = match first {
+            "first" | "1st" => 1, "second" | "2nd" => 2, "third" | "3rd" => 3,
+            "fourth" | "4th" => 4, "fifth" | "5th" => 5, "last" => 0, _ => return None,
+        };
+        let mut found = vec![];
+        for (i, n) in self.nodes.iter().enumerate().filter(|(_, n)| n.click || n.edit) {
+            let text = norm(&n.name);
+            if text == full || text == words { return None; }
+            let fits = n.role == role || matches!((role, n.role.as_str()), ("button", "menubutton" | "popup") | ("checkbox", "switch"));
+            if fits && text == name { found.push(i); }
+        }
+        if found.len() < 2 { return None; }
+        let i = *if number == 0 { found.last()? } else { found.get(number - 1)? };
+        let n = &self.nodes[i];
+        if self.node_ids.iter().filter(|&&id| id == self.node_ids[i]).count() != 1 { return None; }
+        (n.enabled && n.click && found.iter().all(|&j| self.nodes[j].layer == n.layer && self.nodes[j].toolbar == n.toolbar)).then_some(self.node_ids[i])
+    }
+
     /// The one search box of a web page, when there is no doubt which it is. True with it
     /// when it is only drawn like one, so a click is what opens the real field.
     pub fn search_box(&self) -> Option<(usize, bool)> {
@@ -289,7 +381,8 @@ pub(crate) fn boxy(n: &Node) -> bool {
 pub fn row(id: usize, n: &Node) -> String {
     let mut s = format!("#{id} {}", n.role);
     if !n.name.is_empty() {
-        s.push_str(&format!(" {:?}", if n.click { shorten(&n.name, 120) } else { clip(&n.name, 120) }));
+        let most = if n.role == "page text" { super::PAGE_TEXT } else { 120 };
+        s.push_str(&format!(" {:?}", if n.click { shorten(&n.name, 120) } else { clip(&n.name, most) }));
     }
     if !n.value.is_empty() && n.value != n.name {
         s.push_str(&format!(" ={:?}", clip(&n.value, 64)));

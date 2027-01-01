@@ -17,26 +17,35 @@ pub(super) struct Win {
     pub(super) name: String,
 }
 
-/// Top-level windows in z-order, front first. Minimized ones only when they are asked for: there is
+pub(super) fn ordinary(w: &Win) -> bool { belongs_to(w.hwnd) == 0 && class(w.hwnd) != "#32770" }
+
+/// Top-level windows in z-order, front first, without the taskbar, which lies over all of them. Minimized ones only when they are asked for: there is
 /// nothing to read in them.
-pub(super) fn windows(ui: &UIAutomation, minimized: bool) -> Vec<Win> {
-    let (Ok(root), Ok(walker)) = (ui.get_root_element(), ui.get_control_view_walker()) else {
-        return vec![];
-    };
+///
+/// Windows is asked and not the apps: one that is just starting answers only when it is done with that.
+/// What a list that opens shows while it is closed. Those of newer apps have no value to read, only what is chosen in them.
+fn chosen(el: &UIElement) -> Option<String> {
+    let name = el.get_pattern::<UISelectionPattern>().ok()?.get_selection().ok()?.first()?.get_name().ok()?;
+    Some(crate::engine::session::clip(&name, 200))
+}
+
+pub(super) fn windows(minimized: bool) -> Vec<Win> {
+    unsafe extern "system" fn collect(hwnd: isize, data: isize) -> i32 {
+        unsafe { (*(data as *mut Vec<isize>)).push(hwnd) };
+        1
+    }
+    let mut all: Vec<isize> = vec![];
+    unsafe { EnumWindows(collect, &mut all as *mut _ as isize) };
     let me = std::process::id();
+    let seen = |hwnd: isize| unsafe { IsWindowVisible(hwnd) } != 0;
     let mut out: Vec<Win> = vec![];
-    let mut next = walker.get_first_child(&root).ok();
-    while let Some(w) = next {
-        next = walker.get_next_sibling(&w).ok();
-        let pid = w.get_process_id().unwrap_or(0);
-        let title = clean(&w.get_name().unwrap_or_default());
-        let hwnd: isize = w.get_native_window_handle().map(|h| h.into()).unwrap_or(0);
-        if pid == 0 || pid == me || hwnd == 0 || title.is_empty() {
-            continue;
-        }
-        if w.is_offscreen().unwrap_or(true) && !(minimized && unsafe { IsIconic(hwnd) } != 0) {
-            continue;
-        }
+    for hwnd in all {
+        // A dialog comes with the window it belongs to.
+        if !seen(hwnd) || belongs_to(hwnd) != 0 && seen(belongs_to(hwnd)) { continue; }
+        let (pid, title) = (owner(hwnd), clean(&window_title(hwnd)));
+        if pid == 0 || pid == me || title.is_empty() || matches!(class(hwnd).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { continue; }
+        let small = unsafe { IsIconic(hwnd) } != 0;
+        if small && !minimized || arrange::is_cloaked(hwnd) || !small && frame_of(hwnd).is_none_or(|[_, _, w, h]| w < 1. || h < 1.) { continue; }
         let exe = out.iter().find(|o| o.pid == pid).map(|o| o.exe.clone())
             .or_else(|| Some(process(pid).ok()?.1.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
         // Its settings and its questions are for the person alone. A page about it in a browser is something else.
@@ -50,10 +59,12 @@ pub(super) fn windows(ui: &UIAutomation, minimized: bool) -> Vec<Win> {
     out
 }
 
-pub(super) fn find(ui: &UIAutomation, name: &str, minimized: bool) -> Option<Win> {
+pub(super) fn find(name: &str, minimized: bool) -> Option<Win> {
     let want = name.trim().to_lowercase();
     if want.is_empty() { return None; }
-    let all = windows(ui, minimized);
+    let mut all = windows(minimized);
+    // The desktop belongs to the Explorer, but is no window of it.
+    all.retain(|w| class(w.hwnd) != "Progman");
     let called = |n: &str| all.iter().position(|w| w.name.to_lowercase() == n);
     let names: Vec<String> = all.iter().map(|w| w.name.clone()).collect();
     let pos = all
@@ -146,7 +157,7 @@ extern "system" {
 }
 /// Tells an element from all others. The array it comes in is ours to give back: the function of
 /// the crate keeps it for good, and every read asks for hundreds.
-fn key(el: &UIElement) -> Option<String> {
+pub(super) fn key(el: &UIElement) -> Option<String> {
     let (mut last, mut data) = (-1, std::ptr::null_mut::<i32>());
     unsafe {
         let a: *mut std::ffi::c_void = el.as_ref().GetRuntimeId().ok()?.cast();
@@ -190,6 +201,8 @@ impl Native {
         self.ui()?.element_from_handle(self.hwnd.into()).map_err(err)
     }
     pub(super) fn take(&mut self, ui: UIAutomation, w: Win) {
+        self.gecko = class(w.hwnd) == "MozillaWindowClass";
+        self.menus = Default::default();
         (self.hwnd, self.main, self.pid) = (w.hwnd, w.hwnd, w.pid);
         (self.name, self.title) = (w.name, w.title);
         self.shared = w.exe.eq_ignore_ascii_case("applicationframehost");
@@ -198,6 +211,7 @@ impl Native {
         self.wait = (class.starts_with("Chrome_WidgetWin") || class == "MozillaWindowClass").then(Instant::now);
         self.secure = SecureFields::default();
         self.handles.clear();
+        self.doc.borrow_mut().take();
         self.api = Some(ui);
         self.follow();
     }
@@ -207,7 +221,7 @@ impl Native {
         if fg == self.hwnd {
             return Ok(());
         }
-        unsafe { SetForegroundWindow(self.hwnd) };
+        bring(self.hwnd);
         std::thread::sleep(Duration::from_millis(60));
         if unsafe { GetForegroundWindow() } == self.hwnd {
             self.confirm_identity()
@@ -269,6 +283,14 @@ impl Native {
                 stack.push(Branch { el: peer.clone(), alone: false, within: within.clone() })
             }
             let Ok(kind) = el.get_cached_control_type() else { continue };
+            if kind == ControlType::MenuBar && !within.web {
+                let (hwnd,pid) = (self.hwnd,self.pid);
+                self.menus.begin(move || {
+                    if owner(hwnd) != pid { return None; }
+                    let desk = Native { hwnd, pid, api: Some(api().ok()?), ..Default::default() };
+                    Some(desk.menu_items()?.into_iter().map(|(c,_)| c).collect())
+                });
+            }
             let hwnd: isize = el.get_cached_native_window_handle().map(|h| h.into()).unwrap_or(0);
             // Read already, as a window of its own.
             if hwnd != 0 && over.contains(&hwnd) { continue; }
@@ -335,17 +357,22 @@ impl Native {
                 if let Ok(p) = el.get_pattern::<UIValuePattern>() {
                     node.value = crate::engine::session::clip(&p.get_value().unwrap_or_default(), 2000);
                     node.edit = p.is_readonly().ok() == Some(false);
-                }
+                } else if kind == ControlType::ComboBox { node.value = chosen(&el).unwrap_or_default(); }
             }
             if kind == ControlType::Slider {
                 if let Ok(v) = el.get_pattern::<UIRangeValuePattern>().and_then(|p| p.get_value()) { node.value = v.to_string(); }
             }
             let toggled = || el.get_pattern::<UITogglePattern>().and_then(|p| p.get_toggle_state()).ok().map(|s| match s { ToggleState::On => "1", ToggleState::Off => "0", _ => "2" });
+            let selection = if matches!(kind, ControlType::RadioButton | ControlType::TabItem)
+                || layer == Some("dialog") && yes(&el, UIProperty::IsSelectionItemPatternAvailable) {
+                el.get_pattern::<UISelectionItemPattern>().and_then(|p| p.is_selected()).ok()
+            } else { None };
+            node.selected = selection == Some(true);
             let held = match kind {
                 ControlType::CheckBox => toggled(),
                 // The switches of the system's settings are buttons that say how they stand.
                 ControlType::Button if !browser => toggled().inspect(|_| node.role = "switch".into()),
-                ControlType::RadioButton | ControlType::TabItem => el.get_pattern::<UISelectionItemPattern>().and_then(|p| p.is_selected()).ok().map(|on| if on { "1" } else { "0" }),
+                ControlType::RadioButton | ControlType::TabItem => selection.map(|on| if on { "1" } else { "0" }),
                 _ => None,
             };
             if let Some(held) = held.and_then(|v| crate::platform::held(&node.role, v)) { node.value = held.into(); }
@@ -389,5 +416,177 @@ impl Native {
     pub(super) fn element(&self, i: Option<usize>) -> Result<&UIElement> {
         let i = i.ok_or("This action needs a target")?;
         self.handles.get(i).ok_or_else(|| "That element is gone. Observe again.".to_string())
+    }
+
+    /// Walk the whole window in page order, off-screen content included, reporting each node with
+    /// its container path (`boxes`, outermost first). Never reads password fields.
+    fn walk_all(&self, time: Duration, each: &mut dyn FnMut(&UIElement, Node, &[usize]) -> bool) -> Result<bool> {
+        let ui = self.ui()?.clone();
+        let walker = ui.get_control_view_walker().map_err(err)?;
+        let ask = questions(&ui)?;
+        let start = Instant::now();
+        let window = self.geometry().ok_or("The window closed. Observe again.")?;
+        let browser = is_browser(&self.name);
+        let first = |el: &UIElement| walker.get_first_child_build_cache(el, &ask).ok();
+
+        struct Full { el: UIElement, within: Within, depth: usize }
+        let mut stack = vec![];
+        let over = self.over();
+        for hwnd in std::iter::once(self.hwnd).chain(over.iter().copied()) {
+            let Ok(el) = ui.element_from_handle_build_cache(hwnd.into(), &ask) else { continue };
+            let kind = el.get_cached_control_type().unwrap_or(ControlType::Pane);
+            if hwnd != self.hwnd && kind == ControlType::ToolTip { continue; }
+            let dialog = kind == ControlType::Window && belongs_to(hwnd) != 0 || el.is_cached_dialog().unwrap_or(false);
+            let layer = if dialog { Some("dialog") } else { (hwnd != self.hwnd).then_some("menu") };
+            let view = frame_of(hwnd).unwrap_or(window);
+            if let Some(el) = first(&el) {
+                stack.push(Full { el, within: Within { web: false, layer, said: None, view, end: None }, depth: 0 });
+            }
+        }
+        let (mut visited, mut boxes) = (0usize, vec![]);
+        while let Some(Full { el, within, depth }) = stack.pop() {
+            visited += 1;
+            boxes.truncate(depth);
+            if visited > 20_000 || start.elapsed() > time { return Ok(false); }
+            if let Ok(peer) = walker.get_next_sibling_build_cache(&el, &ask) {
+                stack.push(Full { el: peer, within: within.clone(), depth });
+            }
+            let Ok(kind) = el.get_cached_control_type() else { continue };
+            let hwnd: isize = el.get_cached_native_window_handle().map(|h| h.into()).unwrap_or(0);
+            if hwnd != 0 && over.contains(&hwnd) { continue; }
+            if is_password_or_unknown(el.is_cached_password()) { continue; }
+            let rect = bounds(&el);
+            let enabled = el.is_cached_enabled().unwrap_or(true);
+            let layer = within.layer.or(match kind {
+                ControlType::Menu => Some("menu"),
+                ControlType::Window if hwnd == 0 => Some("dialog"),
+                _ => el.is_cached_dialog().unwrap_or(false).then_some("dialog"),
+            });
+            if kind == ControlType::Document && (within.web || browser || matches!(words(&el, UIProperty::FrameworkId).as_str(), "Chrome" | "Gecko")) {
+                let view = if within.web { within.view } else { port(rect, window) };
+                if let Some(child) = first(&el) {
+                    boxes.push(visited);
+                    stack.push(Full { el: child, within: Within { web: true, layer, said: None, view, end: None }, depth: boxes.len() });
+                }
+                continue;
+            }
+            let name = el.get_cached_name().unwrap_or_default();
+            let named = !name.trim().is_empty();
+            let mut role = simple_role(kind);
+            match (kind, words(&el, UIProperty::AriaRole).as_str()) {
+                (ControlType::Text, "heading") => role = "heading",
+                (ControlType::Edit, "searchbox") => role = "searchfield",
+                (ControlType::Edit, _) if many_lines(&words(&el, UIProperty::AriaProperties)) => role = "textarea",
+                _ => {}
+            }
+            let plain = within.web && kind == ControlType::ListItem && !yes(&el, UIProperty::IsInvokePatternAvailable) && !yes(&el, UIProperty::IsSelectionItemPatternAvailable);
+            if plain { role = ""; }
+            if role == "text" && repeats(within.said.as_deref(), &name) { continue; }
+            if !whole(kind) || !named && kind != ControlType::Edit || role == "heading" {
+                if let Some(child) = first(&el) {
+                    let said = if named && matches!(role, "row" | "cell" | "treeitem" | "heading") { Some(name.as_str().into()) } else { within.said.clone() };
+                    boxes.push(visited);
+                    stack.push(Full { el: child, within: Within { layer, said, end: None, ..within }, depth: boxes.len() });
+                }
+            }
+            if plain { continue; }
+            let mut node = Node::new(String::new(), role, &name, "");
+            if matches!(kind, ControlType::Edit | ControlType::ComboBox | ControlType::Document | ControlType::Spinner) {
+                if let Ok(p) = el.get_pattern::<UIValuePattern>() {
+                    node.value = crate::engine::session::clip(&p.get_value().unwrap_or_default(), 2000);
+                    node.edit = p.is_readonly().ok() == Some(false);
+                } else if kind == ControlType::ComboBox { node.value = chosen(&el).unwrap_or_default(); }
+            }
+            if kind == ControlType::Slider {
+                if let Ok(v) = el.get_pattern::<UIRangeValuePattern>().and_then(|p| p.get_value()) { node.value = v.to_string(); }
+            }
+            let toggled = || el.get_pattern::<UITogglePattern>().and_then(|p| p.get_toggle_state()).ok().map(|s| match s { ToggleState::On => "1", ToggleState::Off => "0", _ => "2" });
+            let selection = if matches!(kind, ControlType::RadioButton | ControlType::TabItem)
+                || layer == Some("dialog") && yes(&el, UIProperty::IsSelectionItemPatternAvailable) {
+                el.get_pattern::<UISelectionItemPattern>().and_then(|p| p.is_selected()).ok()
+            } else { None };
+            node.selected = selection == Some(true);
+            let held = match kind {
+                ControlType::CheckBox => toggled(),
+                ControlType::Button if !browser => toggled().inspect(|_| node.role = "switch".into()),
+                ControlType::RadioButton | ControlType::TabItem => selection.map(|on| if on { "1" } else { "0" }),
+                _ => None,
+            };
+            if let Some(held) = held.and_then(|v| crate::platform::held(&node.role, v)) { node.value = held.into(); }
+            node.click = matches!(kind, ControlType::Button | ControlType::SplitButton | ControlType::Hyperlink | ControlType::MenuItem
+                | ControlType::CheckBox | ControlType::RadioButton | ControlType::TabItem | ControlType::ListItem | ControlType::TreeItem);
+            if !named && node.value.is_empty() && !node.click && !node.edit { continue; }
+            if role.is_empty() && !node.click && !node.edit {
+                if !matches!(kind, ControlType::Group | ControlType::Pane | ControlType::Window | ControlType::StatusBar) { continue; }
+                node.role = "group".into();
+            }
+            node.focused = el.has_cached_keyboard_focus().unwrap_or(false);
+            node.enabled = enabled;
+            node.layer = layer;
+            node.toolbar = browser && !within.web;
+            node.rect = rect;
+            node.key = key(&el).unwrap_or_else(|| format!("{role}:{name}"));
+            if !each(&el, node, &boxes) { return Ok(false); }
+        }
+        Ok(true)
+    }
+
+    /// Search the whole window, off-screen content included.
+    pub(super) fn search(&mut self, want: &dyn Fn(&Node) -> bool, most: usize) -> Result<(Vec<Node>, bool)> {
+        self.confirm_identity()?;
+        let _px = PhysicalPixels::new();
+        let mut hits = vec![];
+        let all = self.walk_all(Duration::from_secs(3), &mut |_, n, _| {
+            if want(&n) {
+                if hits.len() == most { return false; }
+                hits.push(n);
+            }
+            true
+        })?;
+        Ok((hits, all))
+    }
+
+    /// All of the page, each thing with the boxes it is in. None when incomplete.
+    pub(super) fn boxed(&mut self) -> Result<Option<Vec<(Node, Vec<usize>)>>> {
+        self.confirm_identity()?;
+        let _px = PhysicalPixels::new();
+        let mut page = vec![];
+        let all = self.walk_all(Duration::from_secs(3), &mut |_, n, boxes| {
+            if !n.toolbar { page.push((n, boxes.to_vec())); }
+            page.len() < 9000
+        })?;
+        Ok(all.then_some(page))
+    }
+
+    /// Scroll the `nth` matching element into view using UIA ScrollItemPattern.
+    pub(super) fn bring_into_view(&mut self, want: &dyn Fn(&Node) -> bool, nth: usize) -> Result<Option<bool>> {
+        self.confirm_identity()?;
+        let _px = PhysicalPixels::new();
+        let Some(view) = self.page.or_else(|| self.geometry()) else { return Ok(None) };
+        let (mut here, mut side) = (vec![], vec![]);
+        self.walk_all(Duration::from_millis(1500), &mut |el, n, _| {
+            if let Some(r) = n.rect.filter(|r| (r[2] > 4. || r[3] > 4.) && want(&n)) {
+                if beside(r, view) { side.push(el.clone()) } else { here.push(el.clone()) }
+            }
+            here.len() <= nth
+        })?;
+        let Some(el) = pick_nth(here, side, nth) else { return Ok(None) };
+        let scrolled = el.get_pattern::<UIScrollItemPattern>().is_ok_and(|p| p.scroll_into_view().is_ok());
+        Ok(bring_outcome(scrolled, || {
+            let live_rect = || -> Option<Area> {
+                let r = el.get_bounding_rectangle().ok()?;
+                let (x, y) = (r.get_left() as f64, r.get_top() as f64);
+                let (w, h) = (r.get_right() as f64 - x, r.get_bottom() as f64 - y);
+                (w > 0. && h > 0.).then_some([x, y, w, h])
+            };
+            let mut last = None;
+            for _ in 0..10 {
+                let now = live_rect().filter(|&r| shown(r, view));
+                if now.is_some() && now == last { return true; }
+                last = now;
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            false
+        }))
     }
 }

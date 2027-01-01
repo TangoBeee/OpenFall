@@ -48,6 +48,7 @@ struct CanvasState {
     clicks: Vec<(f64, f64, bool)>,
     ignores_background: bool,
     own_mouse: Option<bool>,
+    no_own_gestures: bool,
     lent: bool,
     no_background: bool,
 }
@@ -98,6 +99,9 @@ impl Desktop for Canvas {
     }
     fn own_mouse(&self) -> Option<bool> {
         self.0.borrow().own_mouse
+    }
+    fn own_gestures(&self) -> bool {
+        !self.0.borrow().no_own_gestures
     }
     fn lend(&mut self, real: bool) {
         self.0.borrow_mut().lent = real;
@@ -171,13 +175,16 @@ mod live;
 mod practice;
 mod tabs;
 mod pointer;
+mod point;
 mod gestures;
+mod discipline;
 mod guidance;
 mod interfaces;
 mod menus;
 mod own_menu;
 mod talk;
 mod watch;
+mod learn_watch;
 pub(crate) mod questions;
 #[cfg(target_os = "macos")]
 mod commands;
@@ -199,11 +206,17 @@ impl crate::providers::Model for Script {
         self.prompts.borrow_mut().push(user.to_owned());
         assert!(!self.replies.is_empty(), "asked once more than expected: {user}");
         let reply = self.replies.remove(0);
-        for chunk in reply.as_bytes().chunks(7) {
-            if !on_text(std::str::from_utf8(chunk).unwrap()) {
+        let mut rest = reply;
+        while !rest.is_empty() {
+            let n = rest.char_indices().nth(7).map_or(rest.len(), |(i, _)| i);
+            let (chunk, tail) = rest.split_at(n);
+            rest = tail;
+            if !on_text(chunk) {
                 break;
             }
         }
         Ok(reply.into())
     }
 }
+mod workers;
+mod traps;

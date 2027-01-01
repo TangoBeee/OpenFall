@@ -172,3 +172,33 @@ fn what_code_opens_by_itself() {
     let (n, all) = asked.get();
     println!("asked {n} times whether there is an app, {:.1} ms each", all.as_secs_f64() * 1000. / n.max(1) as f64);
 }
+
+/// A small job, planned and done piece by piece: `cargo test a_job_by_a_model -- --ignored --nocapture`.
+#[test]
+#[ignore = "talks to a real model"]
+fn a_job_by_a_model() {
+    use crate::agent::job;
+    let dir = home(90);
+    let kept = tempfile::tempdir().unwrap();
+    let path = kept.path().join("job.json");
+    let words = "tidy up my computer: put the screenshots on my desktop into a folder called Shots, zip the invoices folder on my desktop, and write a file called report.txt on my desktop that says how many words my essay has and which file in my downloads is the largest. That is all, then end the job";
+    job::given(&path, words);
+    let to = std::env::var("BENCH").unwrap_or("openai".into());
+    let name = std::env::var("BENCH_MODEL").unwrap_or_default();
+    let begun = Instant::now();
+    let mut over = false;
+    for n in 0..14 {
+        let (log, gate) = (Rc::new(RefCell::new(vec![])), Yes(Default::default()));
+        let mut s = Session::new(Box::new(Mac(dir.clone(), log.clone())), false);
+        let t = Instant::now();
+        let r = job::piece(&mut s, &gate, &path, chrono::Local::now(), || crate::providers::brief(&to, &name, job::SYSTEM, &Allow), || crate::providers::connect(&to, &name, crate::agent::SYSTEM, &Allow));
+        println!("{n} {:.1} s {r:?}\n   ran {:?}\n   asked {:?}", t.elapsed().as_secs_f64(), log.borrow(), gate.0.borrow());
+        match r { Ok((_, None)) => { over = true; break } Ok(_) => {} Err(e) => panic!("{e}") }
+    }
+    println!("{:.1} s\n{}", begun.elapsed().as_secs_f64(), job::told_of(&path));
+    let report = std::fs::read_to_string(dir.join("Desktop/report.txt")).unwrap_or_default();
+    println!("report: {report}");
+    let right = [count(&dir.join("Desktop/Shots"), "Screenshot") == 3, count(&dir.join("Desktop"), ".zip") == 1, report.replace(',', "").contains("1234") && report.contains("setup.dmg")];
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(over && right == [true; 3], "over {over}, {right:?}");
+}

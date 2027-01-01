@@ -115,10 +115,11 @@ impl Hands for Table {
     }
 }
 impl Desktop for Table {
+    fn can_play(&self) -> bool { true }
     fn hands(&mut self) -> Result<Box<dyn Hands>> { Ok(Box::new(self.clone())) }
     fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
     fn app(&self) -> String { "Board".into() }
-    fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![]) }
+    fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![Node::new("a", "text", "Red Player: ", ""), Node::new("b", "popup", "", "Computer"), Node::new("c", "popup", "Level", "")]) }
     fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
     fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
 }
@@ -173,7 +174,7 @@ fn a_game_by_turns_is_played_to_its_end() {
     let g = g.lock().unwrap();
     assert_eq!((g.made, g.clicks), (3, 6));
     let p = &m.prompts;
-    assert!(p[1].contains("The other side has moved: it is your turn."), "{}", p[1]);
+    assert!(p[0].contains("Set on the page (untrusted): Red Player: Computer\n") && p[1].contains("The other side has moved: it is your turn."), "{}", p[..2].join("\n---\n"));
     assert!(p[2].contains("Not the end") && p[3].contains("yours to settle") && p[4].contains("your turn") && p[5].contains("your turn"), "{}", p[2..].join("\n---\n"));
     assert!(p[6].contains("First write seen:"), "{}", p[6]);
     assert!(m.deep.iter().all(|d| *d));
@@ -208,7 +209,7 @@ fn what_happens_beside_a_board_is_no_move() {
     assert!(matches!(&end, Ok(End::Done(t)) if t.contains("won")), "{}", p.join("\n---\n"));
     let g = g.lock().unwrap();
     assert_eq!((g.made, g.clicks), (3, 6), "{}", p.join("\n---\n"));
-    assert!(p[1].contains("8 columns and 8 rows. The middle of its first square, top left, is at 20,20; the next column is 40.0"), "{}", p[1]);
+    assert!(p[0].contains("  20  60 100 140 180 220 260 300\n   20    ."), "{}", p[0]);
     assert!(p[1..4].iter().all(|p| p.contains("The other side has moved: it is your turn.")) && !p.iter().any(|p| p.contains("The picture changed while")), "{}", p.join("\n---\n"));
 }
 
@@ -287,6 +288,16 @@ fn nobody_waits_for_a_move_that_was_made() {
     assert!(m.prompts[1].contains("The other side has moved") && m.prompts[2].contains("so it is your turn") && begun.elapsed().as_secs_f64() < 4.5, "{} {:?}", m.prompts[1..].join("\n---\n"), begun.elapsed());
 }
 
+/// A board is looked at with a program, and not again and again instead of a move.
+#[test]
+fn programs_that_only_read_are_no_moves() {
+    let look: (u64, &'static str) = (0, "reflex \"look\"\ntell(\"a\");\nend\n");
+    let more: (u64, &'static str) = (0, "reflex \"look more\"\ntell(\"b\");\nend\n");
+    let (end, m, _) = play_it("play this until it is over", 100, &[look, more, look, more, look, (0, "leave \"enough\"\n"), (0, "leave \"enough\"\n")]);
+    assert!(matches!(end, Ok(End::Leave(_))), "{}", m.prompts.join("\n---\n"));
+    assert!(m.prompts[5].contains("Your next reply is a move") && !m.prompts[4].contains("Your next reply is a move"), "{}", m.prompts[1..].join("\n---\n"));
+}
+
 /// A click that does nothing is told at once, and one reply that never comes does not end the game.
 #[test]
 fn a_dead_click_and_a_lost_reply() {
@@ -331,6 +342,7 @@ fn it_goes_on_when_they_let_go_of_the_mouse() {
 struct Hall { table: Table, at: Option<usize>, down: bool, opened: Arc<Mutex<Vec<usize>>> }
 const GAMES: [&str; 3] = ["Chimp Test", "Number Memory", "Typing Race"];
 impl Desktop for Hall {
+    fn can_play(&self) -> bool { true }
     fn hands(&mut self) -> Result<Box<dyn Hands>> { Ok(Box::new(self.table.clone())) }
     fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
     fn app(&self) -> String { "Google Chrome".into() }
@@ -391,6 +403,7 @@ fn a_drawing_of_a_game_lands_where_it_was_meant() {
 /// A game on a page: the tab is gone once its key was pressed.
 struct Site { table: Table, closed: Arc<Mutex<usize>> }
 impl Desktop for Site {
+    fn can_play(&self) -> bool { true }
     fn hands(&mut self) -> Result<Box<dyn Hands>> { Ok(Box::new(self.table.clone())) }
     fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
     fn app(&self) -> String { format!("Google Chrome — {}", if *self.closed.lock().unwrap() > 0 { "News" } else { "Board" }) }
@@ -426,4 +439,124 @@ fn close_the_game_closes_it() {
     let (out, closed, p) = tell("I'm done playing, close it and tell me the score", &[(0, "play\n"), (0, "wait 9\n"), (0, "key cmd+w\ndone \"Closed it, it was 0 to 0\"\n"), (0, "done \"Closed it, it was 0 to 0\"\n")]);
     assert!(out.as_ref().is_ok_and(|o| o.starts_with("Closed it")) && closed == 1, "{out:?} {closed} {}", p.join("\n---\n"));
     assert!(p.iter().any(|p| p.starts_with("The person now says: I'm done playing")), "{}", p.join("\n---\n"));
+}
+
+/// Reversi, drawn as such pages draw it: all of it one picture, discs that turn over in a moment, and a computer
+/// that takes the most it can get.
+#[derive(Clone, Default)]
+struct Discs { b: Vec<u8>, before: Vec<u8>, turned: Option<Instant>, answer: Option<Instant>, over: Option<Instant>, made: usize, refused: usize }
+fn takes(b: &[u8], at: usize, me: u8) -> Vec<usize> {
+    if b[at] != 0 { return vec![]; }
+    let mut all = vec![];
+    for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+        let (mut x, mut y, mut line) = ((at % 8) as i32 + dx, (at / 8) as i32 + dy, vec![]);
+        while (0..8).contains(&x) && (0..8).contains(&y) {
+            let k = (y * 8 + x) as usize;
+            if b[k] == 0 { break; }
+            if b[k] == me { all.extend(line); break; }
+            line.push(k);
+            (x, y) = (x + dx, y + dy);
+        }
+    }
+    all
+}
+impl Discs {
+    fn new() -> Self { let mut b = vec![0; 64]; (b[27], b[36], b[28], b[35]) = (2, 2, 1, 1); Self { before: b.clone(), b, ..Default::default() } }
+    fn can(&self, me: u8) -> bool { (0..64).any(|k| !takes(&self.b, k, me).is_empty()) }
+    fn put(&mut self, at: usize, me: u8) -> bool {
+        let t = takes(&self.b, at, me);
+        if t.is_empty() { return false; }
+        self.before = self.b.clone();
+        for k in t.into_iter().chain([at]) { self.b[k] = me; }
+        self.turned = Some(Instant::now());
+        true
+    }
+    fn press(&mut self, (x, y): Point) {
+        let (x, y) = ((x - 100.) / 42., (y - 30.) / 42.);
+        if !(0. ..8.).contains(&x) || !(0. ..8.).contains(&y) || self.answer.is_some() || self.over.is_some() { return; }
+        if self.put(y as usize * 8 + x as usize, 1) { self.made += 1; self.next(2); } else { self.refused += 1; }
+    }
+    fn next(&mut self, who: u8) {
+        if !self.can(1) && !self.can(2) { self.over = Some(Instant::now()); } else if who == 2 && self.can(2) || !self.can(1) { self.answer = Some(Instant::now() + Duration::from_millis(900)); }
+    }
+    fn picture(&mut self) -> Rgb {
+        if self.answer.take_if(|t| Instant::now() >= *t).is_some() {
+            let best = (0..64).max_by_key(|&k| takes(&self.b, k, 2).len()).unwrap();
+            self.put(best, 2);
+            self.next(1);
+        }
+        let (w, h) = (640, 400);
+        let mut img = Rgb { w, h, px: vec![255; w * h * 3] };
+        let mut dot = |x: usize, y: usize, c: [u8; 3]| img.px[(y * w + x) * 3..][..3].copy_from_slice(&c);
+        for y in 0..337 { for x in 0..337 { dot(100 + x, 30 + y, if x % 42 == 0 || y % 42 == 0 { [10, 40, 10] } else { [40, 130, 60] }); } }
+        let t = self.turned.map_or(1., |t| t.elapsed().as_secs_f64() / 0.3).min(1.);
+        for k in 0..64 {
+            let was = t < 0.5 && self.before[k] != 0 && self.before[k] != self.b[k];
+            let who = if was { self.before[k] } else { self.b[k] };
+            let wide = if self.before[k] != self.b[k] && self.before[k] != 0 { (1. - 2. * t).abs() } else { 1. };
+            if who == 0 { continue; }
+            for y in -16i32..=16 { for x in -16i32..=16 { if (x as f64 / wide.max(0.1)).powi(2) + (y * y) as f64 <= 250. { dot((121 + k % 8 * 42).wrapping_add_signed(x as isize), (51 + k / 8 * 42).wrapping_add_signed(y as isize), if who == 1 { [20, 20, 22] } else { [246, 246, 244] }); } } }
+        }
+        img
+    }
+}
+#[derive(Clone)]
+struct Reversi(Arc<Mutex<Discs>>);
+impl Hands for Reversi {
+    fn place(&self) -> [f64; 4] { [0., 0., 640., 400.] }
+    fn frame(&mut self, _: usize) -> Result<Rgb> { Ok(self.0.lock().unwrap().picture()) }
+    fn key(&mut self, _: &str, _: bool) -> Result<()> { Ok(()) }
+    fn mouse(&mut self, what: Mouse, _: bool, at: Point) -> Result<()> { if what == Mouse::Down { self.0.lock().unwrap().press(at); } Ok(()) }
+    fn turn(&mut self, _: i32, _: i32) -> Result<()> { Ok(()) }
+    fn wheel(&mut self, _: i32) -> Result<()> { Ok(()) }
+    fn lend(&mut self, _: bool) -> Result<bool> { Ok(false) }
+    fn free(&mut self) -> Result<()> { Ok(()) }
+}
+impl Desktop for Reversi {
+    fn can_play(&self) -> bool { true }
+    fn hands(&mut self) -> Result<Box<dyn Hands>> { Ok(Box::new(self.clone())) }
+    fn attach(&mut self, _: Option<&str>) -> Result<()> { Ok(()) }
+    fn app(&self) -> String { "Board".into() }
+    fn read(&mut self) -> Result<Vec<Node>> { Ok(vec![Node::new("a", "text", "Reversi: Human is black, Computer is white. Black begins.", "")]) }
+    fn perform(&mut self, _: Option<usize>, _: &Op) -> Result<()> { Ok(()) }
+    fn open(&mut self, _: &str) -> Result<()> { Ok(()) }
+}
+/// Ends a moment after the game does, or when it takes too long.
+struct Until(Arc<Mutex<Discs>>, Instant, usize);
+impl Gate for Until {
+    fn check(&self) -> Result<()> { if self.0.lock().unwrap().made >= self.2 || self.0.lock().unwrap().over.is_some_and(|t| t.elapsed().as_secs_f64() > 1.) { Err("over".into()) } else if self.1.elapsed().as_secs() > 100 { Err("too long".into()) } else { Ok(()) } }
+    fn ask(&self, what: &str, _: &str) -> Result<()> { Err(format!("asked: {what}")) }
+}
+fn reversi(model: &mut dyn Model, most: usize) -> (Discs, f64) {
+    let g = Arc::new(Mutex::new(Discs::new()));
+    let mut s = Session::new(Box::new(Reversi(g.clone())), true);
+    let request = "play this reversi game against the computer until it is over";
+    s.user_request = request.into();
+    s.observe(None, &Allow).unwrap();
+    let begun = Instant::now();
+    let _ = play::play(&mut s, &Until(g.clone(), begun, most), &mut request.to_string(), model, begun);
+    let d = g.lock().unwrap().clone();
+    (d, begun.elapsed().as_secs_f64())
+}
+/// The model writes the rules once, and from then on code makes every move: at once, and none that is refused.
+#[test]
+fn a_program_that_knows_the_rules_plays_by_itself() {
+    let rules = r#"reflex "rules"
+function took(b, r, c, me) { if (b[r][c] != ".") return []; const you = me == "B" ? "W" : "B"; let all = []; for (const [dr, dc] of [[-1,-1],[-1,0],[-1,1],[0,-1],[0,1],[1,-1],[1,0],[1,1]]) { let y = r + dr, x = c + dc, line = []; while (y >= 0 && y < 8 && x >= 0 && x < 8 && b[y][x] == you) { line.push([y, x]); y += dr; x += dc; } if (line.length && y >= 0 && y < 8 && x >= 0 && x < 8 && b[y][x] == me) all = all.concat(line); } return all; }
+function moves(b) { const all = []; for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) { const n = took(b, r, c, "B").length; if (n) all.push([n + ((r == 0 || r == 7) && (c == 0 || c == 7) ? 50 : 0), [[c, r]]]); } return all.sort((p, q) => q[0] - p[0]).map(p => p[1]); }
+end"#;
+    let mut model = Slow::new(&[(100, rules)]);
+    let (d, secs) = reversi(&mut model, 9);
+    assert!(model.prompts[0].contains("8 rows") || model.prompts[0].contains("   W   B"), "{}", model.prompts[0]);
+    assert!(d.refused == 0 && d.made == 9 && model.prompts.len() == 1, "made {} refused {} over {} in {secs:.0} s\n{}", d.made, d.refused, d.over.is_some(), model.prompts.last().unwrap());
+    println!("{} moves in {secs:.0} s", d.made);
+}
+/// How long a whole game takes with a real model: BENCH, BENCH_MODEL.
+#[test]
+#[ignore = "talks to a real model"]
+fn reversi_with_a_model() {
+    let mut model = crate::providers::connect(&std::env::var("BENCH").unwrap_or("openai".into()), &std::env::var("BENCH_MODEL").unwrap_or_default(), crate::agent::SYSTEM, &Allow).unwrap();
+    let (d, secs) = reversi(model.as_mut(), 99);
+    let count = |w| d.b.iter().filter(|b| **b == w).count();
+    println!("BENCH reversi: {} in {secs:.0} s, {} moves, {} refused, {} to {}", if d.over.is_some() { "over" } else { "NOT OVER" }, d.made, d.refused, count(1), count(2));
 }

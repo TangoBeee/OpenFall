@@ -8,6 +8,7 @@ impl Session {
     pub fn hands(&mut self, asked: bool, gate: &dyn Gate) -> Result<Box<dyn Hands>> { self.hands_for(asked, true, gate) }
     /// Without `keys` only the mouse is used: where the cursor is does not matter then.
     pub(super) fn hands_for(&mut self, asked: bool, keys: bool, gate: &dyn Gate) -> Result<Box<dyn Hands>> {
+        if self.unconfirmed { return Err("Blocked: unconfirmed speech.".into()); }
         gate.check()?;
         if self.mode != Mode::Run { return Err("Nothing is played in a preview.".into()); }
         if keys { self.focus_free(gate)?; }
@@ -28,6 +29,7 @@ impl Session {
         self.played.insert(self.app_name());
         if !self.demo { self.begin_acting()?; }
         self.check_instance()?;
+        self.input_target(None)?;
         let hands = self.desk.hands()?;
         // The picture and what was read from it are about to be out of date.
         self.ocr.clear();
@@ -56,6 +58,11 @@ impl Session {
         let about = format!(" {} ", one.name.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
         let theirs = ["name", "email", "e mail", "mail", "phone", "address", "username", "user", "login", "password", "card", "code", "search", "message", "comment", "post", "reply", "url", "nickname"].iter().any(|k| about.contains(&format!(" {k} ")));
         (one.enabled && !theirs && !risk::secret(one) && !risk::lookup_field(one) && self.may_copy().is_ok()).then_some(one)
+    }
+    /// A calculator, or whatever else has a button for each digit and no field to write into.
+    pub fn number_keys(&self) -> bool {
+        !self.nodes.iter().any(|n| n.edit && !n.toolbar)
+            && (b'0'..=b'9').all(|d| self.nodes.iter().any(|n| n.click && n.enabled && n.name.trim().as_bytes() == [d]))
     }
     /// May a program write here? Into the field for answers; and where there is no field at all, and nothing by
     /// which words would go to people, keys do no more than the keys of a game do: a field that comes up then is

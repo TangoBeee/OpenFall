@@ -15,6 +15,14 @@ protocol Writer: AnyObject {
 /// finished, or when speech recognition has to start again.
 final class Ear {
   /// Words so far in the current sentence, each time they change.
+  var voicePrint: VoicePrint?
+  var enrolling = false
+  var onVoiceSample: ([Float], Int32) -> Void = { _, _ in }
+  var onVoiceNotice: (String) -> Void = { _ in }
+  var onVoiceStart: () -> Void = {}
+  private var voiceAudio: [Float] = []
+  private var checksVoice: Bool { voicePrint != nil || enrolling }
+
   var onWords: (String) -> Void = { _ in }
   /// What the second engine heard at a pause, which for one short word is sooner than the first, and
   /// how sure it was.
@@ -30,6 +38,7 @@ final class Ear {
   /// no voice.
   var onLevel: (Double) -> Void = { _ in }
   /// Names it should expect: what the window in front shows.
+  var typingHints: [String]?
   var names: [String] = [] { didSet { if names != oldValue { known = nil; if text.isEmpty, timer != nil, !closing, now - voiceAt > 1 { renew() } } } }
   /// The same and all the others it knows, by their sound.
   private var known: [Vocabulary.Name]?
@@ -41,13 +50,14 @@ final class Ear {
 
   /// What writes the words down, how finished a voice sounds, a second opinion on the words, and
   /// the time: the checks put their own here.
-  var writer: (_ hints: [String], _ fresh: Bool, _ told: @escaping (_ words: String?, _ others: [String], _ final: Bool, _ failed: Bool) -> Void) -> Writer? = Dictation.init
+  var writer: (_ hints: [String], _ fresh: Bool, _ punctuation: Bool, _ told: @escaping (_ words: String?, _ others: [String], _ final: Bool, _ failed: Bool) -> Void) -> Writer? = Dictation.init
   lazy var finished: ([Float]) -> Double? = { [voice = Turn()] in voice.finished($0) }
   lazy var hearAgain: ([Float], @escaping (Heard) -> Void) -> Bool = { [second = Second()] in second.hear($0, $1) }
   /// Seconds without any sound from the microphone, and how to put a new one in its place.
   lazy var deaf: () -> Double = { [weak self] in self?.mic?.deaf ?? 0 }
   lazy var renewMic: () -> Void = { [weak self] in self?.openMic() }
   static var clock = { ProcessInfo.processInfo.systemUptime }
+  static var lowPower = { ProcessInfo.processInfo.isLowPowerModeEnabled }
 
   private var mic: Mic?
   /// When the microphone was last replaced, when it is the next time, and the wait after that.
@@ -63,6 +73,11 @@ final class Ear {
   /// The first sample of this sentence, and where a voice began in it.
   private var from = 0, voiceFrom = 0
   private var timer: Timer?
+  /// Current timer cadence and tolerance, exposed for wake-up checks.
+  private(set) var timerInterval = 0.0
+  private(set) var timerTolerance = 0.0
+  /// Waiting in silence: no active speech, partial words, closing, or pending retry.
+  var idle: Bool { text.isEmpty && spokeAt == 0 && !closing && retryAt == 0 && !owed }
   private var awake: NSObjectProtocol?
   private var turn = UUID()
   private var failures = 0, retryAt = 0.0
@@ -102,15 +117,31 @@ final class Ear {
     // Otherwise the system slows an app down that nobody has looked at for a while.
     awake = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Listening")
     // Both take a moment to load: before the first sentence, not after it.
+    if mic { openMic() }
     _ = finished
     _ = hearAgain
-    if mic { openMic() }
     renewAt = now + renewEvery
     begin()
-    let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
+    installTimer(fast: !idle)
+  }
+  /// Fast 100 ms ticks only while speaking, transcribing, closing, or retrying; slow coalesced ticks while waiting.
+  private func installTimer(fast: Bool) {
+    let saving = Ear.lowPower()
+    let interval = fast ? 0.1 : saving ? 4.0 : 2.0
+    let tolerance = fast ? 0.02 : saving ? 2.0 : 1.0
+    guard timer == nil || interval != timerInterval else { return }
+    timer?.invalidate()
+    let next = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
+    next.tolerance = tolerance
     // Also while a menu is open.
-    RunLoop.main.add(timer, forMode: .common)
-    self.timer = timer
+    RunLoop.main.add(next, forMode: .common)
+    timer = next
+    timerInterval = interval
+    timerTolerance = tolerance
+  }
+  private func schedule() {
+    guard timer != nil else { return }
+    installTimer(fast: !idle)
   }
   private func openMic() {
     mic?.close()
@@ -123,6 +154,8 @@ final class Ear {
   func stop() {
     timer?.invalidate()
     timer = nil
+    timerInterval = 0
+    timerTolerance = 0
     if let awake { ProcessInfo.processInfo.endActivity(awake) }
     awake = nil
     turn = UUID()
@@ -135,11 +168,18 @@ final class Ear {
     ending = nil
     last.forEach { $0?.cancel() }
   }
+  private var quietUntil = 0.0
+  func skipCue(until end: Double) {
+    lock.lock()
+    quietUntil = end
+    lock.unlock()
+  }
   /// Sound from the microphone, on its own thread: 16 kHz, one channel.
   func take(_ buffer: AVAudioPCMBuffer) {
     guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
     let new = UnsafeBufferPointer(start: samples, count: Int(buffer.frameLength))
     lock.lock()
+    if now < quietUntil { lock.unlock(); return }
     sound.add(new)
     writing?.add(buffer)
     lock.unlock()
@@ -161,6 +201,7 @@ final class Ear {
     turn = UUID()
     let current = turn
     text = ""; head = ""; latest = ""; opened = ""; judged = ("", nil); closing = false; began = now; wordsAt = now; retryAt = 0
+    voiceAudio = []
     others = []; pause = (0, "", "", nil, 0); spokeAt = 0; spoken = 0; working = false; waiting = false
     lock.lock()
     let last = [writing, ending]
@@ -168,7 +209,12 @@ final class Ear {
     lock.unlock()
     ending = nil
     last.forEach { $0?.cancel() }
-    let next = writer(Vocabulary.hints(names), fresh) { [weak self] words, others, final, failed in
+    if enrolling {
+      lock.lock(); sound.forget(before: from); lock.unlock()
+      schedule()
+      return
+    }
+    let next = writer(Vocabulary.hints((typingHints ?? []) + names), fresh, typingHints != nil) { [weak self] words, others, final, failed in
       guard let self, self.turn == current else { return }
       self.others = others
       self.receive(words, final: final, failed: failed)
@@ -180,6 +226,7 @@ final class Ear {
     if let missed = Sound.buffer(sound.since(from)) { next.add(missed) }
     writing = next
     lock.unlock()
+    schedule()
   }
   /// Hear the last seconds again with a fresh recognition.
   private func again(from seconds: Double) {
@@ -205,6 +252,7 @@ final class Ear {
     // The service behind it may have been restarted: ask for a new connection.
     fresh = failures > 2
     retryAt = now + min(5, 0.1 * pow(2, Double(min(failures, 6))))
+    schedule()
   }
   /// Forget the current sentence and listen on.
   func drop(keeping: Double = 0) { lock.lock(); from = max(from, sound.end - Int(keeping * Sound.rate)); lock.unlock(); begin() }
@@ -220,7 +268,8 @@ final class Ear {
       failures = 0
       owed = false
       doubt = 8
-      if !closing && !final { onWords(words) }
+      schedule()
+      if !closing && !final && !checksVoice { onWords(words) }
     }
     guard final || failed else { return }
     if text.isEmpty || failed && !final && !closing && !repeated { repeated = !text.isEmpty; retry() }
@@ -240,10 +289,23 @@ final class Ear {
     let first = text.trimmingCharacters(in: .whitespacesAndNewlines)
     // The second engine gets far fewer words wrong. When it heard all of the sentence, that is the
     // sentence; and else it is still worth knowing.
-    let whole = !pause.heard.isEmpty && (closing ? voiceEnd : voiceAt) - pause.upTo <= 0.25
+    let whole = (typingHints == nil || first.isEmpty) && !pause.heard.isEmpty && (closing ? voiceEnd : voiceAt) - pause.upTo <= 0.25
     let said = whole ? pause.heard : first, sure = whole ? pause.sure : nil
     let also = Self.different(said, [pause.heard, pause.plain, first].filter { !$0.isEmpty } + others)
-    if closing { begin() } else { drop() }
+    if checksVoice {
+      let sound = closing ? voiceAudio : sentence(from: voiceFrom)
+      let (bands, frames) = VoicePrint.features(sound)
+      if closing { begin() } else { drop() }
+      if enrolling { onVoiceSample(bands, frames); return }
+      if let match = voicePrint?.match(bands, frames), !said.isEmpty {
+        if match < 0 { onVoiceNotice(VoicePrint.different); return }
+        if match == 0 {
+          onSaid(said, also, sure)
+          onVoiceNotice(VoicePrint.uncertain)
+          return
+        }
+      }
+    } else if closing { begin() } else { drop() }
     if !said.isEmpty { onSaid(said, also, sure) }
   }
   /// The voice paused or the sentence is over: the second engine hears it from its start.
@@ -261,12 +323,14 @@ final class Ear {
       self.pause.heard = Vocabulary.mended(heard, told: self.text, names: known)
       self.pause.plain = heard.text
       self.pause.sure = heard.sure
-      if self.waiting { self.deliver() } else if !self.closing, !heard.text.isEmpty { self.onPause(self.pause.heard, heard.sure) }
+      if self.waiting { self.deliver() } else if !self.closing, !self.checksVoice, !heard.text.isEmpty { self.onPause(self.pause.heard, heard.sure) }
     }
   }
   /// Follow the room's quiet level down at once and up slowly, an eighth in a second; a voice
   /// stands well above it.
+  private(set) var receivedSound = false
   func hear(_ level: Float, _ seconds: Double) {
+    if level > 0 { receivedSound = true }
     room = min(level, room * Float(1 + seconds / 8) + Float(seconds / 5000))
     let least = max(room * 3, 0.0012), loud = level > least
     busy += ((loud ? 1 : 0) - busy) * min(1, seconds / 15)
@@ -278,6 +342,8 @@ final class Ear {
       spokeAt = now
       // The voice began a little before it was loud.
       if !owed { lock.lock(); voiceFrom = sound.end - Int(0.8 * Sound.rate); lock.unlock() }
+      if voicePrint != nil, !enrolling { onVoiceStart() }
+      schedule()
     }
   }
   func tick() {
@@ -299,6 +365,10 @@ final class Ear {
     if closing {
       // The final words are late: use what was heard.
       if now - closedAt > (waiting ? 0.5 : wordsAt < voiceEnd + 0.15 ? 2 : 0.7) { deliver() }
+      return
+    }
+    if enrolling {
+      if spokeAt > 0, now - voiceAt >= 0.7 || now - spokeAt >= 8 { deliver() }
       return
     }
     // The voice paused. Words follow it by a moment, which is time enough for a second hearing.
@@ -331,7 +401,7 @@ final class Ear {
     let quiet = now - wordsAt
     if quiet >= 0.35, opened != text, Self.bareOpen(text), !Self.unfinished(text), nothingFollows(quiet) {
       opened = text
-      onOpening(text.trimmingCharacters(in: CharacterSet(charactersIn: ".?! ")))
+      if !checksVoice { onOpening(text.trimmingCharacters(in: CharacterSet(charactersIn: ".?! "))) }
     }
     if quiet >= 0.2, now - voiceAt >= 0.2, judged.text != text {
       judged = (text, finished(sentence()))
@@ -351,12 +421,16 @@ final class Ear {
     return paused >= 0.7 || quiet >= 1.5
   }
   /// No more sound for this sentence: its final words come next.
+  func finishTyping() { if !closing { close() } }
+  func deliverTyping() { if closing { deliver() } }
   private func close() {
     // In a room that is never quiet there was no pause to hear it at.
     if spokeAt > 0, voiceAt - pause.upTo > 0.25 { hearOnceMore() }
     closing = true
     closedAt = now
     voiceEnd = voiceAt
+    schedule()
+    if checksVoice { voiceAudio = sentence(from: voiceFrom) }
     lock.lock()
     from = sound.end
     ending = writing

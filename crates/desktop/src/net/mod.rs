@@ -6,5 +6,6 @@ pub(crate) mod results;
 pub(crate) mod search;
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) mod local_server;
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) mod update;
+pub(crate) mod upgrade;

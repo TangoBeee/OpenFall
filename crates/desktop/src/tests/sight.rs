@@ -57,6 +57,7 @@ fn shop() -> (Session, Rc<RefCell<ShopState>>) {
     s.observe(None, &Allow).unwrap();
     (s, st)
 }
+pub(super) fn painted_page() -> Session { shop().0 }
 fn id_of(s: &Session, dish: &str) -> usize {
     let row = s.rows().into_iter().find(|r| r.contains("seen") && r.contains(dish)).unwrap();
     row[1..].split(' ').next().unwrap().parse().unwrap()

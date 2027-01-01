@@ -1,0 +1,4 @@
+<resources>
+    <string name="listen">Ask Openfall</string>
+    <string name="service_description">Openfall reads the screen, checks it with a quick screenshot, and taps and types for you while it works.</string>
+</resources>

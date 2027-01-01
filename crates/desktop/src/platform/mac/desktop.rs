@@ -1,16 +1,104 @@
 use super::*;
+use crate::engine::session::{FocusedText, Replacement, TextFormat};
 
 impl Desktop for Native {
+    fn until_change(&mut self, d: Duration, gate: &dyn Gate) -> Result<()> { self.wait_for_change(d, gate) }
+    fn document_url(&self) -> Option<String> { self.window()?.string("AXDocument") }
+    fn landmarks(&self, area: crate::engine::session::Area) -> Result<Vec<Node>> { landmarks::read(self, area) }
+    fn exposed(&self, at: Point) -> bool { landmarks::exposed(self, at) }
+    fn can_play(&self) -> bool { true }
     fn hands(&mut self) -> Result<Box<dyn crate::engine::session::Hands>> { Ok(Box::new(self.quick()?)) }
     fn default_browser(&self) -> Option<String> { default_browser_os() }
+    fn local_fact(&self, _fact: crate::platform::facts::Fact, _stop: &dyn Fn() -> bool) -> Option<String> { crate::platform::facts::answer(_fact, _stop) }
     fn files(&mut self, want: &crate::platform::files::Want, stop: &dyn Fn() -> bool) -> Vec<crate::platform::files::Found> { files::find(want, stop) }
     fn opens_with(&self, path: &std::path::Path) -> Option<String> { apps::app_for(path) }
+    fn has_window(&self, app: &str) -> bool { arrange::has_window(app) }
+    fn open_behind(&mut self, url: &str, app: Option<&str>) -> Result<bool> { apps::open_behind(url, app).map(|_| true) }
+    fn arrange(&mut self, words: &str, gate: &dyn Gate, adjust: Option<(arrange::Placement, f64)>) -> Option<Result<(String, Option<arrange::Placement>)>> { arrange::run(self, words, gate, adjust) }
+    fn open_apps(&self) -> Vec<String> {
+        let mut seen = Vec::new();
+        for w in window_list() {
+            if w.layer == 0 && w.pid != std::process::id() as i32 && w.rect[2] > 0. && w.rect[3] > 0.
+                && !w.name.is_empty() && !seen.iter().any(|s: &String| s.eq_ignore_ascii_case(&w.name))
+            {
+                seen.push(w.name);
+            }
+        }
+        seen
+    }
+    fn person_busy(&self) -> bool {
+        if unsafe { CGEventSourceButtonState(1, 0) } { return true; }
+        [1, 3, 6, 7, 10].into_iter()
+            .map(|kind| unsafe { CGEventSourceSecondsSinceLastEventType(1, kind) })
+            .filter(|s| s.is_finite() && *s >= 0.)
+            .any(|s| s < 0.5)
+    }
+    fn watch_window(&mut self, window_id: Option<u64>) -> crate::agent::later::WatchSample {
+        use crate::agent::later::{Grey, WatchSample, WATCH_WIDTH};
+        let list = window_list();
+        if list.iter().any(|w| w.layer > 0 && matches!(w.name.as_str(), "loginwindow" | "ScreenSaverEngine")) {
+            return WatchSample::Locked;
+        }
+        let (pid, number, name, title, rect) = match window_id.filter(|&id| id > 0) {
+            Some(id) => match list.iter().find(|w| w.number == id as u32) {
+                Some(w) => (w.pid, w.number, w.name.clone(), w.title.clone(), w.rect),
+                None => {
+                    // Option 1 is on-screen only; check full list (16) before saying Closed.
+                    if windows_of(16).iter().any(|w| w.number == id as u32) {
+                        return WatchSample::Hidden;
+                    }
+                    return WatchSample::Closed;
+                }
+            },
+            None => {
+                let Some(w) = self.front_window() else { return WatchSample::Closed };
+                (w.pid, w.number, w.name, w.title, w.rect)
+            }
+        };
+        if crate::keep_out::rules().app(&name).is_err() {
+            return WatchSample::Refused("Excluded apps are never watched.".into());
+        }
+        if crate::engine::session::place::private_words(&title) {
+            return WatchSample::Refused("Private windows are never watched.".into());
+        }
+        // This small picture never leaves the computer. Password fields are blacked out in the one for the model.
+        if tree::watched(pid, rect, &title).iter().filter_map(|w| w.string("AXDocument")).any(|u| crate::keep_out::rules().url(&u).is_err()) {
+            return WatchSample::Refused("Excluded sites are never watched.".into());
+        }
+        let Some(rgb) = capture::window_part(number, false, [0., 0., 1., 1.], WATCH_WIDTH) else {
+            return WatchSample::Hidden;
+        };
+        let Some(grey) = Grey::from_rgb(&rgb, WATCH_WIDTH) else {
+            return WatchSample::Hidden;
+        };
+        WatchSample::Picture { id: number as u64, grey, rect: Some(rect) }
+    }
+    fn watch_shot(&mut self, window_id: u64) -> Option<crate::capture::shot::Shot> {
+        let list = window_list();
+        if list.iter().any(|w| w.layer > 0 && matches!(w.name.as_str(), "loginwindow" | "ScreenSaverEngine")) {
+            return None;
+        }
+        let w = list.iter().find(|w| w.number == window_id as u32)?;
+        if crate::keep_out::rules().app(&w.name).is_err() { return None; }
+        if crate::engine::session::place::private_words(&w.title) { return None; }
+        // Pages of some browsers show their fields only once they were asked to. Nothing comes to the front.
+        if self.pid != w.pid { let _ = self.bind_pid(w.pid, w.name.clone(), false); }
+        let fields = tree::secret_fields(w.pid, w.rect, &w.title)?;
+        let mut rgb = capture::window_part(w.number, false, [0., 0., 1., 1.], crate::agent::later::ASK_WIDTH)?;
+        mask(&mut rgb, w.rect, &fields);
+        rgb.shot(w.rect, true).ok()
+    }
     fn settings(&self, words: &str) -> Option<(String, bool)> { settings::find(words) }
     fn show(&mut self, what: &str) -> Result<()> { apps::show(what) }
     fn allow_folders(&self) -> Option<Box<dyn std::any::Any>> { Some(Box::new(install::Folders::new())) }
     fn let_in(&mut self, app: &str) -> bool { install::let_in(app) }
     fn resumes(&self, stop: &dyn Fn() -> bool) -> Vec<(std::path::PathBuf, String)> { let all = resume::find(stop); all.into_iter().enumerate().map(|(i, p)| { let t = if i == 0 { resume::text(&p, stop) } else { String::new() }; (p, t) }).collect() }
-    fn path_for_window(&mut self, path: &str) -> Result<()> { self.give_path(path) }
+    fn path_for_window(&mut self, path: &str, had: &std::collections::HashSet<String>, gate: &dyn Gate) -> Result<()> { self.give_path(path, had, gate) }
+    fn asks_password(&self) -> bool { self.secure.any() }
+    fn file_field(&self, index: usize, path: bool) -> bool {
+        self.handles.get(index).is_some_and(|(e, _)| e.string("AXIdentifier").as_deref() == Some(if path { "PathTextField" } else { "saveAsNameTextField" }))
+    }
+    fn save_folder(&mut self, folder: &str, gate: &dyn Gate) -> Result<bool> { self.go_to_folder(folder, gate).map(|_| true) }
     fn install(&mut self, file: &std::path::Path, stop: &dyn Fn() -> bool) -> Result<Option<crate::platform::files::Installed>> { install::install(file, std::path::Path::new("/Applications"), stop) }
     fn command_line(&mut self, job: &crate::engine::shell::Job, stop: &dyn Fn() -> bool) -> Result<crate::platform::command::Ran> {
         shell::run(job, &crate::platform::folder_path("Home").ok_or("There is no home folder")?, stop)
@@ -23,10 +111,10 @@ impl Desktop for Native {
             return self.attach_pid(pid, owner);
         }
         if let Some(pid) = std::env::var("OPENFALL_BROWSER_PID").ok().and_then(|p| p.parse::<i32>().ok()).filter(|p| *p > 0) {
-            return self.attach_pid(pid, String::new());
+            return self.bind_pid(pid, String::new(), false);
         }
         let (pid, name) = Self::in_use().ok_or("No app window to work in. Open an app first.")?;
-        self.attach_pid(pid, name)
+        self.bind_pid(pid, name, false)
     }
     fn moved_on(&self) -> bool {
         if frontmost() != Some(self.pid) && Self::in_use().is_some_and(|(pid, _)| pid != self.pid) { return true; }
@@ -58,10 +146,58 @@ impl Desktop for Native {
     fn rebind(&mut self) -> Result<()> {
         self.rebind_window()
     }
+    fn pointer_position(&self) -> Option<Point> { Some(glide::here()) }
+    fn reveal_command(&mut self, path: &[String]) -> Option<[f64; 4]> { self.reveal_title(path) }
+    fn evidence(&self, copy: bool) -> crate::engine::session::Evidence {
+        let mut proof = crate::engine::session::Evidence::default();
+        if copy { proof.count = pasteboard_count(); }
+        else if let Some(window) = self.window() {
+            proof.window = Some(unsafe { CFHash(window.0.as_CFTypeRef()) });
+            proof.edited = window.get("AXEdited").and_then(|v| v.downcast::<CFBoolean>()).map(bool::from);
+            proof.file = document_time(&window);
+        }
+        proof
+    }
     fn commands(&mut self, fresh: bool) -> Option<Vec<crate::engine::session::Command>> { self.choices(fresh) }
     fn command(&mut self, path: &[String]) -> Result<bool> { self.choose(path) }
+    fn focused_text(&mut self) -> Option<crate::engine::session::FocusedText> {
+        self.confirm_identity().ok()?;
+        self.focused_text_state()
+    }
+    fn set_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>) -> Result<()> {
+        let _turn = self.guard(input::Input::Keyboard)?;
+        self.select_range(before, range, None)
+    }
+    fn text_format(&mut self, field: &FocusedText, range: std::ops::Range<usize>) -> Result<TextFormat> {
+        if self.focused_text().as_ref() != Some(field) { return Err("Focus moved.".into()); }
+        let el = self.cursor_in().ok_or("Focus moved.")?;
+        if unsafe { CFHash(el.0.as_CFTypeRef()) } != field.field { return Err("Focus moved.".into()); }
+        el.format_at(&field.text, range)
+    }
+    fn replace_selection(&mut self, field: &FocusedText, with: &str, method: Replacement) -> Result<bool> {
+        let _turn = self.guard(input::Input::Keyboard)?;
+        let el = self.cursor_in().ok_or("Focus moved.")?;
+        if self.focused_text_state().as_ref() != Some(field) || unsafe { CFHash(el.0.as_CFTypeRef()) } != field.field {
+            return Err("Selection changed.".into());
+        }
+        match method {
+            Replacement::Selected => {
+                if !el.settable("AXSelectedText") { return Ok(false); }
+                Ok(el.set("AXSelectedText", &CFString::new(with).as_CFType()) == 0)
+            }
+            Replacement::Typing if !with.is_empty() && !with.contains(char::is_control) => {
+                self.type_text(with)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+    fn replace_text_range(&mut self, before: &crate::engine::session::FocusedText, range: std::ops::Range<usize>, with: &str) -> Result<()> {
+        let _turn = self.guard(input::Input::Keyboard)?;
+        self.select_range(before, range, Some(with))
+    }
     fn adjust(&mut self, index: usize, to: f64) -> Result<()> {
-        self.confirm_identity()?;
+        let _turn = self.guard(input::Input::Target)?;
         let el = &self.handles.get(index).ok_or("Control missing")?.0;
         let now = || el.get("AXValue").and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_f64());
         // The app may take a moment to move it.
@@ -88,7 +224,10 @@ impl Desktop for Native {
         if at != was { Ok(()) } else { Err("The control does not take a number".into()) }
     }
     fn perform(&mut self, index: Option<usize>, op: &Op) -> Result<()> {
-        self.confirm_identity()?;
+        let _turn = self.guard(match op {
+            Op::Type(_) | Op::Key(_) => input::Input::Keyboard,
+            _ => input::Input::Target,
+        })?;
         if self.app.as_ref().and_then(Element::pid) != Some(self.pid) {
             return Err("The app quit".into());
         }
@@ -97,10 +236,11 @@ impl Desktop for Native {
             None => None,
         };
         match (op, target) {
-            (Op::Click, Some((el, _))) => {
-                let el = el.clone();
-                // What a page calls a plain box may answer to a real press only.
-                if let Some([x, y, w, h]) = el.rect().filter(|_| el.string("AXRole").as_deref() == Some("AXGroup")) {
+            (Op::Click, Some((el, web))) => {
+                let (el, web) = (el.clone(), *web);
+                // What a page calls a plain box may answer to a real press only. And a browser that has not
+                // built all of it for others to use says yes to a press it does not offer, and does nothing.
+                if let Some([x, y, w, h]) = el.rect().filter(|_| el.string("AXRole").as_deref() == Some("AXGroup") || web && !el.writes() && !el.presses()) {
                     if self.click_at(x + w / 2., y + h / 2., false).is_ok() { return Ok(()); }
                 }
                 let (writes, had) = if el.writes() { (true, self.cursor_in()) } else { (false, None) };
@@ -141,13 +281,20 @@ impl Desktop for Native {
                 }
                 // Web fields: real keystrokes so the page's scripts see the change.
                 self.focus(el);
+                // One for numbers tells no text and no selection.
+                if el.string("AXRole").as_deref() == Some("AXIncrementor") {
+                    self.press_chord("cmd+a")?;
+                    thread::sleep(Duration::from_millis(30));
+                    if t.is_empty() { self.post_key(51, 0)?; } else { self.type_text(t)?; }
+                    return Ok(());
+                }
                 if !t.is_empty() && el.get("AXValue").is_some() && el.string("AXValue").is_none_or(|v| v.trim().is_empty()) {
                     self.mark(el, true);
                     return self.type_text(t);
                 }
                 self.select_text(el)?;
                 if t.is_empty() {
-                    self.post_key(51, 0);
+                    self.post_key(51, 0)?;
                 } else {
                     self.type_text(t)?;
                 }
@@ -202,8 +349,11 @@ impl Desktop for Native {
         if let Some((pid, owner)) = apps::running(name, false) { return self.go_to(pid, owner); }
         let resolved = resolve_name(name)?;
         let name = resolved.as_str();
+        crate::keep_out::rules().app(name)?;
+        let background = crate::engine::acting_lock::shared();
+        let args = if background { vec!["-g", "-a", name] } else { vec!["-a", name] };
         let status = Command::new("/usr/bin/open")
-            .args(["-a", name])
+            .args(&args)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -221,7 +371,7 @@ impl Desktop for Native {
             // "reopen", which makes the app show a new window.
             if !reopened && start.elapsed() > Duration::from_millis(700) {
                 reopened = true;
-                let _ = Command::new("/usr/bin/open").args(["-a", name])
+                let _ = Command::new("/usr/bin/open").args(&args)
                     .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
             }
             if let Some((pid, owner)) = Self::find_app(name) {
@@ -236,8 +386,9 @@ impl Desktop for Native {
     fn came_up(&self, since: std::time::SystemTime) -> Option<(String, bool)> { apps::came_up(self.pid, since) }
     fn leave(&mut self, since: std::time::SystemTime) -> bool { !excluded().contains(&self.pid) && apps::leave(self.pid, since) }
     fn running(&self, name: &str) -> Option<String> { apps::open_now(name).map(|(_, name)| name) }
-    fn quit(&mut self, name: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
-        let (pid, _) = apps::open_now(name).filter(|(pid, _)| !excluded().contains(pid)).ok_or("It is not open")?;
+    fn quit(&mut self, name: &str, _: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
+        let (pid, owner) = apps::open_now(name).filter(|(pid, _)| !excluded().contains(pid)).ok_or("It is not open")?;
+        crate::keep_out::rules().app(&owner)?;
         apps::end(pid, Duration::from_millis(2000), stop)
     }
     fn user_idle(&self) -> Option<Duration> {
@@ -281,7 +432,7 @@ impl Desktop for Native {
         Ok((masked_rgb(&png, win.rect, self.secure.rects(win.rect)?)?, win.rect))
     }
     fn held_key(&mut self, key: &str, down: bool) -> Result<()> {
-        if down { self.confirm_identity()?; }
+        let _turn = self.guard(if down { input::Input::Keyboard } else { input::Input::Release })?;
         let (code, flag) = match key {
             "shift" => (56, 0x20000), "ctrl" => (59, 0x40000),
             "alt" => (58, 0x80000), "cmd" | "meta" => (55, 0x100000),
@@ -298,8 +449,8 @@ impl Desktop for Native {
         Ok(())
     }
     fn held_mouse(&mut self, at: Option<Point>) -> Result<()> {
+        let _turn = self.guard(if at.is_some() { input::Input::Target } else { input::Input::Release })?;
         if let Some((x, y)) = at {
-            self.confirm_identity()?;
             let win = self.still_window().ok_or("No visible window")?;
             if !contains(&win.rect, x, y) { return Err("That point is outside the window".into()); }
             self.own_mouse_event(1, CGPoint { x, y }, &win, frontmost() == Some(self.pid), 1)?;
@@ -318,7 +469,7 @@ impl Desktop for Native {
     fn own_drag(&self) -> bool { !web::gecko(self.pid) }
     fn knock(&mut self, at: Point) -> Result<bool> {
         if !self.takes_own_mouse { return Ok(false); }
-        self.confirm_identity()?;
+        let _turn = self.guard(input::Input::Target)?;
         let win = self.still_window().ok_or("No visible window")?;
         // In Firefox one press is enough for the whole window. Elsewhere every page is a part of its own.
         let page = (win.number, if self.gecko { String::new() } else { self.window.clone() });
@@ -334,12 +485,23 @@ impl Desktop for Native {
     fn lend(&mut self, real: bool) {
         self.lent = real;
     }
+    fn private_after_close(&mut self, old: &crate::platform::Identity) -> crate::engine::session::Result<()> {
+        let _turn = crate::engine::acting_lock::focus(false)?;
+        let (started, executable) = proc_info(self.pid)?;
+        let current = crate::platform::Identity::new(self.pid as u32, started, executable, String::new());
+        if !old.same_process(&current) || !self.in_front() || self.window().is_some() { return Err("The browser changed.".into()); }
+        self.press_chord_raw(if self.gecko { "cmd+shift+p" } else { "cmd+shift+n" })
+    }
+    fn gecko(&self) -> bool { self.gecko }
+    fn private_focus(&self) -> Result<Option<Box<dyn std::any::Any>>> {
+        if crate::engine::acting_lock::shared() { Ok(Some(Box::new(self.borrow_focus()?))) } else { Ok(None) }
+    }
     fn in_front(&self) -> bool { frontmost() == Some(self.pid) }
     fn elsewhere(&self) -> bool {
         !window_list().iter().any(|w| w.pid == self.pid && w.layer == 0 && w.rect[2] > 1. && w.rect[3] > 1.) && self.front_window().is_some()
     }
     fn gesture(&mut self, kind: Gesture, from: Point, to: Option<Point>, gate: &dyn Gate) -> Result<()> {
-        self.confirm_identity()?;
+        let _turn = self.guard(if self.lent { input::Input::Borrow } else { input::Input::Target })?;
         if self.app.as_ref().and_then(Element::pid) != Some(self.pid) {
             return Err("The app quit".into());
         }
@@ -371,7 +533,7 @@ impl Desktop for Native {
         pointer(kind, from, to, gate, |at| {
             // Browsers keep extra transparent windows of their own over the page; those are the
             // same app. Another app's window on top is not.
-            if self.on_top(at) { Ok(()) } else { Err("Another window covers that point".into()) }
+            self.uncovered(at)
         }, |event, (x, y), count| self.mouse(code(event), CGPoint { x, y }, count), || unsafe {
             let status = CGWarpMouseCursorPosition(CGPoint { x: back.0, y: back.1 });
             CGAssociateMouseAndMouseCursorPosition(true);
@@ -382,7 +544,7 @@ impl Desktop for Native {
         })
     }
     fn click_at(&mut self, x: f64, y: f64, borrow: bool) -> Result<()> {
-        self.confirm_identity()?;
+        let _turn = self.guard(if borrow { input::Input::Borrow } else { input::Input::Target })?;
         if self.app.as_ref().and_then(Element::pid) != Some(self.pid) {
             return Err("The app quit".into());
         }
@@ -401,9 +563,7 @@ impl Desktop for Native {
             return self.own_mouse_event(2, at, &win, front, 1);
         }
         // A real click lands on whatever is on top: only when that is this app.
-        if !self.on_top((x, y)) {
-            return Err("Another window covers that point".into());
-        }
+        self.uncovered((x, y))?;
         glide::wait_free()?;
         glide::to((x, y), Duration::from_millis(if crate::platform::rhythm::slow() { 220 } else { 40 }))?;
         self.mouse(5, at, 0)?;
@@ -421,9 +581,10 @@ impl Desktop for Native {
         self.page.map(|[x0, y0, x1, y1]| [x0, y0, x1 - x0, y1 - y0])
     }
     fn reveal(&mut self, index: usize) -> Result<bool> {
-        self.confirm_identity()?;
+        let _turn = self.guard(input::Input::Target)?;
         Ok(self.handles.get(index).is_some_and(|(el, _)| el.act("AXScrollToVisible") == 0))
     }
+    fn unfolded(&self, index: usize) -> Option<bool> { self.handles.get(index)?.0.get("AXExpanded").and_then(|v| v.downcast::<CFBoolean>()).map(bool::from) }
     fn place(&mut self, index: usize) -> Option<Option<[f64; 4]>> {
         let (el, _) = self.handles.get(index)?;
         // One that is gone says nothing at all any more.
@@ -450,4 +611,31 @@ impl Desktop for Native {
         }
         (!names.is_empty()).then(|| Node::new("", "text", &names.join(" "), ""))
     }
+}
+
+fn pasteboard_count() -> Option<isize> {
+    use objc2::{msg_send, runtime::{AnyClass, AnyObject}};
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+    let class = AnyClass::get(c"NSPasteboard")?;
+    // Only the generation number, regardless of what is on the pasteboard.
+    unsafe {
+        let board: *mut AnyObject = msg_send![class, generalPasteboard];
+        if board.is_null() { return None; }
+        Some(msg_send![board, changeCount])
+    }
+}
+
+fn document_time(window: &Element) -> Option<(std::path::PathBuf, std::time::SystemTime)> {
+    use core_foundation::{base::kCFAllocatorDefault, url::{CFURL, CFURLCreateWithString}};
+    let doc = window.string("AXDocument")?;
+    if !doc.starts_with("file:///") { return None; }
+    let text = CFString::new(&doc);
+    let path = unsafe {
+        let link = CFURLCreateWithString(kCFAllocatorDefault, text.as_concrete_TypeRef(), ptr::null());
+        if link.is_null() { return None; }
+        CFURL::wrap_under_create_rule(link).to_path()?
+    };
+    let meta = std::fs::metadata(&path).ok()?;
+    meta.is_file().then_some((path, meta.modified().ok()?))
 }

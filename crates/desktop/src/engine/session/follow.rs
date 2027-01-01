@@ -14,6 +14,7 @@ pub(super) struct Told {
     role: String,
     name: String,
     near: Option<String>,
+    row_value: Option<String>,
 }
 
 /// Repeated controls that get told apart, for each name.
@@ -46,6 +47,19 @@ pub(super) fn owners(nodes: &[Node]) -> Vec<Option<String>> {
     out
 }
 
+impl Node {
+    pub(super) fn check_item(&self, now: &Node) -> Result<()> {
+        if self.list_item() && (!now.list_item() || !self.same_contents(now)) {
+            return Err("That list item changed. Look again before pressing it.".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn list_item(&self) -> bool {
+        !self.edit && matches!(self.role.as_str(), "row" | "cell" | "treeitem" | "listitem")
+    }
+}
+
 impl Session {
     /// Remember what every id on the list stands for. Called when the list goes to the model.
     pub fn note_told(&mut self) {
@@ -53,7 +67,14 @@ impl Session {
         // While the person has another conversation in front, what was seen of the watched one still counts.
         if !self.strayed() { self.shown.clone_from(&self.nodes); }
         for ((id, n), near) in self.node_ids.iter().zip(&self.nodes).zip(near) {
-            self.told.insert(*id, Told { role: n.role.clone(), name: n.name.clone(), near });
+            self.told.insert(*id, Told { role: n.role.clone(), name: n.name.clone(), near, row_value: n.list_item().then(|| n.value.clone()) });
+        }
+    }
+
+    /// A local switch shortcut has no model turn to remember its unique name.
+    pub(super) fn remember_switch(&mut self, id: usize, n: &Node) {
+        if !self.told.contains_key(&id) && self.nodes.iter().filter(|x| x.role == n.role && x.name == n.name).count() == 1 {
+            self.told.insert(id, Told { role: n.role.clone(), name: n.name.clone(), near: None, row_value: None });
         }
     }
 
@@ -62,16 +83,21 @@ impl Session {
     pub fn follow(&self, id: usize) -> Option<usize> {
         let at = self.index(id).ok();
         let Some(told) = self.told.get(&id) else { return (at.is_some() || self.seen(id).is_some()).then_some(id) };
-        let like = |n: &Node| n.role == told.role && n.name == told.name;
+        // Virtual lists reuse handles as they scroll. A row's value can be its only title.
+        let row = matches!(told.role.as_str(), "row" | "cell" | "treeitem" | "listitem");
+        let like = |n: &Node| n.role == told.role && n.name == told.name
+            && told.row_value.as_ref().is_none_or(|v| n.list_item() && *v == n.value);
         let same: Vec<usize> = (0..self.nodes.len()).filter(|&i| like(&self.nodes[i])).collect();
         let still = at.is_some_and(|i| like(&self.nodes[i]));
         if told.near.is_none() {
             if still { return Some(id); }
             // Nothing to know it by but its place: only the app's own word for it counts.
             return match same.as_slice() {
+                [i] if self.nodes[*i].click && matches!(told.role.as_str(), "button" | "link" | "tab") => self.click_by_old_label(id),
                 [i] if !told.name.trim().is_empty() => Some(self.node_ids[*i]),
                 // Its name changed with its state: "Play" became "Pause".
                 // A text that reads otherwise is another one: the rows of a long list are used again and again.
+                _ if row => None,
                 _ => at.filter(|&i| self.nodes[i].role == told.role && (self.nodes[i].click || self.nodes[i].edit)).map(|_| id),
             };
         }
@@ -87,8 +113,40 @@ impl Session {
             _ => None,
         }
     }
+    // An old number can stand for a unique label, never for a new consequential action.
+    pub fn click_by_old_label(&self, id: usize) -> Option<usize> {
+        let t = self.told.get(&id)?;
+        if t.name.trim().is_empty() || !matches!(t.role.as_str(), "button" | "link" | "tab") { return None; }
+        let mut same = self.nodes.iter().enumerate().filter(|(_, n)| n.role == t.role && n.name == t.name);
+        let (i, n) = same.next()?;
+        if same.next().is_some() || !n.enabled || n.toolbar || n.layer.is_some() { return None; }
+        let label = risk::folded(&n.name);
+        // A row action must stay with its owner. Only navigation may lose that context.
+        if t.near.is_some() && t.role == "button" && !matches!(label.split_whitespace().next()?, "view" | "details" | "show" | "open" | "more" | "next" | "back") { return None; }
+        if crate::engine::acts::act(&label, false).is_some() || risk::orders(n)
+            || !self.harmless_click(self.node_ids[i]) { return None; }
+        Some(self.node_ids[i])
+    }
+
     /// The button that the model was told about, by its name, when there was one of that name alone.
     pub fn button_told(&self, id: usize) -> Option<String> { self.told.get(&id).filter(|t| t.near.is_none() && !t.name.trim().is_empty()).map(|t| t.name.clone()) }
+    pub fn owner_of_click(&self, old: usize, id: usize) -> Option<(String, String, String)> {
+        let t = self.told.get(&old)?;
+        let title: String = serde_json::from_str(t.near.as_ref()?.strip_prefix("beside ")?).ok()?;
+        (self.name(id) == t.name && self.shown.iter().any(|n| n.name == title)).then(|| (self.app(), t.name.clone(), title))
+    }
+
+    pub fn rows_gone(&mut self, rows: &[(String, String, String)], gate: &dyn Gate) -> Result<bool> {
+        if self.on_the_way() { return Ok(false); }
+        let gone = |s: &Self| s.truncation.loading != Some(true) && !s.nodes.iter().any(|n| n.layer == Some("dialog"))
+            && (rows.len() == 1 || s.leads_on().is_none()) && rows.iter().all(|(app, name, title)| *app == s.app()
+                && s.nodes.iter().any(|n| n.click && n.name == *name) && !s.nodes.iter().any(|n| n.name == *title));
+        if !self.just_read() || !gone(self) {
+            let Ok(now) = self.sync_instance().and_then(|_| self.read(gate)) else { gate.check()?; return Ok(false) };
+            self.adopt(now);
+        }
+        Ok(gone(self))
+    }
     /// Can the one button of this name be pressed now?
     pub fn has_button(&self, name: &str) -> bool { self.nodes.iter().filter(|n| n.click && !n.toolbar && n.name == name).count() == 1 }
     /// Is this still the control the model was told about, name and all?
@@ -199,12 +257,46 @@ mod tests {
     }
 
     #[test]
+    fn batch_replay_old_number() {
+        for name in ["Details", "Pay", "Send", "Delete", "Submit", "Archive"] {
+            let mut unique = session(vec![at("old", "button", name, 20., 30.)]);
+            let old_id = unique.node_ids[0];
+            unique.adopt(vec![at("new", "button", name, 50., 50.)]);
+            assert_eq!(unique.follow(old_id).is_some(), matches!(name, "Details" | "Archive"), "{name}");
+            let mut old = mail(0, &["First", "Second"]);
+            for i in [1,3] { old[i].name = name.into(); }
+            let mut s = session(old);
+            let id = s.node_ids[1];
+            let button = at("new", "button", name, 50., 50.);
+            s.adopt(vec![button.clone()]);
+            assert_eq!(s.click_by_old_label(id).is_some(), name == "Details", "{name}");
+            s.adopt(vec![button, at("other", "button", name, 50., 90.)]);
+            assert_eq!(s.click_by_old_label(id), None);
+            s.adopt(vec![at("tab", "tab", name, 50., 50.)]);
+            assert_eq!(s.click_by_old_label(id), None);
+        }
+    }
+
+    #[test]
     fn a_reused_control_is_not_taken_for_the_old_one() {
         let mut s = session(mail(0, &["Deals", "Mum: dinner", "Digest"]));
         let deals = s.node_ids[1];
         // Same handles, but the list moved up: the first button now belongs to another letter.
         s.adopt(mail(0, &["Mum: dinner", "Digest", "Recipes"]));
         assert_eq!(s.follow(deals), None);
+    }
+
+    #[test]
+    fn recycled_rows_follow_the_item_instead_of_the_slot() {
+        let item = |key, title, value| Node { click: true, ..Node::new(key, "row", title, value) };
+        let mut s = session(vec![item("slot", "Draft", "Pear")]);
+        let id = s.node_ids[0];
+        s.adopt(vec![item("slot", "Draft", "Plum")]);
+        assert_eq!(s.follow(id), None);
+        s.adopt(vec![item("slot", "Other", "Pear")]);
+        assert_eq!(s.follow(id), None);
+        s.adopt(vec![item("slot", "Draft", "Plum"), item("new", "Draft", "Pear")]);
+        assert_eq!(s.follow(id), Some(s.node_ids[1]));
     }
 
     #[test]

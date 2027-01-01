@@ -5,38 +5,91 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+openfall-link = { path = "../link" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 jpeg-encoder = { version = "0.6", default-features = false, features = ["std"] }
+zune-jpeg = "0.5"
 serde = { version="1", features=["derive"] }
 serde_json = "1"
+url = "2.5"
+xml-rs = "0.8"
+flate2 = "1"
 getrandom = "0.3"
-# Realtime voice and low-latency models. ring is the only C code in the build.
-tungstenite = { version = "0.26", optional = true, default-features = false, features = ["handshake", "rustls-tls-native-roots"] }
-rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ring = "0.17"
+tempfile = "3"
 
 [features]
 default = ["realtime", "mic"]
-realtime = ["dep:tungstenite", "dep:rustls"]
+realtime = ["live", "dep:rustls"]
+# The live voice session alone. On Android the app makes the connection, with the key it keeps.
+live = ["dep:tungstenite"]
 # Microphone capture for live voice on Windows and Linux (Linux needs libasound2-dev to build).
-mic = ["realtime", "dep:cpal"]
+mic = ["realtime", "dep:cpal", "dep:rten", "dep:rten-tensor"]
+
+# Realtime voice and low-latency models.
+[target.'cfg(not(target_os="android"))'.dependencies]
+tungstenite = { version = "0.26", optional = true, default-features = false, features = ["handshake", "rustls-tls-native-roots"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[target.'cfg(target_os="android")'.dependencies]
+tungstenite = { version = "0.26", optional = true, default-features = false, features = ["handshake"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os="macos")'.dependencies]
 accessibility-sys = "0.2"
-libc = "0.2"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSArray", "NSDictionary", "NSString", "NSGeometry", "objc2-core-foundation"] }
 core-foundation = "0.10"
 [target.'cfg(windows)'.dependencies]
+windows-capture = "=2.0.1"
 uiautomation = "0.24"
-windows = { version = "0.62", features = ["Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }
+windows-core = "0.62"
+# Without a graphics driver: Openfall draws its windows itself there (src/ui/soft.rs).
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts"] }
+# Already part of eframe.
+egui-winit = { version = "0.31.1", default-features = false, features = ["clipboard", "links"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+windows = { version = "0.62", features = ["Data_Pdf", "Devices_Radios", "Foundation_Collections", "Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_Security", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(any(target_os="linux",windows))'.dependencies]
+# Already part of eframe: emojis in colour, from the computer's own font.
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "variable-fonts"] }
+ab_glyph_rasterizer = "0.1.10"
+png = "0.18"
 cpal = { version = "0.16", optional = true }
-eframe = {version="0.31.1", default-features=false,features=["glow","default_fonts","x11","wayland"]}
+rten = { version = "=0.28.0", features = ["contrib"], optional = true }
+rten-tensor = { version = "=0.28.0", optional = true }
+rquickjs = { version = "0.15", default-features = false }
 
 [target.'cfg(target_os="linux")'.dependencies]
 zbus="4.4"
+eframe = {version="0.31.1", default-features=false,features=["glow","default_fonts","x11","wayland"]}
+# Already part of eframe: named here to choose between X11 and Wayland.
+winit = { version = "0.30", default-features = false, features = ["x11", "wayland"] }
 
 x11rb = { version = "0.13", features = ["randr", "composite", "xinput", "screensaver", "xtest"] }
+# Already part of eframe: the drawing layer, which the window manager is to leave alone.
+raw-window-handle = "0.6"
 async-io = "2"
 futures-lite = "2"
+
+[target.'cfg(any(target_os="linux",target_os="android"))'.dependencies]
+pdf-extract = "0.10"
+
+[dev-dependencies]
+pdf-extract = "0.10"
+rquickjs = { version = "0.15", default-features = false }
+
+[target.'cfg(target_os="macos")'.dev-dependencies]
+# Already part of eframe: the island of Windows and Linux is drawn and looked at here too.
+egui = "=0.31.1"
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "variable-fonts"] }
+ab_glyph_rasterizer = "0.1.10"
+png = "0.18"
+rten = { version = "=0.28.0", features = ["contrib"] }
+rten-tensor = "=0.28.0"
+
+[build-dependencies]
+cc = "1"

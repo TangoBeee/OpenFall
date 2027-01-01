@@ -15,8 +15,11 @@ const BACKS_OUT: &[&str] = &["cancel", "close", "no", "not now", "dismiss", "bac
 /// Acts that make a question risky, whoever answers it: "Do you want to delete this?".
 const ACTS: &[&str] = &["delete", "remove", "erase", "discard", "overwrite", "replace", "reset", "uninstall", "permanently", "install", "send", "pay", "transfer", "publish", "post", "submit", "order", "buy", "purchase", "grant access", "unsubscribe", "cancel", "sign out", "log out"];
 const SECRET: &[&str] = &[
-    "passphrase", "pass word", "credit card", "apikey", "one time",
+    "passphrase", "pass word", "credit card", "debit card", "apikey", "one time",
     "password", "passcode", "passwd", "pin code", "cvv", "cvc", "security code", "card number",
+    "card expiry", "card expiration", "exp date", "expiration date",
+    "iban", "routing number", "bank account", "account number", "sort code", "bank code", "swift code",
+    "auth code", "sms code", "confirmation code", "access code", "mfa", "totp", "bic",
     "one-time", "otp", "2fa", "verification code", "secret", "api key", "token", "seed phrase",
     "recovery phrase", "private key", "ssn", "social security",
 ];
@@ -297,7 +300,13 @@ pub(crate) fn priced(text: &str) -> bool {
 /// Look at a label as it is and with disguised letters put right: taking an invisible sign out
 /// can also join two words.
 fn pressed(label: &str, look: impl Fn(&str) -> Option<Act>) -> Option<Act> {
-    look(&folded(label)).or_else(|| if label.is_ascii() { None } else { look(&label.to_lowercase().replace('’', "'")) })
+    let normalized = folded(label);
+    look(&normalized).or_else(|| {
+        if label.is_ascii() { return None; }
+        let invisible = |c| matches!(c, '\u{34f}' | '\u{61c}' | '\u{180b}'..='\u{180f}' | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}');
+        look(&label.to_lowercase().replace('’', "'")).or_else(||
+            normalized.contains(invisible).then(|| look(&normalized.replace(invisible, ""))).flatten())
+    })
 }
 /// The label without the mark that it was read from the screen's pixels.
 pub(crate) fn label(n: &Node) -> &str { n.name.strip_prefix("[OCR, untrusted] ").unwrap_or(&n.name) }
@@ -529,6 +538,8 @@ pub fn asked_to_close(keys: &str, app: &str, request: &str) -> bool {
     match k.as_str() {
         "cmd+w" | "command+w" | "ctrl+w" => true,
         "cmd+q" | "command+q" | "ctrl+q" => has("quit") || has("exit") || !has("tab") && !has("window"),
+        // On Windows and Linux: the whole window with all that is in it.
+        "alt+f4" => !["tab", "tabs", "page"].iter().any(|s| has(s)),
         _ => false,
     }
 }
@@ -568,6 +579,19 @@ fn click_risk(n: &Node, screen: &[Node], app: &str) -> Risk {
             Some(why) => Risk::Ask(format!("“{label}” answers this: {why}")),
             None => Risk::Safe,
         };
+    }
+    // At checkout even an arrow can submit the order. Where the address is still being filled in, "Continue"
+    // only goes to the next step, and a sign that leads back or closes never buys.
+    let headed = |names: &[&str]| screen.iter().any(|h| h.role == "heading" && names.contains(&plain(&h.name).as_str()));
+    let fills = |keys: &[&str]| screen.iter().any(|f| f.edit && !f.toolbar && { let l = folded(&f.name); keys.iter().any(|k| l.contains(k)) });
+    let onward = matches!(l.as_str(), "continue" | "next" | "proceed" | "continuar" | "siguiente" | "weiter" | "suivant");
+    let step = onward && !headed(&["payment", "review order", "review your order", "order summary"])
+        && fills(&["address", "street", "city", "zip", "postal", "postcode", "pin code", "pincode", "phone", "email", "first name", "last name", "full name"])
+        && !fills(&["card number", "cvv", "cvc", "security code", "expiry", "expiration", "upi"]);
+    if matches!(n.role.as_str(), "button" | "link") && !n.toolbar
+        && (label.trim().chars().any(|c| "✓✔☑✅→➔➜➡›»>".contains(c)) && !l.contains(char::is_alphanumeric) || onward && !step || matches!(l.as_str(), "finish" | "done" | "confirm" | "submit"))
+        && headed(&["checkout", "check out", "review order", "review your order", "payment", "order summary"]) {
+        return Risk::Ask("It makes a purchase".into());
     }
     // A sign alone, "✓" or "🗑", says no more than no label.
     if n.role == "button" && !folded(label).contains(char::is_alphanumeric) {
@@ -740,6 +764,29 @@ fn press_risk(enter: bool, node: Option<&Node>, screen: &[Node], app: &str) -> R
     found.unwrap_or(Risk::Safe)
 }
 
+pub(crate) const RADIO: &str = "This may disconnect Wi-Fi or Bluetooth";
+fn disconnects(op: &Op, n: &Node) -> bool {
+    if !matches!(n.role.as_str(), "switch" | "checkbox" | "toggle" | "button") { return false; }
+    let name = n.name.to_ascii_lowercase().replace(['-', '‑', ' '], "");
+    let off = matches!(name.as_str(), "turnoffwifi" | "turnoffbluetooth" | "disablewifi" | "disablebluetooth");
+    if !off && !matches!(name.as_str(), "wifi" | "bluetooth") { return false; }
+    match op {
+        Op::Fill(t) => matches!(t.to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no"),
+        Op::Click | Op::Key(_) if matches!(op,Op::Click) || matches!(op,Op::Key(k) if matches!(k.as_str(),"space"|"enter"|"return")) =>
+            off || !matches!(n.value.to_ascii_lowercase().as_str(),"off" | "false" | "0" | "no") && (n.role != "button" || !n.value.is_empty()),
+        _ => false,
+    }
+}
+
+#[test]
+fn radio_off_requires_consent() {
+    let n = Node::new("a","switch","Wi-Fi","on");
+    for op in [Op::Click,Op::Fill("off".into()),Op::Key("space".into())] {
+        assert_eq!(assess(&op,Some(&n),&[],"",false), Risk::Ask(RADIO.into()));
+    }
+    assert!(!disconnects(&Op::Click,&Node::new("b","switch","Bluetooth","off")));
+}
+
 pub fn assess(op: &Op, node: Option<&Node>, screen: &[Node], app: &str, screen_flagged: bool) -> Risk {
     let app_l = app.to_lowercase();
     let app_name = app_l.split(" — ").next().unwrap_or(&app_l);
@@ -750,7 +797,16 @@ pub fn assess(op: &Op, node: Option<&Node>, screen: &[Node], app: &str, screen_f
             None => Risk::Ask("Unknown target".into()),
         },
         Op::Fill(t) | Op::Type(t) => {
-            if node.is_some_and(secret) {
+            // The value may be labelled in the instructions beside an otherwise ordinary field.
+            let typed = folded(t.trim());
+            let value = words(&typed);
+            let copied = !value.trim().is_empty() && screen.iter().filter(|n| !n.edit && !n.toolbar && n.name.len() >= t.len()).any(|n| {
+                let label = folded(&n.name);
+                let line = words(&label);
+                ["passphrase", "password", "passcode", "recovery phrase", "seed phrase", "private key", "api key"].iter()
+                    .any(|k| line.contains(&format!(" {k} is{value}")) || label.contains(&format!("{k}: {typed}")))
+            });
+            if node.is_some_and(secret) || copied {
                 return Risk::Block("Openfall never types into password, card or code fields. Type it yourself.".into());
             }
             if risky_url(t) {
@@ -786,6 +842,7 @@ pub fn assess(op: &Op, node: Option<&Node>, screen: &[Node], app: &str, screen_f
         _ => risk,
     };
     match risk {
+        Risk::Safe if node.is_some_and(|n| disconnects(op,n)) => Risk::Ask(RADIO.into()),
         // Instruction-like text on screen: be strict about anything that changes state.
         Risk::Safe if screen_flagged && !matches!(op, Op::Scroll(_) | Op::Focus) => {
             Risk::Ask("The screen contains text that tries to instruct the AI. Check this step is what you asked for".into())
@@ -1043,6 +1100,7 @@ pub fn spares(request: &str, n: &Node, of: Option<&str>) -> bool {
 /// named, or concerns a whole account always asks. Only the person's own words count. On the page
 /// of the cart itself nothing is lost by taking a thing out, in whatever language it was asked for.
 pub fn asked_for(n: &Node, app: &str, screen: &[Node], request: &str, hearings: &[String]) -> bool {
+    if disconnects(&Op::Click,n) { return false; }
     let calls = control_act(n).is_some_and(|a| a.why == "starts a call");
     heard(request, hearings, |said| covers(n, app, screen, said)) && (!calls || hearings.iter().all(|h| covers(n, app, screen, h)))
 }
@@ -1359,6 +1417,8 @@ mod tests {
         assert!(ok("cmd+w", "close this tab") && ok("cmd+q", "quit Slack") && ok("cmd+q", "close Slack"));
         assert!(!ok("cmd+q", "close this tab") && !ok("cmd+w", "open a new tab") && !ok("cmd+delete", "close it"));
         assert!(!asked_to_close("cmd+w", "Terminal — zsh", "close this tab"));
+        assert!(ok("alt+f4", "close the window") && ok("alt+f4", "quit Slack"));
+        assert!(!ok("alt+f4", "close this tab") && !ok("alt+f4", "close the popup") && !ok("alt+f4", "don't close the window") && !ok("alt+f4", "open a new window"));
     }
     fn at(role: &str, name: &str, rect: [f64; 4]) -> Node {
         let mut n = Node::new(format!("{name}{rect:?}"), role, name, "");

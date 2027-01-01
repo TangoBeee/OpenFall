@@ -97,13 +97,15 @@ pub(super) fn working(n: &Node) -> bool {
     matches!(n.role.as_str(), "progressbar" | "progressindicator" | "busyindicator") || n.name.trim().to_lowercase().starts_with("loading")
 }
 
+fn progress_text(n: &Node) -> &str { if n.name.trim().is_empty() { n.value.trim() } else { n.name.trim() } }
+
 /// Does this say that something was begun which ends by itself: "Exporting…", "Saving 3 files...", "Uploading 40%"?
 /// Not what goes on until it is stopped, such as a recording, not what a page loads by itself, and not the
 /// title of a text that was cut short: "Saving money when you travel by…".
 pub(super) fn under_way(n: &Node) -> bool {
     const WORKS: &[&str] = &["export", "sav", "upload", "download", "send", "submit", "process", "render", "import", "convert", "creat", "generat", "publish", "post", "install", "updat", "copy", "mov", "delet", "remov", "prepar", "print", "deploy", "encod", "compress", "archiv",
         "pay", "plac", "book", "verif", "calculat", "analy", "finali", "apply", "restor", "duplicat", "merg", "scan", "extract", "optimi", "transcod", "zipp", "unzipp", "compil", "test", "runn", "finish", "complet", "working"];
-    let t = if n.name.trim().is_empty() { &n.value } else { &n.name }.trim().to_lowercase();
+    let t = progress_text(n).to_lowercase();
     let first = t.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
     !n.toolbar && !n.edit && n.role != "link" && t.chars().count() < 40 && t.split_whitespace().count() <= 4
         && (t.starts_with("please wait") || first.ends_with("ing") && WORKS.iter().any(|w| first.starts_with(w)) && (t.ends_with('…') || t.ends_with("...") || t.contains('%')))
@@ -117,21 +119,38 @@ fn work_in_progress_is_told_from_a_title() {
 }
 impl Session {
     /// The signs of work in progress that stand on the screen: "Exporting…".
-    pub fn going_on(&self) -> Vec<String> { self.nodes.iter().filter(|n| under_way(n)).map(|n| n.name.trim().to_owned()).collect() }
+    pub fn going_on(&self) -> Vec<String> { self.nodes.iter().filter(|n| under_way(n)).map(|n| progress_text(n).to_owned()).collect() }
     /// Something that this request began is still going on. Wait for its end: what it was called, and whether it is
     /// over now. `before` are the signs that were there when the request came. A sign that stays as it is and
     /// has neither a bar nor a dialog of its own may be anything: that one is not waited for as long.
     pub fn until_over(&mut self, before: &[String], gate: &dyn Gate) -> Result<Option<(String, bool)>> {
         let Some(what) = self.going_on().into_iter().find(|w| !before.contains(w)) else { return Ok(None) };
-        self.show.status("Waiting for it to finish");
+        let label = if what.to_lowercase().contains("export") { "Waiting for the export" }
+            else if what.to_lowercase().contains("render") { "Waiting for render" }
+            else if what.to_lowercase().contains("download") { "Waiting for download" }
+            else if what.to_lowercase().contains("upload") { "Waiting for upload" }
+            else { "Waiting for it to finish" };
+        self.show.status(label);
         let begun = Instant::now();
         // Between two parts of the work there may be nothing for a moment.
         let mut quiet = 0;
+        let mut last_tick = 0u64;
         while quiet < 2 {
             if gate.waiting() { return Ok(Some((what, false))); }
+            let secs = begun.elapsed().as_secs();
+            if secs >= 2 && secs >= last_tick + 2 {
+                last_tick = secs;
+                self.show.status(&format!("{label} ({secs}s)"));
+            }
             gate.sleep(Duration::from_millis(120))?;
-            let Ok(now) = self.sync_instance().and_then(|_| self.read(gate)) else { gate.check()?; break };
-            let on = now.iter().find(|n| under_way(n) && !before.iter().any(|b| b == n.name.trim()));
+            // Its window may close with the end of the work: that is an end as well.
+            let now = match self.sync_instance().and_then(|_| self.read(gate)) {
+                Ok(now) => now,
+                Err(e) if !crate::agent::over(&e) && begun.elapsed() < self.load_for => { gate.check()?; quiet = 0; continue; }
+                Err(e) if crate::agent::over(&e) => return Err(e),
+                Err(_) => break,
+            };
+            let on = now.iter().find(|n| under_way(n) && !before.iter().any(|b| b == progress_text(n)));
             let sure = on.is_some_and(|n| n.layer.is_some()) || now.iter().any(|n| matches!(n.role.as_str(), "progressbar" | "progressindicator" | "busyindicator"));
             quiet = if on.is_some() { 0 } else { quiet + 1 };
             self.adopt(now);
@@ -257,7 +276,7 @@ impl Left {
     pub(super) fn patience(&self, loading: Option<bool>, load_for: Duration) -> Duration {
         match loading.filter(|_| !self.busy) {
             _ if !self.web || !self.sent => Duration::from_secs(3),
-            Some(true) => load_for * 2,
+            Some(true) => (load_for * 2).min(Duration::from_secs(8)),
             // A link that loads nothing changes this page soon or never. A search may still be
             // on its way, on sites that fetch the results themselves.
             Some(false) if self.search.is_none() => load_for.min(Duration::from_secs(3)),
@@ -436,6 +455,10 @@ impl Session {
     /// Read again before the model's next turn. After something that loads a page, first wait
     /// for the page to be there and hold still.
     pub fn catch_up(&mut self, loading: bool, gate: &dyn Gate) -> Result<Since> {
+        self.catch_up_for(loading, gate, Duration::MAX)
+    }
+
+    pub fn catch_up_for(&mut self, loading: bool, gate: &dyn Gate, most: Duration) -> Result<Since> {
         let mut left = self.left.take().filter(|_| loading);
         if !self.attached { return Ok(Since::default()); }
         let told = self.nodes.clone();
@@ -463,7 +486,8 @@ impl Session {
         let mut watch = before.filter(|w| look(self, &w.was) == page).unwrap_or_else(|| Watch::new(&last));
         watch.look(&last, page.rule());
         if !page.sure() { watch.came = begun; }
-        while loading && !gate.waiting() && begun.elapsed() < self.load_for * 2 + ms(3000) {
+        let limit = most.min((self.load_for * 2 + ms(3000)).min(Duration::from_secs(8)));
+        while loading && !gate.waiting() && begun.elapsed() < limit {
             let ready = match page {
                 Page::Here(need) => watch.over(need),
                 Page::Unclear => left.as_ref().is_none_or(|l| l.at.elapsed() >= l.idle(self.truncation.loading, self.load_for)),
@@ -477,7 +501,8 @@ impl Session {
                 said = true;
                 self.show.status("Waiting for the page");
             }
-            gate.sleep(match page { Page::Here(need) => watch.rest(need, took), _ => ms(100) })?;
+            let rest = match page { Page::Here(need) => watch.rest(need, took), _ => ms(100) };
+            self.wait_change(rest.min(limit.saturating_sub(begun.elapsed())), gate)?;
             looked = Instant::now();
             let Ok(now) = self.sync_instance().and_then(|_| self.read(gate)) else { gate.check()?; break };
             took = looked.elapsed();
@@ -506,6 +531,10 @@ impl Session {
         let Some(left) = left else { return };
         let text = left.search.as_deref().filter(|t| !t.is_empty());
         self.answered = text.map(|t| (t.to_owned(), self.nodes.clone()));
+        if let Some(text) = text {
+            let words: Vec<&str> = text.split_whitespace().collect();
+            if !self.emptied.iter().any(|t| t == text) && self.nodes.iter().any(|n| !n.toolbar && !n.edit && !n.click && nothing_for(&n.name, &words)) { self.emptied.push(text.to_owned()); }
+        }
         let Some(text) = text.filter(|_| left.web) else { return };
         if let Some(at) = address(&self.nodes).map(str::to_owned) { self.memory.searched(&at, text); }
     }
@@ -557,7 +586,7 @@ mod tests {
         assert_eq!([left(Some("usb cable"), false).page(&anew, "Shop", None), left(Some("usb cable"), true).page(&anew, "Shop", None)], [Page::Here(2500), Page::Here(1000)]);
         assert_eq!([left(Some("usb cable"), false).page(&same, "Shop", None), left(Some("usb cable"), true).page(&same, "Shop", None)], [Page::Unclear; 2]);
         let wait = |again, loading| left(Some("usb cable"), again).idle(loading, Duration::from_secs(8)).as_millis();
-        assert_eq!([wait(false, None), wait(false, Some(false)), wait(true, None), wait(true, Some(true))], [8000, 2000, 1500, 16000]);
+        assert_eq!([wait(false, None), wait(false, Some(false)), wait(true, None), wait(true, Some(true))], [8000, 2000, 1500, 8000]);
         assert!(kept(&same, &anew) && !kept(&same, &page("a", "shop.example", &RESULTS)) && !kept(&[], &same));
     }
     #[test]
@@ -699,7 +728,7 @@ mod tests {
             assert_eq!(page(&left_field, None), page(&rows(all), None));
             assert_eq!((left.shown, page(&rows(all), None), wait(None)), (shown, Page::Unclear, if shown { 1500 } else { 8000 }));
             // Suggestions that closed, and a browser that says it is loading: there is more to come.
-            assert_eq!((page(&rows(0), None), page(&rows(all), Some(true)), wait(Some(true))), (if shown { Page::Coming } else { Page::Unclear }, Page::Coming, 16000));
+            assert_eq!((page(&rows(0), None), page(&rows(all), Some(true)), wait(Some(true))), (if shown { Page::Coming } else { Page::Unclear }, Page::Coming, 8000));
         }
         // Or it says while one types that it has none, where it spoke of another search before.
         let says = |key: &str, t: &str, click: bool| [field("rice"), button("go", "", 410.), Node { click, ..place(n(key, "text", t, ""), 100., 90., 200.) }];

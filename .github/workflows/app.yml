@@ -1,11 +1,12 @@
 name: App
 
-# A change to the program: test it on all three systems, build the installers there, and, on main,
-# publish them as the next version. Changes to the website or to texts do not start this.
+# A pull request to main: test it on all three systems and build the installers there. A change on main: the same,
+# and publish them as the next version. Other branches, the website and texts do not start this.
 on:
   push:
     branches: [main]
     paths: &app
+      - 'android/**'
       - 'crates/**'
       - 'native/**'
       - 'packaging/**'
@@ -16,6 +17,7 @@ on:
       - 'site/brand/openfall.svg' # the app's icon is made from it
       - '.github/workflows/app.yml'
   pull_request:
+    branches: [main]
     paths: *app
   workflow_dispatch:
 
@@ -33,6 +35,8 @@ env:
 jobs:
   version:
     name: Next version
+    # Nothing runs for another branch, also when somebody starts it by hand.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.next.outputs.version }}
@@ -44,8 +48,77 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "This build is **$version**" >> "$GITHUB_STEP_SUMMARY"
 
+  test:
+    name: Test (${{ matrix.name }})
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Mac, os: macos-26, together: 6 }
+          - { name: Windows, os: windows-2025, together: 8 }
+          - { name: Linux, os: ubuntu-22.04, together: 8 }
+          # What has to happen at the right moment: one at a time, for these computers are small. Those of the
+          # Mac and of Windows are too uneven to measure it.
+          - { name: 'Linux, by the clock', os: ubuntu-22.04, timed: rest }
+          - { name: 'Linux, boards by the clock', os: ubuntu-22.04, timed: boards }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      # The tests that watch the clock.
+      TIMED: >-
+        engine::live tests::board tests::craft turns::speed a_picture_that_moves_by_itself
+        the_model_starts_when_the_results_are_there a_page_is_used_as_soon_as_it_is_there
+        a_press_comes_together_with_the_pointer in_a_picture_a_click_is_judged_in_time
+        continuous_input_yields small_answers_to_a_click_are_seen_at_once
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev libasound2-dev pkg-config
+      # Spoken sentences and the real speech program: a test listens to them and looks at the clock.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP\hear"; New-Item -ItemType Directory $dir | Out-Null
+          Add-Type -AssemblyName System.Speech
+          $kind = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+          $i = 0
+          foreach ($text in "Stop.", "Open the calculator.", "What is the capital of France?", "Open the calculator and add twenty five and seventeen.", "Find three laptops under nine hundred dollars and put them in a table with the name, the price and the size of the screen.") {
+            $voice = New-Object System.Speech.Synthesis.SpeechSynthesizer
+            $voice.SetOutputToWaveFile("$dir\$i.wav", $kind); $voice.Speak($text); $voice.Dispose(); $i++
+          }
+          curl.exe -sSfL --retry 3 -o "$dir\speech.zip" https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip
+          curl.exe -sSfL --retry 3 -o "$dir\ggml-base.bin" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
+          Expand-Archive "$dir\speech.zip" $dir
+          "OPENFALL_HEAR=$dir" >> $env:GITHUB_ENV
+      # Also after a failure: the libraries are the same next time.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          cache-on-failure: true
+          save-if: ${{ !matrix.timed }}
+      - if: ${{ !matrix.timed }}
+        name: Test
+        shell: bash
+        run: |
+          skip=()
+          for test in $TIMED; do skip+=(--skip "$test"); done
+          # Twice as many at once as there are processors: most of the time a test only waits.
+          cargo test --locked --workspace --no-fail-fast -- --test-threads=${{ matrix.together }} "${skip[@]}"
+      - if: matrix.timed
+        name: Test what is a matter of time
+        shell: bash
+        env:
+          PART: ${{ matrix.timed }}
+        run: |
+          if [ "$PART" = boards ]; then timed=(tests::board); else read -ra timed <<< "$TIMED --skip tests::board"; fi
+          # As fast as it can be: these tests are about that.
+          cargo test --locked --workspace --bin openfall --config profile.test.package.openfall.opt-level=1 -- --test-threads=1 "${timed[@]}"
+
   build:
-    name: Test and build (${{ matrix.name }})
+    name: Build (${{ matrix.name }})
     needs: version
     strategy:
       fail-fast: false
@@ -53,18 +126,20 @@ jobs:
         include:
           - { name: Mac, os: macos-26 }
           - { name: Windows, os: windows-2025 }
-          - { name: Linux, os: ubuntu-24.04 }
+          # The oldest one there is: what is built here runs on it and on everything newer.
+          - { name: Linux, os: ubuntu-22.04 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
       VERSION: ${{ needs.version.outputs.version }}
       # Where the app looks for newer versions of itself: the repository that built it.
       OPENFALL_REPOSITORY: ${{ github.repository }}
-      # The tests that watch the clock.
-      TIMED: >-
-        engine::live tests::board tests::craft turns::speed a_picture_that_moves_by_itself
-        the_model_starts_when_the_results_are_there a_page_is_used_as_soon_as_it_is_there
-        a_press_comes_together_with_the_pointer in_a_picture_a_click_is_judged_in_time
+      # The public half of the key that updates are signed with. Without it the app only links to a new version.
+      OPENFALL_UPDATE_KEY: ${{ vars.OPENFALL_UPDATE_KEY }}
+      # What is published is made small and for every Mac, and that takes long. In a pull request it only has to work.
+      CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'pull_request' && 'thin' || 'fat' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
+      MAC_ARCHS: ${{ github.event_name == 'pull_request' && 'arm64' || 'arm64 x86_64' }}
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
@@ -72,24 +147,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev libasound2-dev pkg-config desktop-file-utils
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Set the version
         shell: bash
         run: $(command -v python3 || command -v python) scripts/version.py set "$VERSION"
-      - name: Test
-        shell: bash
-        run: |
-          skip=()
-          for test in $TIMED; do skip+=(--skip "$test"); done
-          cargo test --locked --workspace --no-fail-fast -- "${skip[@]}"
-      # What has to happen at the right moment: one at a time, for these computers are small. The Mac and
-      # Windows ones are too uneven to measure it, so there it is only reported. On Linux it has to pass.
-      - name: Test what is a matter of time
-        continue-on-error: ${{ runner.os != 'Linux' }}
-        timeout-minutes: 20
-        shell: bash
-        run: |
-          read -ra timed <<< "$TIMED"
-          cargo test --locked -p openfall --bin openfall -- --test-threads=1 "${timed[@]}"
 
       - if: runner.os == 'macOS'
         name: Build the disk image
@@ -110,12 +172,20 @@ jobs:
           $flags = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
           $setup = Start-Process dist/Openfall-Windows-Setup.exe -ArgumentList $flags -Wait -PassThru
           if ($setup.ExitCode) { throw 'Install failed' }
-          foreach ($file in 'openfall.exe','openfall-runner.exe') {
+          foreach ($file in 'openfall.exe','openfall-runner.exe','openfall-start.exe') {
             if (!(Test-Path "build/check-zip/$file")) { throw "Missing $file" }
             if (!(Test-Path "$install/$file")) { throw "Failed to install $file" }
+            $bytes = [IO.File]::ReadAllBytes("$install/$file")
+            if ([Text.Encoding]::ASCII.GetString($bytes) -match 'VCRUNTIME140') { throw "$file needs a runtime that a new Windows does not have" }
+            $kind = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 92)
+            if ($file -eq 'openfall-start.exe' -and $kind -ne 2) { throw 'The Start menu would open a console window' }
+          }
+          foreach ($file in 'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','vcomp140.dll') {
+            if (!(Test-Path "$install/speech/$file")) { throw "Failed to install speech/$file" }
           }
           $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Openfall.lnk'
           if (!(Test-Path $shortcut)) { throw 'Missing Start menu shortcut' }
+          if ((New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath -notlike '*openfall-start.exe') { throw 'Wrong Start menu shortcut' }
           $remove = Start-Process "$install/unins000.exe" -ArgumentList $flags -Wait -PassThru
           if ($remove.ExitCode -or (Test-Path "$install/openfall.exe") -or (Test-Path $shortcut)) {
             throw 'Uninstall failed'
@@ -128,6 +198,17 @@ jobs:
           curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -o "$RUNNER_TEMP/appimagetool"
           chmod +x "$RUNNER_TEMP/appimagetool"
           PATH="$RUNNER_TEMP:$PATH" APPIMAGE_EXTRACT_AND_RUN=1 sh scripts/package-linux.sh
+          mkdir "build/test ü"
+          tar -xzf dist/Openfall-Linux-x86_64.tar.gz -C "build/test ü" openfall openfall-runner
+          for file in openfall openfall-runner; do
+            test -x "build/test ü/$file"
+            cmp "target/release/$file" "build/test ü/$file"
+          done
+          # Ubuntu 22.04, Debian 12 and Mint 21 have no newer one than this.
+          for file in openfall openfall-runner; do
+            need=$(objdump -T "target/release/$file" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+            [ "$(printf '%s\n' "$need" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35 ] || { echo "$file needs $need"; exit 1; }
+          done
           ./dist/Openfall-Linux-x86_64.AppImage --appimage-extract
           desktop-file-validate squashfs-root/openfall.desktop
           test -x squashfs-root/AppRun
@@ -147,6 +228,7 @@ jobs:
 
   desktop:
     name: Drive a real app (${{ matrix.name }})
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
@@ -159,30 +241,111 @@ jobs:
       OPENFALL_E2E: '1'
       # On a throwaway computer the test itself answers the first question for consent.
       OPENFALL_FIXTURE_CI: '1'
+      # When the app hangs, the names of what it does are wanted.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
-      - if: runner.os == 'Windows'
-        uses: ssciwr/setup-mesa-dist-win@v2
+        with:
+          cache-on-failure: true
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          python -m pip install psutil pywinauto
-          cargo test --locked -p openfall --no-default-features --test windows_e2e -- --ignored
+          python -m pip install psutil pywinauto pillow pycaw
+          cargo build --locked -p openfall-runner
+          cargo test --locked -p openfall --test windows_e2e -- --ignored --nocapture
+      # What a person sees who starts it for the first time. The pictures are kept.
+      - if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: python crates/desktop/tests/fixtures/bar_look.py target/debug/openfall.exe bar-look
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xdotool python3-psutil xvfb xauth dbus-x11 at-spi2-core python3-gi gir1.2-gtk-3.0 libatk-adaptor libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev libx11-dev
+          sudo apt-get install -y --no-install-recommends openbox xdg-user-dirs gsettings-desktop-schemas picom hsetroot x11-utils espeak-ng pulseaudio libasound2-plugins libasound2-dev pkg-config gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly python3-pil pulseaudio-utils xdotool x11-xserver-utils python3-psutil xvfb xauth dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 libatk-adaptor libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libgl1-mesa-dev libx11-dev
           # shellcheck disable=SC2016
           xvfb-run -a dbus-run-session -- bash -ec '
             export PATH=/usr/bin:$PATH NO_AT_BRIDGE=0 GTK_MODULES=gail:atk-bridge
             gsettings set org.gnome.desktop.interface toolkit-accessibility true
-            cargo test --locked -p openfall --no-default-features --test linux_e2e -- --ignored
+            openbox --sm-disable &
+            cargo build --locked -p openfall-runner
+            cargo test --locked -p openfall --test linux_e2e -- --ignored --nocapture
           '
+      - if: always() && runner.os == 'Linux'
+        run: |
+          xvfb-run -a -s '-screen 0 1280x800x24 +extension Composite' dbus-run-session -- bash -ec '
+            openbox --sm-disable &
+            picom --backend xrender --config /dev/null &
+            hsetroot -solid "#5b7a99"
+            # The microphone of this computer hears what the computer plays.
+            pulseaudio --start --exit-idle-time=-1
+            pactl load-module module-null-sink sink_name=room
+            pactl set-default-sink room
+            pactl set-default-source room.monitor
+            sleep 1
+            /usr/bin/python3 crates/desktop/tests/fixtures/bar_look.py target/debug/openfall bar-look
+          '
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bar-look-${{ matrix.name }}
+          path: bar-look
+          retention-days: 5
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-failure-${{ matrix.name }}
+          path: crates/desktop/desktop-failures/*.png
+          retention-days: 5
+
+  # Only with the permanent key: phones refuse an update that was signed with another one.
+  android:
+    name: Build for Android
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      OPENFALL_REPOSITORY: ${{ github.repository }}
+      OPENFALL_UPDATE_KEY: ${{ vars.OPENFALL_UPDATE_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: key
+        env:
+          KEYSTORE: ${{ secrets.OPENFALL_ANDROID_KEYSTORE }}
+          PASSWORD: ${{ secrets.OPENFALL_ANDROID_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE" ] && [ -n "$PASSWORD" ]; then echo "has=true" >> "$GITHUB_OUTPUT"; else echo "has=false" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.key.outputs.has == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - if: steps.key.outputs.has == 'true'
+        name: Build the app
+        env:
+          KEYSTORE: ${{ secrets.OPENFALL_ANDROID_KEYSTORE }}
+          PASSWORD: ${{ secrets.OPENFALL_ANDROID_PASSWORD }}
+        run: |
+          python3 scripts/version.py set "$VERSION"
+          rustup target add aarch64-linux-android
+          cargo fetch --locked
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/android.p12" "$RUNNER_TEMP/android.password"' EXIT
+          printf '%s' "$KEYSTORE" | tr -d ' \t\r\n' | base64 -d > "$RUNNER_TEMP/android.p12"
+          printf '%s\n' "$PASSWORD" > "$RUNNER_TEMP/android.password"
+          OPENFALL_ANDROID_KEYSTORE="$RUNNER_TEMP/android.p12" OPENFALL_ANDROID_PASSWORD_FILE="$RUNNER_TEMP/android.password" \
+            sh scripts/package-android.sh
+          mkdir -p dist
+          install -m 644 build/openfall.apk dist/Openfall-Android.apk
+      - if: steps.key.outputs.has == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Openfall-Android
+          if-no-files-found: error
+          path: dist/*.apk
 
   publish:
     name: Publish the new version
-    needs: [version, build, desktop]
+    needs: [version, test, build, desktop, android]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
@@ -191,12 +354,22 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: dist
+          pattern: Openfall-*
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: v${{ needs.version.outputs.version }}
+          UPDATE_KEY: ${{ secrets.OPENFALL_UPDATE_PRIVATE_KEY }}
         run: |
           cd dist
-          sha256sum -- * > SHA256SUMS.txt
+          sha256sum -- * > "$RUNNER_TEMP/sums"
+          if [ -n "$UPDATE_KEY" ]; then
+            { echo "$TAG"; cat "$RUNNER_TEMP/sums"; } > Openfall-update.txt
+            (umask 077; printf '%s\n' "$UPDATE_KEY" > "$RUNNER_TEMP/update.pem")
+            openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/update.pem" -in Openfall-update.txt -out "$RUNNER_TEMP/sig"
+            rm "$RUNNER_TEMP/update.pem"
+            od -An -v -tx1 "$RUNNER_TEMP/sig" | tr -d ' \n' > Openfall-update.sig
+          fi
+          cp "$RUNNER_TEMP/sums" SHA256SUMS.txt
           gh release create "$TAG" --target "$GITHUB_SHA" --title "Openfall ${TAG#v}" --generate-notes -- *

@@ -139,6 +139,17 @@ fn a_browser_that_stays_on_another_desktop_ends_the_wait() {
 }
 
 #[test]
+fn a_browser_opened_just_now_is_shown_and_not_waited_for_without_end() {
+    let (mut s, b) = browser("Firefox", "www.chess.com/");
+    // Opened by a step, and still out of sight: it is brought into view once.
+    b.borrow().away.set(usize::MAX);
+    s.opened_at = Some(Instant::now());
+    let begun = Instant::now();
+    s.catch_up(false, &Allow).unwrap();
+    assert!(b.borrow().log == ["raise Firefox"] && begun.elapsed() < Duration::from_secs(5), "{:?}", b.borrow().log);
+}
+
+#[test]
 fn something_new_from_the_person_ends_the_wait() {
     struct Said;
     impl Gate for Said {

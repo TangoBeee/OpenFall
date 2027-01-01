@@ -104,5 +104,5 @@ fn without_an_agent_the_way_out_is_named() {
     std::io::Read::read_to_string(c.stderr.as_mut().unwrap(), &mut text).unwrap();
     assert!(!c.wait().unwrap().success());
     drop(input);
-    assert!(text.contains("Add an API key in the menu under Agent"), "{text}");
+    assert!(text.contains("Sign in with ChatGPT, add a key"), "{text}");
 }

@@ -53,12 +53,18 @@ pub enum Step {
     CopyType,
     /// Write into a cell of a spreadsheet. Tabs and line breaks go on with the next column and row.
     Cell { at: String, text: String },
+    /// Select or replace a byte range in the focused text field without touching surrounding text.
+    TextRange { edit: bool },
     /// Choose a command by its name: of the app's own menus, or of the menu that this one thing has.
     Menu { id: Option<usize>, name: String },
     /// Run a command of the system: a line for the shell.
     Run { line: String },
     /// Look something up on the web without a browser: some words, or the numbers of what was found.
     Web { what: String },
+    /// Inspect full parameter schema of one external MCP tool.
+    ToolInfo { target: String },
+    /// Call one external MCP tool (`server/tool`) with JSON arguments.
+    ToolCall { target: String, args: Value },
     /// Take a screenshot for the model.
     Look,
     /// Click a point on the last screenshot, in its pixels. `label` is what
@@ -76,7 +82,7 @@ impl Step {
         }
     }
     /// Does it need no app in front? Everything else needs the current screen.
-    pub fn apart(&self) -> bool { matches!(self, Step::Open { .. } | Step::Quit { .. } | Step::Goto { .. } | Step::Pause { .. } | Step::Run { .. } | Step::Web { .. }) }
+    pub fn apart(&self) -> bool { matches!(self, Step::Open { .. } | Step::Quit { .. } | Step::Goto { .. } | Step::Pause { .. } | Step::Run { .. } | Step::Web { .. } | Step::ToolInfo { .. } | Step::ToolCall { .. }) }
     pub fn describe(&self, label: &dyn Fn(usize) -> String) -> String {
         match self {
             Step::Draw { shape, .. } if shape == "clear" => "Clear drawings".into(),
@@ -110,10 +116,15 @@ impl Step {
             Step::Sketch { shapes, .. } => format!("Draw {}", clip(shapes.trim(), 60)),
             Step::CopyType => "Type the words that are shown".into(),
             Step::Cell { at, .. } => format!("Fill the cell {}", clip(at, 12)),
+            Step::TextRange { edit: true } => "Edit text".into(),
+            Step::TextRange { edit: false } => "Select text".into(),
             Step::Menu { id: None, name } => format!("Choose {}", clip(name.trim(), 60)),
             Step::Menu { id: Some(id), name } => format!("{} {}", clip(name.trim(), 60), label(*id)),
+            Step::Run { line } if line.starts_with("files ") => crate::platform::file_step::Action::parse(line[6..].trim()).map_or("Work with files".into(), |a| clip(&a.called(), 120)),
             Step::Run { line } => format!("Run {}", clip(line.trim(), 80)),
             Step::Web { what } => format!("Look up {}", clip(what.trim(), 80)),
+            Step::ToolInfo { target } => format!("Inspect tool {}", clip(target.trim(), 80)),
+            Step::ToolCall { target, .. } => format!("Use tool {}", clip(target.trim(), 80)),
             Step::Look => "Look at the window".into(),
             Step::ClickAt { label, .. } if !label.trim().is_empty() => format!("Click {:?}", clip(label, 40)),
             Step::ClickAt { x, y, .. } => format!("Click at {x},{y}"),

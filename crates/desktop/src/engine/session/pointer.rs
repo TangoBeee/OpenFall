@@ -24,8 +24,15 @@ fn lost_focus(was: &[Node], now: &[Node]) -> bool {
 /// pressed with Openfall's own mouse. `quick`: what is pressed is drawn by the app, which answers at once.
 struct Before { shot: Shot, nodes: Vec<Node>, astir: Option<Vec<Spot>>, ours: bool, quick: bool }
 
+pub(super) fn around([l,t,w,h]: [f64;4], target: Option<[f64;4]>) -> Option<(Point,f64)> {
+    let [x,y,a,b] = target?;
+    let at = ((x+a/2.-l)/w,(y+b/2.-t)/h);
+    if !(0.0..=1.).contains(&at.0) || !(0.0..=1.).contains(&at.1) { return None; }
+    Some((at,(a.max(b)/2. + 96.)/w))
+}
+
 /// Looks at the window again and again after a press, until it is clear what came of it.
-pub(super) struct Eye { was: Option<Arc<Rgb>>, astir: Option<Vec<Spot>>, own: Option<[f64; 4]>, had: Option<[f64; 4]>, last: Option<Arc<Rgb>> }
+pub(super) struct Eye { area: Option<[f64;4]>, was: Option<Arc<Rgb>>, astir: Option<Vec<Spot>>, own: Option<[f64; 4]>, had: Option<[f64; 4]>, last: Option<Arc<Rgb>> }
 impl Eye {
     /// `own`: what is pressed, on the screen. What had the focus before looks different without it: that says
     /// nothing about the press, so the place of that is left out.
@@ -36,7 +43,7 @@ impl Eye {
         let part = |[x, y, w, h]: [f64; 4], edge: f64| [(x - left - edge) * sx, (y - top - edge) * sy, (x - left + w + edge) * sx, (y - top + h + edge) * sy];
         let pressed = |r: &[f64; 4]| own.is_some_and(|[x, y, w, h]| (r[0]..=r[0] + r[2]).contains(&(x + w / 2.)) && (r[1]..=r[1] + r[3]).contains(&(y + h / 2.)));
         let had = nodes.iter().filter(|n| n.focused).filter_map(|n| n.rect).find(|r| r[2] < 420. && r[3] < 130. && !pressed(r));
-        Eye { was, astir, own: own.map(|r| part(r, 5.)), had: had.map(|r| part(r, 8.)), last: None }
+        Eye { area: around(shot.rect,own).and_then(|_| own.map(|r| part(r,96.))), was, astir, own: own.map(|r| part(r, 5.)), had: had.map(|r| part(r, 8.)), last: None }
     }
     /// Does something look different now beside what was pressed, and does that itself? None where the two
     /// pictures cannot be compared. `end`: this is the last look.
@@ -50,7 +57,12 @@ impl Eye {
             .partition(|s| !s.caret() && own.is_some_and(|o| s.within(o)));
         // Something moves here by itself, or it is not known whether it does: then only what holds still counts.
         let moves = self.astir.as_ref().map(|a| !a.is_empty());
-        let other = !far.is_empty() && (moves == Some(false) || self.last.replace(now.clone()).and_then(|l| news(&l, now)).is_some_and(|stirs| !apart(far, &stirs).is_empty()) || end && moves.is_none());
+        // A change away from the press counts only if it stays put.
+        let local = |s: &Spot| self.area.is_none_or(|[l,t,r,b]| s.at[0] as f64 <= r && s.at[1] as f64 <= b && s.at[2] as f64 >= l && s.at[3] as f64 >= t);
+        let nearby = far.iter().any(local);
+        let other = nearby && (moves == Some(false) || end && moves.is_none()) ||
+            !far.is_empty() && self.last.replace(now.clone()).and_then(|l| news(&l, now))
+                .is_some_and(|stirs| !apart(far, &stirs).is_empty());
         Some((other, !near.is_empty()))
     }
     /// Something moved there before the press already, or something else had the focus: then a rough look at the
@@ -344,41 +356,41 @@ impl Session {
                 || identity(dest) != identity(end.and_then(|(a, b)| self.desk.hit(a, b))) {
                 return Err("Gesture target changed. Use look again.".into());
             }
-            let sure = self.surely(deed) || end.is_some() && !self.desk.own_drag();
+            let sure = self.surely(deed) || !self.desk.own_gestures() || end.is_some() && !self.desk.own_drag();
             was.ours = !sure;
             self.desk.lend(sure);
-            let done = self.desk.gesture(k, (gx, gy), end, gate);
+            let done = self.guarded_gesture(k, (gx, gy), end, gate);
             self.desk.lend(false);
             done.map_err(|e| format!("{UNKNOWN} ({e})"))?;
             self.last_act = Some(Instant::now());
             let way = drop_at.map(|to| (at, to));
             let mut came = self.came_of(&was, way, None, gate)?;
-            if came == Came::Nothing && k == Gesture::Hover && self.desk.knock((gx, gy))? {
-                self.desk.gesture(k, (gx, gy), None, gate).map_err(|e| format!("{UNKNOWN} ({e})"))?;
+            if came == Came::Nothing && k == Gesture::Hover && { self.input_target(None)?; self.desk.knock((gx, gy))? } {
+                self.guarded_gesture(k, (gx, gy), None, gate).map_err(|e| format!("{UNKNOWN} ({e})"))?;
                 self.last_act = Some(Instant::now());
                 came = self.came_of(&was, None, None, gate)?;
             }
             if came == Came::Nothing && deed {
-                again = self.may_borrow() && self.unanswered();
+                again = !sure && self.may_borrow() && self.unanswered();
                 came
-            } else if came == Came::Nothing && self.may_borrow() {
+            } else if came == Came::Nothing && !sure && self.may_borrow() {
                 self.check_user(gate)?;
                 self.check_instance()?;
                 was.ours = false;
                 self.desk.lend(true);
-                let done = self.desk.gesture(k, (gx, gy), end, gate);
+                let done = self.guarded_gesture(k, (gx, gy), end, gate);
                 self.desk.lend(false);
                 done.map_err(|e| format!("{UNKNOWN} ({e})"))?;
                 self.last_act = Some(Instant::now());
                 self.came_of(&was, way, None, gate)?
             } else {
-                if came != Came::Nothing { self.reacted(); }
+                if came != Came::Nothing && !sure { self.reacted(); }
                 came
             }
         } else {
             let sure = self.surely(deed);
             was.ours = !sure;
-            match self.desk.click_at(gx, gy, sure) {
+            match self.press_at(gx, gy, sure) {
                 Ok(()) => {
                     went = true;
                     self.last_act = Some(Instant::now());
@@ -406,7 +418,7 @@ impl Session {
             self.check_user(gate)?;
             self.check_instance()?;
             was.ours = false;
-            match self.desk.click_at(gx, gy, true) {
+            match self.press_at(gx, gy, true) {
                 Ok(()) => {
                     self.last_act = Some(Instant::now());
                     came = self.came_of(&was, None, Some(own), gate)?;
@@ -476,13 +488,23 @@ impl Session {
     /// however small it is; only where it shows nothing the list of all elements is asked too.
     fn came_of(&mut self, was: &Before, way: Option<(Point, Point)>, own: Option<[f64; 4]>, gate: &dyn Gate) -> Result<Came> {
         let (mut eye, mut alone) = (Eye::new(&was.shot, &was.nodes, own, was.astir.clone()), None::<Instant>);
+        let area = around(was.shot.rect, own);
+        let mut previous = None;
         // A tool or a colour that is chosen shows at once, or not at all.
         let looks: &[u64] = if self.draws() && way.is_none() { &[20, 30, 40, 50, 60] } else if was.quick && way.is_none() { &[20, 30, 40, 60, 80, 100] } else { &[20, 30, 40, 60, 80, 100, 120, 120, 120] };
         for (i, d) in looks.iter().enumerate() {
-            gate.sleep(Duration::from_millis(*d))?;
+            self.wait_change(Duration::from_millis(*d), gate)?;
             let now = self.desk.capture(false).ok();
             if let Some(now) = &now {
-                if !(eye.exact() && now.whole.is_some()) && was.shot.thumb.diff(&now.thumb, None) > 0.002 || way.is_some_and(|(a, b)| was.shot.thumb.drawn(&now.thumb, a, b)) { return Ok(Came::More); }
+                if way.is_some_and(|(a, b)| was.shot.thumb.drawn(&now.thumb, a, b)) { return Ok(Came::More); }
+                if !((eye.exact() || area.is_some()) && eye.was.is_some() && now.whole.is_some()) {
+                    if was.shot.thumb.diff(&now.thumb, area) > 0.002 { return Ok(Came::More); }
+                    // With just thumbnails, a distant update must settle before it can prevent a second press.
+                    if area.is_some() && was.shot.thumb.diff(&now.thumb, None) > 0.002 {
+                        if previous.as_ref() == Some(&now.thumb.px) { return Ok(Came::More); }
+                        previous = Some(now.thumb.px.clone());
+                    } else { previous = None; }
+                }
                 if let Some((other, itself)) = eye.look(now, i + 1 == looks.len()) {
                     if other { return Ok(Came::More); }
                     if itself { alone.get_or_insert_with(Instant::now); } else { alone = None; }
@@ -553,4 +575,48 @@ impl Session {
         self.shot = Some(shot);
         Ok(json!({"verified":true,"note":"Coordinates now refer to the attached crop."}))
     }
+}
+
+impl Session {
+    pub(crate) fn pointer_position(&self) -> Option<Point> {
+        self.desk.pointer_position().filter(|&p| self.desk.exposed(p))
+    }
+    pub(crate) fn pointer_hint(&self, (x,y): Point) -> Option<String> {
+        let mut hints = vec![];
+        if let Some((_, id)) = self.nodes.iter().zip(&self.node_ids).filter_map(|(n,id)| {
+            let [a,b,w,h] = n.rect?;
+            (x >= a && x < a+w && y >= b && y < b+h).then_some((w*h, id))
+        }).min_by(|a,b| a.0.total_cmp(&b.0)) { hints.push(format!("element #{id}")); }
+        if let Some(shot) = &self.image {
+            let [a,b,w,h] = shot.rect;
+            if x >= a && x < a+w && y >= b && y < b+h {
+                hints.push(format!("pixel {} {} in the picture", ((x-a)*shot.size.0 as f64/w) as u32, ((y-b)*shot.size.1 as f64/h) as u32));
+            }
+        }
+        (!hints.is_empty()).then(|| hints.join(", "))
+    }
+}
+
+#[test]
+fn distant_motion_is_not_a_click() {
+    use crate::capture::shot::Thumb;
+    let picture = |x: usize| {
+        let mut rgb = Rgb { w:800,h:80,px:vec![0;800*80*3] };
+        let mut thumb = Thumb { w:400,h:40,px:vec![0;400*40] };
+        for y in 10..25 {
+            thumb.px[y*400+x..y*400+x+20].fill(255);
+            rgb.px[(y*1600+x*2)*3..(y*1600+x*2+40)*3].fill(255);
+        }
+        Shot { rect:[-400.,20.,400.,40.],whole:Some(Arc::new(rgb)),thumb,..Default::default() }
+    };
+    let (was,far,near) = (picture(300),picture(340),picture(80));
+    let target = Some([-380.,25.,20.,25.]);
+    let mut eye = Eye::new(&was,&[],target,Some(vec![]));
+    let area = around(was.rect,target);
+    assert!(was.thumb.diff(&far.thumb,None) > 0.002);
+    assert_eq!(was.thumb.diff(&far.thumb,area),0.);
+    assert_eq!(eye.look(&far,true),Some((false,false)));
+    assert_eq!(eye.look(&far,true),Some((true,false)));
+    assert!(was.thumb.diff(&near.thumb,area) > 0.002);
+    assert_eq!(eye.look(&near,true),Some((true,false)));
 }

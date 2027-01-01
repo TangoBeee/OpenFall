@@ -25,7 +25,7 @@ fn never(name: &str) -> Option<&'static str> {
     Some(match name {
         "sudo" | "su" | "doas" | "login" | "passwd" => "Nothing is run as the administrator.",
         "rm" | "srm" | "unlink" | "shred" => "Nothing is deleted for good. Use trash instead of rm: that can be taken back.",
-        "curl" | "wget" | "ssh" | "scp" | "sftp" | "nc" | "ftp" | "telnet" | "ping" | "dig" | "nslookup" | "host" | "whois" | "traceroute" => "Commands have no internet here. Use goto and the browser.",
+        "curl" | "wget" | "ssh" | "scp" | "sftp" | "nc" | "ftp" | "telnet" | "ping" | "dig" | "nslookup" | "host" | "whois" | "traceroute" => "Commands have no internet here. Open it with goto, or read what a page says, also what it only draws, with web and its address: web \"example.com/page\".",
         "kill" | "killall" | "pkill" | "ps" | "top" => "Commands do not see other programs. quit \"Name\" ends an app, and open \"Name\" starts it or brings it to the front.",
         "mount" => "ls /Volumes shows what is mounted.",
         "defaults" => "Read a value with plutil -extract <key> raw <file.plist>. Settings are changed in the app or with open \"… settings\".",
@@ -317,6 +317,7 @@ pub fn plan(line: &str) -> Result<Plan, String> {
     if line.trim().is_empty() { return Err("There is no command to run.".into()); }
     if line.chars().count() > 2000 || line.chars().any(|c| c.is_control() && c != '\n' && c != '\t') { return Err("That command is too long, or has signs in it that cannot be shown.".into()); }
     let mut plan = Plan::default();
+    if let Some(s) = line.strip_prefix("files ") { return Ok(crate::platform::file_step::Action::parse(s)?.plan()); }
     plan.line(line)?;
     for list in [&mut plan.places, &mut plan.targets, &mut plan.writes] { let mut seen = std::collections::HashSet::new(); list.retain(|p| seen.insert(p.clone())); }
     if plan.programs.is_empty() && plan.unknown.is_none() { return Err("There is no command in that.".into()); }
@@ -327,18 +328,17 @@ pub fn plan(line: &str) -> Result<Plan, String> {
 /// other letters ("*") is kept apart.
 pub fn located(place: &str, home: &Path) -> (PathBuf, Option<String>) {
     let written = if place == "~" { home.to_path_buf() } else if let Some(rest) = place.strip_prefix("~/") { home.join(rest) } else { home.join(place) };
-    let mut path = PathBuf::new();
+    let (mut path, mut rest) = (PathBuf::new(), Vec::<String>::new());
+    // By its parts, not by its letters: a whole path on Windows starts with "\\?\", and that is no sign for others.
     for part in written.components() {
-        match part { std::path::Component::CurDir => {} std::path::Component::ParentDir => { path.pop(); } part => path.push(part) }
-    }
-    let text = path.to_string_lossy().into_owned();
-    match text.split('/').position(|c| c.contains(['*', '?', '['])) {
-        None => (path, None),
-        Some(at) => {
-            let all: Vec<&str> = text.split('/').collect();
-            (PathBuf::from(all[..at].join("/")), Some(all[at..].join("/")))
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => { if rest.pop().is_none() { path.pop(); } }
+            std::path::Component::Normal(name) if !rest.is_empty() || name.to_string_lossy().contains(['*', '?', '[']) => rest.push(name.to_string_lossy().into_owned()),
+            part => path.push(part),
         }
     }
+    (path, (!rest.is_empty()).then(|| rest.join("/")))
 }
 
 const SMALL: &[&str] = &["the", "and", "file", "files", "folder", "folders", "all", "new", "from", "with", "into", "for", "that", "this", "them", "are", "how", "what", "users", "copy"];
@@ -391,9 +391,28 @@ pub fn wants_moved(said: &str) -> bool {
     plainly(said).split(|c: char| !c.is_alphanumeric()).any(|w| WORDS.contains(&w))
 }
 
-/// What a line may do, for the system that runs it.
+pub fn searches_home(line: &str, home: &Path) -> bool {
+    let mut words = line.split_whitespace().map(|w| w.trim_matches(['"', '\'']));
+    while let Some(w) = words.next() {
+        if w.rsplit('/').next() == Some("find") {
+            let root = words.find(|w| !matches!(*w, "-L" | "-H" | "-P")).unwrap_or(".");
+            let root = root.trim_end_matches('/');
+            if matches!(root, "~" | "$HOME" | "${HOME}" | ".") || Path::new(root) == home { return true; }
+        }
+    }
+    false
+}
+
+#[test]
+fn local_hearing_shell_search_scope() {
+    let home = Path::new("/home/test");
+    for line in ["find $HOME -name x", "find ~", "find /home/test/", "find ."] { assert!(searches_home(line, home)); }
+    assert!(!searches_home("find ~/Downloads", home));
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Job {
+    pub review: crate::platform::portable::Review,
     pub line: String,
     /// What may be started. Empty: anything, because the person said yes to it.
     pub programs: Vec<String>,
@@ -472,6 +491,15 @@ mod tests {
         for (place, said) in [("~/Documents/secret.txt", "summarize this page"), ("~", "how much space is on my mac"), ("/etc/hosts", "show the hosts"), ("~/files/x", "count the files")] { assert_eq!(part(place, said), None, "{place}"); }
         assert_eq!(located("~/Pictures/*/a?.png", home), ("/home/me/Pictures".into(), Some("*/a?.png".into())));
         assert_eq!(located("~/Desktop/./../Documents/", home), ("/home/me/Documents".into(), None));
+        assert_eq!(located("~/Pictures/*/../b", home), ("/home/me/Pictures/b".into(), None));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_whole_path_on_windows_holds_no_signs_for_others() {
+        for home in [r"\\?\C:\Users\me", r"C:\Users\me"].map(Path::new) {
+            assert_eq!(located("Pictures/a.png", home), (home.join("Pictures").join("a.png"), None));
+            assert_eq!(located(r"Pictures\*.png", home), (home.join("Pictures"), Some("*.png".into())));
+        }
     }
     #[test]
     fn what_it_is_about() {

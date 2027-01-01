@@ -66,6 +66,8 @@ fn rules(job: &Job, home: &Path, scratch: &Path) -> String {
 
 /// Run it in `home`, and give what it said.
 pub(crate) fn run(job: &Job, home: &Path, stop: &dyn Fn() -> bool) -> Result<Ran> {
+    if let Some(what) = job.line.strip_prefix("setting ") { return crate::platform::setting::run(what,stop); }
+    if job.line.starts_with("files ") { return crate::platform::file_step::run(&job.line, home, stop); }
     let real = |p: &Path| p.canonicalize().map_err(|e| e.to_string());
     let home = real(home)?;
     // One for each command: two at the same time do not clear each other's away.
@@ -87,9 +89,39 @@ pub(crate) fn run(job: &Job, home: &Path, stop: &dyn Fn() -> bool) -> Result<Ran
     if let Some(user) = std::env::var_os("USER") { c.env("USER", &user).env("LOGNAME", user); }
     #[cfg(test)]
     if std::env::var_os("SHELL_RULES").is_some() { eprintln!("{rules}\n{line}"); }
-    let ran = command::run(&mut c, LONGEST, MOST, stop).map_err(|e| e.to_string());
+    let limit = if crate::engine::shell::searches_home(&job.line, &home) { Duration::from_secs(5) } else { LONGEST };
+    let ran = command::run(&mut c, limit, MOST, stop).map_err(|e| e.to_string());
     let _ = std::fs::remove_dir_all(&scratch);
-    ran
+    let ran = ran?;
+    if ran.code == Some(0) {
+        if let Some(script) = job.line.strip_prefix("osascript -e ").map(|s| s.trim_matches(['\'','"'])).filter(|s| s.starts_with("set volume ")) {
+            let read = run(&Job { line:"osascript -e 'get volume settings'".into(), ..job },home.as_path(),stop)?;
+            if read.code != Some(0) || !volume_matches(script,&String::from_utf8_lossy(&read.out)) {
+                return Err("Could not confirm the output volume.".into());
+            }
+            return Ok(read);
+        }
+    }
+    Ok(ran)
+}
+
+fn volume_matches(script: &str, read: &str) -> bool {
+    let has = |field: &str| read.split(',').any(|s| s.trim() == field);
+    if let Some(v) = script.strip_prefix("set volume output volume ") {
+        let Some(n) = v.split_whitespace().next().and_then(|s| s.parse::<u8>().ok()) else { return false };
+        if !has(&format!("output volume:{n}")) { return false; }
+    }
+    if script.ends_with("with output muted") { has("output muted:true") }
+    else if script.ends_with("without output muted") { has("output muted:false") }
+    else { script.starts_with("set volume output volume ") }
+}
+
+#[test]
+fn volume_readback() {
+    let read = "output volume:30, output muted:false";
+    assert!(volume_matches("set volume output volume 30",read));
+    assert!(!volume_matches("set volume output volume 3",read));
+    assert!(!volume_matches("set volume with output muted",read));
 }
 
 #[cfg(test)]
@@ -111,7 +143,7 @@ mod tests {
         fn run(&self, line: &str, read: &[&str], take: &[&str], change: &[&str]) -> (String, String, Option<i32>) {
             let all = |l: &[&str]| l.iter().map(|p| self.at(p)).collect::<Vec<_>>();
             let programs = crate::engine::shell::plan(line).map(|p| if p.unknown.is_some() { vec![] } else { p.programs }).unwrap_or_else(|_| vec!["true".into()]);
-            let job = Job { line: line.into(), programs, read: all(read), take: all(take), change: all(change), trash: false };
+            let job = Job { line: line.into(), programs, read: all(read), take: all(take), change: all(change), review: Default::default(), trash: false };
             let ran = run(&job, &self.0, &|| false).unwrap();
             (String::from_utf8_lossy(&ran.out).trim().into(), String::from_utf8_lossy(&ran.err).trim().into(), ran.code)
         }

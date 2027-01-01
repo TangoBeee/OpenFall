@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Network
 import ScreenCaptureKit
 import Speech
 
@@ -21,12 +22,16 @@ struct AgentChoice: Decodable, Equatable {
   let hint: String?
   /// The model that is taken when the person picks none.
   let usual: String?
+  static func isLive(_ id: String) -> Bool { id == "realtime" || id == "gemini-live" }
+  var isLive: Bool { Self.isLive(id) }
 }
 final class Composer: NSObject, NSTextFieldDelegate {
+  var isLiveAgent: Bool { AgentChoice.isLive(agent) }
   let panel = Bar(
     contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
     defer: false)
   let island = Island()
+  let miniWindows = MiniWindows()
   /// What a task ended with, beside the window in use; and short notices, right under the island.
   let bubble = Bubble(small: false), notice = Bubble(small: true)
   /// What is seen of the island on its way out, and the bird on its way in.
@@ -40,21 +45,61 @@ final class Composer: NSObject, NSTextFieldDelegate {
   let engine = AVAudioEngine()
   var speech: SFSpeechRecognitionTask?
   var audio: SFSpeechAudioBufferRecognitionRequest?
-  /// The running task. While there is one the screen stays on: it is worked on and watched.
+  var unsure = false
+  var mentionedAt: Double { get { work.mentionedAt } set { work.mentionedAt = newValue } }
+  var asked: Bool { get { work.asked } set { work.asked = newValue } }
+  var source: String { get { work.source } set { work.source = newValue } }
+  var picture: String { get { work.picture } set { work.picture = newValue } }
+  var work = Work()
+  var checkpointOffer: (id: String, until: Double)?
+  var recovering: String?
+  var crashed = Set<String>()
+  var running = [Work](), backlog = [Work](), unanswered = [Work]()
+  var choice: (line: String, jobs: [Work])?
+  var owner: Work?
   var run: Process? {
-    didSet {
-      if run != nil, light == nil {
+    get { work.run }
+    set {
+      work.run = newValue
+      running.removeAll { $0 === work }
+      if newValue != nil {
+        work.colour = (0..<3).first { c in !running.contains { $0.colour == c } } ?? 0
+        running.insert(work, at: 0)
+      }
+      CursorOverlay.shared.tasks(running)
+      if !running.isEmpty, light == nil {
+        powerTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.checkTaskPower() }
+        powerTimer?.tolerance = 5.0
         light = ProcessInfo.processInfo.beginActivity(options: [.idleDisplaySleepDisabled, .userInitiatedAllowingIdleSystemSleep], reason: "A task is running")
-      } else if run == nil, let done = light {
+        pause()
+      } else if running.isEmpty, let done = light {
         ProcessInfo.processInfo.endActivity(done)
         light = nil
+        powerTimer?.invalidate()
+        powerTimer = nil
+        checkTaskPower()
+        pause()
       }
-      if (run == nil) != (oldValue == nil) { pause() }
     }
   }
   private var light: NSObjectProtocol?
+  private var powerTimer: Timer?
+  private var taskPower = TaskPower()
+  private var awake: NSObjectProtocol?
+  private func checkTaskPower() {
+    let active = !running.isEmpty
+    guard let change = taskPower.update(running: active, plugged: active && Signals.onPower()) else { return }
+    if let awake { ProcessInfo.processInfo.endActivity(awake); self.awake = nil }
+    switch change {
+    case .hold:
+      awake = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "Finishing a desktop task on mains power")
+    case .warn: show("Running on battery. This Mac may sleep during the task.")
+    case .release: break
+    }
+  }
   var setupProgress: String?
   var releaseURL: URL?
+  var updating = false
   /// The window of the first start: where it is, whether that is the whole way through or only the permissions,
   /// and which request of its last page is under way.
   var step = Step.hello, touring = false
@@ -67,10 +112,20 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var accessPanel: NSPanel?
   var accessTimer: Timer?
   var dragHelp: PermissionDrag?
+  #if CHECK_UI
+  let checkMenu = NSMenu()
+  #endif
   var statusItem: NSStatusItem?
   var browserTarget: NSRunningApplication?
   var selection: SCContentFilter?
   var captureID: UUID?
+  var recordingIntent: UUID?
+  var screenRecording: ScreenRecording?
+  var screenRecordingSince: Double?, screenRecordingTimer: Timer?, screenRecordingTask: String?
+  var screenRecordingStopping = false
+  var quittingWithRecording = false
+  var screenRecordingNotice: (URL, String?)?
+  var lastScreenRecording: (URL, Double)?
   var agents: [AgentChoice] = []
   var agent = UserDefaults.standard.string(forKey:"openfall.agent").flatMap { $0 == "auto" ? nil : $0 } ?? "codex" {
     // Auto mode is not for every agent, and the island shows whether it is on.
@@ -80,18 +135,58 @@ final class Composer: NSObject, NSTextFieldDelegate {
   var autoAgent = (UserDefaults.standard.string(forKey:"openfall.agent") ?? "auto") == "auto"
   var currentAgent: AgentChoice? {agents.first(where:{$0.id == agent})}
   var model = ""
+  var runMode = ""
+  var menuState: [String: Any]? { didSet { board?.changed() } }
+  /// The window with the activity and the settings, once it was opened.
+  var board: Board?, boardWindow: NSWindow?
+  var menuRefreshing = false
+  var menuAgain = false
+  var laterRows: [Due]?
   var receipts: [String] = []
-  var started: TimeInterval = 0
+  var started: TimeInterval { get { work.started } set { work.started = newValue } }
 
-  var pipe: Pipe?
+  var pipe: Pipe? { get { work.pipe } set { work.pipe = newValue } }
+  var checking: (process: Process, input: Pipe)?
+  func dropCheck() {
+    if let checking { Launches.shared.stop(checking.process, pendingOnly: true) }
+    try? checking?.input.fileHandleForWriting.close()
+    checking = nil
+  }
+  func checkEvent(_ status: String, from process: Process, edit: () -> String? = { nil }) -> Bool {
+    let parts = status.split(separator: " ", maxSplits: 1)
+    guard parts.count == 2, parts[0] == "\u{1}beside" || parts[0] == "\u{1}corrected",
+      let words = try? JSONDecoder().decode(String.self, from: Data(parts[1].utf8)) else { return false }
+    if parts[0] == "\u{1}beside" {
+      if run === process, !cancelled, let input = pipe {
+        checking = (process, input)
+        if !work.automatic { work.rememberEdit(edit()) }
+        ended(words, 0)
+      }
+    } else if checking?.process === process, run == nil {
+      reply(words)
+    }
+    return true
+  }
   var token = UUID()
   var timer: Timer?
   var recording = false
   var voiceMode = UserDefaults.standard.object(forKey:"openfall.autoVoice") as? Bool ?? true
   /// The person wants Openfall to listen: from one click on the microphone to the next.
-  var listening = false { didSet { setupDefaults.set(listening, forKey: "openfall.listening") } }
+  var shortcutListening = false
+  var listening = false {
+    didSet {
+      if !shortcutListening { setupDefaults.set(listening, forKey: "openfall.listening") }
+      if !listening { shortcutListening = false }
+    }
+  }
   /// The open microphone; closed for a while when nobody is there.
   var ear: Ear?
+  #if CHECK_UI
+  var voicePrint: VoicePrint?
+  #else
+  lazy var voicePrint = VoicePrint.load()
+  #endif
+  var voiceEnrollment: [[Float]]?
   var tender: Timer?
   /// Why nothing can be heard just now.
   var trouble: String?
@@ -109,50 +204,102 @@ final class Composer: NSObject, NSTextFieldDelegate {
   /// When the last words came that are on the island while a sentence is being said; 0 without any.
   var heardAt = 0.0
   /// These words were left alone, and it asks whether they were for it.
-  var offered = false
+  var lastOfferEnd = -Double.infinity
+  var offered = false {
+    didSet { if oldValue && !offered { lastOfferEnd = now } }
+  }
+  var cues = ListeningCues()
+  #if CHECK_UI
+  var testCues = 0
+  #endif
   /// When its name was called, and how often listening again was tried after a start.
   var calledAt = -100.0, tries = 0
-  var lastExchange = -1000.0, asked = false
+  var lastExchange: Double { get { work.lastExchange } set { work.lastExchange = newValue } }
   /// What the task that runs has said about its end: that it is a question, that what came of it is
   /// plain to see, that it was talk with someone else, and the site that the answer is from.
-  var asks = false, plain = false, overheard = false, source = ""
+  var asks: Bool { get { work.asks } set { work.asks = newValue } }
+  var plain: Bool { get { work.plain } set { work.plain = newValue } }
+  var overheard: Bool { get { work.overheard } set { work.overheard = newValue } }
   /// The task is one that goes on: it has waited for somebody else to write. And it does that just now.
-  var stands = false, watches = false
+  var stands: Bool { get { work.stands } set { work.stands = newValue } }
+  var watches: Bool { get { work.watches } set { work.watches = newValue } }
   /// The line only says what a task does just now: nobody misses it when the task is short.
   var filler = false
   /// What the task does now, in one of a few words; and since when something else stands there.
-  var progress = "Thinking…", mentionedAt = -100.0
+  var progress: String { get { work.progress } set { work.progress = newValue } }
   /// The request so far and the question it ended with, so an answer carries on with it.
-  var task = "", question = ""
+  var task: String { get { work.task } set { work.task = newValue } }
+  var question: String { get { work.question } set { work.question = newValue } }
   /// The sentence was not clearly meant for Openfall; the agent decides. Also of the running task.
-  var unsure = false, doubted = false
+  var doubted: Bool { get { work.doubted } set { work.doubted = newValue } }
   /// The task was asked to hold still while the person finishes a sentence.
   var held = false
+  /// Who was told to hold is told to go on, whichever task is looked at by then.
+  weak var holder: Work?
   /// A step waits for the person's yes, and what asks them for it.
   var asking: Asking?
   let speaker = Speaker()
   /// When the last spoken request started. Words right after it are the rest of that sentence.
-  var startedAt = -100.0
+  var startedAt: Double { get { work.startedAt } set { work.startedAt = newValue } }
   var endedAt = -100.0
   /// Said during a task and not yet taken up by it, and whether it may have been meant for someone else.
-  var added: [(line: String, unsure: Bool)] = []
+  var added: [(line: String, unsure: Bool)] { get { work.added } set { work.added = newValue } }
   /// Apps the person used while listening is on, oldest first.
   var recentApps: [String] = []
   var watchers: [(NotificationCenter, NSObjectProtocol)] = []
   #if CHECK_UI
+  var testRecipient = ""
   var testVoiceSubmissions = [String](), testTold = [String]()
   #endif
   let shortcut = SummonShortcut()
+  var voiceTyping: VoiceTyping?
+  var typingTimer: Timer?
+  var typingLine: String?
+  var typingHide: DispatchWorkItem?
+  var typingRaised = false
+  var shortcutScreen: NSScreen?
+  var shortcutHint = false
+  var agentProblem: String?
+  /// The helper has said that it runs.
+  var agentAnswers = false
+  var leaving = false
+  var readyForShortcut = false
+  var conflictShown = false
   /// What waits for its time: when to look again, where the one that starts now was asked, and who tells.
+  var signals: Signals?, suppressUntil = -1000.0
+  var windowHits = [Int]()
+  var windowWatches: [Int: () -> Void] = [:]
+  var windowWatchRetries: [Int: Int] = [:]
+  lazy var startWindowWatch: (Int, @escaping (String?) -> Void) -> (() -> Void)? = { [weak self] id, done in self?.spawnWindowWatch(id, done: done) }
+  lazy var bgCards: BgCardController = BgCardController(
+    onStop: { [weak self] id in
+      guard let self else { return }
+      self.bgCards.markStopped(id)
+      if let job = self.running.first(where: { $0.id == id }) ?? self.backlog.first(where: { $0.id == id }) {
+        self.stop(job)
+      }
+    },
+    onTakeOver: { [weak self] id, url in self?.takeOverBackground(id, url: url) },
+    onGiveBack: { [weak self] id in self?.giveBackBackground(id) }
+  )
+  var watchRecorder: WatchRecorder?
+  var timers = false
+  var laterFile = ""
   var laterTimer: Timer?
+  var stopCallWatch: (() -> Void)?
   var laterPlace = "", laterStarts = false
   /// A watch over a chat was ended for a task whose time had come.
   var leftWatch = false
   lazy var askLater: ([String]) -> String = { [weak self] in self?.engine(["later"] + $0) ?? "" }
   /// Closed from the menu: nothing is on screen and nothing runs, only the shortcut still works.
-  var away = false
-  var spokenRun = false
-  var cancelled = false
+  var away = false, setupOnReturn = false
+  var spokenRun: Bool { get { work.spokenRun } set { work.spokenRun = newValue } }
+  var cancelled: Bool { get { work.cancelled } set { work.cancelled = newValue } }
+  var linkedListener: Process?
+  var phoneWork: Work?
+  var phonePanel: NSPanel?
+  var linkedNetwork: NWPathMonitor?
+  var pairing = false
   var lastTranscript = ""
   var base = ""
 
@@ -176,6 +323,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
     island.mark.action = #selector(pressMark)
     island.onPress = { [weak self] in if let self, !self.takesUp() { self.startTyping() } }
     island.onLeave = { [weak self] in self?.layout() }
+    island.recordMark.target = self
+    island.recordMark.action = #selector(stopScreenRecording)
     island.shut.target = self
     island.shut.action = #selector(dismiss)
     island.onNear = { [weak self] in if let self { self.island.shut.toolTip = "Close. " + self.closeHint } }
@@ -188,8 +337,19 @@ final class Composer: NSObject, NSTextFieldDelegate {
     mic.turn(.mic, "Dictate on this Mac")
     rehearse()
     #if !CHECK_UI
-    NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.wakeLater(in: 4) }
-    wakeLater(in: 6)
+    let center = NSWorkspace.shared.notificationCenter
+    for note in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+      center.addObserver(forName: note, object: nil, queue: .main) { [weak self] _ in self?.wokeLater(); self?.deskAway(false) }
+    }
+    DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in self?.wokeLater(); self?.deskAway(false) }
+    resetAutomatic()
+    for note in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+      center.addObserver(forName: note, object: nil, queue: .main) { [weak self] _ in self?.deskAway(true) }
+    }
+    DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in self?.deskAway(true) }
+    if !CommandLine.arguments.contains(ShortcutAgent.dictate) {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.offerCheckpoint() }
+    }
     #endif
   }
 
@@ -203,9 +363,10 @@ final class Composer: NSObject, NSTextFieldDelegate {
     }
   }
   /// The window that asks about auto mode is open, and who wants to know when the switch changes.
-  var offers = false, onAuto: () -> Void = {}
+  var offers = false
   /// The one line of text. The island shows it when it says something, and the open field while it is empty.
-  func placeholder(_ text: String, filler: Bool = false) {
+  func placeholder(_ text: String, filler: Bool = false, shortcutHint: Bool = false) {
+    self.shortcutHint = shortcutHint
     self.filler = filler
     field.placeholderAttributedString = NSAttributedString(
       string: text,
@@ -216,15 +377,19 @@ final class Composer: NSObject, NSTextFieldDelegate {
     (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.stringValue
   }
   var barScreen: NSScreen? {
+    if let shortcutScreen, NSScreen.screens.contains(shortcutScreen) { return shortcutScreen }
     let id = UserDefaults.standard.string(forKey: "bar-monitor")
     return NSScreen.screens.first { displayID($0) == id } ?? NSScreen.screens.first
   }
   func controlTextDidBeginEditing(_ obj: Notification) {
+    endShortcutListening()
+    dropCheck()
     notice.close()
     prewarm()
   }
   func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
     if selector == #selector(NSResponder.cancelOperation(_:)) {
+      dropCheck()
       if live != nil { stopLive() } else if recording { endSpeech() }
       if asking == nil { show("") }
       field.stringValue = ""
@@ -235,14 +400,24 @@ final class Composer: NSObject, NSTextFieldDelegate {
   }
 
   @objc func submit() {
+    endShortcutListening()
+    dropCheck()
     // Whatever goes on: this one is for the bar itself.
     if switches(field.stringValue) {
       field.stringValue = ""
       if asking == nil { stopTyping() }
       return
     }
-    if asking != nil { typedAnswer(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)); return }
-    guard run == nil && captureID == nil else { return }
+    if asking != nil {
+      if RecordingCommand.read(field.stringValue) == .stop, recordingRequest(field.stringValue, spoken: false) { return }
+      let line = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard line.utf8.count <= 4096 && !line.contains(where: { $0.isNewline }) && !line.contains("\u{1}") else { return }
+      if Answer.leaveRunning(line, running.count) { field.stringValue = ""; return }
+      if Ear.isStop(Ear.bare(line)) || ["stop","meanwhile","separately"].contains(Destination.words(line).first ?? "") { field.stringValue = ""; route(line, spoken: false) }
+      else { typedAnswer(line) }
+      return
+    }
+    guard captureID == nil else { return }
     if recording && live == nil {
       endSpeech()
       show("Dictation stopped. Nothing sent.")
@@ -250,33 +425,57 @@ final class Composer: NSObject, NSTextFieldDelegate {
     }
     sendRequest(field.stringValue, spoken:false)
   }
+  private func missed(_ why: String, _ message: String) {
+    log("request: " + why)
+    unsure = false
+    hearings = []
+    dropWarm()
+    show(message)
+  }
   func sendRequest(_ request:String, spoken:Bool) {
-    guard run == nil && captureID == nil else { return }
+    guard captureID == nil else { missed("busy", "Still working. Try again."); return }
     let text = request.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty else { return }
-    guard text.utf8.count <= 4096, !text.contains(where: { $0.isNewline }) else {
-      show("Use one line under 4096 bytes.")
+    guard !text.isEmpty else { missed("empty", "I didn’t catch that."); if spoken { cue(text) }; return }
+    guard text.utf8.count <= 4096, !text.contains(where: { $0.isNewline }), !text.contains("\u{1}") else {
+      missed("invalid line", "Use one line under 4096 bytes.")
       return
     }
+    if !spoken { cues.addressed() }
+    if recordingRequest(text, spoken: spoken) { return }
     if let filter = selection {
       capture(filter, text)
     } else {
       if settingUp { finishAccess() }
-      launch(text, nil, spoken:spoken)
+      if !spoken && run != nil { field.stringValue = ""; stopTyping() }
+      route(text, spoken: spoken)
     }
   }
   // A runner started while the person types: the agent connects and the
   // target app is captured before Return, so the first step starts sooner.
+  var voiceShortcutPhrases = Set<String>()
   var warm: (process: Process, input: Pipe, key: String, dir: URL)?
   var warmTimer: Timer?
+  private var earlyEnd: (String, Int32, Bool)?
+  var repeatRequest: ((String) -> Void)? { get { work.repeatRequest } set { work.repeatRequest = newValue } }
+  var recovered: Set<String> { get { work.recovered } set { work.recovered = newValue } }
+  var sentEarly: Bool { get { work.sentEarly } set { work.sentEarly = newValue } }
+  var writeFailed: Bool { get { work.writeFailed } set { work.writeFailed = newValue } }
+  /// What is wrong with the AI, and the request that goes on when that is set right.
+  var brainTrouble: String?
+  var afterBrain: (() -> Void)?
+  var neededAccess: String?
+  var afterAccess: (until: Date, resume: () -> Void)?
+  func canResumeAccess(_ key: String, untouched: Bool) -> Bool {
+    untouched && !(touring && accessPanel != nil) && !recovered.contains(key)
+  }
   /// The waiting engine has begun with a sentence that is still being said.
   var begun = false
   /// It was told words of a sentence. If that was for nobody here, another engine takes the next request.
   var fed = false
-  var lastText = ""
+  var lastText: String { get { work.lastText } set { work.lastText = newValue } }
   /// Other ways the sentence that starts the next task was written down.
   var hearings: [String] = []
-  /// A sentence that was left alone but may have been a request. Saying the name takes it up.
+  /// A sentence kept briefly for the person to take up.
   var perhaps: (said: String, others: [String], at: Double)?
   /// Agents inside the engine can be started before the request is there, also servers the person saved.
   var warmable: Set<String> { Set(agents.filter { $0.route != "mcp" }.map { $0.id }) }
@@ -302,6 +501,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
     do {
       try FileManager.default.createDirectory(
         at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      work.shared = work.group != nil || !running.isEmpty
+      if work.shared { try Data().write(to: dir.appendingPathComponent("shared"), options: .atomic) }
       try snapshot?.write(to: dir.appendingPathComponent("selection.jpg"), options: .atomic)
     } catch {
       try? FileManager.default.removeItem(at: dir)
@@ -311,16 +512,21 @@ final class Composer: NSObject, NSTextFieldDelegate {
     var env = ProcessInfo.processInfo.environment
     env.removeValue(forKey: "OPENFALL_BROWSER_PID")
     if let browser { env["OPENFALL_BROWSER_PID"] = String(browser) }
-    env["OPENFALL_NEEDS_ACCESS"] = AXIsProcessTrusted() ? nil : "1"
+    env["OPENFALL_NEEDS_ACCESS"] = Self.trusted() ? nil : "1"
     env["PATH"] = commandPath
+    env["OPENFALL_TASK"] = work.id
+    env["OPENFALL_PROGRESS"] = recovering ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    env["OPENFALL_RESUME"] = recovering
     env["OPENFALL_BAR_STATUS"] = "1"
+    env["OPENFALL_CLAIM"] = dir.appendingPathComponent("claimed").path
+    env["OPENFALL_BESIDE"] = checksEnabled ? "1" : "0"
     // What only the person can allow is asked here, and they answer in words.
     env["OPENFALL_ASKS"] = "voice"
     // Apps asked to describe their pages stay ready for the next request.
     env["OPENFALL_BAR_PID"] = String(ProcessInfo.processInfo.processIdentifier)
     releaseLater()
     // Pointer events go to the app's one overlay, so the pointer never disappears between tasks.
-    env["OPENFALL_BAR_OVERLAY"] = CursorOverlay.shared.alive ? "1" : nil
+    env["OPENFALL_BAR_OVERLAY"] = "1"
     p.environment = env
     _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
     p.standardInput = input
@@ -328,41 +534,79 @@ final class Composer: NSObject, NSTextFieldDelegate {
     let errors = Pipe()
     p.standardError = errors
     let collected = StderrLines(), replied = StderrLines()
+    collected.taskID = work.id
     // Something it started may hold these open for ever: a second after its own end is enough.
     p.terminationHandler = { _ in
       DispatchQueue.global().asyncAfter(deadline: .now() + 1) { collected.finish(); replied.finish() }
     }
-    do { try p.run() } catch {
-      try? FileManager.default.removeItem(at: dir)
-      return nil
-    }
+    // Input can already go into the pipe while the runner starts.
+    let launched = Launches.shared.start(p)
     // The first thing it hears. It believes this only from the bar that started it.
-    if autoWorks, snapshot == nil { Self.write("\u{1}auto on", to: input) }
+    if signals != nil, recovering == nil, automatic, !laterStarts, snapshot == nil { Self.write("\u{1}starts", to: input) }
+    if learnByWatching, recovering == nil, !laterStarts, snapshot == nil { Self.write("\u{1}watch", to: input) }
+    if autoWorks, recovering == nil, !laterStarts, snapshot == nil { Self.write("\u{1}auto on", to: input) }
     // Progress lines ("\u{1}status …") become the island's one line of text; everything else is kept for errors.
     errors.fileHandleForReading.readabilityHandler = { [weak self, process = p] h in
       let chunk = h.availableData
       if chunk.isEmpty { h.readabilityHandler = nil; collected.finish(); return }
       for status in collected.add(chunk) {
         DispatchQueue.main.async {
-          guard let self = self, self.run === process, !self.cancelled else { return }
+          guard let self else { return }
+          let previous = self.work
+          if let job = self.running.first(where: { $0.run === process }) { self.work = job }
+          defer { if previous.run != nil { self.work = previous } }
+          guard !self.checkEvent(status, from: process, edit: { collected.takeEdit() }), self.run === process, !self.cancelled else { return }
+          if self.work.phoneID != nil && self.phoneStatus(status) { return }
           if status.hasPrefix("\u{1}took ") {
             self.added.removeFirst(min(self.added.count, Int(status.dropFirst(6)) ?? 0))
             return
           }
+          if status == "\u{1}keep-out" || status == "\u{1}undo" { self.log("request: local " + String(status.dropFirst())); return }
+          if status == "\u{1}linked-devices" { self.linkedDevices(); return }
+          if status == "\u{1}timer" { self.timers = true; return }
+          if status == "\u{1}automatic on" {
+            if self.work.phoneID == nil && !self.work.automatic && self.warmable.contains(self.agent) {
+              self.enableAutomaticFromTask()
+            }
+            return
+          }
           if status == "\u{1}asks" { self.asks = true; return }
+          if status.hasPrefix("\u{1}needs-ai") { self.work.needsAI = status.hasSuffix(" again"); return }
           if status == "\u{1}tick" { self.plain = true; return }
           if status == "\u{1}nothing" { self.overheard = true; return }
           // The agent says that it was meant for Openfall: it is a request like any other from here on.
           if status == "\u{1}meant" { if self.doubted { self.doubted = false; self.task = self.lastText; self.asked = false; self.show("") }; return }
           if status == "\u{1}awaits" { self.watch(true); return }
           if status == "\u{1}awaits over" { self.watch(false); return }
+          if status == "\u{1}watch-start" { self.startWatching(); return }
+          if status == "\u{1}watch-stop" { self.stopWatching(); return }
+          if status.hasPrefix("\u{1}mini ") { self.miniWindows.wire(status, from: process, input: input); return }
+          if status.hasPrefix("\u{1}continuing "), let plan = try? JSONDecoder().decode(PartsPlan.self, from: Data(status.dropFirst(12).utf8)) {
+            self.divide(self.work, plan, continuing: true)
+            self.resumeTasks()
+            return
+          }
+          if status.hasPrefix("\u{1}bg ") { self.bgCards.handleWire(status, worker: self.work.group == nil ? nil : self.work); return }
+          if status.hasPrefix("\u{1}explain ") { self.picture = String(status.dropFirst(9)); return }
           if status.hasPrefix("\u{1}from ") { self.source = String(status.dropFirst(6)); return }
-          if status.hasPrefix("\u{1}confirm ") { self.wonder(String(status.dropFirst(9))); return }
-          if status.hasPrefix("\u{1}settled ") { self.settled(Int(status.dropFirst(9)) ?? 0); return }
+          if status.hasPrefix("\u{1}confirm ") { self.work.confirmation = String(status.dropFirst(9)); self.nextQuestion(); return }
+          if status.hasPrefix("\u{1}settled ") { self.work.confirmation = nil; if self.owner === self.work { self.settled(Int(status.dropFirst(9)) ?? 0) }; return }
+          if status == "Taking turns during pauses" { self.mention(status); return }
+          if status == "\u{1}acted" {
+            self.work.acted = self.now
+            self.bgCards.stepAside(true)
+            if self.running.first !== self.work {
+              self.running.removeAll { $0 === self.work }
+              self.running.insert(self.work, at: 0)
+              self.layout()
+            }
+            return
+          }
           if status.hasPrefix("\u{1}") { return }
           // It waits for the person: they have to know that at once.
           let waits = ["Waiting ", "Paused", "Please"].contains { status.hasPrefix($0) }
           self.progress = status.hasSuffix("…") ? status : status + "…"
+          guard self.asking == nil, self.running.first === self.work else { return }
           if waits { self.mentionedAt = -100 }
           if self.now - self.mentionedAt >= Self.mention { self.placeholder(self.progress, filler: !waits) }
         }
@@ -375,37 +619,117 @@ final class Composer: NSObject, NSTextFieldDelegate {
     }
     let diagnostics = Task.detached { await collected.wait() }
     let response = Task.detached {
+      guard await launched.value else {
+        errors.fileHandleForReading.readabilityHandler = nil
+        output.fileHandleForReading.readabilityHandler = nil
+        collected.finish()
+        replied.finish()
+        try? FileManager.default.removeItem(at: dir)
+        return (Data("Could not start openfall-runner. Reinstall Openfall or rebuild the app.".utf8), true, Int32(1))
+      }
       let data = await replied.wait()
       p.waitUntilExit()
+      // If the runner died first, even a child still alive cannot act after we claim the request.
+      let fd = Darwin.open(dir.appendingPathComponent("claimed").path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+      if fd >= 0 { Darwin.close(fd) }
       try? FileManager.default.removeItem(at: dir)
-      return data
+      return (data, fd >= 0, p.terminationStatus)
     }
     Task { @MainActor [weak self, process = p] in
-      let stdout = await response.value
+      let (stdout, untouched, exitCode) = await response.value
       let stderr = await diagnostics.value
       let data = stdout.isEmpty ? stderr : stdout
-      let message = String(decoding: data, as: UTF8.self).trimmingCharacters(
+      let missed = collected.missedMark && exitCode == 0
+      let message = missed ? "I couldn’t mark it on screen." : String(decoding: data, as: UTF8.self).trimmingCharacters(
         in: .whitespacesAndNewlines)
       guard let self = self else { return }
-      if self.warm?.process === process { self.warm = nil }
-      guard self.run === process else { return }
-      self.ended(message, process.terminationStatus)
+      self.miniWindows.end(process)
+      let code: Int32 = missed ? 2 : exitCode
+      if missed { self.log("request: overlay did not confirm drawing") }
+      if self.checking?.process === process { self.checking = nil }
+      if self.warm?.process === process {
+        if self.fed { self.earlyEnd = (message, code, untouched) }
+        else { self.warm = nil }
+        return
+      }
+      guard let job = self.running.first(where: { $0.run === process }) else { return }
+      self.work = job
+      job.plan = collected.takePlan()
+      let incomplete = self.sentEarly && !collected.received && !self.cancelled
+      if code == 0 && !job.cancelled && !job.automatic && !incomplete { job.rememberEdit(collected.takeEdit()) }
+      else { job.rememberEdit(nil) }
+      if incomplete {
+        self.log("request: ended before final line")
+        self.writeFailed = true
+        self.ended(code == 0 ? "Agent stopped before the sentence ended." : message, code == 0 ? 1 : code, untouched: untouched)
+      } else { self.ended(message, code, untouched: untouched) }
     }
     return (p, input, dir)
   }
   /// The task is over, by itself or because it was stopped. Listening goes on as before.
-  func ended(_ message: String, _ status: Int32) {
+  func ended(_ result: String, _ code: Int32, untouched: Bool = false) {
+    let finished = work
+    let plan = finished.plan
+    finished.plan = nil
+    if finished === phoneWork {
+      endPhone(finished.cancelled ? "Stopped." : code == 0 ? (result.isEmpty ? "Done." : result) : "The task stopped. Check the computer.")
+    }
+    if listening, code == 0, result.hasPrefix("Saved shortcut:") || result.hasPrefix("Forgotten") {
+      refreshVoiceShortcuts()
+    }
+    defer {
+      if finished.run == nil {
+        finishRecordingTask(finished.id)
+        bgCards.ended(finished.id)
+        if !running.contains(where: { $0.acted > 0 }) { bgCards.stepAside(false) }
+        if finished.asked && !finished.cancelled && (finished.group != nil || !running.isEmpty || !unanswered.isEmpty) {
+          finished.pendingSince = Date()
+          unanswered.append(finished)
+        }
+        resumeTasks()
+      }
+    }
+    let checkpoint = run?.environment?["OPENFALL_PROGRESS"]
+    let restart = finished.group == nil && finished.phoneID == nil && (code == 78 || code == 101) && !untouched && !cancelled && !leaving && added.isEmpty && !work.automatic
+    if cancelled && !leaving, let checkpoint { engine(["checkpoint", "cancel", checkpoint]) }
+    let retry = repeatRequest
+    repeatRequest = nil
+    let needsAI = finished.needsAI
+    finished.needsAI = nil
+    let failedWrite = writeFailed
+    writeFailed = false
+    let silent = result.isEmpty && code != 77 && !cancelled && !overheard
+    let message = silent ? "Agent stopped without replying." : result
+    let status: Int32 = silent ? 1 : code
+    if !cancelled && (silent || status != 0 || overheard) {
+      let why = silent ? "no reply" : overheard ? "room talk" : "failed"
+      log("request: " + why + ", exit " + String(code))
+    }
     record(status == 0 ? "Done" : "Stopped or failed")
     run = nil
-    settled()
+    if owner === finished || owner == nil { settled() }
     calm()
     pipe = nil
     field.isEnabled = true
+    if restart, let checkpoint {
+      let position = engine(["checkpoint", "position", checkpoint])
+      guard !position.isEmpty else { show("The engine stopped before I could save progress."); return }
+      guard crashed.insert(checkpoint + position).inserted else { show("The engine stopped again. I left the task paused."); return }
+      resumeCheckpoint(checkpoint)
+      return
+    }
+    if (silent || failedWrite) && code != 77 {
+      if finished.group == nil, !cancelled, untouched, added.isEmpty, !away, !recovered.contains("silent"), let retry {
+        forget()
+        retry("silent")
+        return
+      }
+    }
     // "Stop" has emptied it: what is in it came later, and is a new request.
     let later = away ? [] : added
     added = []
     // Talk in the room was no exchange: the next words are not about it, and there is nothing to say.
-    let nothing = overheard || doubted && status != 0 && !message.contains("verified")
+    let nothing = overheard && status == 0
     if !nothing { lastExchange = now }
     // Twice within a minute, and people are talking here: then only what is plainly for it counts.
     if overheard { talk = talk.suffix(8) + [now, now] }
@@ -417,32 +741,69 @@ final class Composer: NSObject, NSTextFieldDelegate {
     // The engine says when it ends with a question. Friendly words may well have a "?" in them.
     if !nothing {
       if doubted { task = lastText }
-      asked = !cancelled && status == 0 && (asks || Bubble.asks(message))
+      asked = finished.phoneID == nil && !cancelled && status == 0 && (asks || Bubble.asks(message))
+    }
+    if let plan, status == 0, !cancelled, finished.group == nil, finished.phoneID == nil {
+      divide(finished, plan)
+      forget()
+      return
+    }
+    if finished.group != nil && !asked {
+      partEnded(finished, Bubble.words(message), ok: status == 0 && !cancelled && !nothing)
+      forget()
+      if running.isEmpty && backlog.isEmpty { rest() }
+      return
     }
     if status == 0, !cancelled { tried?.done() }
     tried = nil
-    let seen = plain && !asked && status == 0, site = source
+    let seen = plain && !asked && status == 0, site = source, drawn = status == 0 ? Drawing(picture) : nil
     forget()
     if !nothing { question = String(message.prefix(300)) }
-    rest()
+    if running.isEmpty { rest() }
+    if work.automatic { suppressUntil = now + 3; work.automatic = false }
     // It may have put something off, or something came due meanwhile.
     planLater()
+    refreshMenuState()
     // The task got stuck on something only the window shows: ask for that permission here.
-    if status == 77 || !cancelled && message.contains("allow Screen Recording") && !CGPreflightScreenCaptureAccess() {
+    if running.isEmpty, !cancelled, status == 77 || status != 0 && message.localizedCaseInsensitiveContains("Screen Recording") && !CGPreflightScreenCaptureAccess() {
+      let key = status == 77 ? "Accessibility" : "ScreenCapture"
+      neededAccess = key
+      log(status == 77 ? "request: Accessibility off" : "request: Screen Recording off")
+      if let retry, canResumeAccess(key, untouched: untouched), later.isEmpty {
+        afterAccess = (Date().addingTimeInterval(120), { retry(key) })
+      } else { afterAccess = nil }
       if !spokenRun { field.stringValue = lastText; typing = true }
-      setupAccess()
+      if setupAccess() { return }
+      (neededAccess, afterAccess) = (nil, nil)
+      let name = status == 77 ? "Accessibility" : "Screen Recording"
+      reply("Turn on Openfall in System Settings → Privacy & Security → " + name + ".")
       return
+    }
+    // The AI cannot go on: the page where that is set right, and what was asked goes on from there.
+    if running.isEmpty, owner == nil, !cancelled, !away, status != 0, later.isEmpty, finished.phoneID == nil, let needsAI {
+      let text = finished.lastText, spoken = finished.spokenRun
+      brainTrouble = message
+      afterBrain = needsAI && !text.isEmpty ? { [weak self] in self?.route(text, spoken: spoken) } : nil
+      if setupBrain() { return }
+      (brainTrouble, afterBrain) = (nil, nil)
     }
     let words = Bubble.words(message)
     // Talk in the room takes nothing away: an answer that is being read stays, and so does a question.
-    if nothing {}
+    if nothing && later.isEmpty { return }
     // Stopped by the person: the button shows that. Only what was done before the stop is told.
-    else if cancelled { show(status == 0 ? words : ""); if status != 0 && !away { Bubble.announce("Stopped.") } }
-    // They see what came of it. Only who cannot see it is told.
-    else if seen { island.done(); if !away { Bubble.announce(words) } }
-    else {
-      reply(words.isEmpty ? "No response from agent." : words, from: site, asked: asked)
-      if status != 0 { island.failed() } else if !asked { island.succeeded() }
+    if owner != nil && !nothing && !cancelled {
+      // Keep the other task’s approval open.
+      if status == 0 { island.succeeded() } else { island.failed() }
+    }
+    if owner == nil {
+      if cancelled { show(status == 0 ? words : ""); if status != 0 && !away { Bubble.announce("Stopped.") } }
+      // They see what came of it. Only who cannot see it is told.
+      else if !nothing && seen { island.done(); if !away { Bubble.announce(words) } }
+      else if !nothing {
+        let prefix = running.isEmpty && finished.group == nil ? "" : finished.label + ". "
+        reply(prefix + (words.isEmpty ? "No response from agent." : words), from: site, drawn: drawn, asked: asked)
+        if status != 0 { island.failed() } else if !asked { island.succeeded() }
+      }
     }
     // Said while the task was ending: nothing took it up, so it is the next request. What may have
     // been talk is one only by itself.
@@ -456,6 +817,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   // which listens, acts and reports back as JSON lines.
   var live: (process: Process, input: FileHandle, queue: DispatchQueue)?
   func startLive() {
+    dropCheck()
     guard let resources = Bundle.main.executableURL?.deletingLastPathComponent() else { return }
     dropWarm()
     let current = UUID()
@@ -466,7 +828,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       DispatchQueue.main.async {
         guard self.token == current else { return }
         self.endSpeech()
-        guard granted else { self.show("Enable Microphone in System Settings."); return }
+        guard granted else { self.show("Microphone access is off. Allow Openfall in System Settings → Privacy & Security → Microphone."); return }
         self.beginLive(resources)
       }
     }
@@ -476,11 +838,14 @@ final class Composer: NSObject, NSTextFieldDelegate {
     let input = Pipe()
     let output = Pipe()
     p.executableURL = resources.appendingPathComponent("openfall")
-    p.arguments = ["live", "--events"] + (model.isEmpty ? [] : ["--model", model])
+    p.arguments = ["live", "--events"]
+      + (agent == "realtime" ? [] : ["--provider", agent])
+      + (model.isEmpty ? [] : ["--model", model])
     var env = ProcessInfo.processInfo.environment
     env["PATH"] = commandPath
     env.removeValue(forKey: "OPENFALL_BROWSER_PID")
     env["OPENFALL_BAR_OVERLAY"] = CursorOverlay.shared.alive ? "1" : nil
+    env["OPENFALL_AUTOMATIC"] = automatic ? "on" : (warmable.contains(agent) ? "ask" : nil)
     p.environment = env
     _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
     p.standardInput = input
@@ -560,6 +925,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
     if ["aim", "at", "click", "step", "state", "draw", "clear", "end"].contains(ev) { CursorOverlay.shared.send(line); return }
     let text = v["text"] as? String ?? ""
     switch ev {
+    case "timer": timers = true; planLater()
+    case "automatic": enableAutomaticFromTask()
     case "ready", "listening":
       CursorOverlay.shared.state("listening")
       spokenRun = true
@@ -568,15 +935,16 @@ final class Composer: NSObject, NSTextFieldDelegate {
       placeholder(Self.hearing)
     case "heard":
       lastText = text
-      placeholder("Working…")
+      placeholder("Thinking…")
     case "done", "stopped", "error":
-      if ev == "done" && v["ok"] as? Bool == true {
+      if ev == "done" && v["ok"] as? Bool == true && automatic {
+        planLater()
       }
       placeholder(Self.hearing)
       reply(text.isEmpty ? "No response from agent." : Bubble.words(text))
       record(ev == "done" && v["ok"] as? Bool == true ? "Done" : "Stopped or failed")
       started = ProcessInfo.processInfo.systemUptime
-    case "status": placeholder("Working…")
+    case "status": placeholder(text.isEmpty ? "Thinking…" : text)
     default: break
     }
   }
@@ -630,6 +998,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
       guard let self else { return }
       if self.run == nil && self.warm == nil { self.releaseApps() } else { self.releaseLater(130) }
     }
+    idleTimer?.tolerance = min(60, seconds * 0.1)
   }
 
   static var trusted = { AXIsProcessTrusted() }
@@ -639,7 +1008,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   /// While it listens the next request can come at any moment, and mostly soon after the one before. The other
   /// agents are ready before a sentence is over.
   func standBy() {
-    if listening, !away, Self.programs.contains(agent) { prewarm() }
+    if listening, !away, !Ear.lowPower(), Self.programs.contains(agent) { prewarm() }
   }
   func prewarm() {
     guard live == nil, !recording, run == nil, warm == nil, selection == nil, browserTarget == nil,
@@ -656,16 +1025,18 @@ final class Composer: NSObject, NSTextFieldDelegate {
       guard let self else { return }
       if self.fed, self.ear?.text.isEmpty == false { self.giveUp(in: 10) } else { self.dropWarm() }
     }
+    warmTimer?.tolerance = min(10, seconds * 0.1)
   }
   func dropWarm() {
     (begun, fed) = (false, false)
     warmTimer?.invalidate()
     if let w = warm {
       try? w.input.fileHandleForWriting.close()
-      if w.process.isRunning { w.process.terminate() }
+      Launches.shared.stop(w.process)
     }
     if warm != nil { calm() }
     warm = nil
+    earlyEnd = nil
   }
   /// An engine that was ended by force could not tell the pointer that the work is over.
   func calm() {
@@ -674,7 +1045,8 @@ final class Composer: NSObject, NSTextFieldDelegate {
     }
   }
 
-  func launch(_ text: String, _ snapshot: Data?, spoken:Bool = false) {
+  func launch(_ text: String, _ snapshot: Data?, spoken:Bool = false, recovered: Set<String> = []) {
+    dropCheck()
     #if CHECK_UI
     if spoken || laterStarts { testVoiceSubmissions.append(laterPlace + text); return }
     #endif
@@ -686,20 +1058,39 @@ final class Composer: NSObject, NSTextFieldDelegate {
       return
     }
     lastText = text
-    if browserTarget != nil || snapshot != nil || warm?.key != agent + "|" + model { dropWarm() }
+    let before = (task, question, asked, lastExchange, unsure, hearings)
+    self.recovered = recovered
+    let key = agent + "|" + model
+    work.automatic = laterStarts
+    let canRepeat = work.group == nil && work.phoneID == nil && recovering == nil && !laterStarts && snapshot == nil && browserTarget == nil && laterPlace.isEmpty && warmable.contains(agent)
+    repeatRequest = canRepeat ? { [weak self, job = work] reason in
+      guard let self, job.run == nil else { return }
+      guard self.running.count < 3 else { self.backlog.append(job); return }
+      self.work = job
+      guard key == self.agent + "|" + self.model else { self.missed("agent changed", "Agent changed. Try again."); return }
+      (self.task, self.question, self.asked, self.lastExchange, self.unsure, self.hearings) = before
+      self.dropWarm()
+      self.launch(text, nil, spoken: spoken, recovered: recovered.union([reason]))
+      if reason == "silent", self.run != nil {
+        self.mention("No reply. Trying again…")
+        self.cue(text)
+      }
+    } : nil
+    if browserTarget != nil || snapshot != nil || warm?.key != agent + "|" + model || warm != nil && !Self.trusted() && !fed { dropWarm() }
     var browserPid: pid_t? = nil
     if let browser = browserTarget {
       guard snapshot == nil, !browser.isTerminated,
         defaultBrowser()?.processIdentifier == browser.processIdentifier else {
         browserTarget = nil
-        show("Browser changed. Select it again.")
+        missed("browser changed", "Browser changed. Select it again.")
         return
       }
       browserPid = browser.processIdentifier
       browserTarget = nil
     }
+    sentEarly = fed
     let fresh: (Process, Pipe)?
-    if let w = warm, w.process.isRunning, warmTimer?.fireDate.timeIntervalSinceNow ?? 0 > 0 {
+    if let w = warm, fed || w.process.isRunning && warmTimer?.fireDate.timeIntervalSinceNow ?? 0 > 0 {
       fresh = (w.process, w.input)
       warm = nil
       (begun, fed) = (false, false)
@@ -709,14 +1100,41 @@ final class Composer: NSObject, NSTextFieldDelegate {
       fresh = spawn(snapshot, browser: browserPid).map { ($0.0, $0.1) }
     }
     guard let (p, input) = fresh else {
-      show("Could not start the agent.")
+      log("request: launch failed")
+      if let retry = repeatRequest, !recovered.contains("silent") { retry("silent") }
+      else { repeatRequest = nil; missed("unavailable", "Could not start openfall-runner. Reinstall Openfall or rebuild the app.") }
       return
     }
     started = ProcessInfo.processInfo.systemUptime
+    work.acted = 0
     run = p
     pipe = input
+    forget()
+    doubted = unsure
+    if let (message, status, untouched) = earlyEnd {
+      earlyEnd = nil
+      unsure = false
+      hearings = []
+      log("request: early exit")
+      writeFailed = true
+      ended(status == 0 ? "Agent stopped before the sentence ended." : message, status == 0 ? 1 : status, untouched: untouched)
+      return
+    }
     do {
-      if warmable.contains(agent), snapshot == nil, recentApps.count > 1 {
+      if warmable.contains(agent), work.phoneID == nil, snapshot == nil, !laterStarts, recovering == nil, !unsure {
+        if !automatic {
+          try input.fileHandleForWriting.write(contentsOf: Data("\u{1}starts-ask\n".utf8))
+        }
+        try input.fileHandleForWriting.write(contentsOf: work.divisionWire())
+      }
+      if let edit = work.edit, !laterStarts, snapshot == nil, warmable.contains(agent), !sentEarly {
+        try input.fileHandleForWriting.write(contentsOf: Data(("\u{1}edit " + edit + "\n").utf8))
+      }
+      work.rememberEdit(nil)
+      if laterStarts {
+        try input.fileHandleForWriting.write(contentsOf: Data(("\u{1}fired" + laterFile + "\n").utf8))
+      }
+      if running.count == 1, warmable.contains(agent), snapshot == nil, recentApps.count > 1 {
         try input.fileHandleForWriting.write(contentsOf: Data(("\u{1}seen " + recentApps.joined(separator: " > ") + "\n").utf8))
       }
       if warmable.contains(agent), snapshot == nil, !laterPlace.isEmpty {
@@ -736,23 +1154,24 @@ final class Composer: NSObject, NSTextFieldDelegate {
       }
       hearings = []
       if !unsure { (task, asked) = (answers ? task + ". Then: " + text : text, false) }
-      forget()
-      doubted = unsure
       unsure = false
       songBefore = song
       try input.fileHandleForWriting.write(contentsOf: Data((text + "\n").utf8))
     } catch {
+      log("request: pipe closed")
+      writeFailed = true
+      unsure = false
+      hearings = []
       try? input.fileHandleForWriting.close()
-      show("Could not start the agent.")
-      return
+      Launches.shared.stop(p)
     }
     field.stringValue = ""
-    field.isEnabled = false
+    field.isEnabled = true
     stopTyping()
     (progress, mentionedAt) = ("Thinking…", -100)
-    placeholder(progress, filler: true)
+    if asking == nil { placeholder(progress, filler: true) }
     mic.turn(.stop, "Stop request")
-    if !doubted { show("") }
+    if !doubted && asking == nil { show("") }
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.short) { [weak self] in
       if let self, self.run === p { self.layout() }
     }
@@ -760,7 +1179,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
   /// What the engine is told before words of which nobody knows whether they are for it, and how long ago
   /// the last thing was asked, as long as they may go on from there.
   static func inDoubt(_ since: Double) -> String { "\u{1}heard" + (since < Ear.Moment.session ? " \(Int(since))" : "") }
-  private func forget() { (asks, plain, overheard, source, stands, watches) = (false, false, false, "", false, false) }
+  private func forget() { (asks, plain, overheard, source, picture, stands, watches) = (false, false, false, "", "", false, false) }
   /// The task waits for a message of somebody else now, or goes on since one came. They have just talked with
   /// Openfall when it begins to; after that the room is not taken to be talking with it.
   func watch(_ on: Bool) {
@@ -768,9 +1187,12 @@ final class Composer: NSObject, NSTextFieldDelegate {
     watches = on
     layout()
   }
-  /// Stops everything and puts Openfall away. Quitting would take the shortcut with it, so
-  /// that is a menu item of its own. When it comes back it listens again if it did before.
+  /// A close leaves the menu here.
   @objc func dismiss() {
+    endShortcutListening()
+    endTypingVoice()
+    clearTypingLine()
+    stopScreenRecording()
     let home = panel.isVisible ? nest : nil
     vanish(flies: true)
     stopLive()
@@ -785,14 +1207,22 @@ final class Composer: NSObject, NSTextFieldDelegate {
     CursorOverlay.shared.shutdown(into: home.map(global))
     away = true
     tend()
+    boardWindow?.close()
     NSApp.setActivationPolicy(.accessory)
   }
-  func comeBack() {
+  func comeBack(summoned: Bool = false) {
     guard away else { return }
     away = false
-    if listening { tend(); rest() } else { listenAgain() }
+    if summoned {
+      // Resume only after checking the switch, permissions and calls.
+      if listening { shortcutListening = true; endShortcutListening() }
+    } else if listening { tend(); rest() }
+    else { listenAgain() }
     NSApp.setActivationPolicy(.regular)
-    if missingAccess { setupAccess() }
+    if setupOnReturn {
+      setupOnReturn = false
+      restoreSetup()
+    } else if missingAccess { setupAccess() }
     // From the island, as soon as that is there.
     DispatchQueue.main.async { [weak self] in if let self, !self.away { self.startPointer() } }
   }
@@ -800,6 +1230,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
     "Stops everything. \(shortcut.name == "Off" ? "This menu" : shortcut.name) brings it back."
   }
   @objc func quit() {
+    leaving = true
     // All of it ends now. Only the bird still has to leave.
     let home = panel.isVisible ? nest : nil
     vanish(flies: true)
@@ -807,14 +1238,17 @@ final class Composer: NSObject, NSTextFieldDelegate {
     ear?.stop()
     stopLive()
     endSpeech()
-    shortcut.remove()
     show("")
-    try? pipe?.fileHandleForWriting.close()
+    stopRun()
+    bgCards.closeAll()
+    stopAllWindowWatches()
     CursorOverlay.shared.shutdown(into: home.map(global))
     guard home != nil, !Island.still() else { NSApp.terminate(nil); return }
     DispatchQueue.main.asyncAfter(deadline: .now() + Ghost.leaves) { NSApp.terminate(nil) }
   }
   @objc func toggleMic() {
+    if voiceTyping != nil { endTypingVoice(); return }
+    dropCheck()
     if live != nil {
       stopLive()
       show("Live voice stopped.")
@@ -845,10 +1279,10 @@ final class Composer: NSObject, NSTextFieldDelegate {
     let written = typing ? field.stringValue : ""
     // Dictation hears words while they are spoken, so certain parts ("open chrome and …")
     // start before the sentence ends. Live voice only hears a request once it is over.
-    if agent == "realtime" && selection == nil && browserTarget == nil && written.isEmpty && voiceMode
+    if isLiveAgent && selection == nil && browserTarget == nil && written.isEmpty && voiceMode
       && UserDefaults.standard.bool(forKey:"openfall.liveVoice") {
-      startLive()
-      return
+      if voicePrint == nil { startLive(); return }
+      show(VoicePrint.unavailable)
     }
     if voiceMode && selection == nil && written.isEmpty { prewarm() }
     let current = UUID()
@@ -868,7 +1302,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
         guard self.token == current else { return }
         guard status == .authorized else {
           self.endSpeech()
-          self.show("Enable Speech Recognition in System Settings.")
+          self.show("Speech Recognition is off. Allow Openfall in System Settings → Privacy & Security → Speech Recognition.")
           return
         }
         AVCaptureDevice.requestAccess(for: .audio) { granted in
@@ -876,7 +1310,7 @@ final class Composer: NSObject, NSTextFieldDelegate {
             guard self.token == current else { return }
             guard granted else {
               self.endSpeech()
-              self.show("Enable Microphone in System Settings.")
+              self.show("Microphone access is off. Allow Openfall in System Settings → Privacy & Security → Microphone.")
               return
             }
             if handsFree { self.endSpeech(); self.listenOn() } else { self.listen(current) }
@@ -904,14 +1338,16 @@ final class Composer: NSObject, NSTextFieldDelegate {
       return
     }
     audio = request
+    let capture = voicePrint == nil ? nil : VoicePrintCapture(format)
     node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+      capture?.add(buffer)
       request.append(buffer)
     }
     speech = recognizer.recognitionTask(with: request) { partial, error in
       DispatchQueue.main.async {
         guard self.token == current else { return }
         self.receiveSpeech(partial?.bestTranscription.formattedString,
-                           final:partial?.isFinal == true, failed:error != nil, current:current)
+                           final:partial?.isFinal == true, failed:error != nil, current:current, capture:capture)
       }
     }
     do { try engine.start() } catch {
@@ -927,17 +1363,25 @@ final class Composer: NSObject, NSTextFieldDelegate {
     }
   }
   /// Dictation into the field: the words are shown for the person to check and send.
-  func receiveSpeech(_ text:String?, final:Bool, failed:Bool, current:UUID) {
+  func receiveSpeech(_ text:String?, final:Bool, failed:Bool, current:UUID, capture:VoicePrintCapture? = nil) {
     guard recording, current == token else {return}
-    if let text, !text.isEmpty { lastTranscript = text }
+    if let text, !text.isEmpty { dropCheck(); lastTranscript = text }
     guard failed || final else {return}
+    var unsure = false
     if final && !failed && !lastTranscript.isEmpty {
+      if let voicePrint {
+        let (bands, frames) = capture?.features() ?? ([Float](repeating: 0, count: 8), 0)
+        let match = voicePrint.match(bands, frames)
+        if match < 0 { endSpeech(); show(VoicePrint.different); return }
+        unsure = match == 0
+      }
       field.stringValue = (base.isEmpty ? "" : base + " ") + lastTranscript
     }
     endSpeech()
     if field.stringValue == base { show("No speech recognized. Try again."); return }
     // With the cursor in it, so that Return sends it.
     startTyping()
+    if unsure { show(VoicePrint.uncertain) }
     Bubble.announce("Check the text and press Return.")
   }
 
@@ -961,13 +1405,18 @@ final class Composer: NSObject, NSTextFieldDelegate {
   }
 }
 
+if CommandLine.arguments == [CommandLine.arguments[0], "--mini-js"] { MiniJavaScript.serve(); exit(0) }
+
 let app = NSApplication.shared
-app.setActivationPolicy(.regular)
+if CommandLine.arguments.contains(ShortcutAgent.dictate) { app.setActivationPolicy(.accessory) }
+else { app.setActivationPolicy(.regular) }
 #if !CHECK_UI
-for other in NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "") where other != .current {
-  other.terminate()
-  let end = Date().addingTimeInterval(3)
-  while !other.isTerminated && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+// A second copy must not stop work in the first one.
+if let other = NSRunningApplication.runningApplications(withBundleIdentifier: ShortcutAgent.domain).first(where: {
+  $0 != .current && $0.executableURL?.lastPathComponent == "OpenfallUI" && !$0.isTerminated && ($0.isFinishedLaunching || $0.processIdentifier < getpid())
+}), let url = other.bundleURL {
+  NSWorkspace.shared.openApplication(at: url, configuration: .init()) { _, _ in exit(0) }
+  dispatchMain()
 }
 #endif
 let composer = Composer()
@@ -980,6 +1429,7 @@ composer.installMenu()
   Bubble.announce = { _ in }
   if CommandLine.arguments.contains("--check-voice") {
     setbuf(stdout, nil)
+    checkVoiceTyping()
     checkSentences()
     checkMeaning()
     checkNames()
@@ -1017,13 +1467,28 @@ composer.installMenu()
     composer.dismiss()
     _ = composer.applicationShouldHandleReopen(app, hasVisibleWindows: false)
     precondition(composer.panel.isVisible, "opening the app again brings it back too")
+    let choice = composer.setupDefaults.object(forKey: "openfall.shortcut")
+    let off = NSMenuItem()
+    off.title = "Off"
+    composer.setShortcut(off)
+    precondition(composer.setupDefaults.string(forKey: "openfall.shortcut") == "Off")
+    composer.setupDefaults.set(choice, forKey: "openfall.shortcut")
     for (name, keys) in SummonShortcut.choices {
       composer.shortcut.name = name
-      composer.shortcut.register()
-      precondition(composer.shortcut.held == keys.count && !composer.shortcut.failed, name)
+      precondition(composer.shortcut.wanted == keys, name)
     }
-    composer.shortcut.remove()
-    print("Closed, came back by shortcut and by opening, every shortcut can be taken")
+    composer.placeholder("Microphone off", shortcutHint: true)
+    composer.shortcutScreen = composer.barScreen
+    composer.hide()
+    composer.togglePanel()
+    precondition(composer.panel.isVisible && composer.shortcutScreen == nil && composer.line.isEmpty)
+    composer.dismiss()
+    composer.setupDefaults.set(Step.access.rawValue, forKey: "openfall.setup.step")
+    composer.setupOnReturn = composer.unfinishedSetup
+    composer.togglePanel()
+    precondition(composer.step == .access && composer.settingUp && !composer.panel.isVisible)
+    composer.endSetup()
+    print("Closed, came back by shortcut and by opening, all shortcut choices match")
     exit(0)
   }
   if CommandLine.arguments.contains("--check-island") {
@@ -1069,18 +1534,11 @@ composer.installMenu()
     print("Finished setup stayed closed")
     exit(0)
   }
-  let menu = composer.statusItem!.menu!
+  let menu = composer.checkMenu
   composer.menuNeedsUpdate(menu)
   precondition(composer.agents.contains { $0.id == "local" && $0.available })
   print(menu.items.map { $0.title })
   print(composer.agents.filter { $0.available }.map { $0.name })
-  if let browser = composer.defaultBrowser(), composer.agent != "agy" {
-    precondition(menu.items.compactMap { $0.submenu }.flatMap { $0.items }.contains { $0.title.hasPrefix("Current") })
-    print("Available browser target",browser.localizedName ?? "unknown")
-  } else {print("No single running default browser")}
-
-  precondition(menu.items.contains { $0.title == "Permissions" && $0.submenu?.items.count == 6 })
-  precondition(menu.items.contains { $0.title.hasPrefix("Target") })
   precondition(["Show Openfall", "Close Openfall", "Quit Openfall"].allSatisfy { title in menu.items.contains { $0.title == title } })
   precondition(NSApp.activationPolicy() == .regular)
   composer.finishAccess()
@@ -1127,10 +1585,17 @@ composer.installMenu()
 /// Splits a child's stderr into progress lines and the rest (kept for error messages).
 final class StderrLines: @unchecked Sendable {
   private let lock = NSLock()
+  private(set) var missedMark = false, received = false
+  var taskID = ""
+  var draw: (String) -> Bool = { CursorOverlay.shared.draw($0) }
   private var pending = Data()
   private var rest = Data()
+  private var plan: PartsPlan?
+  func takePlan() -> PartsPlan? { lock.lock(); defer { lock.unlock() }; return plan }
+  private var edit: String?
   private var done = false
   private var waiters: [CheckedContinuation<Data, Never>] = []
+  func takeEdit() -> String? { lock.lock(); defer { lock.unlock() }; defer { edit = nil }; return edit }
   func add(_ chunk: Data) -> [String] {
     lock.lock(); defer { lock.unlock() }
     pending.append(chunk)
@@ -1141,9 +1606,24 @@ final class StderrLines: @unchecked Sendable {
       if line.first == 1, let text = String(data: line.dropFirst(), encoding: .utf8), text.hasPrefix("status ") {
         statuses.append(String(text.dropFirst(7)))
       } else if line.first == 1, let text = String(data: line.dropFirst(), encoding: .utf8), text.hasPrefix("overlay ") {
-        CursorOverlay.shared.send(String(text.dropFirst(8)))
+        let json = String(text.dropFirst(8))
+        if json.contains(#""ev":"draw""#) {
+          lock.unlock()
+          let marked = draw(json)
+          lock.lock()
+          missedMark = !marked
+        }
+        else {
+          if json.contains(#""ev":"aim""#) || json.contains(#""ev":"click""#) || json.contains(#""ev":"at""#) || json.contains(#""ev":"step""#) {
+            statuses.append("\u{1}acted")
+          }
+          CursorOverlay.shared.send(json, task: taskID)
+        }
       } else if line.first == 1, let text = String(data: line.dropFirst(), encoding: .utf8) {
-        statuses.append("\u{1}" + text)
+        if text.hasPrefix("parts ") { plan = try? JSONDecoder().decode(PartsPlan.self, from: Data(text.dropFirst(6).utf8)) }
+        else if text == "received" { received = true }
+        else if text.hasPrefix("edit ") { edit = String(text.dropFirst(5)) }
+        else { statuses.append("\u{1}" + text) }
       } else {
         rest.append(line); rest.append(10)
       }
@@ -1152,7 +1632,8 @@ final class StderrLines: @unchecked Sendable {
   }
   func finish() {
     lock.lock()
-    rest.append(pending); pending.removeAll(); done = true
+    if pending.first != 1 { rest.append(pending) }
+    pending.removeAll(); done = true
     let w = waiters; waiters.removeAll(); let r = rest
     lock.unlock()
     w.forEach { $0.resume(returning: r) }

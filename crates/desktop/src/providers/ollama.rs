@@ -8,6 +8,8 @@ const CONTEXT: u64 = 16_384;
 const LEAST: u64 = 8000;
 
 pub struct Ollama {
+    careful: bool,
+    ponder: bool,
     root: String,
     model: String,
     history: Vec<Value>,
@@ -15,6 +17,7 @@ pub struct Ollama {
     context: u64,
     /// What to say about thinking; None where the model cannot do it.
     think: Option<Value>,
+    levels: Value,
     /// Tokens for one reply.
     reply: u64,
     room: usize,
@@ -59,17 +62,21 @@ impl Ollama {
         };
         let context = context(&show);
         if context < LEAST { return Err(format!("{model} can read too little at once ({context} tokens). Pick another model.")); }
-        let think = think(&show, env::var("OPENFALL_EFFORT").ok().as_deref());
+        let think = think(&show, super::requested_effort().as_deref());
         let sees = if show["capabilities"].is_array() { able(&show, "vision") } else { asked_for_pictures() };
         // Thoughts count as reply, and some models have them whatever they are told.
-        let reply = if thinks(&show) { 4000 } else { 1500 }.min(context / 4);
+        let reply = if BRIEF.get() { 128 } else if thinks(&show) { 4000 } else { 1500 }.min(context / 4);
         let room = local::room(context, reply, system, sees);
-        Ok(Self { root: root.into(), model, history: vec![json!({"role":"system","content":system})], sees, context, think, reply, room, image: None, cut: false })
+        Ok(Self { careful: false, ponder: false, levels: show["thinking"].clone(), root: root.into(), model, history: vec![json!({"role":"system","content":system})], sees, context, think, reply, room, image: None, cut: false })
     }
     fn body(&self) -> Value {
         let mut body = json!({"model":self.model,"messages":self.history,"stream":true,
             "options":{"num_ctx":self.context,"num_predict":self.reply,"temperature":0}});
-        if let Some(t) = &self.think { body["think"] = t.clone(); }
+        if let Some(t) = &self.think {
+            let level = if self.ponder { "medium" } else { "low" };
+            body["think"] = if !(self.careful || self.ponder) || super::requested_effort().is_some() { t.clone() }
+                else if self.levels["values"].as_array().is_some_and(|a| a.iter().any(|v| v == level)) { json!(level) } else { json!(true) };
+        }
         body
     }
     fn ask(&mut self, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
@@ -88,7 +95,7 @@ impl Ollama {
             if !t.is_empty() && !on_text(t) { return Err(EARLY.into()); }
             Ok(())
         });
-        usage::record(&self.model, usage);
+        usage::record(&self.model, usage, false);
         match (result, trouble) {
             (Err(e), _) if e != EARLY => Err(e),
             // The status was already sent when this happened.
@@ -102,6 +109,8 @@ impl Ollama {
 }
 
 impl Model for Ollama {
+    fn careful(&mut self, on: bool) { self.careful = on; }
+    fn ponder(&mut self, on: bool) { self.ponder = on; }
     fn label(&self) -> String { format!("ollama {}", self.model) }
     fn sees(&self) -> bool { self.sees }
     fn truncated(&self) -> bool { self.cut }
@@ -113,6 +122,7 @@ impl Model for Ollama {
     }
     fn turn(&mut self, user: &str, gate: &dyn Gate, on_text: &mut dyn FnMut(&str) -> bool) -> Result<String> {
         // Only the newest screenshot stays: older ones are stale and take room.
+        super::shorten_old_pages(&mut self.history);
         for m in self.history.iter_mut().filter_map(Value::as_object_mut) { m.remove("images"); }
         let mut message = json!({"role":"user","content":user});
         if let Some(data) = self.image.take() { message["images"] = json!([data]); }
@@ -121,7 +131,7 @@ impl Model for Ollama {
         let mut quiet = true;
         let mut reply = self.ask(gate, &mut |t| { quiet = false; on_text(t) });
         // An older Ollama may not know this value for this model.
-        if quiet && self.think.is_some() && reply.as_ref().is_err_and(|e| e.contains("think")) {
+        if !BRIEF.get() && quiet && self.think.is_some() && reply.as_ref().is_err_and(|e| e.contains("think")) {
             self.think = None;
             reply = self.ask(gate, on_text);
         }

@@ -25,6 +25,31 @@ pub fn scrub(message: impl AsRef<str>) -> String {
     text.split('\n').map(line).collect::<Vec<_>>().join("\n")
 }
 
+/// Whether one of Openfall's own keys is in this text.
+#[allow(dead_code)]
+pub(crate) fn known(text: &str) -> bool {
+    KEYS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|k| text.contains(k.as_str()))
+}
+
+/// "sk-…" where a word begins, and not in "disk-image" or "task-list".
+fn starts_key(low: &str) -> bool {
+    low.match_indices("sk-").any(|(i, _)| i == 0 || !low.as_bytes()[i - 1].is_ascii_alphanumeric())
+}
+
+/// A long name or path of plain words and numbers, as "Documents/trip-2026/hotel-and-train-tickets". In a
+/// key, letters and digits stand mixed in long pieces.
+fn spoken(word: &str) -> bool {
+    let mut mixed = 0;
+    let plain = word.split(['/', '-', '_', '=', '+']).filter(|p| !p.is_empty()).all(|p| {
+        let (digits, letters) = (p.bytes().filter(u8::is_ascii_digit).count(), p.bytes().filter(u8::is_ascii_alphabetic).count());
+        if digits > 0 && letters > 0 { mixed += 1; }
+        // "aBcDeF" is no word: capitals stand in front, or everywhere.
+        let bumps = p.as_bytes().windows(2).filter(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase()).count();
+        p.len() <= if digits > 0 && letters > 0 { 8 } else { 16 } && bumps < 3
+    });
+    plain && mixed < 3
+}
+
 fn line(s: &str) -> String {
     let lower = s.to_ascii_lowercase();
     for (i, _) in lower.char_indices() {
@@ -41,7 +66,7 @@ fn line(s: &str) -> String {
     let mut out = String::new();
     for part in s.split_inclusive(|c| !token(c)) {
         let word = part.trim_end_matches(|c| !token(c));
-        if word.len() >= 32 || word.to_ascii_lowercase().contains("sk-") {
+        if word.len() >= 32 && !spoken(word) || starts_key(&word.to_ascii_lowercase()) {
             out.push_str(MASK);
             out.push_str(&part[word.len()..]);
         } else {
@@ -54,6 +79,11 @@ fn line(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_names_are_no_keys() {
+        for s in ["saved in Documents/openfall-test-30/trip2/archive", "a disk-image and a task-list", "aarch64-unknown-linux-musl-binaries", "GIT_CONFIG_GLOBAL_AND_ANOTHER_ONE_HERE"] { assert_eq!(scrub(s), s); }
+        for s in ["1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed", "key=sk-abc", "ghp_16C7e42F292c6912E7710c838347Ae178B4a", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"] { assert!(scrub(s).contains(MASK), "{s}"); }
+    }
     #[test]
     fn credentials() {
         register("short.fake");

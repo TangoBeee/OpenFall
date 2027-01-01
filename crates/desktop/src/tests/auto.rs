@@ -124,3 +124,12 @@ fn the_most_that_it_may_cost_is_read_from_the_request() {
     }
     for said in ["order a pizza with up to 3 toppings", "order a cab within 30 minutes", "order the cable", "find a flat under the bridge", "buy 2 cables", "order more than one pizza", "book a table for 4"] { assert_eq!(limit(said), None, "{said}"); }
 }
+
+#[test]
+fn a_page_they_told_it_to_close_is_left() {
+    let page = |app: &str, said: &str| format!("run // {app} // {said} // button Leave page // text This page is asking you to confirm that you want to leave — information you've entered may not be saved.");
+    goes(&page("Firefox: Game", "close skribbl"));
+    for other in ["play this game", "don't leave this page", "fill the form and keep it open"] {
+        assert!(tries(&page("Firefox: Game", other), 1)[0].starts_with("Not sent"), "{other}");
+    }
+}

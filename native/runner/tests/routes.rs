@@ -67,7 +67,7 @@ fn what_an_agent_says_about_its_own_trouble_is_shown() {
     assert!(!out.status.success() && text(&out.stderr).contains("Please sign in first"), "{}", text(&out.stderr));
     // Without a word of its own there is still a hint, and a key never gets out.
     s.script("agy", "cat > /dev/null; exit 1");
-    assert!(text(&s.run("agy").stderr).contains("Check sign-in"));
+    assert!(text(&s.run("agy").stderr).contains("Check that your AI is signed in"));
     s.script("agy", "cat > /dev/null; echo 'Bad key sk-ant-api03-abc' >&2; exit 1");
     let said = text(&s.run("agy").stderr);
     assert!(said.contains("Bad key") && !said.contains("api03"), "{said}");

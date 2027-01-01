@@ -1,0 +1,26 @@
+<!doctype html><meta charset=utf-8><title>Closing rings</title><style>body{margin:0;background:#111;overflow:hidden}canvas{display:block}</style><canvas id=c></canvas><script>
+// A made-up game of timing: a ring closes on each target, and it is to be pressed when both meet. Some slide away
+// then and are to be followed. Everything that is pressed is measured in milliseconds: #speed,seed
+const c=document.getElementById('c'),g=c.getContext('2d'),W=c.width=innerWidth,H=c.height=innerHeight;
+let [ahead,seed]=(location.hash.slice(1)||'1200,7').split(',').map(Number),s=seed;const rnd=()=>(s=(s*16807)%2147483647)/2147483647;
+const bg=document.createElement('canvas');bg.width=W;bg.height=H;{const b=bg.getContext('2d');b.fillStyle='#223';b.fillRect(0,0,W,H);for(let i=0;i<220;i++){b.strokeStyle=b.fillStyle=`hsl(${rnd()*360} 45% ${15+rnd()*28}%)`;b.beginPath();b.arc(rnd()*W,rnd()*H,8+rnd()*90,0,7*rnd());b.lineWidth=1+rnd()*6;rnd()<.5?b.stroke():b.fill()}}
+const R=54,hues=[200,30,110,320],all=[];let t=1500,x=W/2,y=H/2;
+for(let i=0;i<60;i++){const a=rnd()*6.28,d=70+rnd()*230;x=Math.min(W-90,Math.max(90,x+Math.cos(a)*d));y=Math.min(H-90,Math.max(100,y+Math.sin(a)*d));const n={t,x,y,k:i%4+1,h:hues[(i>>2)%4]};
+ if(i%5==3){n.ex=Math.min(W-90,Math.max(90,x+(rnd()<.5?-1:1)*(120+rnd()*160)));n.ey=Math.min(H-90,Math.max(100,y+(rnd()-.5)*160));n.len=450+rnd()*500;x=n.ex;y=n.ey;t+=n.len+250+rnd()*250}else t+=[300,400,400,600][Math.floor(rnd()*4)];all.push(n)}
+let begun=0,m=[0,0],down=false;const errs=[],follow=[];
+const now=()=>performance.now()-begun;
+addEventListener('mousemove',e=>m=[e.clientX,e.clientY]);addEventListener('mouseup',()=>down=false);
+addEventListener('mousedown',e=>{m=[e.clientX,e.clientY];down=true;const T=now(),n=all.find(n=>n.r===undefined&&T<n.t+150);if(!n||Math.hypot(m[0]-n.x,m[1]-n.y)>R||T<n.t-400)return;const d=T-n.t;n.r=d;n.at=T;errs.push(Math.round(d))});
+begun=performance.now();
+function ring(x,y,r,w,col){g.lineWidth=w;g.strokeStyle=col;g.beginPath();g.arc(x,y,r,0,7);g.stroke()}
+(function draw(){const T=now();g.drawImage(bg,0,0);
+ for(const n of [...all].reverse()){const a=Math.min(1,(T-n.t+ahead)/(ahead*.5));if(a<=0)continue;const end=n.t+(n.len||0),col=`hsl(${n.h} 75% 42%)`;
+  if(n.len&&T<end+60){g.globalAlpha=a*.9;g.lineCap='round';for(const[w,k]of[[R*2,'#fff'],[R*1.72,col]]){g.lineWidth=w;g.strokeStyle=k;g.beginPath();g.moveTo(n.x,n.y);g.lineTo(n.ex,n.ey);g.stroke()}
+   if(T>=n.t&&T<=end){const f=(T-n.t)/n.len,bx=n.x+(n.ex-n.x)*f,by=n.y+(n.ey-n.y)*f;g.globalAlpha=1;g.fillStyle='#eee';g.beginPath();g.arc(bx,by,R*.93,0,7);g.fill();(n.f=n.f||[]).push(down&&Math.hypot(m[0]-bx,m[1]-by)<R*2.2?1:0)}}
+  if(n.r===undefined&&T>n.t+150)n.r=null;
+  if(n.r===undefined){g.globalAlpha=a;g.fillStyle=col;g.beginPath();g.arc(n.x,n.y,R-4,0,7);g.fill();ring(n.x,n.y,R-4,8,'#fff');g.fillStyle='#fff';g.font='40px sans-serif';g.textAlign='center';g.fillText(n.k,n.x,n.y+14);if(T<n.t){const k=1+3*(n.t-T)/ahead;ring(n.x,n.y,(R-3)*k,5*k**.5,`hsl(${n.h} 85% 60%)`)}}
+  else if(n.r!==null&&T-n.at<220){const f=(T-n.at)/220;g.globalAlpha=1-f;ring(n.x,n.y,R*(1+f*.4),8,'#fff')}
+  g.globalAlpha=1}
+ g.fillStyle='#fff';g.beginPath();g.arc(m[0],m[1],9,0,7);g.fill();requestAnimationFrame(draw)})();
+window.__state=()=>{const past=all.filter(n=>n.r!==undefined),ok=past.filter(n=>n.r!==null),pts=ok.reduce((a,n)=>a+(Math.abs(n.r)<50?1:Math.abs(n.r)<100?1/3:1/6),0),f=past.filter(n=>n.f).flatMap(n=>n.f);return{of:past.length,hit:ok.length,acc:+(100*pts/Math.max(1,past.length)).toFixed(1),follow:+(100*f.reduce((a,b)=>a+b,0)/Math.max(1,f.length)).toFixed(0),errs,far:past.filter(n=>n.r===null||Math.abs(n.r)>30).map(n=>[Math.round(n.x*.75),Math.round(n.y*.75),n.r===null?'miss':Math.round(n.r),n.k,n.len?'slide':''].join(' '))}};
+</script>

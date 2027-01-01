@@ -107,7 +107,7 @@ impl Session {
     pub fn mostly(&self, ids: &[usize]) -> bool { ids.iter().filter(|id| self.node_ids.contains(id)).count() * 5 >= ids.len() * 4 }
     /// Send away what the page has laid over itself. Tells in one line what was done.
     pub fn clear_way(&mut self, gate: &dyn Gate) -> Result<Option<String>> {
-        if self.mode != Mode::Run || self.approve == Approve::All || self.consent_per_app || !crate::platform::is_browser(&self.app_name()) { return Ok(None); }
+        if self.mode != Mode::Run || self.show_only() || self.coaching() || self.approve == Approve::All || self.consent_per_app || !crate::platform::is_browser(&self.app_name()) { return Ok(None); }
         let mut told = vec![];
         for _ in 0..3 {
             let said = std::iter::once(self.user_request.as_str()).chain(self.hearings.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");

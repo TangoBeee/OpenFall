@@ -53,6 +53,9 @@ pub struct Want {
     pub ending: Option<String>,
     pub kind: Kind,
     pub latest: bool,
+    pub oldest: bool,
+    pub biggest: bool,
+    pub days_back: Option<u8>,
     /// The folder it is in.
     pub place: Option<String>,
 }
@@ -65,6 +68,9 @@ pub struct Found {
     pub used: u64,
     pub changed: u64,
     pub added: u64,
+    pub size: u64,
+    pub inside: bool,
+    pub project: bool,
     /// How well it fits, 0 best. Those of the same number fit as well as each other.
     pub fit: u8,
 }
@@ -127,6 +133,8 @@ pub fn want(name: &str) -> Option<Want> {
         text = stem.to_string();
     }
     let said: Vec<String> = text.split(|c: char| c.is_whitespace() || matches!(c, '_' | '-' | ',')).map(plainly).filter(|w| !w.is_empty()).collect();
+    out.days_back = match said.last().map(String::as_str) { Some("today") => Some(0), Some("yesterday") => Some(1), _ => None };
+    out.latest = out.days_back.is_some();
     let mut skip = false;
     for (i, word) in said.iter().enumerate() {
         if std::mem::take(&mut skip) { continue; }
@@ -135,6 +143,9 @@ pub fn want(name: &str) -> Option<Want> {
             "app" | "application" | "website" | "site" | "tab" | "page" if out.ending.is_none() => return None,
             "my" | "the" | "a" | "an" | "our" | "this" | "that" | "of" | "for" | "called" | "named" | "most" | "with" | "and" | "from" | "in" | "on" | "about" | "by" => continue,
             "last" if ["year", "month", "week", "night", "quarter"].iter().any(|w| next.starts_with(w)) => { skip = true; continue }
+            "today" | "yesterday" if out.days_back.is_some() => continue,
+            "oldest" => { out.latest = true; out.oldest = true; continue }
+            "biggest" | "largest" => { out.latest = true; out.biggest = true; continue }
             "latest" | "newest" | "recent" | "last" => { out.latest = true; continue }
             "downloaded" if out.latest => { out.place = Some("downloads".into()); continue }
             // "The last file I worked on".
@@ -162,12 +173,41 @@ pub fn want(name: &str) -> Option<Want> {
         // The first one that tells more than "a file".
         if matches!(out.kind, Kind::Any | Kind::File) { out.kind = kind; }
     }
-    if out.latest && out.kind == Kind::File && out.words.is_empty() { out.kind = Kind::Of(WORK); }
+    if out.biggest && out.kind == Kind::Any { out.kind = Kind::File; }
+    if out.latest && !out.biggest && out.kind == Kind::File && out.words.is_empty() { out.kind = Kind::Of(WORK); }
     let enough = out.words.iter().map(|w| w.chars().count()).sum::<usize>() > 1 || out.ending.is_some() && !out.words.is_empty() || out.latest && (out.kind != Kind::Any || out.place.is_some());
     enough.then_some(out)
 }
 
+pub const PAPERS: &[&str] = &["resume", "cv", "curriculum vitae"];
+
+pub fn request(said: &str) -> Option<(String, Want)> {
+    let lower = plainly(said);
+    let rest = ["find ", "open ", "show me "].iter().find_map(|v| lower.strip_prefix(v)).unwrap_or(&lower);
+    if rest == lower && !["my ", "the ", "latest ", "last ", "newest ", "oldest ", "biggest "].iter().any(|p| rest.starts_with(p)) { return None; }
+    if rest.split_whitespace().count() > 8 || rest.contains([',', '/', '?', ';']) || rest.split_whitespace().any(|w|
+        matches!(w, "online" | "web" | "news" | "phone" | "and" | "then" | "or" | "not" | "don't" | "send" | "delete" | "buy" | "pay" | "template")) { return None; }
+    let mut w = want(rest)?;
+    let paper = PAPERS.contains(&w.words.join(" ").as_str());
+    let media = matches!(w.kind, Kind::Of(l) if l == VIDEOS || l == AUDIO);
+    if media && w.place.is_none() && w.ending.is_none() { return None; }
+    let named = !w.words.is_empty() && (w.kind == Kind::File || w.place.as_deref().and_then(home_folder).is_some() || media);
+    if !paper && !named && !w.certain() && !(w.latest && matches!(w.kind, Kind::Of(_))) && !(w.biggest && w.place.is_some()) { return None; }
+    if rest == lower && !paper && !w.latest { return None; }
+    if paper {
+        w.words = vec!["resume".into()];
+        if w.kind == Kind::Any { w.kind = Kind::Of(DOCS); }
+    }
+    if w.kind == Kind::Folder { return None; }
+    if w.kind == Kind::Any && w.place.is_none() { w.kind = Kind::File; }
+    Some((rest.to_string(), w))
+}
+
 impl Want {
+    pub(super) fn paper(&self) -> bool {
+        (self.latest || self.kind == Kind::Of(DOCS)) && self.words.len() == 1 && matches!(self.words[0].as_str(), "resume" | "cv")
+    }
+
     /// Do its words say themselves that it is a file or a folder of the person's, and not an app or
     /// something on the screen? "The second video" may be on the page in front.
     pub fn certain(&self) -> bool {
@@ -189,8 +229,7 @@ impl Want {
 /// A name that is a place in the file system: "~/Documents/plan.pdf", "Documents/plan.pdf".
 pub fn path(name: &str) -> Option<PathBuf> {
     let name = name.trim().trim_matches(['"', '\'']);
-    let home = folder_path("Home")?;
-    if let Some(rest) = name.strip_prefix("~/") { return Some(home.join(rest)); }
+    if let Some(rest) = name.strip_prefix("~/") { return Some(folder_path("Home")?.join(rest)); }
     let drive = cfg!(windows) && name.get(1..3).is_some_and(|c| c == ":\\" || c == ":/");
     if name.starts_with('/') && !name.starts_with("//") || drive { return Some(PathBuf::from(name)); }
     let (first, rest) = name.split_once(['/', '\\'])?;
@@ -198,18 +237,21 @@ pub fn path(name: &str) -> Option<PathBuf> {
 }
 
 /// Out of the way of a person's own things, or inside something that is one thing to them.
-fn hidden(rest: &Path) -> bool {
+pub(super) fn hidden(rest: &Path) -> bool { excluded(rest, false) }
+
+pub(super) fn excluded(rest: &Path, include_builds: bool) -> bool {
     let all: Vec<String> = rest.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     // What the person keeps in the cloud lies there as well.
     let cloud = all.starts_with(&["Library".into(), "Mobile Documents".into()]) || all.starts_with(&["Library".into(), "CloudStorage".into()]);
     all.iter().enumerate().any(|(i, name)| {
         let end = name.rsplit_once('.').map_or("", |(_, e)| e);
-        name.starts_with('.') || HEAPS.contains(&name.as_str()) && !(cloud && i == 0) || PACKAGES.contains(&end)
+        name.starts_with('.') || HEAPS.contains(&name.as_str()) && !(cloud && i == 0)
+            && !(include_builds && matches!(name.as_str(), "build" | "dist" | "target" | "Caches")) || PACKAGES.contains(&end)
             || i + 1 < all.len() && known_ending(&end.to_lowercase()) && !end.is_empty()
     })
 }
 /// May opening it need the person's yes: it is no document, or lies where secrets are kept?
-pub fn installer(path: &Path) -> bool { matches!(ending_of(path).as_str(), "dmg" | "pkg" | "mpkg" | "msi" | "exe" | "zip" | "deb" | "rpm" | "appimage") }
+pub fn installer(path: &Path) -> bool { matches!(ending_of(path).as_str(), "dmg" | "pkg" | "mpkg" | "msi" | "msix" | "appx" | "exe" | "zip" | "deb" | "rpm" | "appimage" | "flatpakref") }
 /// An app that was put where apps belong, or was there before.
 pub struct Installed { pub name: String, pub path: PathBuf, pub new: bool }
 /// How much of a download is there, while more of it is to come. None once it is whole. Browsers keep it under
@@ -242,12 +284,15 @@ pub fn doubtful(path: &Path, folder: bool, app: Option<&str>) -> bool {
 }
 
 /// How well this one fits, 0 best; None when it does not.
-fn fit(want: &Want, path: &Path, folder: bool) -> Option<u8> {
+pub(super) fn fit(want: &Want, path: &Path, folder: bool) -> Option<u8> {
     let ending = ending_of(path);
     if !want.fits_kind(folder, &ending) { return None; }
     let stem = path.file_stem()?.to_string_lossy().into_owned();
     let names = parts(if folder && !known_ending(&ending) { path.file_name()?.to_str().unwrap_or(&stem) } else { &stem });
     let whole = names.concat();
+    if want.paper() {
+        return (names.iter().any(|n| PAPERS.contains(&n.as_str())) || whole.contains("curriculumvitae")).then_some(0);
+    }
     let near = want.words.iter().map(|w| {
         let w1 = single(w);
         if names.iter().any(|n| n == w || single(n) == w1) { Some(0) }
@@ -278,19 +323,32 @@ pub fn rank(want: &Want, all: Vec<Found>, home: &Path, now: u64) -> Vec<Found> {
         let words: Vec<String> = place.split_whitespace().map(|w| single(w).to_string()).collect();
         path.parent().into_iter().flat_map(|p| p.components()).any(|c| { let c = plainly(&c.as_os_str().to_string_lossy()); words.iter().all(|w| c.contains(w.as_str())) })
     });
+    let day = |t: u64| chrono::DateTime::from_timestamp(t as i64, 0).map(|d| d.with_timezone(&chrono::Local).date_naive());
+    let target = want.days_back.and_then(|n| day(now)?.checked_sub_days(chrono::Days::new(n.into())));
     let mut out: Vec<Found> = all.into_iter().filter_map(|mut f| {
         let rest = f.path.strip_prefix(home).unwrap_or(&f.path);
-        if rest.as_os_str().is_empty() || hidden(rest) || !inside(&f.path) { return None; }
-        f.fit = fit(want, &f.path, f.folder)?;
+        if rest.as_os_str().is_empty() || excluded(rest, want.latest) || !inside(&f.path) { return None; }
+        if target.is_some() && target != day(if want.place.as_deref() == Some("downloads") && f.added != 0 { f.added } else { f.changed.max(f.added) }) { return None; }
+        f.fit = if f.inside && want.fits_kind(f.folder, &ending_of(&f.path)) { 0 } else { fit(want, &f.path, f.folder)? };
+        if want.latest {
+            f.project = rest.parent().into_iter().flat_map(Path::iter)
+                .any(|p| matches!(p.to_string_lossy().to_ascii_lowercase().as_str(), "code" | "src" | "repos" | "projects" | "cache" | "caches" | "build" | "target" | "dist"));
+        }
         Some(f)
     }).collect();
     out.sort_by_cached_key(|f| {
+        if want.latest {
+            let time = f.changed.max(f.added);
+            if want.biggest { return (0, 0, u64::MAX - f.size, Reverse(time), f.path.clone()); }
+            let order = if want.oldest { if time == 0 { u64::MAX } else { time } } else { u64::MAX - time };
+            return (f.project as u8, f.fit, order, Reverse(time), f.path.clone());
+        }
         let days = |t: u64| (now.saturating_sub(t) / 86_400).min(3000);
         let stem = parts(&f.path.file_stem().unwrap_or_default().to_string_lossy()).concat();
         let deep = f.path.strip_prefix(home).unwrap_or(&f.path).components().count() as u64;
         // A name that is just these words is worth two months, and each folder further down two weeks.
-        let score = if want.latest { 0 } else { days(f.used.max(f.changed).max(f.added)) + if stem == named { 0 } else { 60 } + deep.saturating_sub(2) * 15 };
-        (f.fit, score, Reverse(if want.latest { f.changed.max(f.added) } else { f.used.max(f.changed) }), f.path.clone())
+        let score = days(f.used.max(f.changed).max(f.added)) + if stem == named { 0 } else { 60 } + deep.saturating_sub(2) * 15;
+        (0, f.fit, score, Reverse(f.used.max(f.changed)), f.path.clone())
     });
     out.dedup_by(|a, b| a.path == b.path);
     out
@@ -303,25 +361,31 @@ fn secs(t: SystemTime) -> u64 { t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_
 pub fn at(path: PathBuf) -> Option<Found> {
     let about = std::fs::metadata(&path).ok()?;
     let time = |t: std::io::Result<SystemTime>| t.map_or(0, secs);
-    Some(Found { folder: about.is_dir(), changed: time(about.modified()), added: time(about.created()), path, ..Default::default() })
+    Some(Found { folder: about.is_dir(), changed: time(about.modified()), added: time(about.created()), size: about.len(), path, ..Default::default() })
 }
 
 /// "The last thing I downloaded" lies in that folder itself: nobody means what is deep inside of it.
+#[cfg(target_os = "macos")]
 pub fn on_top(want: &Want, stop: &dyn Fn() -> bool) -> Vec<Found> {
     let Some(dir) = want.place.as_deref().filter(|_| want.words.is_empty()).and_then(home_folder).filter(|f| *f != "Home").and_then(folder_path) else { return vec![] };
     walk(&[dir], want, 0, Duration::from_millis(1500), stop)
 }
 /// Look through these folders by hand, the nearest first and so deep, for as long as this at most.
 pub fn walk(roots: &[PathBuf], want: &Want, most_deep: u8, most: Duration, stop: &dyn Fn() -> bool) -> Vec<Found> {
+    walk_if(roots,want,most_deep,most,stop,&|_| true)
+}
+pub(super) fn walk_if(roots: &[PathBuf], want: &Want, most_deep: u8, most: Duration, stop: &dyn Fn() -> bool, allow: &dyn Fn(&Path) -> bool) -> Vec<Found> {
     let (begun, mut out, mut seen) = (Instant::now(), vec![], 0u32);
     let mut todo: VecDeque<(PathBuf, u8)> = roots.iter().map(|r| (r.clone(), 0)).collect();
     while let Some((dir, deep)) = todo.pop_front() {
         if begun.elapsed() > most || seen > 300_000 || stop() { break; }
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             seen += 1;
+            if seen % 64 == 0 && (begun.elapsed() > most || stop()) { return out; }
             let (name, Ok(kind)) = (e.file_name(), e.file_type()) else { continue };
-            if hidden(Path::new(&name)) { continue; }
+            if kind.is_symlink() || excluded(Path::new(&name), want.latest) { continue; }
             let path = e.path();
+            if !allow(&path) { continue; }
             if fit(want, &path, kind.is_dir()).is_some() { out.extend(at(path.clone())); }
             if kind.is_dir() && deep < most_deep && !known_ending(&ending_of(&path)) { todo.push_back((path, deep + 1)); }
         }
@@ -332,15 +396,20 @@ pub fn walk(roots: &[PathBuf], want: &Want, most_deep: u8, most: Duration, stop:
 /// folders of the person's own things first, and then all they have.
 #[cfg(not(target_os = "macos"))]
 pub fn by_hand(want: &Want, stop: &dyn Fn() -> bool) -> Vec<Found> {
+    let owned = want.clone();
+    bounded(stop, move |stop| by_hand_inner(&owned, stop)).unwrap_or_default()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn by_hand_inner(want: &Want, stop: &dyn Fn() -> bool) -> Vec<Found> {
     let Some(home) = folder_path("Home") else { return vec![] };
-    let mut all = rank(want, on_top(want, stop), &home, now());
-    if !all.is_empty() { return all; }
-    for roots in [usual(want.place.as_deref()), vec![home.clone()]] {
-        all.extend(walk(&roots, want, 8, Duration::from_millis(1500), stop));
-        all = rank(want, all, &home, now());
-        if all.first().is_some_and(|f| f.fit < 3) || stop() { break; }
-    }
-    all
+    let start = Instant::now();
+    let expired = || start.elapsed() >= Duration::from_millis(2850) || stop();
+    let mut all = super::index::paths(&home, want, &expired);
+    let mut roots = usual(want.place.as_deref());
+    if want.place.is_none() { roots.push(home.clone()); }
+    all.extend(walk(&roots, want, 8, Duration::from_millis(if all.is_empty() { 1750 } else { 350 }), &expired));
+    rank(want, all, &home, now())
 }
 /// The folders where a person's own files are, those of `place` alone when that is one of them.
 pub fn usual(place: Option<&str>) -> Vec<PathBuf> {
@@ -434,6 +503,34 @@ mod tests {
         assert_eq!(best("Invoices", &[("Downloads/invoice-0232.pdf", 80), ("Documents/Invoices/", 1)])[0], "Documents/Invoices");
     }
     #[test]
+    fn repair_file_cues() {
+        for said in ["find my hotel","show me the latest video","latest movie","latest song"] {
+            assert!(request(said).is_none(),"{said}");
+        }
+        assert!(!request("find my tax file").unwrap().1.latest);
+        assert!(request("find my latest video in downloads").is_some());
+    }
+
+    #[test]
+    fn repair_latest_fit() {
+        assert_eq!(best("latest tax file", &[("Tax.pdf",30),("syntax.txt",1)])[0],"Tax.pdf");
+    }
+
+    #[test]
+    fn local_hearing_order_and_wrong_friends() {
+        for said in ["find my phone", "find a resume template online", "latest news"] { assert!(request(said).is_none()); }
+        assert_eq!(request("the PDF I downloaded today").unwrap().1.days_back, Some(0));
+        assert_eq!(request("the screenshot from yesterday").unwrap().1.days_back, Some(1));
+        let files = [("Documents/Resume.pdf", 90), ("Downloads/My CV.pdf", 2), ("code/resume.pdf", 1)];
+        assert_eq!(best("latest resume", &files)[0], "Downloads/My CV.pdf");
+        assert_eq!(best("oldest resume", &files)[0], "Documents/Resume.pdf");
+        assert_eq!(best("latest resume", &[("build/CV.pdf", 0), ("Documents/Resume.pdf", 4)]), ["Documents/Resume.pdf", "build/CV.pdf"]);
+        let mut hits = have(&[("Documents/Resume.pdf", 2), ("Downloads/CV.pdf", 12)]);
+        hits[1].added = 1000 * DAY;
+        assert!(rank(&want("latest resume").unwrap(), hits, Path::new("/home/me"), 1000 * DAY)[0].path.ends_with("CV.pdf"));
+    }
+
+    #[test]
     fn the_newest_and_where() {
         let files = [("Desktop/Screenshot 2026-12-01.png", 23), ("Desktop/Screenshot 2026-12-23.png", 1), ("Pictures/cat.png", 0), ("Downloads/a.zip", 4), ("Downloads/b.pdf", 5), ("Downloads/stuff/c.pdf", 0)];
         assert_eq!(best("the latest screenshot", &files)[0], "Desktop/Screenshot 2026-12-23.png");
@@ -473,4 +570,55 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(hits, ["Taxes/2026/Tax Report.pdf", "tax report.txt"]);
     }
+}
+
+// A filesystem call can block between two cancellation checks. Never join it on the request thread.
+pub(super) fn bounded<T: Send + 'static>(stop: &dyn Fn() -> bool, work: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static) -> Option<T> {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+    let start = Instant::now();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let value = work(&|| flag.load(Ordering::Relaxed));
+        let _ = tx.send(value);
+    }).ok()?;
+    while start.elapsed() < Duration::from_millis(2850) && !stop() {
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(value) => return Some(value),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(_) => {}
+        }
+    }
+    cancel.store(true, Ordering::Relaxed);
+    None
+}
+
+#[test]
+fn stuck_index_and_walk_cannot_hold_the_request() {
+    let start = Instant::now();
+    let stalled = |walk| std::thread::spawn(move || {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let result = bounded(&|| false, move |stop| {
+            if walk { while !stop() { std::thread::sleep(Duration::from_millis(10)); } }
+            else { let _ = wait.recv(); }
+            vec![Found::default()]
+        });
+        drop(release);
+        assert!(result.is_none());
+    });
+    let both = [stalled(false), stalled(true)];
+    for worker in both { worker.join().unwrap(); }
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+
+#[test]
+fn biggest_means_size_for_any_file_in_the_folder() {
+    let (_, want) = request("The biggest file in Drafts").unwrap();
+    assert_eq!(want.kind, Kind::File);
+    let home = Path::new("home");
+    let file = |name, size| Found { path: home.join(name), size, ..Default::default() };
+    let ranked = rank(&want, vec![file("Drafts/page.txt", 5), file("Drafts/projects/export.bin", 20), file("Elsewhere/backup.bin", 100)], home, 0);
+    assert_eq!(ranked[0].path, home.join("Drafts/projects/export.bin"));
 }

@@ -382,8 +382,9 @@ impl Desktop for Native {
             Op::Fill(text) => {
                 let el = self.element(index)?;
                 if let Ok(p) = el.get_pattern::<UIValuePattern>() {
-                    if p.is_readonly().ok() == Some(false) && p.set_value(text).is_ok() {
-                        return Ok(());
+                    if p.is_readonly().ok() == Some(false) {
+                        if fill_old_field(el, text) && p.get_value().is_ok_and(|now| now.replace("\r\n", "\n") == text.replace("\r\n", "\n")) { return Ok(()); }
+                        if p.set_value(text).is_ok() { return Ok(()); }
                     }
                 }
                 let _turn = crate::engine::acting_lock::focus(false)?;
@@ -403,6 +404,7 @@ impl Desktop for Native {
                     if !text.contains(['\n','\r']) && el.is_password().ok() == Some(false) {
                         if let Ok(p) = el.get_pattern::<UIValuePattern>() {
                             if p.is_readonly().ok() == Some(false) && p.get_value().is_ok_and(|v| v.is_empty()) {
+                                if fill_old_field(el, text) { return Ok(()); }
                                 return p.set_value(text).map_err(err);
                             }
                         }
@@ -662,6 +664,7 @@ impl Native {
     fn type_text(&self, text: &str) -> Result<()> {
         let text = text.replace("\r\n", "\n");
         let (all, mut breaks) = (text.matches('\n').count(), 0);
+        let mut keys = true;
         for (key, gap) in crate::platform::rhythm::beats(&text) {
             if crate::ui::show::stopped() { return Err("Stopped".into()); }
             // Keys go to whatever is in front, and that can change while a long text goes in.
@@ -675,8 +678,9 @@ impl Native {
                     Keyboard::new().interval(0).send_keys(if self.soft && !last { "{shift}({enter})" } else { "{enter}" }).map_err(err)?
                 }
                 "\t" => Keyboard::new().interval(0).send_keys("{tab}").map_err(err)?,
-                _ => letters(&key)?,
+                _ => letters_after(&key, keys)?,
             }
+            keys = matches!(key.as_str(), "\n" | "\t");
             std::thread::sleep(gap);
         }
         Ok(())

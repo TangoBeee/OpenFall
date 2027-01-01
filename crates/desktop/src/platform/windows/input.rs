@@ -49,7 +49,10 @@ fn key_of(c: u16, layout: isize) -> Option<(u16, u16, bool)> {
 /// Letters go in by their own keys, as from a keyboard. Those that have no key there go in as text: Windows allows that
 /// for all, but some fields, that of its own Notepad among them, then write the newest letter for every one they had not
 /// read yet, and "/" for a "?" at the end, because they look at Shift too late. Those get finished letters.
-pub(super) fn letters(text: &str) -> Result<()> {
+pub(super) fn letters(text: &str) -> Result<()> { letters_after(text, true) }
+/// `keys`: real keys may still be on their way to the field. Waiting for them before every single letter would make a
+/// short note take six seconds.
+pub(super) fn letters_after(text: &str, keys: bool) -> Result<()> {
     #[link(name = "user32")]
     extern "system" {
         fn GetKeyState(key: i32) -> i16;
@@ -57,6 +60,7 @@ pub(super) fn letters(text: &str) -> Result<()> {
         fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
         fn GetGUIThreadInfo(thread: u32, info: *mut Threads) -> i32;
         fn PostMessageW(window: isize, message: u32, w: usize, l: isize) -> i32;
+        fn SendMessageTimeoutW(hwnd: isize, message: u32, w: usize, l: isize, flags: u32, ms: u32, out: *mut usize) -> isize;
     }
     let key = |vk, scan, flags| Input { kind: 1, data: InputData { keyboard: KeyboardInput { vk, scan, flags, time: 0, extra: 0 } } };
     let send = |keys: &[Input]| if unsafe { SendInput(keys.len() as u32, keys.as_ptr(), std::mem::size_of::<Input>() as i32) } as usize == keys.len() {
@@ -69,9 +73,19 @@ pub(super) fn letters(text: &str) -> Result<()> {
     let mut focus = Threads { size: std::mem::size_of::<Threads>() as u32, ..Default::default() };
     if unsafe { GetGUIThreadInfo(thread, &mut focus) } != 0 && class(focus.focus).to_lowercase().starts_with("richedit") {
         // These overtake keys that are still on their way.
-        std::thread::sleep(Duration::from_millis(40));
+        if keys { std::thread::sleep(Duration::from_millis(40)); }
         for line in text.split_inclusive('\n') {
-            for unit in line.trim_end_matches(['\r', '\n']).encode_utf16() {
+            let words = line.trim_end_matches(['\r', '\n']);
+            // One after the other, each taken before the next is given: finished letters that only wait in a row can change places there.
+            let put: Vec<u16> = words.encode_utf16().chain([0]).collect();
+            if words.is_empty() || unsafe { SendMessageTimeoutW(focus.focus, 0xC2, 1, put.as_ptr() as isize, 2, 1000, &mut 0) } != 0 { // EM_REPLACESEL
+                if line.ends_with('\n') {
+                    send(&[key(0x0D, 0x1C, 0), key(0x0D, 0x1C, 2)])?;
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                continue;
+            }
+            for unit in words.encode_utf16() {
                 if unsafe { PostMessageW(focus.focus, 0x102, usize::from(unit), 1) } == 0 { return Err("Windows refused keyboard input".into()); }
             }
             if line.ends_with('\n') {
@@ -97,6 +111,16 @@ pub(super) fn letters(text: &str) -> Result<()> {
 }
 
 pub(super) fn click(el: &UIElement) -> Result<()> {
+    // For files and folders "invoke" is the double click that opens them. One click chooses them.
+    if matches!(el.get_control_type(), Ok(ControlType::ListItem | ControlType::DataItem)) && el.get_framework_id().is_ok_and(|f| matches!(f.as_str(), "DirectUI" | "Win32")) {
+        if let Ok(p) = el.get_pattern::<UISelectionItemPattern>() {
+            p.select().map_err(err)?;
+            // The next key, such as F2, is for it.
+            let _turn = crate::engine::acting_lock::focus(false)?;
+            let _ = el.set_focus();
+            return Ok(());
+        }
+    }
     if let Ok(p) = el.get_pattern::<UIInvokePattern>() {
         return p.invoke().map_err(err);
     }
@@ -289,4 +313,27 @@ pub(super) fn select_old_field(window: isize) -> bool {
         // Both ends in one number. It has no room for a long text, and then says so.
         now as u32 == u32::MAX || now & 0xffff == 0 && (now >> 16) & 0xffff >= length
     }
+}
+
+/// Fills one of those fields the way a paste does. A value that is merely set changes what stands there, but the field
+/// does not report it: a window for saving then still takes the name it suggested itself. False when it is no such field.
+pub(super) fn fill_old_field(el: &UIElement, text: &str) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SendMessageTimeoutW(hwnd: isize, message: u32, w: usize, l: isize, flags: u32, ms: u32, out: *mut usize) -> isize;
+    }
+    let Ok(at) = (unsafe { el.as_ref().CurrentNativeWindowHandle() }) else { return false };
+    let at = at.0 as isize;
+    let edit: Vec<u16> = "Edit\0".encode_utf16().collect();
+    let field = match at {
+        0 => 0,
+        _ if super::class(at) == "Edit" => at,
+        _ if super::class(at).starts_with("ComboBox") => unsafe { FindWindowExW(at, 0, edit.as_ptr(), std::ptr::null()) },
+        _ => 0,
+    };
+    if field == 0 { return false; }
+    let text: Vec<u16> = text.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().chain([0]).collect();
+    // SAFETY: Windows itself carries the text of EM_REPLACESEL over to the other app; it lives until the call is back.
+    let tell = |message, w, l| unsafe { SendMessageTimeoutW(field, message, w, l, 2, 1000, &mut 0) } != 0;
+    tell(0xb1, 0, -1) && tell(0xc2, 1, text.as_ptr() as isize)
 }

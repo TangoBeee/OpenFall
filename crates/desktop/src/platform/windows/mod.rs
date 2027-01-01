@@ -20,7 +20,7 @@ use uiautomation::{
     inputs::Keyboard,
     patterns::{
         UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UIScrollItemPattern,
-        UIScrollPattern, UIRangeValuePattern, UISelectionItemPattern, UITextPattern,
+        UIScrollPattern, UIRangeValuePattern, UISelectionItemPattern, UISelectionPattern, UITextPattern,
         UITogglePattern, UIValuePattern,
     },
     core::UICacheRequest,

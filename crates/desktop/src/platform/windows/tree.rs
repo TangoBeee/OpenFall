@@ -23,6 +23,12 @@ pub(super) fn ordinary(w: &Win) -> bool { belongs_to(w.hwnd) == 0 && class(w.hwn
 /// nothing to read in them.
 ///
 /// Windows is asked and not the apps: one that is just starting answers only when it is done with that.
+/// What a list that opens shows while it is closed. Those of newer apps have no value to read, only what is chosen in them.
+fn chosen(el: &UIElement) -> Option<String> {
+    let name = el.get_pattern::<UISelectionPattern>().ok()?.get_selection().ok()?.first()?.get_name().ok()?;
+    Some(crate::engine::session::clip(&name, 200))
+}
+
 pub(super) fn windows(minimized: bool) -> Vec<Win> {
     unsafe extern "system" fn collect(hwnd: isize, data: isize) -> i32 {
         unsafe { (*(data as *mut Vec<isize>)).push(hwnd) };
@@ -351,7 +357,7 @@ impl Native {
                 if let Ok(p) = el.get_pattern::<UIValuePattern>() {
                     node.value = crate::engine::session::clip(&p.get_value().unwrap_or_default(), 2000);
                     node.edit = p.is_readonly().ok() == Some(false);
-                }
+                } else if kind == ControlType::ComboBox { node.value = chosen(&el).unwrap_or_default(); }
             }
             if kind == ControlType::Slider {
                 if let Ok(v) = el.get_pattern::<UIRangeValuePattern>().and_then(|p| p.get_value()) { node.value = v.to_string(); }
@@ -489,7 +495,7 @@ impl Native {
                 if let Ok(p) = el.get_pattern::<UIValuePattern>() {
                     node.value = crate::engine::session::clip(&p.get_value().unwrap_or_default(), 2000);
                     node.edit = p.is_readonly().ok() == Some(false);
-                }
+                } else if kind == ControlType::ComboBox { node.value = chosen(&el).unwrap_or_default(); }
             }
             if kind == ControlType::Slider {
                 if let Ok(v) = el.get_pattern::<UIRangeValuePattern>().and_then(|p| p.get_value()) { node.value = v.to_string(); }

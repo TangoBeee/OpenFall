@@ -349,7 +349,7 @@ def speaking(look, state, window, title):
     time.sleep(0.5)
     look.island("speech-model")
     left, top, _, high = reply()
-    click(left + 50, top + high - 27)
+    click(left + 84, top + high - 48)  # Its window is 22 points larger all around, for the shadow.
     look.until("the question stays", lambda: not reply(), 5)
     look.picture("speech-downloads", 1.5)
     look.until("speech model does not come", lambda: any(p.stat().st_size > 50_000_000 for p in look.home.rglob("*.bin")), 240)

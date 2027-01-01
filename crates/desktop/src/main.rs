@@ -99,7 +99,7 @@ fn main() {
             eprintln!("\u{1}problem {action} {words}");
         }
         #[cfg(not(target_os = "android"))]
-        eprintln!("{e}");
+        eprintln!("{}", agent::for_person(&e.to_string()));
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
         if matches!(env::args().nth(1).as_deref(), None | Some("--summoned")) { ui::tell_failure(&e.to_string()); }
         std::process::exit(1)

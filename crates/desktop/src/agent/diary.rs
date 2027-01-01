@@ -228,7 +228,7 @@ pub(crate) fn end(result: &Result<Outcome>, nothing: bool) {
     t.size = 0;
     t.at(&match result {
         Ok(o) => format!("{} {}", if o.ok { "END  " } else { "END, not done: " }, first(&clean(&o.message.replace('\n', " / ")), 600)),
-        Err(e) => format!("END, stopped: {}", first(&clean(e), 300)),
+        Err(e) => format!("END, stopped: {}", first(&clean(&super::for_person(e)), 300)),
     });
 }
 

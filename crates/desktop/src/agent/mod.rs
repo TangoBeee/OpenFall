@@ -2619,6 +2619,15 @@ pub fn over(error: &str) -> bool {
     ["Denied", "Blocked", "Paused", crate::engine::session::UNKNOWN].iter().any(|k| error.starts_with(k))
 }
 
+/// The same in words for the person. The first part of it is for the model.
+pub fn for_person(error: &str) -> String {
+    match error.strip_prefix(crate::engine::session::UNKNOWN).map(|why| why.trim()).map(|why| why.strip_prefix('(').and_then(|w| w.strip_suffix(')')).unwrap_or(why)) {
+        Some("") => "I can't tell whether that worked. Please take a look.".into(),
+        Some(why) => why.into(),
+        None => error.into(),
+    }
+}
+
 /// Run lines directly through the engine, with the same checks.
 pub fn run_local(session: &mut Session, gate: &dyn Gate, lines: &[String]) -> Result<Outcome> {
     commands(lines).and_then(|steps| actions(session, gate, &steps, &mut Default::default())).map_err(crate::providers::redact::scrub)
@@ -2762,6 +2771,13 @@ fn instructions(session: &Session) -> String {
 
 #[cfg(test)]
 mod timing_tests {
+    #[test]
+    fn a_person_reads_only_what_went_wrong() {
+        let unknown = crate::engine::session::UNKNOWN;
+        assert_eq!(super::for_person(&format!("{unknown} (Typing was declined (by you).)")), "Typing was declined (by you).");
+        assert!(super::for_person(unknown).starts_with("I can't tell"));
+        assert_eq!(super::for_person("No such file"), "No such file");
+    }
     #[test]
     fn times_hold_no_words() {
         let step = crate::engine::session::Step::Fill { id: 1, text: "my secret".into() };

@@ -12,8 +12,6 @@ import tempfile
 import time
 from pathlib import Path
 
-from PIL import ImageGrab
-
 from desktop import fixture
 
 WINDOWS = sys.platform == "win32"
@@ -28,6 +26,53 @@ def tool(*args):
     return subprocess.run(["xdotool", *map(str, args)], capture_output=True, text=True, timeout=10).stdout
 
 
+def geometry(says):
+    keys = ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height")
+    at = [re.search(rf"{key}:\s+(-?\d+)", says) for key in keys]
+    if all(at):
+        return tuple(int(m[1]) for m in at)
+
+
+def input_area(window):
+    # xwininfo -shape gives window and border extents. The island sets just one ShapeInput rectangle.
+    import ctypes as c
+
+    class Rectangle(c.Structure):
+        _fields_ = [("x", c.c_short), ("y", c.c_short), ("width", c.c_ushort), ("height", c.c_ushort)]
+
+    x = c.CDLL("libX11.so.6")
+    shape = c.CDLL("libXext.so.6")
+    x.XOpenDisplay.restype = c.c_void_p
+    display = c.c_void_p(x.XOpenDisplay(None))
+    if not display:
+        raise OSError("cannot open the X display")
+    try:
+        count, order = c.c_int(), c.c_int()
+        shape.XShapeGetRectangles.restype = c.POINTER(Rectangle)
+        rects = shape.XShapeGetRectangles(display, c.c_ulong(int(window)), 2, c.byref(count), c.byref(order))
+        if rects:
+            try:
+                if count.value == 1:
+                    r = rects[0]
+                    return r.x, r.y, r.width, r.height
+            finally:
+                x.XFree(rects)
+    finally:
+        x.XCloseDisplay(display)
+
+
+def visible(room, area):
+    if area:
+        x, y, width, height = area
+        return room[0] + x, room[1] + y, width, height
+
+
+def overlaps(a, b):
+    x, y, w, h = a
+    left, top, wide, high = b
+    return x < left + wide and left < x + w and y < top + high and top < y + h
+
+
 def place(title="Openfall", small=True):
     """Left, top, width and height of what is inside a window. The island and the settings share a name."""
     found = []
@@ -40,10 +85,16 @@ def place(title="Openfall", small=True):
     else:
         for window in tool("search", "--onlyvisible", "--name", f"^{title}$").split():
             says = subprocess.run(["xwininfo", "-id", window], capture_output=True, text=True, timeout=10).stdout
-            at = [re.search(rf"{key}:\s+(-?\d+)", says) for key in ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height")]
-            if all(at):
-                found.append(tuple(int(m[1]) for m in at))
-    return next((f for f in found if (f[2] < 600) == small), None)
+            at = geometry(says)
+            if at and title == "Openfall" and small and at[2] < 600:
+                at = visible(at, input_area(window))
+            if at:
+                found.append(at)
+    return next((f for f in found if small is None or (f[2] < 600) == small), None)
+
+
+def reply():
+    return place("Openfall says", None)
 
 
 def here():
@@ -192,9 +243,10 @@ def middle():
 
 
 def microphone():
-    """The button at the right end of the small island."""
-    left, top, wide, _ = here()
-    click(left + wide / 2 + 22, top + 22)
+    """The listening line stretches to the right. A notice only widens the window."""
+    left, top, wide, high = here()
+    x = wide - 22 if wide >= 158 and high < 70 else wide / 2 + 22
+    click(left + x, top + 22)
 
 
 def ask(text):
@@ -210,14 +262,12 @@ def movies():
 
 
 def welcome(look):
-    look.until("no welcome", lambda: place("Welcome to Openfall", False), 30)
-    look.picture("welcome-1", 1.5)
-    for step in (2, 3):
-        left, top, _, high = place("Welcome to Openfall", False)
-        click(left + 72, top + high - 43)
-        look.picture(f"welcome-{step}", 1.2)
-    left, top, _, high = place("Welcome to Openfall", False)
-    click(left + 58, top + high - 43)
+    if not look.until("no welcome", lambda: place("Welcome to Openfall", False), 30):
+        return
+    for step in (1, 2, 3):
+        look.picture(f"welcome-{step}", 1.5 if step == 1 else 1.2)
+        left, top, wide, high = place("Welcome to Openfall", False)
+        click(left + wide * 342 / 880, top + high * 514 / 560)
     look.until("welcome does not end", lambda: not place("Welcome to Openfall", False))
     look.island("after-welcome")
 
@@ -227,8 +277,13 @@ def everyday(look):
     write("what is 12 times 9")
     look.island("typed")
     press("Return")
-    look.until("no answer", lambda: place()[2] > 300 and place()[3] > 70, 20)
-    look.island("answer")
+    if look.until("no answer", reply, 20):
+        look.island("answer")
+        answer, island = reply(), here()
+        if not answer or overlaps(answer, island):
+            look.wrong.append(f"answer missing or over the island: {answer}, {island}")
+        # An idle desktop gives the person up to thirty seconds to come back.
+        look.until("answer stays", lambda: not reply(), 36)
     screen = ImageGrab.grab().size
     click(screen[0] * 0.05, screen[1] * 0.75)
     look.until("does not get small", lambda: place()[2] < 160, 25)
@@ -239,9 +294,9 @@ def settings(look):
     ask("open Openfall settings")
     if not look.until("no settings", lambda: place("Openfall", False)):
         return
-    for i, name in enumerate(("activity", "agent", "voice", "look", "tasks", "memory", "connections", "updates")):
-        left, top, _, _ = place("Openfall", False)
-        click(left + 90, top + 82 + 37 * i)
+    for i, name in enumerate(("activity", "agent", "voice", "shortcut-and-look", "tasks", "memory", "connections", "updates-and-bar")):
+        left, top, wide, high = place("Openfall", False)
+        click(left + wide * 107 / 820, top + high * (75 + 32 * i) / 600)
         look.picture(f"settings-{name}")
     left, top, _, _ = place("Openfall", False)
     click(left + 500, top + 12)
@@ -257,7 +312,7 @@ def recording(look):
     ask("record my screen for 4 seconds")
     look.picture("records")  # On Windows the island is not in pictures while it records.
     if look.until("no recording", lambda: any(p.stat().st_size > 5000 for p in movies() - before), 40):
-        look.until("does not say that it is saved", lambda: place()[3] > 70, 30)
+        look.until("does not say that it is saved", reply, 30)
         time.sleep(1)
         look.island("recorded")
 
@@ -278,6 +333,7 @@ def watching(look, state, window, title):
     click(left + 242, top + high - 32)
     look.until("what was typed is not learned", lambda: any("violet sky" in p.read_text(encoding="utf-8", errors="ignore") for p in look.home.glob("routines/*")))
     look.picture("saved")
+    look.until("saved notice stays", lambda: place()[3] < 70, 20)
 
 
 def speaking(look, state, window, title):
@@ -291,14 +347,13 @@ def speaking(look, state, window, title):
     look.until("no question about the speech model", lambda: place()[3] > 90)
     look.island("speech-model")
     at = here()
-    click(at[0] + 66, at[1] + 116)
+    click(at[0] + 66, at[1] + at[3] - 32)
     look.picture("speech-downloads", 1.5)
     look.until("speech model does not come", lambda: any(p.stat().st_size > 50_000_000 for p in look.home.rglob("*.bin")), 240)
     time.sleep(3)
     look.island("listens")
-    before = here()[3]
     say("Openfall. What is twelve times nine?")
-    look.until("does not hear", lambda: place()[3] > before + 20, 40)
+    look.until("does not hear", reply, 40)
     look.island("heard")
     microphone()
     middle()
@@ -467,6 +522,8 @@ def run(program, look):
 
 
 if __name__ == "__main__":
+    from PIL import ImageGrab
+
     look = Look(sys.argv[2])
     run(str(Path(sys.argv[1]).resolve()), look)
     print("\n".join(look.wrong) or "The app looks and works as it should.")

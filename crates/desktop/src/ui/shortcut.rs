@@ -55,6 +55,15 @@ pub(super) fn launcher() -> io::Result<PathBuf> {
     std::env::current_exe()
 }
 
+/// It stays where it is, so the system may start it from there.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn installed() -> bool {
+    #[cfg(windows)]
+    return std::env::current_exe().is_ok_and(|e| e.with_file_name("unins000.exe").is_file());
+    #[cfg(not(windows))]
+    return cfg!(target_os = "linux") && crate::net::upgrade::running_image().is_some();
+}
+
 /// XDG autostart `.desktop` file contents for Linux.
 #[allow(dead_code)]
 pub fn linux_desktop_entry(exe: &Path) -> String {

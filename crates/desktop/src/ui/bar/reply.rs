@@ -109,6 +109,8 @@ pub(crate) struct Reply {
     drawn: Option<Drawn>,
     button: bool,
     galley: Option<Arc<Galley>>,
+    /// With how many fonts that was set: another one may have come since.
+    fonts: usize,
     pub came: f64,
     /// The last moment in which it may not go yet.
     waits: f64,
@@ -133,7 +135,9 @@ impl Reply {
             return false;
         };
         let same = self.goes.is_none() && self.words.as_ref() == Some(&words);
-        if same && self.drawn == drawn && self.button == button { return false; }
+        let fonts = ctx.fonts(|f| f.lock().fonts.definitions().font_data.len());
+        if same && self.drawn == drawn && self.button == button && self.fonts == fonts { return false; }
+        self.fonts = fonts;
         let galley = set(ctx, &words.text, &words.about, drawn.map(|d| d.size.x));
         let mut size = galley.size();
         if let Some(d) = drawn { size = vec2(d.size.x.max(size.x), size.y + d.size.y + 14. + if d.pages { 18. } else { 0. }); }

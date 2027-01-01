@@ -403,6 +403,7 @@ impl Bar {
         let shown = island::Shown { form, line: &line, jobs: &jobs, hint, mood, auto: self.auto && self.inside() && self.live.is_none(), knob, ticked: self.ticked.is_some(),
             watching: self.waiting_tasks.iter().any(|t| !t.paused) || self.watch.is_recording(), tag, recording: self.movie.seconds(),
             still: place::still(), focus: std::mem::take(&mut self.focus_input) };
+        super::letters::learn(ctx, &self.draft);
         let got = self.island.show(ui, &shown, &mut self.draft);
         if got.changed && self.prompt.is_none() { self.prewarm(); }
         if self.quit_timer.is_some() { return; }

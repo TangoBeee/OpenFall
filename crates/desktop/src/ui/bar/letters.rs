@@ -7,7 +7,57 @@ use egui::{vec2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, F
 
 /// Without the signs that are not in the font and would be drawn as a box. Letters stay, whatever they are.
 pub(super) fn drawable(ctx: &egui::Context, text: &str) -> String {
+    learn(ctx, text);
     ctx.fonts(|f| text.chars().filter(|&c| c.is_ascii() || c.is_alphanumeric() || c.is_whitespace() || f.has_glyph(&egui::FontId::default(), c)).collect())
+}
+
+/// Hindi, Chinese, Korean and so on: their letters are on the computer, and are fetched when the first one is to be shown.
+pub(super) fn learn(ctx: &egui::Context, text: &str) {
+    if text.is_ascii() { return; }
+    static ASKED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(vec![]);
+    for c in text.chars().filter(|c| *c as u32 > 0x2FF && c.is_alphanumeric()) {
+        if ctx.fonts(|f| f.has_glyph(&FontId::default(), c)) { continue; }
+        // Once for each script, or what comes closest to one.
+        let script = match c as u32 { 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7FF => 0xAC00, 0x2E80..=0xA4CF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF => 0x4E00, n => n & !0x7F };
+        {
+            let Ok(mut asked) = ASKED.lock() else { return };
+            if asked.contains(&script) { continue; }
+            asked.push(script);
+        }
+        let Some((file, index)) = font_for(c) else { continue };
+        let Ok(bytes) = std::fs::read(&file) else { continue };
+        let mut data = FontData::from_owned(bytes);
+        data.index = index;
+        let families = [FontFamily::Proportional, FontFamily::Name("medium".into()), FontFamily::Name("bold".into())];
+        ctx.add_font(egui::epaint::text::FontInsert { name: file.to_string_lossy().into_owned(), data, families: families.map(|family| egui::epaint::text::InsertFontFamily { family, priority: egui::epaint::text::FontPriority::Lowest }).to_vec() });
+        ctx.request_repaint();
+    }
+}
+#[cfg(windows)]
+fn font_for(c: char) -> Option<(std::path::PathBuf, u32)> {
+    let file = match c as u32 {
+        0x900..=0xDFF => "Nirmala.ttc",
+        0xE00..=0xEFF | 0x1780..=0x17FF => "LeelawUI.ttf",
+        0x1000..=0x109F => "mmrtext.ttf",
+        0x1200..=0x139F => "ebrima.ttf",
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7FF => "malgun.ttf",
+        0x3040..=0x30FF => "YuGothM.ttc",
+        0x2E80..=0xA4CF | 0xF900..=0xFAFF => "msyh.ttc",
+        _ => return None,
+    };
+    let fonts = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts");
+    // Before Windows 11 it had no other languages in the same file.
+    [file, if file == "Nirmala.ttc" { "Nirmala.ttf" } else { file }].iter().map(|f| fonts.join(f)).find(|f| f.exists()).map(|f| (f, 0))
+}
+/// The system knows which of its fonts have a letter.
+#[cfg(not(windows))]
+fn font_for(c: char) -> Option<(std::path::PathBuf, u32)> {
+    if cfg!(target_os = "macos") { return None; }
+    let out = std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", &format!("sans-serif:charset={:x}", c as u32)]).output().ok()?;
+    let said = String::from_utf8(out.stdout).ok()?;
+    let (file, index) = said.split_once('\n')?;
+    // The upper half names a style of a font with many.
+    Some((file.into(), index.trim().parse::<u32>().ok()? & 0xFFFF))
 }
 
 pub(crate) fn regular(size: f32) -> FontId { FontId::proportional(size) }

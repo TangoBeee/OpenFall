@@ -22,6 +22,11 @@ pub(super) fn one_key(vk: u16, scan: u16, flags: u32) -> Result<()> {
     Ok(())
 }
 
+/// What has the keyboard within a thread of an app.
+#[repr(C)]
+#[derive(Default)]
+struct Threads { size: u32, flags: u32, active: isize, focus: isize, capture: isize, menu: isize, moving: isize, caret: isize, at: [i32; 4] }
+
 /// The key that writes `c` on the keyboard layout of the app in front, and whether Shift belongs to it.
 fn key_of(c: u16, layout: isize) -> Option<(u16, u16, bool)> {
     #[link(name = "user32")]
@@ -42,23 +47,38 @@ fn key_of(c: u16, layout: isize) -> Option<(u16, u16, bool)> {
 }
 
 /// Letters go in by their own keys, as from a keyboard. Those that have no key there go in as text: Windows allows that
-/// for all, but some apps, its own Notepad among them, then write the newest letter for every one they had not read yet.
+/// for all, but some fields, that of its own Notepad among them, then write the newest letter for every one they had not
+/// read yet. Those get finished letters.
 pub(super) fn letters(text: &str) -> Result<()> {
     #[link(name = "user32")]
     extern "system" {
         fn GetKeyState(key: i32) -> i16;
         fn GetKeyboardLayout(thread: u32) -> isize;
         fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
+        fn GetGUIThreadInfo(thread: u32, info: *mut Threads) -> i32;
+        fn PostMessageW(window: isize, message: u32, w: usize, l: isize) -> i32;
     }
     let key = |vk, scan, flags| Input { kind: 1, data: InputData { keyboard: KeyboardInput { vk, scan, flags, time: 0, extra: 0 } } };
     let send = |keys: &[Input]| if unsafe { SendInput(keys.len() as u32, keys.as_ptr(), std::mem::size_of::<Input>() as i32) } as usize == keys.len() {
         Ok(())
     } else { Err("Windows refused keyboard input".into()) };
-    let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut())) };
+    let thread = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut()) };
+    let layout = unsafe { GetKeyboardLayout(thread) };
     let capitals = unsafe { GetKeyState(0x14) } & 1 != 0;
+    let own: Vec<_> = text.chars().map(|c| (c, u16::try_from(c as u32).ok().filter(|_| !capitals).and_then(|c| key_of(c, layout)))).collect();
+    if own.iter().any(|(_, key)| key.is_none()) {
+        let mut focus = Threads { size: std::mem::size_of::<Threads>() as u32, ..Default::default() };
+        if unsafe { GetGUIThreadInfo(thread, &mut focus) } != 0 && class(focus.focus).to_lowercase().starts_with("richedit") {
+            // These overtake keys that are still on their way.
+            std::thread::sleep(Duration::from_millis(40));
+            for unit in text.encode_utf16() {
+                if unsafe { PostMessageW(focus.focus, 0x102, usize::from(unit), 1) } == 0 { return Err("Windows refused keyboard input".into()); }
+            }
+            return Ok(());
+        }
+    }
     let mut keys = vec![];
-    for c in text.chars() {
-        let own = u16::try_from(c as u32).ok().filter(|_| !capitals).and_then(|c| key_of(c, layout));
+    for (c, own) in own {
         if let Some((vk, scan, shift)) = own {
             if shift { keys.push(key(0x10, 0x2A, 0)); }
             keys.extend([key(vk, scan, 0), key(vk, scan, 2)]);
@@ -66,11 +86,9 @@ pub(super) fn letters(text: &str) -> Result<()> {
         } else {
             // KEYEVENTF_UNICODE, and with KEYEVENTF_KEYUP.
             keys.extend(c.encode_utf16(&mut [0; 2]).iter().flat_map(|&unit| [key(0, unit, 4), key(0, unit, 4 | 2)]));
-            send(&std::mem::take(&mut keys))?;
-            std::thread::sleep(Duration::from_millis(std::env::var("OF_GAP").ok().and_then(|n| n.parse().ok()).unwrap_or(12)));
         }
     }
-    if keys.is_empty() { Ok(()) } else { send(&keys) }
+    send(&keys)
 }
 
 pub(super) fn click(el: &UIElement) -> Result<()> {
@@ -230,9 +248,6 @@ impl Native {
 /// The text fields that Windows has had from the start take a message for "select everything", and most of
 /// them no key. The one with the cursor in this window is told, never one for a password.
 pub(super) fn select_old_field(window: isize) -> bool {
-    #[repr(C)]
-    #[derive(Default)]
-    struct Threads { size: u32, flags: u32, active: isize, focus: isize, capture: isize, menu: isize, moving: isize, caret: isize, at: [i32; 4] }
     #[link(name = "user32")]
     extern "system" {
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;

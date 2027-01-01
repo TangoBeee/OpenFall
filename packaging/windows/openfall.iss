@@ -6,6 +6,8 @@ PrivilegesRequired=lowest
 OutputBaseFilename=Openfall-Windows-Setup
 UninstallDisplayIcon={app}\openfall.ico
 SetupIconFile=openfall.ico
+CloseApplications=force
+RestartApplications=no
 
 [Files]
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
@@ -31,3 +33,9 @@ end;
 
 [Icons]
 Name: "{userprograms}\Openfall"; Filename: "{app}\openfall-start.exe"; IconFilename: "{app}\openfall.ico"; WorkingDir: "{app}"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "OpenfallShortcut"; Flags: uninsdeletevalue
+
+[UninstallRun]
+Filename: "{sys}\taskkill.exe"; Parameters: "/f /im openfall.exe /im openfall-runner.exe"; Flags: runhidden; RunOnceId: "StopOpenfall"

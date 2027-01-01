@@ -12,7 +12,7 @@ impl Page {
     }
 }
 #[derive(Default)]
-pub(super) struct Window { pub open: bool, dim: Option<bool>, pub page: Page, pub activity: Activity, busy: bool, before: String }
+pub(super) struct Window { pub open: bool, asked: bool, dim: Option<bool>, pub page: Page, pub activity: Activity, busy: bool, before: String }
 
 /// "Open Openfall settings", "show my Openfall activity": the page that is meant, when the sentence says nothing else.
 pub(super) fn wish(text: &str) -> Option<Page> {
@@ -56,9 +56,9 @@ pub(super) fn in_the_middle(ctx: &egui::Context, builder: egui::ViewportBuilder,
     match at { Some(at) => builder.with_position(at), None => builder }
 }
 
-/// A window that the person asked for takes the keyboard when it opens. GNOME would only say that it is ready.
+/// A window that the person asked for takes the keyboard when it opens. GNOME would only say that it is ready, and Windows
+/// opens it behind the others after a click on the tray.
 pub(super) fn in_front(ctx: &egui::Context, name: &str) {
-    if !cfg!(target_os = "linux") { return; }
     let (id, now) = (egui::Id::new(("opened", name)), ctx.input(|i| i.time));
     let since = ctx.data_mut(|d| *d.get_temp_mut_or(id, now));
     if now - since < 0.5 && !ctx.input(|i| i.focused) { ctx.send_viewport_cmd(egui::ViewportCommand::Focus); }
@@ -68,7 +68,9 @@ pub(super) fn is_shut(ctx: &egui::Context, name: &str) { ctx.data_mut(|d| d.remo
 
 impl Bar {
     pub(super) fn open_window(&mut self, page: Page) {
-        (self.window.open, self.window.page) = (true, page);
+        (self.window.open, self.window.page, self.window.asked) = (true, page, true);
+        // What hangs from the island would cover it.
+        (self.expanded, self.offers) = (false, false);
         // The answer to an earlier request does not belong to a setting.
         self.window.before.clone_from(&self.result);
         self.extras.refresh();
@@ -84,6 +86,8 @@ impl Bar {
     }
     pub(super) fn show_window(&mut self, ctx: &egui::Context) {
         if !self.window.open { is_shut(ctx, "window"); return; }
+        let asked = std::mem::take(&mut self.window.asked);
+        if asked { is_shut(ctx, "window"); }
         // A task that has just ended is in the log now.
         let busy = !self.procs.is_empty();
         if std::mem::replace(&mut self.window.busy, busy) && !busy { self.read_activity(); self.extras.refresh(); }
@@ -99,6 +103,7 @@ impl Bar {
                 }
             }
             if ctx.input(|i| i.viewport().close_requested() || i.modifiers.command && i.key_pressed(egui::Key::W)) { (self.window.open, self.window.dim) = (false, None); }
+            if asked { ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)); }
             in_front(ctx, "window");
             if kind == egui::ViewportClass::Embedded {
                 let mut open = true;

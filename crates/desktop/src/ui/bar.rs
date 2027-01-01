@@ -1921,6 +1921,12 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
     let first = !review && dir.as_ref().is_some_and(|d| !d.join("practiced").exists());
     let auto = !review && dir.as_ref().is_some_and(|d| d.join("auto-mode").exists());
     let automatic = !review && dir.as_ref().is_some_and(|d| d.join("automatic-tasks").exists());
+    // As on the Mac: who has it installed finds the shortcut ready, and can switch that off.
+    if let Some(d) = dir.as_ref().filter(|d| !review && !d.join("shortcut-offered").exists() && super::shortcut::installed()) {
+        if preference("shortcut-offered", true).is_ok() && !d.join("shortcut-after-quit").exists() && preference("shortcut-after-quit", true).is_ok() {
+            std::thread::spawn(|| { let _ = super::shortcut::set_autostart(true); });
+        }
+    }
     let resident = !review && dir.as_ref().is_some_and(|d| d.join("shortcut-after-quit").exists());
     let updates = !review && dir.as_ref().is_some_and(|d| !d.join("updates-off").exists());
     let mut viewport = egui::ViewportBuilder::default()

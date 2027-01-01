@@ -344,10 +344,13 @@ def speaking(look, state, window, title):
         look.island("no-microphone")
         print("NOT TRIED: hearing and typing by voice, this computer has no microphone")
         return
-    look.until("no question about the speech model", lambda: place()[3] > 90)
+    if not look.until("no question about the speech model", reply):
+        return
+    time.sleep(0.5)
     look.island("speech-model")
-    at = here()
-    click(at[0] + 66, at[1] + at[3] - 32)
+    left, top, _, high = reply()
+    click(left + 50, top + high - 27)
+    look.until("the question stays", lambda: not reply(), 5)
     look.picture("speech-downloads", 1.5)
     look.until("speech model does not come", lambda: any(p.stat().st_size > 50_000_000 for p in look.home.rglob("*.bin")), 240)
     time.sleep(3)

@@ -12,6 +12,8 @@ const LETTERS: f32 = 14.5;
 const SPACE: f32 = 3.;
 /// Until it is gone.
 const GOES: f64 = 0.15;
+/// The room for one button under the words.
+const BUTTON: Vec2 = vec2(100., 28.);
 /// So long a reply waits for somebody who may not have looked yet.
 const PATIENCE: f64 = 30.;
 
@@ -135,7 +137,7 @@ impl Reply {
         let galley = set(ctx, &words.text, &words.about, drawn.map(|d| d.size.x));
         let mut size = galley.size();
         if let Some(d) = drawn { size = vec2(d.size.x.max(size.x), size.y + d.size.y + 14. + if d.pages { 18. } else { 0. }); }
-        if button { size = vec2(size.x.max(64.), size.y + 28.); }
+        if button { size = vec2(size.x.max(BUTTON.x), size.y + 6. + BUTTON.y); }
         self.size = (size + 2. * EDGE).ceil();
         (self.words, self.drawn, self.button, self.galley) = (Some(words), drawn, button, Some(galley));
         if !same { (self.came, self.waits, self.goes) = (now, now, None); }
@@ -198,7 +200,7 @@ impl Reply {
             }
             ui.painter().galley(pos2(all.left() + EDGE.x, top), words.clone(), IVORY);
             if self.button {
-                let place = Rect::from_min_size(pos2(all.left() + EDGE.x, all.bottom() - EDGE.y - 22.), vec2(64., 24.));
+                let place = Rect::from_min_size(pos2(all.left() + EDGE.x, all.bottom() - EDGE.y - BUTTON.y), BUTTON);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| button(ui));
             }
         });

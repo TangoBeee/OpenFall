@@ -100,6 +100,7 @@ impl Bar {
         if !self.dictate || self.request.is_some() || self.live.is_some() || self.dictation.is_some() { return; }
         #[cfg(feature = "mic")]
         if self.voice_enrollment.is_some() { return; }
+        self.expanded = false;
         let resume = self.is_listening();
         if !resume && crate::ui::shortcut::in_call() { self.result = "Microphone in use".into(); return; }
         self.drop_check();

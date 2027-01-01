@@ -1277,6 +1277,8 @@ impl Bar {
         if text.trim().is_empty() {
             return;
         }
+        // The card about the AI belonged to what was asked before. Without it the menu would stand there.
+        if self.keys.wrong() { self.expanded = false; }
         // Said or typed, it answers what was asked.
         if let Some(prompt) = self.prompt.take_if(|_| doubtful.is_none()) {
             if let Some(yes) = prompt.answer(&text) {

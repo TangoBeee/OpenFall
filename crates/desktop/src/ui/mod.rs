@@ -42,6 +42,7 @@ mod picture;
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub(crate) mod overlay;
 #[cfg(any(test, not(any(target_os = "macos", target_os = "android"))))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod pointer;
 #[cfg(any(windows, all(test, not(target_os = "android"))))]
 mod paper;

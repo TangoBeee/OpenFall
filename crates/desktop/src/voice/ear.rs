@@ -5,6 +5,8 @@
 use super::meant::{self, EarlyFeed, Meaning, Moment};
 use crate::ui::tasks::{Answer, Destination};
 
+const WAITING: &str = "Waiting for the microphone…";
+
 /// Pure watchdog state machine for self-healing microphone recovery.
 #[derive(Clone, Debug)]
 pub struct Watchdog {
@@ -12,6 +14,9 @@ pub struct Watchdog {
     opened_at: f64,
     sound_at: f64,
     signal_at: f64,
+    /// The microphone that real sound has come from, and the last look at all this.
+    heard: Option<Option<String>>,
+    seen_at: f64,
     backoff: f64,
     error_seen: bool,
     denied: bool,
@@ -33,6 +38,8 @@ impl Watchdog {
             opened_at: now - 10.0,
             sound_at: now,
             signal_at: now,
+            heard: None,
+            seen_at: now,
             backoff: 0.2,
             error_seen: false,
             denied: false,
@@ -67,6 +74,7 @@ impl Watchdog {
         self.sound_at = now;
         if has_signal {
             self.signal_at = now;
+            if self.heard.as_ref() != Some(&self.device_name) { self.heard = Some(self.device_name.clone()); }
             if now - self.opened_at > 1.0 {
                 self.backoff = 0.2;
             }
@@ -80,6 +88,12 @@ impl Watchdog {
     pub fn tick(&mut self, now: f64, default_device: Option<&str>) -> WatchdogStep {
         let still = now - self.sound_at.max(self.opened_at);
         let mute = now - self.signal_at.max(self.opened_at);
+        // Many microphones send nothing but zeros while the room is quiet. One that has been heard is
+        // believed, and only after sleep or a long time opened again: that costs the first word.
+        let slept = now - self.seen_at > 5.0;
+        self.seen_at = now;
+        let gated = self.heard.as_ref() == Some(&self.device_name) && still <= 1.0 && !slept;
+        let patience = if gated { 60.0 } else { 3.0 + self.backoff };
         let switched = default_device.is_some() && default_device != self.device_name.as_deref();
         let reopen = if self.error_seen {
             self.error_seen = false;
@@ -91,7 +105,7 @@ impl Watchdog {
             true
         } else if !self.has_stream {
             now - self.opened_at >= self.backoff
-        } else if still > 1.0 + self.backoff || mute > 3.0 + self.backoff {
+        } else if still > 1.0 + self.backoff || mute > patience || slept {
             self.backoff = (self.backoff * 2.0).min(5.0);
             true
         } else {
@@ -104,8 +118,10 @@ impl Watchdog {
             } else {
                 "Microphone access is off. Allow Openfall in your system settings."
             })
-        } else if !self.has_stream || mute > 4.0 {
-            Some("Waiting for the microphone…")
+        } else if (!self.has_stream && self.backoff > 0.2) || (mute > 4.0 && !gated)
+            || (self.last_trouble == Some(WAITING) && self.signal_at < self.opened_at) {
+            // Not while it is being opened for the first time, and until something is heard once it was said.
+            Some(WAITING)
         } else {
             None
         };
@@ -115,7 +131,7 @@ impl Watchdog {
         } else {
             None
         };
-        let healthy = self.has_stream && !reopen && still <= 0.4 && mute <= 0.5;
+        let healthy = self.has_stream && !reopen && still <= 0.4 && (mute <= 0.5 || gated);
         WatchdogStep {
             reopen,
             trouble_changed,
@@ -999,6 +1015,30 @@ mod tests {
         let back = wd.tick(8.3, Some("Desk Mic"));
         assert!(!back.reopen);
         assert_eq!(back.trouble_changed, Some(None));
+    }
+
+    #[test]
+    fn a_microphone_that_sends_zeros_in_a_quiet_room_stays_open() {
+        let mut wd = Watchdog::new(0.0);
+        wd.on_open(0.0, Some("Array".into()));
+        // Never heard yet: it may be dead.
+        for t in 1..=5 { wd.on_audio(t as f64, false); }
+        let step = wd.tick(5.0, Some("Array"));
+        assert!(step.reopen);
+        assert_eq!(step.trouble_changed, Some(Some("Waiting for the microphone…")));
+        wd.on_open(5.1, Some("Array".into()));
+        // Opened again and still not heard: the words stay as they are.
+        assert_eq!(wd.tick(5.2, Some("Array")).trouble_changed, None);
+        wd.on_audio(5.5, true);
+        assert_eq!(wd.tick(5.6, Some("Array")).trouble_changed, Some(None));
+        for t in 6..50 {
+            wd.on_audio(t as f64, false);
+            let step = wd.tick(t as f64 + 0.1, Some("Array"));
+            assert!(!step.reopen && step.trouble_changed.is_none() && step.poll_ms == 250, "{t}");
+        }
+        // The computer slept.
+        wd.on_audio(500.0, false);
+        assert!(wd.tick(500.1, Some("Array")).reopen);
     }
 
     #[test]

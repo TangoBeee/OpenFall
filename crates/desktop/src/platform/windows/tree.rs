@@ -56,7 +56,9 @@ pub(super) fn windows(minimized: bool) -> Vec<Win> {
 pub(super) fn find(name: &str, minimized: bool) -> Option<Win> {
     let want = name.trim().to_lowercase();
     if want.is_empty() { return None; }
-    let all = windows(minimized);
+    let mut all = windows(minimized);
+    // The desktop belongs to the Explorer, but is no window of it.
+    all.retain(|w| class(w.hwnd) != "Progman");
     let called = |n: &str| all.iter().position(|w| w.name.to_lowercase() == n);
     let names: Vec<String> = all.iter().map(|w| w.name.clone()).collect();
     let pos = all
@@ -213,7 +215,7 @@ impl Native {
         if fg == self.hwnd {
             return Ok(());
         }
-        unsafe { SetForegroundWindow(self.hwnd) };
+        bring(self.hwnd);
         std::thread::sleep(Duration::from_millis(60));
         if unsafe { GetForegroundWindow() } == self.hwnd {
             self.confirm_identity()

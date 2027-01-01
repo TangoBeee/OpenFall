@@ -177,6 +177,10 @@ impl Island {
         // Under the pointer it only gets wider: the stop button must not run away from a click.
         let current = if self.to == 0. { wide } else { self.now(now) };
         let near = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| Rect::from_center_size(area.center(), vec2(current, HIGH)).contains(p));
+        // A desktop with Wayland may keep it to itself that the mouse has left. One that lies still is taken for gone.
+        let still = ui.input(|i| i.pointer.time_since_last_movement());
+        let near = near && (!cfg!(target_os = "linux") || still < 2.);
+        if near && cfg!(target_os = "linux") { ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32(2.05 - still)); }
         if near && s.form != Form::Open && self.form != Some(Form::Open) { wide = wide.max(self.to); }
         // It comes round the bird and opens to both sides.
         let born = *self.born.get_or_insert(now);

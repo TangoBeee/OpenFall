@@ -230,7 +230,15 @@ fn insert(desk: &mut dyn Desktop, field: &FocusedText, words: &str) -> Result<()
     for method in [Replacement::Selected, Replacement::Dictation] {
         if !desk.in_front() { return Err("Focus changed".into()); }
         match desk.replace_selection(field, words, method) {
-            Ok(true) => return Ok(()),
+            Ok(true) => {
+                // Keys arrive a little later than they are sent, and the next sentence needs the text as it then is.
+                let began = std::time::Instant::now();
+                while method == Replacement::Dictation && began.elapsed().as_millis() < 800
+                    && !desk.focused_text().is_some_and(|after| already_inserted(field, words, &after)) {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                return Ok(());
+            }
             Ok(false) => {
                 if desk.focused_text().is_some_and(|after| already_inserted(field, words, &after)) {
                     return Ok(());

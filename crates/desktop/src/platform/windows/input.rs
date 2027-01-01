@@ -48,7 +48,7 @@ fn key_of(c: u16, layout: isize) -> Option<(u16, u16, bool)> {
 
 /// Letters go in by their own keys, as from a keyboard. Those that have no key there go in as text: Windows allows that
 /// for all, but some fields, that of its own Notepad among them, then write the newest letter for every one they had not
-/// read yet. Those get finished letters.
+/// read yet, and "/" for a "?" at the end, because they look at Shift too late. Those get finished letters.
 pub(super) fn letters(text: &str) -> Result<()> {
     #[link(name = "user32")]
     extern "system" {
@@ -66,16 +66,21 @@ pub(super) fn letters(text: &str) -> Result<()> {
     let layout = unsafe { GetKeyboardLayout(thread) };
     let capitals = unsafe { GetKeyState(0x14) } & 1 != 0;
     let own: Vec<_> = text.chars().map(|c| (c, u16::try_from(c as u32).ok().filter(|_| !capitals).and_then(|c| key_of(c, layout)))).collect();
-    if own.iter().any(|(_, key)| key.is_none()) {
-        let mut focus = Threads { size: std::mem::size_of::<Threads>() as u32, ..Default::default() };
-        if unsafe { GetGUIThreadInfo(thread, &mut focus) } != 0 && class(focus.focus).to_lowercase().starts_with("richedit") {
-            // These overtake keys that are still on their way.
-            std::thread::sleep(Duration::from_millis(40));
-            for unit in text.encode_utf16() {
+    let mut focus = Threads { size: std::mem::size_of::<Threads>() as u32, ..Default::default() };
+    if unsafe { GetGUIThreadInfo(thread, &mut focus) } != 0 && class(focus.focus).to_lowercase().starts_with("richedit") {
+        // These overtake keys that are still on their way.
+        std::thread::sleep(Duration::from_millis(40));
+        for line in text.split_inclusive('\n') {
+            for unit in line.trim_end_matches(['\r', '\n']).encode_utf16() {
                 if unsafe { PostMessageW(focus.focus, 0x102, usize::from(unit), 1) } == 0 { return Err("Windows refused keyboard input".into()); }
             }
-            return Ok(());
+            if line.ends_with('\n') {
+                std::thread::sleep(Duration::from_millis(40));
+                send(&[key(0x0D, 0x1C, 0), key(0x0D, 0x1C, 2)])?;
+                std::thread::sleep(Duration::from_millis(40));
+            }
         }
+        return Ok(());
     }
     let mut keys = vec![];
     for (c, own) in own {

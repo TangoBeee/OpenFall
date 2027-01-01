@@ -133,6 +133,7 @@ mod worker {
             fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
             fn keybd_event(key: u8, scan: u8, flags: u32, extra: usize);
         }
+        use std::sync::atomic::{AtomicBool, Ordering};
         struct Held(u32, Option<std::thread::JoinHandle<()>>);
         impl Drop for Held {
             fn drop(&mut self) {
@@ -143,12 +144,15 @@ mod worker {
         }
         let (say, ready) = mpsc::channel();
         let (press, pressed) = mpsc::channel();
+        // Held keys repeat, also against MOD_NOREPEAT, which forgets with the key sent below. They are one press.
+        let down = std::sync::Arc::new(AtomicBool::new(false));
+        let is_down = down.clone();
         let thread = std::thread::spawn(move || unsafe {
             if RegisterHotKey(0, 1, mods | 0x4000, 0x20) == 0 { return; }
             let _ = say.send(GetCurrentThreadId());
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-                if message.message != WM_HOTKEY { continue; }
+                if message.message != WM_HOTKEY || is_down.swap(true, Ordering::AcqRel) { continue; }
                 // The app in front sees Alt go down and up with nothing between, and would open its menu on that.
                 // A key that no keyboard has comes between, before Alt is let go.
                 keybd_event(0xE8, 0, 0, 0);
@@ -159,15 +163,16 @@ mod worker {
         });
         let Ok(id) = ready.recv() else { return Err(BUSY.into()) };
         let held = Held(id, Some(thread));
-        let mut down = false;
+        let mut told = false;
         Ok((Box::new(move || {
             let _keep = &held;
-            if down && unsafe { GetAsyncKeyState(0x20) } >= 0 {
-                down = false;
+            if told && unsafe { GetAsyncKeyState(0x20) } >= 0 {
+                told = false;
+                down.store(false, Ordering::Release);
                 return Ok(Some(false));
             }
             match pressed.try_recv() {
-                Ok(()) => { down = true; Ok(Some(true)) }
+                Ok(()) => { told = true; Ok(Some(true)) }
                 Err(mpsc::TryRecvError::Empty) => Ok(None),
                 Err(_) => Err(()),
             }

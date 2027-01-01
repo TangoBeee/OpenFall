@@ -37,6 +37,7 @@ struct LastInput {
 extern "system" {
     fn GetForegroundWindow() -> isize;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn AllowSetForegroundWindow(process: u32) -> i32;
     fn IsWindow(hwnd: isize) -> i32;
     fn IsWindowVisible(hwnd: isize) -> i32;
     fn IsIconic(hwnd: isize) -> i32;
@@ -222,12 +223,25 @@ pub(super) fn running(pid: u32) -> Option<(u32, u64, PathBuf)> {
     };
     process(pid).ok().map(|(started, path)| (parent, started, path))
 }
+/// Puts a window in front of the others, with the keyboard.
+pub(crate) fn bring(window: isize) {
+    unsafe {
+        if GetForegroundWindow() == window { return; }
+        SetForegroundWindow(window);
+        if GetForegroundWindow() == window { return; }
+        // Windows allows that only to the app in front, and to whoever had the last input: a mouse move by nothing.
+        let _ = input::mouse(1);
+        SetForegroundWindow(window);
+    }
+}
 /// Gives the keyboard back to the window that had it before the island: the topmost of the others, or the desktop.
 pub(crate) fn give_back() {
+    // The task that starts now may put what it opens in front, also of a window of the administrator.
+    unsafe { AllowSetForegroundWindow(u32::MAX) };
     let Some(w) = tree::windows(false).into_iter().next() else { return };
     unsafe {
         let top = GetLastActivePopup(w.hwnd);
-        SetForegroundWindow(if top == 0 { w.hwnd } else { top });
+        bring(if top == 0 { w.hwnd } else { top });
     }
 }
 pub fn doctor() -> Result<String> {

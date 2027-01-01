@@ -13,7 +13,7 @@ use windows::Win32::{
     UI::{
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, UpdateLayeredWindow, GWL_EXSTYLE, STYLESTRUCT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos, UpdateLayeredWindow, GWL_EXSTYLE, STYLESTRUCT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
             SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, ULW_ALPHA, WM_STYLECHANGING, WS_EX_LAYERED,
         },
     },
@@ -63,20 +63,6 @@ fn info(wide: usize, high: usize) -> BITMAPINFO {
 
 /// See-through, and no app of its own: neither in the taskbar nor among the windows that Alt and Tab show.
 fn floating(style: u32) -> u32 { (style | WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0 }
-
-/// The usual way presses Alt to be allowed this, and the app in front would show the letters of its menu.
-fn to_front(window: HWND) {
-    #[link(name = "user32")]
-    extern "system" { fn mouse_event(flags: u32, x: u32, y: u32, data: u32, extra: usize); }
-    unsafe {
-        if GetForegroundWindow() == window { return; }
-        let _ = SetForegroundWindow(window);
-        if GetForegroundWindow() == window { return; }
-        // Windows allows it to whoever had the last input: a mouse move by nothing.
-        mouse_event(1, 0, 0, 0, 0);
-        let _ = SetForegroundWindow(window);
-    }
-}
 
 /// Without this the style is lost whenever the window library writes its own, and with it the picture.
 unsafe extern "system" fn stays_layered(window: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
@@ -170,7 +156,8 @@ impl Pane {
             }
         }
         if !rest.is_empty() { egui_winit::process_viewport_commands(ctx, &mut self.info, rest, &self.window, &mut Default::default()); }
-        if focus && self.window.is_visible() != Some(false) { to_front(self.hwnd()); }
+        // The usual way presses Alt to be allowed this, and the app in front would show the letters of its menu.
+        if focus && self.window.is_visible() != Some(false) { crate::platform::bring(self.hwnd().0 as isize); }
         if to == self.place { return false; }
         (self.place, self.moved) = (to, true);
         let at = RECT { left: to[0], top: to[1], right: to[0] + to[2], bottom: to[1] + to[3] };

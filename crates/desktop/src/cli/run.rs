@@ -32,6 +32,10 @@ pub(crate) fn request(provider: String, model: String, demo: bool, mut mode: ses
     // Capture the app the person is working in before anything else changes focus.
     if !session.needs_access { let _ = session.attach(None, gate.as_ref()); }
 
+    // Windows takes half a second to name its apps: while the person still writes.
+    #[cfg(windows)]
+    if !demo { thread::spawn(crate::platform::know_apps); }
+
     // Warm the provider in parallel with typing.
     let connect = || (provider != "local").then(|| {
         let (p, m, g) = (provider.clone(), model.clone(), gate.clone());

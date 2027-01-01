@@ -47,10 +47,11 @@ fn running(name: &str) -> bool {
 
 /// Apps without a shortcut file, with their ids: Settings, Paint, Photos and all that comes from the
 /// Store. The shell's own folder of apps is read directly, in a few hundredths of a second.
+pub(crate) fn know_apps() { store_apps(); }
 fn store_apps() -> Vec<(String, String)> {
     static KNOWN: Mutex<Option<(Instant, Vec<(String, String)>)>> = Mutex::new(None);
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if !known.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
+    if !known.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(150)) {
         // A thread of its own: how this one talks to the shell is not ours to choose.
         let found = std::thread::spawn(|| unsafe { in_apps_folder() }.unwrap_or_default()).join().unwrap_or_default();
         // A list that did not come is asked for again the next time.
@@ -113,9 +114,25 @@ fn started(name: &str) -> bool {
     unsafe { ShellExecuteW(None, PCWSTR::null(), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) }.0 as isize > 32
 }
 
+/// What people call the programs that come with Windows, and systems before it. An app of that very name goes first.
+pub(super) fn usual(name: &str) -> &str {
+    let own = match name.trim().to_lowercase().as_str() {
+        "text editor" | "plain text editor" | "editor" => "Notepad",
+        "file manager" | "files" | "explorer" | "windows explorer" | "my files" => "File Explorer",
+        "system settings" | "windows settings" | "pc settings" | "computer settings" | "system preferences" => "Settings",
+        "windows terminal" | "console" => "Terminal",
+        "command line" | "cmd" => "Command Prompt",
+        "activity monitor" | "system monitor" => "Task Manager",
+        "screenshot tool" => "Snipping Tool",
+        "app store" | "windows store" => "Microsoft Store",
+        _ => return name,
+    };
+    if shortcuts().iter().any(|s| s.0.eq_ignore_ascii_case(name.trim())) { name } else { own }
+}
+
 /// The one app a name means: a running window, a Start Menu shortcut, or a registered program.
 pub fn resolve_name(name: &str) -> Result<String> {
-    let name = name.trim();
+    let name = usual(name).trim();
     if bad(name) {
         return Err("That app name has characters Openfall will not pass to Windows".into());
     }
@@ -136,6 +153,7 @@ pub fn resolve_name(name: &str) -> Result<String> {
 
 /// Launch a Start Menu shortcut through the shell, or a registered program by name.
 pub(super) fn launch(name: &str) -> Result<()> {
+    let name = usual(name);
     crate::keep_out::rules().app(name)?;
     if bad(name) {
         return Err("That app name has characters Openfall will not pass to Windows".into());
@@ -219,7 +237,7 @@ pub(super) fn open_behind(url: &str, app: Option<&str>) -> Result<()> {
             let name = process(owner(now)).ok().and_then(|(_, p)| Some(app_name(p.file_stem()?.to_str()?, "")));
             if name.as_ref().zip(browser.as_ref()).is_none_or(|(a,b)| !a.eq_ignore_ascii_case(b)) { break; }
             if owner(front) != pid { return Err("The original window closed.".into()); }
-            unsafe { SetForegroundWindow(front); }
+            bring(front);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -243,7 +261,7 @@ const OWN: [&str; 12] = ["notepad", "calc", "mspaint", "wordpad", "explorer", "t
 /// Is an app installed under this very name, or the short one everybody uses for it? A window
 /// title that contains the word, or some tool on the PATH, is no such app.
 pub fn has_app(name: &str) -> bool {
-    let name = name.trim();
+    let name = usual(name).trim();
     let names: Vec<String> = shortcuts().into_iter().map(|s| s.0).collect();
     !bad(name) && match exactly(name, &names) {
         Pick::One(_) => true,

@@ -26,7 +26,7 @@ pub(super) fn app_name(exe: &str, title: &str) -> String {
         "explorer" => "File Explorer",
         "notepad" => "Notepad",
         "mspaint" => "Paint",
-        "windowsterminal" | "openconsole" => "Windows Terminal",
+        "windowsterminal" | "openconsole" => "Terminal",
         "cmd" | "conhost" => "Command Prompt",
         "powershell" => "Windows PowerShell",
         "taskmgr" => "Task Manager",

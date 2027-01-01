@@ -461,6 +461,7 @@ impl Desktop for Native {
         }
     }
     fn open(&mut self, name: &str) -> Result<()> {
+        let name = apps::usual(name);
         let ui = api()?;
         if let Some(w) = find(name, true) {
             crate::keep_out::rules().app(&w.name)?;
@@ -475,7 +476,7 @@ impl Desktop for Native {
                 }
                 // With a dialog open, it is the dialog that takes the keys.
                 let top = GetLastActivePopup(w.hwnd);
-                SetForegroundWindow(if top == 0 { w.hwnd } else { top });
+                bring(if top == 0 { w.hwnd } else { top });
             }
             self.take(ui, w);
             return self.bind();
@@ -486,6 +487,8 @@ impl Desktop for Native {
             std::thread::sleep(Duration::from_millis(40));
             if let Some(w) = find(name, false) {
                 crate::keep_out::rules().app(&w.name)?;
+                // Started by a program behind the others, it may have opened behind them too.
+                bring(w.hwnd);
                 self.take(ui, w);
                 return self.bind();
             }

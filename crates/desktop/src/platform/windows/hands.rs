@@ -60,7 +60,7 @@ impl Native {
         if unsafe { GetForegroundWindow() } != self.hwnd {
             unsafe {
                 if IsIconic(self.hwnd) != 0 { ShowWindowAsync(self.hwnd, 9); } // SW_RESTORE
-                SetForegroundWindow(self.hwnd);
+                bring(self.hwnd);
             }
             let begun = Instant::now();
             while unsafe { GetForegroundWindow() } != self.hwnd {
@@ -111,7 +111,7 @@ impl Quick {
     fn front(&self) -> Result<()> {
         if unsafe { GetForegroundWindow() } == self.hwnd { return Ok(()); }
         if crate::engine::acting_lock::shared() {
-            unsafe { SetForegroundWindow(self.hwnd) };
+            bring(self.hwnd);
             for _ in 0..6 {
                 std::thread::sleep(Duration::from_millis(10));
                 if unsafe { GetForegroundWindow() } == self.hwnd { return Ok(()); }

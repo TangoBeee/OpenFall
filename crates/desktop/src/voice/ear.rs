@@ -893,7 +893,7 @@ impl Worker {
                         if tx_stop.load(Ordering::Relaxed) { break; }
                         match heard.map(Ok).unwrap_or_else(|| {
                             if server.take().is_some() { failed = Instant::now(); }
-                            super::whisper::transcribe_samples(&cli,&model,silero.as_deref(),&job.samples,"Openfall")
+                            super::whisper::transcribe_samples(&cli,&model,silero.as_deref(),&job.samples,super::whisper::NAME)
                         }) {
                             Ok(text) if !text.is_empty() => {
                                 if !job.is_final {

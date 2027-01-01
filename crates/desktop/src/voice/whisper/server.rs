@@ -53,18 +53,21 @@ impl Server {
         let child = Child::start(&cmd)?;
         #[cfg(not(windows))]
         let child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
-        Some(Self {child,addr,proof,_root:root,tongue:Tongue::default()})
+        Some(Self {child,addr,proof,_root:root,tongue:Tongue::kept(crate::providers::config_dir().as_deref())})
     }
 
     pub fn hear(&mut self, samples: &[i16], stop: &AtomicBool) -> Option<String> {
         let tongue = self.tongue.now().map(str::to_owned);
-        self.ask(samples,stop,tongue.as_deref(),false).map(|v| v["text"].as_str().map(clean_transcript).unwrap_or_default())
+        self.ask(samples,stop,tongue.as_deref(),false).map(|v| v["text"].as_str().map(clean_transcript).filter(|s| !super::echo(s)).unwrap_or_default())
     }
 
     /// After a sentence, while nobody waits: which language was it? The next one is understood faster for that.
     pub fn learn(&mut self, samples: &[i16], stop: &AtomicBool) {
         if samples.len() < 16_000 || !self.tongue.due(Instant::now()) { return; }
-        if let Some(name) = self.ask(samples,stop,None,true).and_then(|v| v["language"].as_str().map(str::to_owned)) { self.tongue.heard(&name,Instant::now()); }
+        if let Some(name) = self.ask(samples,stop,None,true).and_then(|v| v["language"].as_str().map(str::to_owned)) {
+            self.tongue.heard(&name,Instant::now());
+            if let Some(dir) = crate::providers::config_dir() { self.tongue.keep(&dir); }
+        }
     }
 
     fn ask(&mut self, samples: &[i16], stop: &AtomicBool, tongue: Option<&str>, about: bool) -> Option<serde_json::Value> {
@@ -76,7 +79,7 @@ impl Server {
             #[cfg(not(windows))]
             if self.child.try_wait().ok()?.is_some() { break; }
             if let Ok(stream) = TcpStream::connect_timeout(&self.addr,Duration::from_millis(100)) {
-                return infer(stream,&self.proof,samples,tongue,about).ok();
+                return infer(stream,&self.proof,samples,tongue,self.tongue.hint(crate::net::navigation::english()),about).ok();
             }
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -89,7 +92,20 @@ impl Server {
 struct Tongue { name: Option<String>, mixed: bool, asked: Option<Instant> }
 impl Tongue {
     fn now(&self) -> Option<&str> { self.name.as_deref().filter(|_| !self.mixed) }
+    /// The words people ask for things with are hinted only to who speaks English: another language would be turned into it.
+    fn hint(&self, english: bool) -> &'static str {
+        if !self.mixed && self.name.as_deref().map_or(english, |name| matches!(name,"english" | "en")) { super::WORDS } else { super::NAME }
+    }
     fn due(&self, now: Instant) -> bool { !self.mixed && self.asked.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(60)) }
+    /// The first sentence after a start is understood as fast as the others. Two languages are not kept: one may have been a mistake.
+    fn kept(dir: Option<&Path>) -> Self {
+        let name = dir.and_then(|d| std::fs::read_to_string(d.join("spoken-language")).ok()).map(|s| s.trim().to_owned());
+        Self { name: name.filter(|s| (2..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase())), ..Self::default() }
+    }
+    fn keep(&self, dir: &Path) {
+        let file = dir.join("spoken-language");
+        let _ = match self.now() { Some(name) => std::fs::write(file,name), None => std::fs::remove_file(file) };
+    }
     /// Who has spoken two languages may do so again: from then on each sentence is asked.
     fn heard(&mut self, name: &str, now: Instant) {
         self.asked = Some(now);
@@ -106,8 +122,27 @@ fn a_language_is_kept_until_another_one_is_heard() {
     t.heard("english",now);
     assert_eq!(t.now(),Some("english"));
     assert!(!t.due(now + Duration::from_secs(59)) && t.due(now + Duration::from_secs(60)));
+    assert!(t.hint(false) == super::WORDS);
     t.heard("hindi",now);
+    assert!(t.hint(true) == super::NAME);
     assert!(t.now().is_none() && !t.due(now + Duration::from_secs(600)));
+}
+
+#[test]
+fn the_language_is_still_known_after_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    assert!(Tongue::kept(Some(dir.path())).now().is_none());
+    let mut t = Tongue::default();
+    t.heard("german",now);
+    t.keep(dir.path());
+    let mut t = Tongue::kept(Some(dir.path()));
+    assert!(t.now() == Some("german") && t.due(now));
+    t.heard("english",now);
+    t.keep(dir.path());
+    assert!(Tongue::kept(Some(dir.path())).now().is_none());
+    std::fs::write(dir.path().join("spoken-language"),"en\r\nx: y").unwrap();
+    assert!(Tongue::kept(Some(dir.path())).now().is_none());
 }
 
 /// How much sound the model looks at, in 50ths of a second. By itself it takes half a minute each time, however short the words.
@@ -136,7 +171,7 @@ fn response(wire: &mut BufReader<TcpStream>) -> io::Result<String> {
     String::from_utf8(buf).map_err(|_| invalid())
 }
 
-fn infer(stream: TcpStream, proof: &str, samples: &[i16], tongue: Option<&str>, about: bool) -> io::Result<serde_json::Value> {
+fn infer(stream: TcpStream, proof: &str, samples: &[i16], tongue: Option<&str>, hint: &str, about: bool) -> io::Result<serde_json::Value> {
     let addr = stream.peer_addr()?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
@@ -146,7 +181,7 @@ fn infer(stream: TcpStream, proof: &str, samples: &[i16], tongue: Option<&str>, 
     wire.get_mut().set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut body = b"--speech\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n".to_vec();
     body.extend(wav_bytes(samples));
-    let mut fields = vec![("audio_ctx",room(samples.len()).to_string()),("language",tongue.unwrap_or("auto").to_owned())];
+    let mut fields = vec![("audio_ctx",room(samples.len()).to_string()),("language",tongue.unwrap_or("auto").to_owned()),("prompt",hint.to_owned())];
     if about { fields.push(("response_format","verbose_json".into())); }
     for (name,value) in fields { body.extend(format!("\r\n--speech\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}").bytes()); }
     body.extend(b"\r\n--speech--\r\n");
@@ -178,7 +213,7 @@ fn portable_regression_only_our_listener_receives_audio() {
             write!(wire.get_mut(),"HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",reply.len()).unwrap();
         }
     });
-    let hear = || infer(TcpStream::connect(addr).unwrap(),"right",&[1;1600],None,false).map(|v| clean_transcript(v["text"].as_str().unwrap()));
+    let hear = || infer(TcpStream::connect(addr).unwrap(),"right",&[1;1600],None,"Openfall",false).map(|v| clean_transcript(v["text"].as_str().unwrap()));
     assert!(hear().is_err());
     for _ in 0..2 { assert_eq!(hear().unwrap(),"hello"); }
     peer.join().unwrap();
@@ -189,7 +224,7 @@ fn threads(all: usize) -> usize { (all / 2).clamp(4,6).min(all.max(1)) }
 
 fn configure(cmd: &mut Command, addr: SocketAddr, root: &Path, model: &Path, silero: Option<&Path>) {
     cmd.args(["--host","127.0.0.1","--port",&addr.port().to_string(),"--public"])
-        .arg(root).arg("-m").arg(model).args(["-l","auto","-nlp","--prompt","Openfall","-t",&threads(std::thread::available_parallelism().map_or(4,|n| n.get())).to_string()]);
+        .arg(root).arg("-m").arg(model).args(["-l","auto","-nlp","--prompt",super::NAME,"-t",&threads(std::thread::available_parallelism().map_or(4,|n| n.get())).to_string()]);
     if let Some(vad) = silero { cmd.arg("--vad").arg("--vad-model").arg(vad); }
 }
 

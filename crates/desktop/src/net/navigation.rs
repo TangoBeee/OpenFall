@@ -192,10 +192,23 @@ fn locale() -> &'static str {
         #[cfg(target_os = "macos")]
         return std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleLocale"]).stderr(std::process::Stdio::null())
             .output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).unwrap_or_default();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            use windows::Win32::Globalization::{GetUserDefaultGeoName, GetUserDefaultLocaleName};
+            let words = |buf: &[u16], n: i32| String::from_utf16_lossy(&buf[..(n.max(1) as usize - 1).min(buf.len())]);
+            let (mut name, mut place) = ([0u16; 85], [0u16; 16]);
+            // The region is a setting of its own there: English as in America, and a home in India.
+            let (n, p) = unsafe { (GetUserDefaultLocaleName(&mut name), GetUserDefaultGeoName(&mut place)) };
+            let (name, place) = (words(&name, n), words(&place, p));
+            return if place.len() == 2 { format!("{name}@rg={place}zzzz") } else { name };
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         return std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).unwrap_or_default();
     })
 }
+
+/// Is this computer set to English?
+pub fn english() -> bool { matches!(locale().split(['_', '-', '.', '@']).next(), Some("en" | "C" | "POSIX" | "")) }
 
 /// The person's country, two lowercase letters: the region they chose, or where the clock is
 /// set when that is the factory setting. Read from this computer; nothing is looked up online.

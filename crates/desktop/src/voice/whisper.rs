@@ -181,6 +181,23 @@ fn fetch(part: &Path, url: &str) -> Result<()> {
     Ok(())
 }
 
+/// How the name is written. Without it the model hears "open fall".
+pub const NAME: &str = "Openfall";
+/// The words most requests start with: with them "type" is no longer heard as "tight".
+const WORDS: &str = "Openfall, tap, type, click, open, scroll, search, play.";
+
+/// In loud noise the model says the hint itself. Nobody lists these words one after another.
+fn echo(text: &str) -> bool {
+    let words = |s: &str| s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
+    words(text).windows(4).any(|w| words(WORDS).windows(4).any(|hint| hint == w))
+}
+
+#[test]
+fn the_hint_itself_is_no_request() {
+    assert!(echo("Openfall, tap, click, open, scroll, search, play."));
+    assert!(!echo("Openfall, open the search and play music.") && !echo("type open, scroll and click") && !echo(""));
+}
+
 pub fn build_args(model: &Path, wav: &Path, silero: Option<&Path>, prompt: &str, use_vad: bool) -> Vec<String> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 4))

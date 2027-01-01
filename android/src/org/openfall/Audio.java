@@ -42,6 +42,7 @@ final class Audio implements Runnable {
     public void run() {
         AudioRecord record = null;
         try {
+            InputStream told = Endpoint.microphone();
             int rate = sink == null ? 16000 : 24000;
             record = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,rate,
                 AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT,
@@ -52,7 +53,8 @@ final class Audio implements Runnable {
             double floor = 80;
             while (!closed) {
                 byte[] data = new byte[rate/25];
-                int n = record.read(data,0,data.length);
+                int n = told == null ? record.read(data,0,data.length) : told.readNBytes(data,0,data.length);
+                if (told != null) android.os.SystemClock.sleep(20);
                 if (n <= 0) break;
                 if (closed) return;
                 if (frames++ % 10 == 0) {
@@ -97,13 +99,13 @@ final class Audio implements Runnable {
                         }
                         if (quiet > (sink == null ? patience : Turn.PAUSE) && out == pipe) {
                             pipe = null;
-                            if (sink == null) out.close();
+                            if (sink == null) { out.close(); voice.ended(this); }
                             else pending = false;
                         }
                     } catch (IOException ended) { if (pipe == out) pipe = null; }
                 }
             }
-        } catch (RuntimeException unavailable) {
+        } catch (RuntimeException | IOException unavailable) {
             // Another recorder can own the microphone during a call.
         } finally {
             if (record != null) record.release();

@@ -12,11 +12,17 @@ final class Voice {
     private final Session owner;
     private final Context context;
     private final Handler ui = new Handler(Looper.getMainLooper());
+    // Not emptied with each sentence.
+    private final Handler later = new Handler(Looper.getMainLooper());
     private SpeechRecognizer mic;
     private TextToSpeech speaker;
     private Audio audio;
     private ParcelFileDescriptor source;
-    private int failures;
+    private int failures, mute;
+    // What was heard of this sentence so far. Some phones never say that a sentence is over, or say it
+    // without the words.
+    private String partial = "";
+    private Runnable settle;
     private boolean fallback;
     private final VoicePrint voicePrint;
     private float[] profile, enrollment;
@@ -90,6 +96,20 @@ final class Voice {
     void lost(Audio from) {
         ui.post(() -> { if (audio == from) unavailable(); });
     }
+    // Nothing more comes from the microphone for this sentence.
+    void ended(Audio from) {
+        ui.post(() -> { if (audio == from && settle != null) ui.postDelayed(settle,1200); });
+    }
+    private void sentence(String words) {
+        failures = mute = 0;
+        if (profile != null || enrollment != null) captured(words);
+        else {
+            reset(100);
+            if (!owner.dictateHeard(words)) owner.heard(words);
+        }
+        listen();
+        owner.draw();
+    }
     void begin(Audio from) {
         ui.post(() -> { if (audio == from && from.capturing && owner.canListen()) recognize(); });
     }
@@ -118,6 +138,8 @@ final class Voice {
 
     private void reset(long delay) {
         owner.words = "";
+        partial = "";
+        settle = null;
         if (source != null) try { source.close(); } catch (java.io.IOException ignored) {}
         source = null;
         if (audio != null) audio.reset(delay);
@@ -168,6 +190,14 @@ final class Voice {
     private void recognize() {
         if (!owner.canListen() || mic != null) return;
         int id = owner.turn.listen();
+        partial = "";
+        settle = () -> {
+            if (!owner.turn.accept(id)) return;
+            if (!partial.isEmpty()) { sentence(partial); return; }
+            // It does not take the sound from us: then it has to listen by itself.
+            if (++mute >= 2) fallback = true;
+            unavailable();
+        };
         try {
             mic = SpeechRecognizer.createOnDeviceSpeechRecognizer(context);
             mic.setRecognitionListener(new RecognitionListener() {
@@ -184,6 +214,7 @@ final class Voice {
                 public void onPartialResults(Bundle b) {
                     if (!owner.turn.accept(id)) return;
                     String said = first(b);
+                    if (!said.isEmpty()) partial = said;
                     if (audio != null && enrollment == null && !owner.dictating) audio.patience = Turn.pause(said,owner.turn.pending != 0);
                     if (profile != null || enrollment != null) return;
                     if (owner.dictating) {
@@ -196,36 +227,36 @@ final class Voice {
                 public void onResults(Bundle b) {
                     if (!owner.turn.accept(id)) return;
                     String words = first(b);
-                    failures = 0;
-                    if (profile != null || enrollment != null) captured(words);
-                    else {
-                        reset(100);
-                        if (!owner.dictateHeard(words)) owner.heard(words);
-                    }
-                    listen();
-                    owner.draw();
+                    sentence(words.isEmpty() ? partial : words);
                 }
                 public void onError(int error) {
                     if (!owner.turn.accept(id)) return;
+                    if (!partial.isEmpty()) { sentence(partial); return; }
                     if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                         failures = 0;
                         if (enrollment != null) captured("");
                         else reset(120);
                         if (audio == null) ui.postDelayed(Voice.this::listen,120);
                         owner.draw();
-                    } else if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
-                            || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) {
-                        noSpeech();
-                    } else {
-                        if (audio != null && error == SpeechRecognizer.ERROR_CLIENT) fallback = true;
+                    } else if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED && !american
+                            && java.util.Locale.getDefault().getLanguage().equals("en")) {
+                        american = true;
                         unavailable();
+                    } else if (error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE && Build.VERSION.SDK_INT >= 33 && !fetched) fetch();
+                    else if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) noSpeech();
+                    else {
+                        // Not every phone's recognizer takes the sound from us: then it listens by itself.
+                        if (error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_AUDIO || failures >= 1) fallback = true;
+                        unavailable();
+                        // It must not look as if it listened when nothing comes of it.
+                        if (failures >= 4 && !owner.running() && owner.reply.isEmpty()) {
+                            owner.reply = "Your phone’s speech recognition doesn’t answer (" + error + "). Tap the island to type.";
+                            owner.draw();
+                        }
                     }
                 }
             });
-            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS,true)
-                .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE,true);
+            Intent intent = wanted();
             if (audio != null && Build.VERSION.SDK_INT >= 33) {
                 source = audio.source(profile != null || enrollment != null);
                 intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE,source)
@@ -234,16 +265,62 @@ final class Voice {
                     .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING,android.media.AudioFormat.ENCODING_PCM_16BIT);
             }
             mic.startListening(intent);
-            ui.postDelayed(() -> { if (owner.turn.accept(id)) unavailable(); },30000);
+            ui.postDelayed(() -> { if (owner.turn.accept(id)) settle.run(); },30000);
             owner.draw();
         } catch (Exception failed) { unavailable(); }
+    }
+
+    private boolean american, fetched;
+    private Intent wanted() {
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS,true)
+            .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE,true);
+        return american ? intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE,"en-US") : intent;
+    }
+
+    // Android has the recognizer but not yet the words of this language: it gets them once, by itself.
+    @android.annotation.TargetApi(33)
+    private void fetch() {
+        fetched = true;
+        quiet();
+        owner.reply = "Android is getting its speech files. Speak again in a minute, or tap the island to type.";
+        owner.draw();
+        // The service that has just said no is still closing.
+        later.postDelayed(this::load,600);
+    }
+    @android.annotation.TargetApi(33)
+    private void load() {
+        SpeechRecognizer loader = SpeechRecognizer.createOnDeviceSpeechRecognizer(context);
+        Runnable again = () -> {
+            try { loader.destroy(); } catch (RuntimeException disconnected) {}
+            if (owner.reply.startsWith("Android is getting")) { owner.reply = ""; owner.draw(); }
+            listen();
+        };
+        if (Build.VERSION.SDK_INT >= 34) loader.triggerModelDownload(wanted(),context.getMainExecutor(),new ModelDownloadListener() {
+            public void onProgress(int percent) {}
+            public void onSuccess() { again.run(); }
+            public void onScheduled() {
+                // It comes when Android finds time for it. Until then we look now and then.
+                fetched = false;
+                later.postDelayed(again,20000);
+            }
+            public void onError(int error) {
+                try { loader.destroy(); } catch (RuntimeException disconnected) {}
+                noSpeech();
+            }
+        });
+        else {
+            loader.triggerModelDownload(wanted());
+            later.postDelayed(again,30000);
+        }
     }
 
     private void noSpeech() {
         quiet();
         enrollment = null;
         owner.listening = false;
-        owner.reply = "On-device speech is unavailable. Hold the island to type.";
+        owner.reply = "On-device speech is unavailable. Tap the island to type.";
         owner.draw();
     }
 

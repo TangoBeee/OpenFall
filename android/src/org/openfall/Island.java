@@ -243,8 +243,11 @@ final class Island {
         pill.addView(recording,WRAP_CONTENT,MATCH_PARENT);
         stop = icon(R.drawable.halt,"Stop",28,s::stop);
         send = icon(R.drawable.send,"Send",24,this::send);
-        pill.setOnClickListener(v -> s.toggle());
-        pill.setOnLongClickListener(v -> { s.type(); return true; });
+        // The microphone stands in the field, and the wave switches it off and on.
+        wave.setContentDescription("Microphone");
+        wave.setOnClickListener(v -> s.toggle());
+        pill.setOnClickListener(v -> { if (!s.typing) s.type(); });
+        pill.setOnLongClickListener(v -> { s.settings(); return true; });
         pill.setOnTouchListener(new View.OnTouchListener() {
             float x,y;
             int origin;

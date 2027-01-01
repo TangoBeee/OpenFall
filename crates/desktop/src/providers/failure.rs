@@ -70,7 +70,9 @@ const PHONE: &[&str] = &[
 ];
 
 #[cfg(any(test,target_os = "android"))]
-pub(crate) fn phone_error(error: &str) -> (&'static str,&'static str) {
+pub(crate) fn phone_error(error: &str) -> (&'static str, &str) {
+    // These are said of one app and are plain already.
+    if error.ends_with(" is not open.") || error.contains(" stayed open. ") { return ("none", error); }
     for words in [CHATGPT_AGAIN, CHATGPT_LIMIT, CHATGPT_NOT_HERE] { if error.contains(words) { return ("key",words); } }
     for &words in PHONE {
         if error.contains(words) {
@@ -419,4 +421,9 @@ fn a_phone_says_what_is_wrong_with_the_plan() {
         assert_eq!(msg, words);
         assert_eq!(phone_error(&msg).1, words, "{kind}");
     }
+}
+
+#[test]
+fn a_phone_says_that_an_app_is_not_open() {
+    for words in ["Chrome is not open.", "Chrome stayed open. Push it away in the recent apps."] { assert_eq!(phone_error(words), ("none", words)); }
 }

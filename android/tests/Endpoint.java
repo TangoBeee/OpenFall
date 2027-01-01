@@ -374,9 +374,11 @@ final class Endpoint {
             if (!s.active || s.work == null || s.running()) return false;
             s.typing = false;
             s.listening = true;
+            s.reply = "";
             s.heard(test.equals("heard-close") ? "Close Chrome" : "Open Chrome");
             return s.running();
         }
+        if (test.startsWith("said-")) return !s.running() && s.reply.startsWith(test.equals("said-open") ? "Opening" : test.equals("said-closed") ? "Chrome is closed" : "Chrome is not open");
         if (test.startsWith("sound")) {
             java.io.File f = new java.io.File("/data/local/tmp/said.pcm");
             sound = test.equals("sound") ? f : null;
@@ -419,8 +421,10 @@ final class Endpoint {
             return find(view,"Save key").performClick();
         }
         if (test.startsWith("has-")) return !s.saving && probes == 1 && String.valueOf(new Vault(c).ai()).equals(test.substring(4));
-        if (test.equals("start")) {
-            if (s.screen == null || !new Vault(c).enabled()) return false;
+        // "begin" is the same without an AI, for somebody who went through the setup.
+        if (test.equals("begin")) c.getSharedPreferences("setup",0).edit().putBoolean("ready",true).commit();
+        if (test.equals("start") || test.equals("begin")) {
+            if (s.screen == null || test.equals("start") && !new Vault(c).enabled()) return false;
             return find(s.screen.getWindow().getDecorView(),"Start Openfall").performClick();
         }
         if (test.equals("check")) {

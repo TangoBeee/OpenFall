@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 refuse() { echo "Use a fresh, unlocked ARM64 Android emulator (API 34+) with no accessibility services enabled." >&2; exit 1; }
 [ "$#" -le 2 ] && [ "$#" -ge 1 ] || refuse
-case ${2:-all} in all|record|record-saved|update|signin) ;; *) refuse ;; esac
+case ${2:-all} in all|record|record-saved|update|signin|closing) ;; *) refuse ;; esac
 serial=$1
 printf '%s\n' "$serial" | grep -Eq '^emulator-[0-9]+$' || refuse
 device() { adb -s "$serial" "$@"; }
@@ -174,7 +174,7 @@ if [ "${2:-}" = record ]; then record; exit; fi
 if [ "${2:-}" = record-saved ]; then record_saved list && record_saved long; exit; fi
 failed=0
 failures=
-if [ "${2:-}" != update ] && [ "${2:-}" != signin ]; then
+case ${2:-} in update|signin|closing) ;; *)
 if ! record; then failed=1; failures="$failures record"; fi
 if ! record_saved list; then failed=1; failures="$failures record-saved"; fi
 if ! record_saved long; then failed=1; failures="$failures record-long"; fi
@@ -194,7 +194,7 @@ for page in list web form touch password secure dialog toast clock number double
         *'result=71'*) echo "$page passed (${dt}s)" ;;
         *) echo "$page failed (${dt}s)" >&2; failed=1; failures="$failures $page" ;;
     esac
-done; fi
+done;; esac
 look() { device shell am broadcast -n org.openfall/.Check --es screen "$1" | grep -q 'result=71'; }
 keypath() {
     for right in POST_NOTIFICATIONS RECORD_AUDIO; do device shell pm grant org.openfall android.permission.$right; done
@@ -350,8 +350,26 @@ signin() {
     device shell am clear-debug-app
     echo "sign-in passed"
 }
+# Opened and closed by a spoken word, without an AI. The second time there is nothing to close, and both
+# times the person is back where they were.
+closing() {
+    for right in POST_NOTIFICATIONS RECORD_AUDIO; do device shell pm grant org.openfall android.permission.$right; done
+    device shell am start -W -n org.openfall/.Main --ei page 4 >/dev/null; sleep 1
+    await begin || return 1
+    device shell input keyevent KEYCODE_HOME; sleep 1
+    for pair in heard-open:said-open heard-close:said-closed heard-close:said-absent; do
+        island ${pair%:*} && await ${pair#*:} || { echo "${pair#*:} did not come" >&2; return 1; }
+        sleep 1
+    done
+    resumed | grep -q NexusLauncherActivity || { echo "the recent apps stayed open" >&2; return 1; }
+    device shell dumpsys activity activities | grep -q 'A=[0-9]*:com.android.chrome' && { echo "Chrome is still there" >&2; return 1; }
+    island end
+    echo "closing passed"
+}
 if [ "${2:-}" = update ]; then renew; exit; fi
 if [ "${2:-}" = signin ]; then signin; exit; fi
+if [ "${2:-}" = closing ]; then closing; exit; fi
+if ! closing; then failed=1; failures="$failures closing"; fi
 if ! signin; then failed=1; failures="$failures signin"; fi
 if ! keypath; then failed=1; failures="$failures keypath"; fi
 if ! renew; then failed=1; failures="$failures update"; fi

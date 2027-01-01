@@ -85,6 +85,7 @@ struct Pane {
     moved: bool,
     shown: bool,
     board: Option<Board>,
+    tiles: paper::Tiles,
     last: Option<(Vec<egui::ClippedPrimitive>, u64, [i32; 4])>,
 }
 
@@ -95,7 +96,7 @@ impl Pane {
         let first = builder.clone().with_visible(false).with_transparent(false);
         let window = egui_winit::create_window(ctx, events, &first).map_err(|e| e.to_string())?;
         let state = egui_winit::State::new(ctx.clone(), id, events, Some(window.scale_factor() as f32), events.system_theme(), Some(8192));
-        let mut pane = Self { window, state, info: ViewportInfo::default(), parent, clear, ghost: builder.mouse_passthrough == Some(true), builder, place: [0; 4], moved: false, shown: false, board: None, last: None };
+        let mut pane = Self { window, state, info: ViewportInfo::default(), parent, clear, ghost: builder.mouse_passthrough == Some(true) && id != ViewportId::from_hash_of(super::FLIGHT), builder, place: [0; 4], moved: false, shown: false, board: None, tiles: Default::default(), last: None };
         if clear {
             let h = pane.hwnd();
             unsafe {
@@ -170,12 +171,11 @@ impl Pane {
             let (w, h) = (part[2] as usize, part[3] as usize);
             if self.board.as_ref().is_none_or(|b| b.wide < w || b.high < h) {
                 let (bw, bh) = self.board.take().map_or((0, 0), |b| (b.wide, b.high));
+                self.tiles.forget();
                 self.board = Board::new(w.max(bw), h.max(bh));
             }
             let Some(board) = &mut self.board else { return };
-            let mut paper = board.paper(w, h, [part[0], part[1]]);
-            paper.clear(if self.clear { [0; 4] } else { [0, 0, 0, 255] });
-            paper.draw(&parts, sheets, k);
+            self.tiles.paint(board.paper(w, h, [part[0], part[1]]), if self.clear { [0; 4] } else { [0, 0, 0, 255] }, &parts, sheets, k);
             self.show(at);
             self.last = Some((parts, sheets.changes, at));
         }
@@ -297,7 +297,8 @@ impl Run {
             let mut closes = false;
             let frame = &mut self.frame;
             let mut out = self.ctx.run(raw, |ctx| { app.update(ctx, frame); closes = ctx.input(|i| i.viewport().close_requested()); });
-            if closes { self.stop(events); return; }
+            let canceled = out.viewport_output.get(&ViewportId::ROOT).is_some_and(|v| v.commands.contains(&ViewportCommand::CancelClose));
+            if closes && !canceled { self.stop(events); return; }
             self.stage.borrow_mut().panes.retain(|id, _| out.viewport_output.contains_key(id));
             if n == 3 { if let Some(v) = out.viewport_output.get_mut(&ViewportId::ROOT) { v.commands.retain(|c| !matches!(c, ViewportCommand::OuterPosition(_) | ViewportCommand::InnerSize(_))); } }
             if !finish(&self.ctx, &self.stage, ViewportId::ROOT, out) { break; }

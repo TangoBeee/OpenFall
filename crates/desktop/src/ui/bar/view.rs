@@ -1,10 +1,52 @@
 use super::*;
 
+/// The window with what a task has said.
+const REPLY: &str = "Openfall says";
+/// Where only the desktop decides about places, all stands under the island.
+fn own_window() -> bool {
+    #[cfg(target_os = "linux")]
+    { !crate::ui::kept_in_place() }
+    #[cfg(not(target_os = "linux"))]
+    { true }
+}
+
+/// GNOME forgets that a window is to stay above the others when that is said before it is seen. So it is said again.
+fn on_top(ctx: &egui::Context, seconds: f64) {
+    if cfg!(target_os = "linux") && seconds < 1.5 { ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop)); }
+}
+
+/// So long the picture of the island that flies off lies still over the island, which goes meanwhile.
+const COVERS: Duration = Duration::from_millis(70);
+
+/// On Linux the desktop pushes a window out from under its panels, and the bird would fly beside its island.
+#[cfg_attr(not(target_os = "linux"), allow(unused_mut, unused_variables))]
+fn in_sight(ctx: &egui::Context, nest: egui::Pos2, mut flight: flight::Flight) -> flight::Flight {
+    #[cfg(target_os = "linux")]
+    if let Some([x, y, w, h]) = crate::platform::work_area() {
+        let part = egui::Rect::from_min_size(egui::pos2(x as f32, y as f32), egui::vec2(w as f32, h as f32)) / ctx.pixels_per_point();
+        if part.contains(nest) { flight.sky = flight.sky.intersect(part); }
+    }
+    flight
+}
+
 impl eframe::App for Bar {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if self.request.is_none() { ctx.request_repaint_after(Duration::from_millis(500)); }
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let close = ctx.input(|i| i.viewport().close_requested());
+        if close && self.quit_timer.is_none() { self.quit(ctx); }
+        if self.quit_timer.is_some() {
+            if self.screen_locked || ctx.input(|i| i.viewport().minimized == Some(true)) || !self.show_flight(ctx) {
+                if !close { ctx.send_viewport_cmd(ViewportCommand::Close); }
+            } else if close { ctx.send_viewport_cmd(ViewportCommand::CancelClose); }
+            // The island stays until the picture that takes its place is really there.
+            if self.flight.as_ref().is_some_and(|(start, _)| start.is_none_or(|t| t.elapsed() < COVERS / 2)) {
+                egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(place::EDGE)).show(ctx, |ui| self.island(ui));
+            }
+            return;
+        }
+        if close { return; }
         #[cfg(windows)]
         if self.place_bar && std::env::var_os("OPENFALL_SHOWN").is_none() { crate::ui::overlay::exclude_window("Openfall"); }
+        on_top(ctx, ctx.input(|i| i.time));
         self.poll_lock(ctx);
         self.poll(ctx);
         if self.screen_locked {
@@ -14,6 +56,7 @@ impl eframe::App for Bar {
             return;
         }
         if self.updating {
+            self.island.waiting = false;
             egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(place::EDGE)).show(ctx, |ui| self.island(ui));
             self.fit(ctx, island::HIGH);
             return;
@@ -50,7 +93,13 @@ impl eframe::App for Bar {
         ) {
             ctx.request_repaint_after(wait);
         }
-        if std::mem::take(&mut self.place_bar) { self.monitor(ctx, None); }
+        if std::mem::take(&mut self.place_bar) {
+            self.monitor(ctx, None);
+            if let Some(nest) = self.nest(ctx) {
+                self.flight = Some((None, in_sight(ctx, nest, flight::Flight::arrive(nest))));
+            }
+        }
+        self.island.waiting = self.show_flight(ctx);
         egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(place::EDGE)).show(ctx, |ui| {
             // Taller than the window: what it holds says how high the window has to be.
             let room = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.available_width(), 1000.));
@@ -60,7 +109,9 @@ impl eframe::App for Bar {
             }).response.rect;
             self.fit(ctx, used.height());
         });
+        if self.island.waiting || self.quit_timer.is_some() { return; }
         self.linked.show(ctx);
+        self.show_reply(ctx);
         self.show_window(ctx);
         self.show_tour(ctx);
         self.show_background_cards(ctx);
@@ -71,6 +122,65 @@ impl eframe::App for Bar {
 }
 
 impl Bar {
+    fn nest(&self, ctx: &egui::Context) -> Option<egui::Pos2> {
+        if self.request.is_some() || self.updating || self.screen_locked || !own_window() || place::still()
+            || std::env::var_os("OPENFALL_SHOWN").is_some() || ctx.input(|i| i.viewport().minimized == Some(true)) { return None; }
+        let size = self.fitted.map_or(egui::vec2(island::WIDE, island::HIGH) + egui::Vec2::splat(2. * place::EDGE), |(size, _)| size);
+        let at = self.hook?.at(size);
+        Some(at + egui::vec2(size.x / 2., place::EDGE + island::HIGH / 2.))
+    }
+
+    fn quit(&mut self, ctx: &egui::Context) {
+        let Some(nest) = self.nest(ctx) else { ctx.send_viewport_cmd(ViewportCommand::Close); return };
+        let start = Instant::now();
+        let width = self.island.now(ctx.input(|i| i.time)).max(island::HIGH);
+        self.flight = Some((None, in_sight(ctx, nest, flight::Flight::leave(nest, width))));
+        // A hidden window may never get another frame. Dropping the bar disarms the timer.
+        let (cancel, timer) = mpsc::channel();
+        self.quit_timer = Some(cancel);
+        thread::spawn(move || {
+            let left = Duration::from_secs_f64(flight::LEAVES + 0.4).saturating_sub(start.elapsed());
+            if let Err(mpsc::RecvTimeoutError::Timeout) = timer.recv_timeout(left) { std::process::exit(0); }
+        });
+        ctx.request_repaint();
+    }
+
+    /// The island waits for the bird, then opens while the last of it fades.
+    fn show_flight(&mut self, ctx: &egui::Context) -> bool {
+        use crate::ui::FLIGHT;
+        let Some((start, flight)) = &mut self.flight else { return false };
+        // Making its window takes a moment. The clock starts when the first picture of it is there.
+        let first = start.is_none();
+        let start = *start.get_or_insert_with(Instant::now);
+        let t = if flight.leaving() { start.elapsed().saturating_sub(COVERS) } else { start.elapsed() }.as_secs_f64();
+        if flight.done(t) { self.flight = None; return false; }
+        let builder = egui::ViewportBuilder::default()
+            .with_title(FLIGHT)
+            .with_app_id("openfall")
+            .with_decorations(false)
+            .with_active(false)
+            .with_window_type(egui::X11WindowType::Notification)
+            .with_always_on_top()
+            .with_transparent(true)
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_mouse_passthrough(true)
+            .with_position(flight.sky.min)
+            .with_inner_size(flight.sky.size());
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(FLIGHT), builder, |vctx, _| {
+            on_top(vctx, t);
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(vctx, |ui| flight.draw(ui.painter(), t));
+        });
+        if first { if let Some((start, _)) = &mut self.flight { *start = Some(Instant::now()); } }
+        #[cfg(windows)]
+        crate::ui::overlay::exclude_window(FLIGHT);
+        // Close is delivered on the next frame. Have it ready when the fade ends.
+        let Some((_, flight)) = &self.flight else { return false };
+        if flight.leaving() && t >= flight::LEAVES - 0.04 { ctx.send_viewport_cmd(ViewportCommand::Close); }
+        ctx.request_repaint();
+        flight.leaving() || flight.waiting(t)
+    }
+
     /// An agent from outside asks whether it may do this.
     fn review(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -96,6 +206,13 @@ impl Bar {
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 
+    /// Where the island and its bubbles are: the window can be larger.
+    pub(super) fn seen(&self, ctx: &egui::Context) -> Option<egui::Rect> {
+        match (self.hook, self.fitted) {
+            (Some(hook), Some((size, _))) => Some(egui::Rect::from_min_size(hook.at(size), size)),
+            _ => ctx.input(|i| i.viewport().outer_rect),
+        }
+    }
     /// The window is as big as what it shows, for what it covers nobody can click, and stays in the middle.
     fn fit(&mut self, ctx: &egui::Context, high: f32) {
         let wide = if self.has_bubbles() { island::WIDE } else { 0. }.max(self.island.room(ctx.input(|i| i.time))).max(place::least() - 2. * place::EDGE);
@@ -104,8 +221,18 @@ impl Bar {
         self.fitted = Some((size, self.hook));
         #[cfg(target_os = "linux")]
         if crate::ui::kept_in_place() { self.hook = None; }
-        if let Some(hook) = self.hook { ctx.send_viewport_cmd(ViewportCommand::OuterPosition(hook.at(size))); }
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        let room = self.hook.map_or(size, |h| h.room(size));
+        if self.roomy != Some((room, self.hook)) {
+            self.roomy = Some((room, self.hook));
+            if let Some(hook) = self.hook { ctx.send_viewport_cmd(ViewportCommand::OuterPosition(hook.at(room))); }
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(room));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(id) = self.own_id {
+            let k = ctx.pixels_per_point();
+            let part = egui::Rect::from_min_size(egui::pos2((room.x - size.x) / 2., 0.), size) * k;
+            crate::platform::only_clicks(id, [part.left().floor() as i16, 0, part.width().ceil() as i16, part.height().ceil() as i16]);
+        }
         ctx.request_repaint();
     }
 
@@ -127,38 +254,52 @@ impl Bar {
     fn only_says_it_hears(&self) -> bool { self.live.is_some() && ["Listening…", "Starting…"].contains(&self.result.as_str()) }
     fn has_answer(&self) -> bool { !self.result.is_empty() && !self.only_says_it_hears() && !(self.watch.is_recording() && self.result.starts_with("Watching")) }
     fn has_bubbles(&self) -> bool {
-        self.request.is_some() || self.expanded || self.welcomes() || self.voice_consent || self.late_question.is_some() || self.tasks.asking.is_some()
-            || self.tasks.running.len() > 1 || !self.tasks.backlog.is_empty() || self.watch.is_recording() || self.watch.pending.is_some()
-            || self.enrolling() || self.notice().is_some() || self.has_answer()
+        self.request.is_some() || self.expanded || self.welcomes() || (self.prompt.is_some() || self.tasks.asking.is_some()) && !own_window()
+            || self.watch.is_recording() || self.watch.pending.is_some()
+            || self.enrolling() || self.notice().is_some() || self.has_answer() && !self.beside()
     }
+    /// Does the answer stand in its own window? A word from the bar itself stands under the island.
+    fn beside(&self) -> bool { own_window() && self.result == self.replied }
     /// The first words, and later on only as long as there is no AI and the field is open.
-    fn welcomes(&self) -> bool { self.tour.is_none() && !self.expanded && self.procs.is_empty() && !self.has_answer() && (self.welcome || self.typing && self.needs_ai()) }
+    fn welcomes(&self) -> bool { self.tour.is_none() && !self.expanded && self.prompt.is_none() && self.procs.is_empty() && !self.has_answer() && (self.welcome || self.typing && self.needs_ai()) }
     pub(super) fn welcomed(&mut self) {
         if std::mem::take(&mut self.welcome) { let _ = preference("practiced", true); }
     }
 
     /// What the island is now: its form, its words and its button.
-    fn state(&self) -> (island::Form, String, island::Mood, island::Knob) {
+    fn state(&self, jobs: &[(String, Color32)]) -> (island::Form, String, island::Mood, island::Knob) {
         use island::{Form, Knob, Mood};
         let hears = self.is_listening() || self.live.is_some();
         let running = &self.tasks.running;
         let works = !self.procs.is_empty();
-        let mood = if self.tasks.asking.is_some() { Mood::Waits } else if works && !running.iter().all(|w| w.watches) || self.updating { Mood::Works } else { Mood::Rests };
+        let active = works && running.iter().any(|w| !w.watches);
+        let waiting = self.tasks.asking.is_some() || active && running.iter().any(|w| !w.watches && ["Waiting ", "Paused", "Please"].iter().any(|p| w.progress.starts_with(*p)));
+        let mood = if waiting { Mood::Waits } else if active || self.updating { Mood::Works } else { Mood::Rests };
         if let Some(mode) = &self.dictation { return (Form::Line, mode.line.clone(), mood, Knob::Stop); }
         let line = if self.updating { "Updating… Openfall opens again by itself.".into() }
+            else if !jobs.is_empty() {
+                let mut labels = jobs.iter().map(|(s, _)| s.as_str()).collect::<String>();
+                if !self.tasks.backlog.is_empty() { labels.push_str(&format!(" +{}", self.tasks.backlog.len())); }
+                labels
+            }
             else if self.tasks.asking.is_some() { "Waiting for you".into() }
             else if self.voice_download.is_some() { "Downloading local speech model…".into() }
             else if self.pulling { self.setup.clone() }
-            else if running.len() > 1 { running.iter().map(|w| w.short_label()).collect::<Vec<_>>().join("  ·  ") }
             else if let Some(w) = running.first() {
+                if w.progress == "Working…" {
+                    if let Some(left) = self.procs.get(&w.id).and_then(|p| Duration::from_millis(850).checked_sub(p.began.elapsed())) {
+                        self.repaint.request_repaint_after(left);
+                        if !self.typing { return (Form::Small, String::new(), mood, Knob::Stop); }
+                    }
+                }
                 let who = self.linked.name(&w.id).map(|name| format!("{name} is working"));
                 who.unwrap_or_else(|| if w.progress.is_empty() { w.label() } else { w.progress.clone() })
             }
-            else if self.only_says_it_hears() { self.result.clone() }
-            else if hears { self.ear.trouble.clone().unwrap_or_else(|| if self.ear.status.is_empty() { "Listening…".into() } else { self.ear.status.clone() }) }
+            else if self.only_says_it_hears() && self.result == "Starting…" { "Connecting…".into() }
+            else if hears { self.ear.trouble.clone().unwrap_or_else(|| if self.ear.status == "Listening…" { String::new() } else { self.ear.status.clone() }) }
             else { String::new() };
-        let form = if self.typing || !self.draft.is_empty() { Form::Open } else if line.is_empty() { Form::Small } else { Form::Line };
-        let knob = if !self.draft.trim().is_empty() { Knob::Send }
+        let form = if self.typing { Form::Open } else if line.is_empty() { Form::Small } else { Form::Line };
+        let knob = if self.typing && !self.draft.trim().is_empty() { Knob::Send }
             else if works { Knob::Stop }
             else if hears { Knob::Hears(self.ear.level) }
             else { Knob::Mic };
@@ -176,7 +317,7 @@ impl Bar {
                     LiveEvent::Ended => ended = true,
                     LiveEvent::Automatic => enable_auto = true,
                     LiveEvent::Timer | LiveEvent::Done => refresh = true,
-                    LiveEvent::Text(text) => self.result = text,
+                    LiveEvent::Text(text) => { self.minute = reply::asks(&text); self.replied.clone_from(&text); self.result = text; }
                 }
             }
             if enable_auto { self.enable_automatic_from_task(); }
@@ -187,29 +328,50 @@ impl Bar {
             if ended {
                 if let Some(live) = self.live.take() { live.stop(); }
             }
-            ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if self.checking.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
-            if self.is_listening() || self.live.is_some() || !self.draft.is_empty() { self.drop_check(); }
-        }
+        if self.checking.is_some() && (self.is_listening() || self.live.is_some() || !self.draft.is_empty()) { self.drop_check(); }
         self.poll_tasks(ctx);
-        if !self.procs.is_empty() { ctx.request_repaint_after(Duration::from_millis(100)); }
-        // It went out of the way of a click: back to its place when the work is over.
-        else if self.hook != self.home { self.hook = self.home; }
-        // The tick is there for a moment, and the next task does not wait for it.
-        if !self.procs.is_empty() || self.ticked.is_some_and(|t| t.elapsed() > Duration::from_millis(1600)) { self.ticked = None; }
-        if self.ticked.is_some() || self.voice_download.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
+        if self.tasks.asking.is_some() { self.prompt = None; }
+        if self.procs.is_empty() && self.hook != self.home { self.hook = self.home; }
+        if let Some(at) = self.ticked {
+            let left = Duration::from_millis(1600).saturating_sub(at.elapsed());
+            if !self.procs.is_empty() || left.is_zero() { self.ticked = None; } else { ctx.request_repaint_after(left); }
+        }
         // The person went on somewhere else: an empty field closes, a half-written request stays.
         if ctx.input(|i| i.focused) { self.had_keyboard = true; }
         else if std::mem::take(&mut self.had_keyboard) && self.draft.is_empty() {
             self.typing = false;
             if !self.offers && !self.needs_ai() { self.expanded = false; }
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { (self.typing, self.expanded) = (false, false); self.welcomed(); }
-
-        let (form, line, mood, knob) = self.state();
-        let hint = if self.tasks.asking.is_some() { "Type yes or no…" }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.expanded {
+                (self.expanded, self.offers) = (false, false);
+            } else {
+                self.drop_check();
+                if let Some(live) = self.live.take() { live.stop(); }
+                if self.dictation.is_some() || !self.keep_listening && self.is_listening() { self.stop_listening(); }
+                self.prompt = None;
+                self.draft.clear();
+                self.result.clear();
+                (self.typing, self.focus_input) = (false, false);
+                self.welcomed();
+            }
+        }
+        if !self.typing && !self.expanded && self.prompt.is_none() && self.picture.of(&self.result) && self.tasks.asking.is_none() {
+            let step = ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) as isize - i.key_pressed(egui::Key::ArrowLeft) as isize);
+            if step != 0 && self.picture.turn(step) { ctx.request_repaint(); }
+        }
+        let mut jobs = Vec::new();
+        if self.tasks.running.len() > 1 {
+            for w in &self.tasks.running {
+                let [r, g, b] = w.tint();
+                let prefix = if jobs.is_empty() { "" } else { "  " };
+                let dot = if w.watches { "◷" } else { "•" };
+                jobs.push((drawable(ctx, &format!("{prefix}{dot} {}", w.short_label().replace('\n', " "))), Color32::from_rgb(r,g,b)));
+            }
+        }
+        let (form, line, mood, knob) = self.state(&jobs);
+        let hint = if self.tasks.asking.is_some() || self.prompt.is_some() { "Type yes or no…" }
             else if !self.procs.is_empty() { "Add to it, or ask something else…" }
             else { "Ask Openfall…" };
         let tag = match self.extras.run_mode {
@@ -218,25 +380,48 @@ impl Bar {
             crate::engine::session::Mode::Run => None,
         };
         let line = drawable(ctx, &line.replace('\n', " "));
-        let shown = island::Shown { form, line: &line, hint, mood, auto: self.auto, knob, ticked: self.ticked.is_some(), tag, recording: self.movie.seconds(),
+        let shown = island::Shown { form, line: &line, jobs: &jobs, hint, mood, auto: self.auto && self.inside() && self.live.is_none(), knob, ticked: self.ticked.is_some(),
+            watching: self.waiting_tasks.iter().any(|t| !t.paused) || self.watch.is_recording(), tag, recording: self.movie.seconds(),
             still: place::still(), focus: std::mem::take(&mut self.focus_input) };
         let got = self.island.show(ui, &shown, &mut self.draft);
-        if got.changed { self.prewarm(); }
-        if got.close { ctx.send_viewport_cmd(ViewportCommand::Close); }
+        if got.changed && self.prompt.is_none() { self.prewarm(); }
+        if self.quit_timer.is_some() { return; }
+        if got.close { self.quit(ctx); return; }
         if got.record { self.movie.stop(); }
-        if got.menu || got.mark && form == island::Form::Open {
+        if got.menu || got.mark {
             self.expanded = !self.expanded;
-            if self.expanded { self.extras.refresh(); self.watch.refresh(); } else { (self.preview, self.preview_at, self.offers) = (None, None, false); }
-        } else if got.mark || got.middle {
+            ctx.request_repaint();
+            if !self.expanded { self.offers = false; }
+        } else if got.middle {
+            self.expanded = false;
+            ctx.request_repaint();
             (self.typing, self.focus_input) = (true, true);
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
         if got.sent || got.knob && matches!(knob, island::Knob::Send) {
-            if !self.draft.trim().is_empty() { self.typing = false; self.welcomed(); }
+            if !self.draft.trim().is_empty() {
+                self.typing = false;
+                self.welcomed();
+                // What is asked is about the window from before, so that one is in front again first.
+                self.give_back(ctx);
+            }
             self.submit();
             ctx.request_repaint();
         } else if got.knob { self.press_knob(knob, ctx); }
+        if self.island.waiting { return; }
         self.bubbles(ui, ctx);
+        // A click on it is not a wish to write in it.
+        if !self.typing && !self.expanded && !ctx.wants_keyboard_input() && ctx.input(|i| i.focused && !i.pointer.any_down()) { self.give_back(ctx); }
+    }
+
+    /// Windows and macOS give the keyboard back by themselves when the bar does not take it. On Linux it stays with the last window clicked.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables, clippy::unused_self))]
+    fn give_back(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        if let Some(id) = self.own_id.filter(|_| ctx.input(|i| i.focused) && self.gave.is_none_or(|t| t.elapsed() > Duration::from_millis(400))) {
+            crate::platform::give_back(id);
+            self.gave = Some(Instant::now());
+        }
     }
 
     fn press_knob(&mut self, knob: island::Knob, ctx: &egui::Context) {
@@ -250,7 +435,7 @@ impl Bar {
             // Only on-device listening can check a speaker before forwarding the request.
             island::Knob::Mic if self.use_live_voice() => {
                 let can_offer = !self.automatic && self.inside();
-                match Live::start(&self.provider, &self.model, self.automatic, can_offer) {
+                match Live::start(&self.provider, &self.model, self.automatic, can_offer, ctx) {
                     Ok(live) => { self.live = Some(live); self.typing = false; self.result = "Starting…".into(); }
                     Err(_) => self.result = "Could not start live voice.".into(),
                 }
@@ -271,47 +456,24 @@ impl Bar {
         } else if self.welcomes() {
             island::bubble(ui, |ui| self.first_words(ui));
         }
-        if let Some((asking, prompt)) = self.tasks.display_question().map(|(a, p)| (a.clone(), p)) {
-            let mut answer = None;
-            island::bubble(ui, |ui| {
-                ui.label(drawable(ctx, &prompt));
-                if !asking.confirm.about.is_empty() {
-                    egui::ScrollArea::vertical().id_salt("approval").max_height(96.).show(ui, |ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(&asking.confirm.about).small().weak()).wrap());
-                    });
-                }
-                ui.horizontal(|ui| {
-                    if island::main_button(ui, "Yes").clicked() { answer = Some(Answer::Yes { softly: false }); }
-                    if ui.button("No").clicked() { answer = Some(Answer::No); }
-                    if self.is_listening() || self.live.is_some() { ui.weak("or just say it"); }
-                });
-            });
-            if let Some(answer) = answer { let cmds = self.tasks.answer_active(answer); self.apply_cmds(cmds); }
+        if !own_window() && self.prompt.is_some() && self.tasks.asking.is_none() {
+            if let Some(words) = self.question(ctx) {
+                let got = island::note(ui, &words.text);
+                reply::copy_menu(&got, &words.text);
+                if matches!(self.prompt, Some(reply::Prompt::Speech)) && letters::main_button(ui, "Download").clicked() { self.prompt = None; self.begin_model_download(ctx); }
+                let at = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(ui.id().with("prompt"), Instant::now));
+                let left = Duration::from_secs(60).saturating_sub(at.elapsed());
+                if got.clicked() || left.is_zero() && !got.hovered() && !got.context_menu_opened() { self.prompt = None; ctx.request_repaint(); }
+                else { ctx.request_repaint_after(if left.is_zero() { Duration::from_secs(1) } else { left }); }
+            }
+        } else {
+            ctx.data_mut(|d| d.remove::<Instant>(ui.id().with("prompt")));
+            if let Some((asking, prompt)) = self.tasks.display_question().filter(|_| !own_window()) {
+                let text = if asking.confirm.about.is_empty() { prompt } else { format!("{prompt}\n{}", asking.confirm.about) };
+                island::bubble(ui, |ui| ui.label(drawable(ctx, &text)));
+            }
         }
-        if self.voice_consent {
-            let mut said = None;
-            island::bubble(ui, |ui| {
-                ui.label(format!("To hear you, I need a speech model ({}). It works on this computer only.", crate::voice::whisper::MODEL_SIZE_LABEL));
-                ui.horizontal(|ui| {
-                    if island::main_button(ui, "Download").clicked() { said = Some(true); }
-                    if ui.button("Not now").clicked() { said = Some(false); }
-                });
-            });
-            match said { Some(true) => self.begin_model_download(ctx), Some(false) => self.voice_consent = false, None => {} }
-        }
-        if let Some((text, question)) = self.late_question.clone() {
-            let idle = self.automatic && self.inside() && self.procs.is_empty() && self.live.is_none();
-            let (mut run, mut skip) = (false, false);
-            island::bubble(ui, |ui| {
-                ui.label(drawable(ctx, &question));
-                ui.horizontal(|ui| {
-                    run = ui.add_enabled(idle, egui::Button::new("Run now")).clicked();
-                    skip = ui.button("Skip").clicked();
-                });
-            });
-            if skip || run && self.start_due(text, None, None) { self.late_question = None; }
-        }
-        if self.tasks.running.len() > 1 || !self.tasks.backlog.is_empty() {
+        if self.expanded && (self.tasks.running.len() > 1 || !self.tasks.backlog.is_empty()) {
             let mut stop_id: Option<String> = None;
             island::bubble(ui, |ui| {
                 for w in &self.tasks.running {
@@ -339,50 +501,110 @@ impl Bar {
         #[cfg(feature = "mic")]
         if let Some(samples) = &self.voice_enrollment {
             let n = samples.len() + 1;
-            island::bubble(ui, |ui| ui.label(format!("Say short sentence {n} of 3.")));
+            island::note(ui, &format!("Say short sentence {n} of 3."));
         }
         if let Some(notice) = self.notice() {
-            island::bubble(ui, |ui| ui.label(notice));
-            ctx.request_repaint_after(Duration::from_millis(500));
+            island::note(ui, notice);
+
         }
-        self.answer(ui, ctx);
+        if self.has_answer() && !self.beside() { self.answer(ui, ctx); } else { self.said = None; }
     }
 
-    /// What it has to say. It goes by itself, but not while the pointer is on it; a click puts it away.
+    /// A word from the bar, right under the island. It goes by itself, but not while the pointer is on it; a click puts it away.
     fn answer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if !self.has_answer() { self.said = None; return; }
         if self.said.as_ref().is_none_or(|(s, _)| *s != self.result) { self.said = Some((self.result.clone(), Instant::now())); }
-        let drawn = self.picture.of(&self.result);
-        let got = island::bubble(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("answer").max_height(420.).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if drawn { self.picture.show(ui); }
-                let words = ui.add(egui::Label::new(drawable(ctx, &self.result)).wrap().sense(egui::Sense::click()));
-                words.context_menu(|ui| if ui.button("Copy").clicked() { ui.ctx().copy_text(self.result.clone()); ui.close_menu(); });
-                self.movie.show(ui, &self.result);
-                words.clicked()
-            }).inner
+        let got = island::note(ui, &drawable(ctx, &self.result));
+        reply::copy_menu(&got, &self.result);
+        let time = Duration::from_secs_f64(if self.result == self.replied { reply::time(&self.result, self.minute) } else { reply::notice_time(&self.result) });
+        let Some((_, since)) = &mut self.said else { return };
+        let left = time.saturating_sub(since.elapsed());
+        if got.clicked() || left.is_zero() && !got.hovered() && !got.context_menu_opened() { self.result.clear(); ctx.request_repaint(); }
+        else { ctx.request_repaint_after(if left.is_zero() { Duration::from_secs(1) } else { left }); }
+    }
+
+    fn question(&self, ctx: &egui::Context) -> Option<reply::Words> {
+        if let Some((asking, prompt)) = self.tasks.display_question() {
+            return Some(reply::Words { text: drawable(ctx, &prompt), about: drawable(ctx, &asking.confirm.about), asked: true });
+        }
+        let text = match self.prompt.as_ref()? {
+            reply::Prompt::Speech => format!("To hear you, I need a speech model ({}). It works on this computer only. Download it now?", crate::voice::whisper::MODEL_SIZE_LABEL),
+            reply::Prompt::Late(_, question) => drawable(ctx, question),
+        };
+        Some(reply::Words { text, asked: true, ..Default::default() })
+    }
+
+    /// What a task ended with or asks, beside the window the person looks at.
+    fn show_reply(&mut self, ctx: &egui::Context) {
+        if !own_window() { return; }
+        let now = ctx.input(|i| i.time);
+        let question = self.question(ctx);
+        let asks = question.is_some();
+        let words = question.or_else(|| (self.has_answer() && self.beside()).then(|| reply::Words { text: drawable(ctx, &self.result), asked: self.minute, ..Default::default() }));
+        let drawn = self.picture.drawn().filter(|_| !asks && self.picture.of(&self.result));
+        let stays = words.as_ref().map_or(0., |w| reply::time(&w.text, w.asked)).max(if drawn.is_some() { self.picture.time() } else { 0. });
+        // Nobody can say yes before it can listen.
+        let speech = asks && self.tasks.asking.is_none() && matches!(self.prompt, Some(reply::Prompt::Speech));
+        let button = speech || !asks && self.movie.made(&self.result);
+        let new = self.reply.tell(ctx, words, drawn, button, now);
+        if !self.reply.up() { return; }
+        if new { self.reply.at = self.place_of_reply(ctx); }
+        let builder = egui::ViewportBuilder::default()
+            .with_title(REPLY)
+            .with_app_id("openfall")
+            .with_decorations(false)
+            .with_active(false)
+            .with_window_type(egui::X11WindowType::Notification)
+            .with_always_on_top()
+            .with_transparent(true)
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_position(self.reply.at)
+            .with_inner_size(self.reply.size);
+        let (mut touched, mut load) = (reply::Touched::default(), false);
+        let (reply, picture, movie, result) = (&mut self.reply, &mut self.picture, &self.movie, &self.result);
+        // Each one has its own window: the next one does not jump out of the last one.
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("reply", reply.came.to_bits())), builder, |vctx, _| {
+            on_top(vctx, now - reply.came);
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(vctx, |ui| {
+                touched = reply.draw(ui, place::still(), now, &mut |ui| picture.show(ui), &mut |ui| if speech { load = letters::main_button(ui, "Download").clicked(); } else { movie.show(ui, result) });
+            });
         });
-        let words = self.result.split_whitespace().count() as f32;
-        let time = Duration::from_secs_f32((6. + 0.4 * words).clamp(12., 60.) + if drawn { 20. } else { 0. });
-        let near = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| got.response.rect.contains(p));
-        if near { if let Some((_, since)) = &mut self.said { *since = Instant::now(); } }
-        let over = self.procs.is_empty() && self.said.as_ref().is_some_and(|(_, since)| since.elapsed() > time);
-        if got.inner || over { self.result.clear(); ctx.request_repaint(); }
+        #[cfg(windows)]
+        if std::env::var_os("OPENFALL_SHOWN").is_none() { crate::ui::overlay::exclude_window(REPLY); }
+        if load { self.prompt = None; self.begin_model_download(ctx); }
+        if self.reply.settle(&touched, stays, || crate::platform::untouched().map(|t| t.as_secs_f64()), now) {
+            if !asks { self.result.clear(); } else if self.tasks.asking.is_none() { self.prompt = None; }
+        }
+        ctx.request_repaint_after(Duration::from_secs_f64(self.reply.next(stays, now)));
+    }
+    fn place_of_reply(&self, ctx: &egui::Context) -> egui::Pos2 {
+        let k = ctx.pixels_per_point();
+        let rect = |[x, y, w, h]: [f64; 4]| egui::Rect::from_min_size(egui::pos2(x as f32, y as f32) / k, egui::vec2(w as f32, h as f32) / k);
+        let window = crate::platform::front_frame().map(rect);
+        let island = self.home.map(|h| egui::Rect::from_min_size(h.at(egui::vec2(island::MOST, island::HIGH)), egui::vec2(island::MOST, island::HIGH)));
+        // The screen with most of that window, which need not be the one with the island.
+        let shared = |s: &egui::Rect| { let r = s.intersect(window.unwrap_or(egui::Rect::NOTHING)); if r.is_positive() { r.area() } else { 0. } };
+        let screens: Vec<egui::Rect> = crate::platform::displays().into_iter().map(|(_, r)| rect(r)).collect();
+        let screen = screens.iter().copied().filter(|s| shared(s) > 0.).max_by(|a, b| shared(a).total_cmp(&shared(b)))
+            .or_else(|| screens.iter().copied().find(|s| island.is_some_and(|i| s.contains(i.center()))))
+            .or(screens.first().copied())
+            .unwrap_or(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 800.)));
+        let pointer = crate::platform::pointer_at().map(|[x, y]| egui::pos2(x as f32, y as f32) / k);
+        reply::spot(self.reply.size, screen, window, pointer, island.unwrap_or(egui::Rect::NOTHING))
     }
 
     fn first_words(&mut self, ui: &mut egui::Ui) {
         if self.welcome {
             ui.heading("Hi, I’m Openfall");
             let key = if self.shortcut == "Off" { String::new() } else { format!(" Press {} to call me any time.", self.shortcut.replace('-', " + ")) };
-            ui.label(format!("Tell me what you want done and I do it on this computer.{key}"));
+            ui.label(format!("Tell me what you need done. I do it on this computer, in your own apps, while you watch.{key}"));
         }
         if self.needs_ai() {
-            ui.strong("One thing first: which AI should I think with?");
+            ui.label(egui::RichText::new("Which AI thinks for me?").font(letters::bold(13.5)));
             self.keys(ui);
             return;
         }
-        for example in ["Put my downloads in folders by kind", "Find a free table for two tonight", "Compare three laptops under 900"] {
+        for example in ["Explain how an eclipse works", "Compare this year’s three best films", "Remind me in 2 minutes to stretch"] {
             if ui.button(example).clicked() {
                 (self.draft, self.typing, self.focus_input) = (example.into(), true, true);
                 self.welcomed();
@@ -391,19 +613,45 @@ impl Bar {
     }
 
     fn small_menu(&mut self, ui: &mut egui::Ui) {
-        // Also during a task: who has second thoughts need not wait for its end.
+        // What was asked waits for an AI: only that matters now.
+        if self.keys.wrong() { self.keys(ui); return; }
+        let ctx = ui.ctx().clone();
+        let stop = if self.dictation.is_some() { Some("Stop voice typing") }
+            else if self.live.is_some() { Some("End live voice") }
+            else if !self.procs.is_empty() { Some("Stop request") }
+            else if self.is_listening() { Some("Stop listening") } else { None };
+        if let Some(label) = stop {
+            if ui.button(label).clicked() {
+                self.expanded = false;
+                self.press_knob(if self.live.is_some() || self.procs.is_empty() { island::Knob::Hears(0.) } else { island::Knob::Stop }, &ctx);
+                return;
+            }
+        }
+        let recording = self.movie.running();
+        if ui.button(if recording { "Stop screen recording" } else { "Record screen" }).clicked() {
+            self.expanded = false;
+            if recording { self.movie.stop(); } else { self.movie_request("record my screen", false); }
+            return;
+        }
+        #[cfg(windows)]
+        if !recording && ui.button("Hide Openfall").clicked() {
+            self.expanded = false;
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        ui.separator();
         if self.live.is_none() {
             self.auto_mode(ui);
             if self.offers { return; }
         }
-        if self.needs_ai() { self.keys(ui); }
-        ui.horizontal_wrapped(|ui| {
-            // What was begun in the window goes on there.
-            if ui.button("Settings and activity…").clicked() { self.open_window(window::Page::default()); self.expanded = false; }
-            if !self.movie.running() && ui.button("Record screen").clicked() { self.expanded = false; self.movie_request("record my screen", false); }
-        });
+        if self.summon.busy() && ui.button("Shortcut does not work…").clicked() {
+            self.open_window(window::Page::Look);
+            self.expanded = false;
+        }
+        if self.needs_ai() && ui.button("Which AI thinks for me?").clicked() { self.open_window(window::Page::Agent); self.expanded = false; }
+        if ui.button("Settings and activity…").clicked() { self.open_window(window::Page::default()); self.expanded = false; }
+        ui.separator();
         if self.updating || self.release.is_some() { self.update_now(ui); }
-        if !self.summon.status.is_empty() && !self.summon.status.starts_with("Global shortcut active") { ui.weak(&self.summon.status); }
+        if ui.button("Quit Openfall").clicked() { self.expanded = false; self.quit(&ctx); }
     }
 }
 
@@ -469,7 +717,12 @@ impl Bar {
                 self.save_failed = save_shortcut(self.shortcut).is_err();
                 if self.save_failed {
                     self.shortcut = previous;
-                } else { self.conflict_shown = false; self.bind_typing(); self.summon.set(self.shortcut); }
+                } else { self.conflict_shown = false; 
+                    self.bind_typing();
+                    self.summon.set(self.shortcut);
+                    #[cfg(target_os = "linux")]
+                    if self.shortcut == "Off" { crate::platform::gnome::forget_key(); }
+                }
             }
             if self.save_failed {
                 ui.label("Could not save shortcut.");
@@ -489,19 +742,17 @@ impl Bar {
 
     pub(super) fn typing_choice(&mut self, ui: &mut egui::Ui) {
         super::window::part(ui, "Type by voice", |ui| {
-            if controls::switch(ui, &mut self.dictate, "Type by voice", "Hold Ctrl + Alt + Space in any app and speak").changed() {
+            // Some Wayland desktops tell nobody how long a key is held.
+            let holds = !self.dictate || self.shortcut != "Ctrl-Alt-Space" && self.typing_key.status.starts_with("Global shortcut active");
+            let how = if holds { "Hold Ctrl + Alt + Space in any app and speak" } else { "Say “type what I say”, then speak" };
+            if controls::switch(ui, &mut self.dictate, "Type by voice", how).changed() {
                 if preference("dictation-off",!self.dictate).is_err() { self.dictate = !self.dictate; }
                 if !self.dictate && self.dictation.is_some() { self.stop_listening(); }
                 self.bind_typing();
             }
-            if controls::switch(ui, &mut self.tidy, "Tidy up long dictation", "Pieces over 40 words go to the chosen AI for punctuation").changed()
+            if controls::switch(ui, &mut self.tidy, "Tidy up long dictation", "Over 40 words, the chosen model adds the punctuation").changed()
                 && preference("tidy-dictation",self.tidy).is_err() {
                 self.tidy = !self.tidy;
-            }
-            if self.dictate && self.shortcut == "Ctrl-Alt-Space" {
-                ui.small("Ctrl-Alt-Space opens the bar");
-            } else if self.dictate && !self.typing_key.status.starts_with("Global shortcut active") {
-                ui.small("Shortcut unavailable · Say “type what I say”");
             }
         });
     }
@@ -532,7 +783,6 @@ impl Bar {
     /// Standing wishes, and what is remembered.
     pub(super) fn instructions(&mut self, ui: &mut egui::Ui) {
         use crate::agent::instructions::{self, MAX_CHARS};
-        let ctx = ui.ctx().clone();
         super::window::part(ui, "My instructions", |ui| {
             let edit = egui::TextEdit::multiline(&mut self.instructions_draft).hint_text("Use the mail app of this computer. Answer in German.").desired_width(f32::INFINITY).desired_rows(4);
             if ui.add(edit).changed() && self.instructions_draft.chars().count() > MAX_CHARS { self.instructions_draft = self.instructions_draft.chars().take(MAX_CHARS).collect(); }
@@ -546,6 +796,9 @@ impl Bar {
                 ui.weak(format!("Sent with every task. They never approve a risky step. {} / {MAX_CHARS}", self.instructions_draft.chars().count()));
             });
         });
+    }
+    pub(super) fn remembered(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         super::window::part(ui, "What it remembers", |ui| {
             if self.memory_facts.is_empty() { ui.weak("Nothing yet. Say “remember that I am vegetarian”."); }
             let mut forget = None;
@@ -557,7 +810,7 @@ impl Bar {
                 if m.forget_fact(&fact) { self.memory_facts = m.all_facts(); }
             }
             if !self.forgets { self.forgets = ui.button("Forget everything…").clicked(); return; }
-            ui.label("Everything it remembers and the log of your last tasks are deleted.");
+            ui.label("What Openfall remembers and the log of your last tasks are deleted. Your instructions and app notes stay.");
             ui.horizontal(|ui| {
                 if ui.button("Forget everything").clicked() {
                     self.forgets = false;
@@ -599,6 +852,17 @@ impl Bar {
     }
 
     pub(super) fn voice_setting(&mut self, ui: &mut egui::Ui) {
+        #[cfg(feature = "mic")]
+        super::window::part(ui, "Voice", |ui| {
+            let ready = self.procs.is_empty() && self.live.is_none() && self.dictation.is_none() && !self.enrolling();
+            if ui.add_enabled_ui(ready, |ui| controls::switch(ui, &mut self.keep_listening, "Keep listening", "Talk on after a request. Say “stop listening” to end. Speech becomes text on this computer.")).inner.changed() {
+                if preference("keep-listening-off", !self.keep_listening).is_err() { self.keep_listening = !self.keep_listening; }
+                else if !self.keep_listening { self.stop_listening(); self.result = "Voice fills the field. Press Return to send.".into(); }
+            }
+            let key = if self.shortcut == "Off" { "the shortcut".into() } else { self.shortcut.replace('-', " + ") };
+            if controls::switch(ui, &mut self.shortcut_mic, "Shortcut opens the microphone", &format!("Speak right after you press {key}")).changed()
+                && preference("shortcut-mic-off", !self.shortcut_mic).is_err() { self.shortcut_mic = !self.shortcut_mic; }
+        });
         #[cfg(not(feature = "mic"))]
         ui.label("Only my voice is unavailable in this build.");
         #[cfg(feature = "mic")]
@@ -607,14 +871,14 @@ impl Bar {
                 ui.label(format!("Say short sentence {} of 3.", samples.len() + 1));
                 if ui.button("Cancel").clicked() {
                     self.stop_listening();
-                    self.voice_consent = false;
+                    if matches!(self.prompt, Some(reply::Prompt::Speech)) { self.prompt = None; }
                     self.result.clear();
                     ui.close_menu();
                 }
             } else if self.voice_print.is_some() {
-                ui.label("On · Your voice print stays on this device.");
+                ui.label("On. Other voices are ignored.");
                 if crate::providers::models::is_live(&self.provider) { ui.label(crate::voice::print::UNAVAILABLE); }
-                if ui.button("Remove voice print").clicked() {
+                if ui.button("Remove").clicked() {
                     let removed = crate::providers::config_dir().is_some_and(|d| {
                         std::fs::remove_file(d.join(crate::voice::print::FILE))
                             .map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |_| true)
@@ -628,8 +892,8 @@ impl Bar {
                     ui.close_menu();
                 }
             } else {
-                ui.label("Off · Your voice print stays on this device.");
-                if ui.add_enabled(self.procs.is_empty() && self.live.is_none(), egui::Button::new("Set up")).clicked() {
+                ui.label("Off. Your voice print would stay on this computer.");
+                if ui.add_enabled(self.procs.is_empty() && self.live.is_none(), egui::Button::new("Set up…")).clicked() {
                     self.stop_listening();
                     if crate::voice::whisper::model_status() == crate::voice::whisper::ModelStatus::Ready {
                         self.voice_enrollment = Some(Vec::new());
@@ -688,6 +952,7 @@ impl Bar {
                 .with_position([x, y])
                 .with_inner_size([w, h]);
             ctx.show_viewport_immediate(vp_id, builder, |vctx, _| {
+                if !card.state.over() { let pass = vctx.cumulative_pass_nr(); let first = vctx.data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::new(("card came", &card.id)), || pass)); if pass < first + 6 { on_top(vctx, 0.); } }
                 egui::CentralPanel::default().frame(island::frame().inner_margin(12.)).show(vctx, |ui| {
                     ui.horizontal(|ui| {
                         if let Some((label,tint)) = &worker {

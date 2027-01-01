@@ -30,7 +30,8 @@ mod worker {
     }
 
     impl Shortcut {
-        pub fn new(ctx: egui::Context) -> Self {
+        /// `holds`: it matters how long the keys are held.
+        pub fn new(ctx: egui::Context, holds: bool) -> Self {
             let (keys, rx) = mpsc::channel::<&'static str>();
             let (tx, events) = mpsc::channel();
             std::thread::spawn(move || {
@@ -44,7 +45,7 @@ mod worker {
                     let event = match incoming {
                         Err(mpsc::RecvTimeoutError::Timeout) if retry.is_some_and(|(_,at)| std::time::Instant::now() >= at) => {
                             let (name,_) = retry.take().unwrap();
-                            match bind_global(name) {
+                            match bind_global(name, holds) {
                                 Ok((read,note)) => { poll = Some(read); lost = None; Err(note) }
                                 Err(reason) => {
                                     // It worked before: after sleep the desktop may need a while itself.
@@ -62,7 +63,7 @@ mod worker {
                             if name == "Off" {
                                 Err("Global shortcut off.".into())
                             } else {
-                                match bind_global(name) {
+                                match bind_global(name, holds) {
                                     Ok((read, note)) => { poll = Some(read); Err(note) }
                                     Err(reason) => {
                                         if reason == BUSY { retry = Some((name,std::time::Instant::now()+Duration::from_millis(400))); }
@@ -116,13 +117,13 @@ mod worker {
 
     const BUSY: &str = "Shortcut in use. Pick another one in the settings.";
 
-    pub fn bind_global(name: &str) -> Result<(Poll, String), String> {
+    pub fn bind_global(name: &str, holds: bool) -> Result<(Poll, String), String> {
         let pair = super::modifiers(name).ok_or_else(|| "Global shortcut off.".to_owned())?;
-        bind(name, pair)
+        bind(name, pair, holds)
     }
 
     #[cfg(windows)]
-    fn bind(_name: &str, (mods, _): (u32, u16)) -> Result<(Poll, String), String> {
+    fn bind(_name: &str, (mods, _): (u32, u16), _holds: bool) -> Result<(Poll, String), String> {
         use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
         #[link(name = "user32")]
         extern "system" {
@@ -151,13 +152,21 @@ mod worker {
     }
 
     #[cfg(target_os = "linux")]
-    fn bind(name: &str, (_, mods): (u32, u16)) -> Result<(Poll, String), String> {
+    fn bind(name: &str, (_, mods): (u32, u16), holds: bool) -> Result<(Poll, String), String> {
         if crate::platform::wayland() {
+            if bind_wayland_portal_missing() && !holds {
+                let exe = super::super::shortcut::launcher().unwrap_or_else(|_| std::path::PathBuf::from("openfall"));
+                // The desktop itself starts Openfall, and the running one hears of it.
+                if crate::platform::gnome::bind_key(name, &exe).is_some() { return Ok((Box::new(|| Ok(None)), "Global shortcut active.".into())); }
+                if name == "Alt-Space" && crate::platform::gnome::keeps_alt_space() { return Err("Your desktop uses Alt + Space itself. Pick another one.".into()); }
+            }
             return bind_wayland_portal(name).map(|p| (p, "Global shortcut active (Wayland portal).".into())).map_err(|_| {
                 let exe = super::super::shortcut::launcher().unwrap_or_else(|_| std::path::PathBuf::from("openfall"));
                 super::super::shortcut::wayland_hint(&exe)
             });
         }
+        // One from a session without X11 would keep the key.
+        if !holds { crate::platform::gnome::forget_key(); }
         use x11rb::{connection::Connection, protocol::{Event, xproto::{ConnectionExt, GrabMode, ModMask}}};
         let (c, i) = x11rb::connect(None).map_err(|_| "Global shortcuts need X11.".to_owned())?;
         let setup = c.setup();
@@ -204,6 +213,14 @@ mod worker {
             }
             Ok(None)
         }), "Global shortcut active.".into()))
+    }
+
+    /// Older desktops have the portal, but not the part for shortcuts.
+    #[cfg(target_os = "linux")]
+    fn bind_wayland_portal_missing() -> bool {
+        let Ok(bus) = zbus::blocking::Connection::session() else { return true };
+        zbus::blocking::Proxy::new(&bus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.GlobalShortcuts")
+            .map_or(true, |p| p.get_property::<u32>("version").is_err())
     }
 
     #[cfg(target_os = "linux")]

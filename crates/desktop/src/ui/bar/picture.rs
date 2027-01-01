@@ -1,7 +1,10 @@
 //! Paints the pictures that come with an answer. They are laid out in `agent::picture`.
-use eframe::egui::{self, pos2, vec2, Color32, FontId, Rect, Sense, Shape, Stroke};
+#[cfg(not(target_os = "macos"))]
+use eframe::egui;
+use egui::{ pos2, vec2, Color32, Rect, Sense, Shape, Stroke};
 use serde_json::Value;
 use std::time::{Duration, Instant};
+use super::reply::Drawn;
 
 #[derive(Default)]
 pub(super) struct Picture { pages: Vec<Value>, wide: f32, page: usize, since: Option<Instant>, words: String }
@@ -23,8 +26,15 @@ impl Picture {
         (self.page, self.since) = (to, Some(Instant::now()));
         true
     }
-    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
-        let Some(page) = self.pages.get(self.page).cloned() else { return };
+    pub(super) fn drawn(&self) -> Option<Drawn> {
+        let high = self.pages.get(self.page)?["h"].as_f64()? as f32;
+        Some(Drawn { size: vec2(self.wide, high), pages: self.pages.len() > 1 })
+    }
+    /// How long one looks at all its pages.
+    pub(super) fn time(&self) -> f64 { self.pages.iter().map(|p| time(p) as f64).sum::<f64>() + 2. }
+    /// Says whether it was clicked where no other page is.
+    pub(super) fn show(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(page) = self.pages.get(self.page).cloned() else { return false };
         let since = *self.since.get_or_insert_with(Instant::now);
         let k = ui.available_width().min(self.wide) / self.wide;
         let size = vec2(self.wide, page["h"].as_f64().unwrap_or(0.) as f32) * k;
@@ -32,27 +42,38 @@ impl Picture {
         let alt = page["alt"].as_str().unwrap_or_default().to_owned();
         got.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, &alt));
         for item in page["items"].as_array().into_iter().flatten() { paint(ui.painter(), rect.min, k, item); }
-        if self.pages.len() < 2 { return; }
+        if self.pages.len() < 2 { return got.clicked(); }
         ui.horizontal(|ui| {
+            ui.add_space((rect.width() - 16. * self.pages.len() as f32 + 8.) / 2.);
+            ui.spacing_mut().item_spacing.x = 8.;
             for i in 0..self.pages.len() {
                 let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), Sense::hover());
                 ui.painter().circle_filled(dot.center(), 3., Color32::from_rgba_unmultiplied(255, 253, 242, if i == self.page { 240 } else { 80 }));
             }
         });
+        let step = ui.input(|i| i.key_pressed(egui::Key::ArrowRight) as isize - i.key_pressed(egui::Key::ArrowLeft) as isize);
+        if step != 0 && self.turn(step) { ui.ctx().request_repaint(); return false; }
         if got.clicked() {
             let back = got.interact_pointer_pos().is_some_and(|p| p.x < rect.min.x + rect.width() / 4.);
-            self.turn(if back { -1 } else { 1 });
+            return !self.turn(if back { -1 } else { 1 });
         } else if self.page + 1 < self.pages.len() {
             // The next one comes by itself, but not while the pointer is on this one.
-            let words: usize = page["items"].as_array().into_iter().flatten().filter(|i| i[0] == "t").map(|i| i[9].as_str().unwrap_or_default().split_whitespace().count()).sum();
-            let time = Duration::from_secs_f32((3. + 0.3 * words as f32).min(16.));
-            match time.checked_sub(since.elapsed()) {
+            match Duration::from_secs_f32(time(&page)).checked_sub(since.elapsed()) {
                 Some(left) => ui.ctx().request_repaint_after(left),
-                None if got.hovered() => ui.ctx().request_repaint_after(Duration::from_secs(1)),
+                None if ui.input(|i| i.pointer.hover_pos().is_some()) => {
+                    self.since = Some(Instant::now());
+                    ui.ctx().request_repaint_after(Duration::from_secs_f32(time(&page)));
+                }
                 None => { self.turn(1); ui.ctx().request_repaint(); }
             }
         }
+        false
     }
+}
+/// How long one looks at a page before the next one comes.
+fn time(page: &Value) -> f32 {
+    let words: usize = page["items"].as_array().into_iter().flatten().filter(|i| i[0] == "t").map(|i| i[9].as_str().unwrap_or_default().split_whitespace().count()).sum();
+    (3. + 0.3 * words as f32).min(16.)
 }
 
 fn color(v: &Value) -> Option<Color32> {
@@ -90,12 +111,12 @@ fn paint(painter: &egui::Painter, at: egui::Pos2, k: f32, i: &Value) {
         }
         "t" => {
             let (Some(c), Some(text)) = (color(&i[8]), i[9].as_str()) else { return };
-            let text = super::drawable(painter.ctx(), text);
+            let text = super::letters::drawable(painter.ctx(), text);
             let (r, side) = (Rect::from_min_size(p(n(1), n(2)), vec2(n(3), n(4))), i[6].as_u64().unwrap_or(0));
             let mut size = n(5);
             // The place was only estimated: a little smaller rather than cut.
             let galley = loop {
-                let mut job = egui::text::LayoutJob::simple(text.clone(), FontId::proportional(size), c, r.width() + 0.5);
+                let mut job = egui::text::LayoutJob::simple(text.clone(), if i[7] == true { super::letters::bold(size) } else { super::letters::regular(size) }, c, r.width() + 0.5);
                 job.halign = match side { 1 => egui::Align::Center, 2 => egui::Align::RIGHT, _ => egui::Align::LEFT };
                 let whole = painter.ctx().fonts(|f| f.layout_job(job.clone()));
                 if whole.size().y <= r.height() + 3. || size <= 8. {
@@ -106,8 +127,6 @@ fn paint(painter: &egui::Painter, at: egui::Pos2, k: f32, i: &Value) {
             };
             let x = match side { 1 => r.center().x, 2 => r.max.x, _ => r.min.x };
             let y = if side == 3 { r.min.y } else { r.center().y - galley.size().y / 2. };
-            // There is one weight only: said twice, a hair apart, it is bold.
-            if i[7] == true { painter.galley(pos2(x + 0.4, y), galley.clone(), c); }
             painter.galley(pos2(x, y), galley, c);
         }
         _ => {}
@@ -127,6 +146,7 @@ mod tests {
         assert!(p.of("Yes") && !p.of("No"));
         assert!(!p.turn(-1));
         let ctx = egui::Context::default();
+        super::super::letters::dress(&ctx, None);
         for _ in 0..2 {
             let out = ctx.run(egui::RawInput::default(), |ctx| { egui::CentralPanel::default().show(ctx, |ui| p.show(ui)); });
             assert!(out.shapes.len() > 5);

@@ -5,14 +5,14 @@ use super::{activity::{Activity, Press}, *};
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub(super) enum Page { #[default] Activity, Agent, Voice, Look, Tasks, Memory, Tools, System }
 impl Page {
-    const ALL: [(Page, &'static str); 8] = [(Page::Activity, "Activity"), (Page::Agent, "Agent"), (Page::Voice, "Voice"), (Page::Look, "Shortcut and look"), (Page::Tasks, "Tasks"), (Page::Memory, "Memory"), (Page::Tools, "Connections"), (Page::System, "Updates and bar")];
-    fn sign(self) -> controls::Sign {
-        use controls::Sign::*;
-        match self { Page::Activity => Bars, Page::Agent => Mind, Page::Voice => Voice, Page::Look => Keys, Page::Tasks => List, Page::Memory => Book, Page::Tools => Plug, Page::System => Gear }
+    const ALL: [(Page, &'static str); 8] = [(Page::Activity, "Activity"), (Page::Agent, "Agent"), (Page::Voice, "Voice"), (Page::Look, "Shortcut and look"), (Page::Tasks, "Tasks"), (Page::Memory, "Memory"), (Page::Tools, "Connections"), (Page::System, "Updates")];
+    fn sign(self) -> letters::Sign {
+        use letters::Sign::*;
+        match self { Page::Activity => Bars, Page::Agent => Person, Page::Voice => Wave, Page::Look => Keys, Page::Tasks => List, Page::Memory => Mind, Page::Tools => Puzzle, Page::System => Shield }
     }
 }
 #[derive(Default)]
-pub(super) struct Window { pub open: bool, pub page: Page, pub activity: Activity, busy: bool, before: String }
+pub(super) struct Window { pub open: bool, dim: Option<bool>, pub page: Page, pub activity: Activity, busy: bool, before: String }
 
 /// "Open Openfall settings", "show my Openfall activity": the page that is meant, when the sentence says nothing else.
 pub(super) fn wish(text: &str) -> Option<Page> {
@@ -32,13 +32,39 @@ pub(super) fn wish(text: &str) -> Option<Page> {
 /// A part of a page: its name, and what belongs to it.
 pub(super) fn part(ui: &mut egui::Ui, name: impl Into<String>, add: impl FnOnce(&mut egui::Ui)) {
     let name = name.into();
-    ui.add_space(12.);
-    ui.label(egui::RichText::new(&name).size(12.5).weak());
-    controls::card().show(ui, |ui| {
+    ui.add_space(16.);
+    ui.horizontal(|ui| { ui.add_space(12.); ui.label(egui::RichText::new(&name).font(letters::bold(13.))); });
+    controls::card(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.push_id(name, add);
     });
 }
+
+/// In the middle of the first screen. Some desktops would put it into the corner, under the island.
+/// Asked once for each window: afterwards it stays where the person puts it.
+pub(super) fn in_the_middle(ctx: &egui::Context, builder: egui::ViewportBuilder, name: &str, [wide, high]: [f32; 2]) -> egui::ViewportBuilder {
+    let id = egui::Id::new(("place of", name));
+    let at = ctx.data(|d| d.get_temp::<egui::Pos2>(id)).or_else(|| {
+        // Not from the island: its window may be about to get its place.
+        let (_, [x, y, w, h]) = crate::platform::displays().into_iter().next()?;
+        let k = ctx.pixels_per_point();
+        let [x, y, w, h] = [x, y, w, h].map(|n| n as f32 / k);
+        let at = egui::pos2((x + (w - wide) / 2.).round(), (y + ((h - high) / 2.).max(60.)).round());
+        ctx.data_mut(|d| d.insert_temp(id, at));
+        Some(at)
+    });
+    match at { Some(at) => builder.with_position(at), None => builder }
+}
+
+/// A window that the person asked for takes the keyboard when it opens. GNOME would only say that it is ready.
+pub(super) fn in_front(ctx: &egui::Context, name: &str) {
+    if !cfg!(target_os = "linux") { return; }
+    let (id, now) = (egui::Id::new(("opened", name)), ctx.input(|i| i.time));
+    let since = ctx.data_mut(|d| *d.get_temp_mut_or(id, now));
+    if now - since < 0.5 && !ctx.input(|i| i.focused) { ctx.send_viewport_cmd(egui::ViewportCommand::Focus); }
+}
+/// It is not open, so the next time is a new one.
+pub(super) fn is_shut(ctx: &egui::Context, name: &str) { ctx.data_mut(|d| d.remove::<f64>(egui::Id::new(("opened", name)))); }
 
 impl Bar {
     pub(super) fn open_window(&mut self, page: Page) {
@@ -46,6 +72,7 @@ impl Bar {
         // The answer to an earlier request does not belong to a setting.
         self.window.before.clone_from(&self.result);
         self.extras.refresh();
+        if page == Page::Tasks { self.watch.refresh(); }
         self.refresh_waiting();
         self.instructions_draft = crate::agent::instructions::load();
         self.memory_facts = crate::agent::memory::Memory::load().all_facts();
@@ -56,35 +83,48 @@ impl Bar {
         self.window.activity.days = crate::providers::usage::by_day(14);
     }
     pub(super) fn show_window(&mut self, ctx: &egui::Context) {
-        if !self.window.open { return; }
+        if !self.window.open { is_shut(ctx, "window"); return; }
         // A task that has just ended is in the log now.
         let busy = !self.procs.is_empty();
         if std::mem::replace(&mut self.window.busy, busy) && !busy { self.read_activity(); self.extras.refresh(); }
-        let builder = egui::ViewportBuilder::default().with_title("Openfall").with_inner_size([820., 620.]).with_min_inner_size([640., 420.]).with_icon(self.icon.clone());
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("openfall-window"), builder, |ctx, kind| {
-            if ctx.input(|i| i.viewport().close_requested()) { self.window.open = false; }
+        let dim = *self.window.dim.get_or_insert_with(letters::dark);
+        let builder = egui::ViewportBuilder::default().with_title("Openfall").with_inner_size([820., 600.]).with_min_inner_size([680., 440.]).with_icon(self.icon.clone());
+        let builder = in_the_middle(ctx, builder, "window", [820., 600.]);
+        letters::page(ctx, dim, |ctx| ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("openfall-window"), builder, |ctx, kind| {
+            if !ctx.wants_keyboard_input() {
+                let step = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) as isize - i.key_pressed(egui::Key::ArrowUp) as isize);
+                if step != 0 {
+                    let index = self.window.page as usize;
+                    if let Some(&(page, _)) = Page::ALL.get(index.saturating_add_signed(step)).filter(|(p, _)| *p != self.window.page) { self.open_window(page); }
+                }
+            }
+            if ctx.input(|i| i.viewport().close_requested() || i.modifiers.command && i.key_pressed(egui::Key::W)) { (self.window.open, self.window.dim) = (false, None); }
+            in_front(ctx, "window");
             if kind == egui::ViewportClass::Embedded {
                 let mut open = true;
                 egui::Window::new("Openfall").open(&mut open).show(ctx, |ui| { ui.horizontal_wrapped(|ui| self.page_names(ui)); self.page(ui); });
                 self.window.open &= open;
                 return;
             }
-            egui::SidePanel::left("pages").resizable(false).exact_width(196.).show_separator_line(false).frame(egui::Frame::new().fill(controls::SIDE).inner_margin(12.)).show(ctx, |ui| {
+            egui::SidePanel::left("pages").resizable(false).exact_width(214.).show_separator_line(false).frame(egui::Frame::new().fill(if dim { egui::Color32::from_rgb(40, 40, 42) } else { egui::Color32::from_rgb(240, 240, 242) }).inner_margin(10.)).show(ctx, |ui| {
                 ui.add_space(4.);
                 ui.horizontal(|ui| {
-                    let (mark, _) = ui.allocate_exact_size(egui::vec2(36., 30.), egui::Sense::hover());
-                    island::bird(ui.painter(), mark.center(), 22., 0.);
-                    ui.label(egui::RichText::new("Openfall").size(16.).strong());
+                    let (mark, _) = ui.allocate_exact_size(egui::vec2(34., 30.), egui::Sense::hover());
+                    ui.painter().rect_filled(egui::Rect::from_center_size(mark.center(), egui::vec2(26., 26.)), 7., island::NIGHT);
+                    island::bird(ui.painter(), mark.center(), 17., 0., None);
+                    ui.label(egui::RichText::new("Openfall").font(letters::bold(14.)));
                 });
                 ui.add_space(8.);
-                ui.spacing_mut().item_spacing.y = 3.;
+                ui.spacing_mut().item_spacing.y = 2.;
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| self.page_names(ui));
             });
-            egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(26, 22))).show(ctx, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin { left: 24, right: 14, top: 18, bottom: 0 })).show(ctx, |ui| {
                 // Each page begins at its top.
-                egui::ScrollArea::vertical().id_salt(self.window.page as u8).auto_shrink(false).show(ui, |ui| self.page(ui));
+                egui::ScrollArea::vertical().id_salt(self.window.page as u8).auto_shrink(false).show(ui, |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin { right: 10, bottom: 24, ..Default::default() }).show(ui, |ui| { ui.set_max_width(ui.available_width().min(712.)); self.page(ui) });
+                });
             });
-        });
+        }));
     }
     fn page_names(&mut self, ui: &mut egui::Ui) {
         for (page, name) in Page::ALL {
@@ -93,14 +133,13 @@ impl Bar {
     }
     fn page(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        // The faint words are made from this colour: from the usual one they would be too faint to read.
-        ui.visuals_mut().override_text_color = Some(egui::Color32::from_gray(if ui.visuals().dark_mode { 228 } else { 38 }));
         let free = self.procs.is_empty() && self.live.is_none() && !self.is_listening();
         let mut start = None;
-        ui.label(egui::RichText::new(Page::ALL.iter().find(|(p, _)| *p == self.window.page).map_or("", |(_, n)| *n)).size(24.));
-        ui.add_space(4.);
+        ui.label(egui::RichText::new(Page::ALL.iter().find(|(p, _)| *p == self.window.page).map_or("", |(_, n)| *n)).font(letters::bold(15.)));
+        ui.add_space(if self.window.page == Page::Activity { 12. } else { 0. });
+        let busy_for_log = !self.procs.is_empty() || self.live.is_some();
         match self.window.page {
-            Page::Activity => match self.window.activity.show(ui, self.extras.memory_on, |t| drawable(&ctx, t)) {
+            Page::Activity => match self.window.activity.show(ui, self.extras.memory_on, busy_for_log, |t| drawable(&ctx, t)) {
                 Some(Press::Clear) => { crate::agent::diary::clear(); self.window.activity.open = None; self.read_activity(); }
                 Some(Press::Open(id)) => self.window.activity.open = if self.window.activity.open.as_ref().is_some_and(|(o, _)| *o == id) { None } else { let steps = crate::agent::diary::one(&id); Some((id, steps)) },
                 None => {}
@@ -110,14 +149,17 @@ impl Bar {
                 part(ui, "Add another", |ui| self.keys(ui));
                 part(ui, "Model on this computer", |ui| { ui.add_enabled_ui(free, |ui| self.local_model(ui)); });
                 self.extras.draw_spending(ui, &mut menu::MenuCtx { result: &mut self.result, memory_facts: &mut self.memory_facts, start_task: &mut start });
-                part(ui, "What it sees", |ui| { ui.add_enabled_ui(free, |ui| self.seeing(ui)); });
+                part(ui, "What it works on", |ui| { ui.add_enabled_ui(free, |ui| self.seeing(ui)); });
             }
-            Page::Voice => { self.typing_choice(ui); self.voice_setting(ui); }
-            Page::Look => { self.shortcut_choice(ui); self.look_setting(ui); }
+            Page::Voice => { self.voice_setting(ui); self.typing_choice(ui); }
+            Page::Look => { self.shortcut_choice(ui); self.look_setting(ui); self.monitor_choice(ui); }
             Page::Tasks => {
-                if self.live.is_none() { part(ui, "Without being asked", |ui| { self.auto_mode(ui); if !self.offers { self.automatic_mode(ui); } }); }
-                if !self.waiting_tasks.is_empty() { part(ui, "Later", |ui| self.waiting(ui)); }
+                if self.live.is_none() { part(ui, "Tasks", |ui| self.auto_mode(ui)); }
                 self.extras.draw_preview_mode(ui, &mut menu::MenuCtx { result: &mut self.result, memory_facts: &mut self.memory_facts, start_task: &mut start });
+                part(ui, "Later", |ui| {
+                    if self.live.is_none() { self.automatic_mode(ui); }
+                    self.waiting(ui);
+                });
                 part(ui, "Shown once, done again", |ui| self.watch.draw_menu(ui, &mut self.result, &self.send, &ctx, &mut start));
                 self.extras.draw_workflows(ui, &mut menu::MenuCtx { result: &mut self.result, memory_facts: &mut self.memory_facts, start_task: &mut start });
             }
@@ -125,6 +167,7 @@ impl Bar {
                 self.extras.draw_memory(ui, &mut menu::MenuCtx { result: &mut self.result, memory_facts: &mut self.memory_facts, start_task: &mut start });
                 self.instructions(ui);
                 self.extras.draw_app_notes(ui, &mut menu::MenuCtx { result: &mut self.result, memory_facts: &mut self.memory_facts, start_task: &mut start });
+                self.remembered(ui);
                 part(ui, "Your other devices", |ui| if ui.button("Linked devices…").clicked() { self.linked.open = true; });
             }
             Page::Tools => {
@@ -134,7 +177,6 @@ impl Bar {
             }
             Page::System => {
                 part(ui, "Updates", |ui| { self.updates(ui); ui.weak(concat!("Version ", env!("CARGO_PKG_VERSION"))); });
-                part(ui, "Bar", |ui| { self.monitor_choice(ui); });
             }
         }
         if self.window.page != Page::Activity && !self.result.is_empty() && self.result != self.window.before {

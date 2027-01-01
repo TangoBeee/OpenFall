@@ -10,7 +10,14 @@ pub(crate) const EDGE: f32 = 4.;
 /// The middle of its upper edge, or of its lower one where it grows upward.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Hook { mid: f32, y: f32, up: bool }
+/// On Linux a window gets its place, its size and its picture one after the other, and each time that would be seen as
+/// a flicker. So it is always this large there, and what is empty of it lets clicks through.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const ROOM: Vec2 = Vec2::new(super::island::MOST + 2. * EDGE, 640.);
 impl Hook {
+    /// The size of the window for something of this size.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(crate) fn room(self, size: Vec2) -> Vec2 { if cfg!(target_os = "linux") && !self.up { size.max(ROOM) } else { size } }
     /// At the top middle of a screen, whose place is given in dots.
     pub(crate) fn top([x, y, w, _]: [f64; 4], scale: f32) -> Self { Self { mid: (x + w / 2.) as f32 / scale, y: y as f32 / scale + 6., up: false } }
     pub(crate) fn lower(self, by: f32) -> Self { Self { y: self.y + by, ..self } }

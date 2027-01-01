@@ -900,9 +900,9 @@ mod tests {
 
     #[test]
     fn run_now_keeps_scheduled_text_out_of_answers() {
-        let view = include_str!("bar/view.rs");
-        let late = view.split_once("self.late_question.clone()").unwrap().1.split_once("self.late_question = None").unwrap().0;
-        assert!(late.contains("\"Run now\"") && late.contains("run && self.start_due(text") && !late.contains("submit") && !late.contains("answer"));
+        let bar = include_str!("bar.rs");
+        let late = bar.split_once("reply::Prompt::Late(task, _) =>").unwrap().1.split_once("return;").unwrap().0;
+        assert!(late.contains("self.start_due(task") && !late.contains("submit") && !late.contains("answer"));
         let mut tasks = Tasks::default();
         tasks.route("open notes", false);
         tasks.on_confirm("t001", Confirm { n: 1, question: "Send?".into(), about: String::new() });

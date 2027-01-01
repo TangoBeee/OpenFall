@@ -65,6 +65,37 @@ pub fn linux_desktop_entry(exe: &Path) -> String {
     )
 }
 
+/// So that the desktop knows the name and the picture of Openfall, and finds it in the list of apps.
+#[cfg(target_os = "linux")]
+pub(super) fn into_the_menu() {
+    // A test, or a try beside the real one, leaves no traces.
+    if std::env::var_os("OPENFALL_HOME").is_some() { return; }
+    let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share"))) else { return };
+    // A package has put it there already.
+    if Path::new("/usr/share/applications/openfall.desktop").exists() { return; }
+    let Ok(exe) = launcher() else { return };
+    if exe.to_str().is_none_or(|s| s.contains(['\n','\r'])) { return; }
+    let icon = data.join("icons/hicolor/scalable/apps/openfall.svg");
+    for (path, text) in [(icon.clone(), include_str!("../../../../packaging/linux/openfall.svg").to_owned()), (data.join("applications/openfall.desktop"), linux_menu_entry(&exe, &icon))] {
+        if std::fs::read_to_string(&path).is_ok_and(|old| old == text) { continue; }
+        if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+        let _ = std::fs::write(path, text);
+    }
+}
+
+#[allow(dead_code)]
+fn linux_menu_entry(exe: &Path, icon: &Path) -> String {
+    let start = linux_desktop_entry(exe);
+    let exec = start.lines().find_map(|l| l.strip_prefix("Exec=")).and_then(|l| l.strip_suffix(" --shortcut-agent")).unwrap_or("openfall").to_owned();
+    format!("[Desktop Entry]\nType=Application\nName=Openfall\nComment=Tell your computer what to do\nExec={exec}\nIcon={}\nTerminal=false\nCategories=Utility;\nStartupWMClass=openfall\n", icon.display())
+}
+
+#[test]
+fn the_menu_entry_starts_openfall_itself() {
+    let entry = linux_menu_entry(Path::new("/home/a b/Openfall.AppImage"), Path::new("/home/a b/openfall.svg"));
+    assert!(entry.contains("\nExec=\"/home/a b/Openfall.AppImage\"\n") && entry.contains("\nIcon=/home/a b/openfall.svg\n"));
+}
+
 #[allow(dead_code)]
 pub fn linux_autostart_path(config_home: &Path) -> PathBuf {
     config_home.join("autostart").join("openfall-shortcut.desktop")
@@ -362,8 +393,8 @@ pub fn run_agent() -> Result<(), String> {
     use std::time::Duration;
     let Some(_guard) = try_lock("shortcut-agent.lock") else { return Ok(()); };
     let dir = crate::providers::config_dir().ok_or("No settings directory")?;
-    let mut bar = super::summon::Shortcut::new(Default::default());
-    let mut typing = super::summon::Shortcut::new(Default::default());
+    let mut bar = super::summon::Shortcut::new(Default::default(), false);
+    let mut typing = super::summon::Shortcut::new(Default::default(), true);
     let mut bound = None;
     let mut held = None;
     let mut looked = std::time::Instant::now();

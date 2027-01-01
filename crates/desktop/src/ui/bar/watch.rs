@@ -775,7 +775,7 @@ impl WatchUi {
         start_task: &mut Option<String>,
     ) {
         let mut on = self.enabled;
-        if super::controls::switch(ui, &mut on, "Learn by watching", "Say “watch me”, show it once, and it can do it again")
+        if super::controls::switch(ui, &mut on, "Learn by watching", "Say “watch me”, do it once, then ask for it by name")
             .on_hover_text("Off by default. When on, say “watch me” to teach Openfall a routine.")
             .changed()
         {
@@ -799,7 +799,7 @@ impl WatchUi {
         if !self.enabled {
             return;
         }
-        let label = if self.recorder.is_some() { "● Watching…" } else { "Routines" };
+        let label = if self.recorder.is_some() { "Watching you now" } else { "New routine" };
         ui.menu_button(label, |ui| {
             if self.recorder.is_some() {
                 if ui.button("● Stop watching").clicked() {

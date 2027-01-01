@@ -48,7 +48,9 @@ impl Bar {
         } else {
             ui.label(if plan { "Paste your Openfall licence, or a key from OpenAI, Anthropic, Gemini or OpenRouter." } else { "Paste a key from OpenAI, Anthropic, Gemini or OpenRouter. It stays on this computer." });
             ui.horizontal(|ui| {
-                let field = ui.add_enabled(!self.keys.busy, egui::TextEdit::singleline(&mut self.keys.text).password(true).desired_width(190.));
+                // White on white nobody finds it.
+                let shade = ui.visuals().text_color().gamma_multiply(0.07);
+                let field = ui.add_enabled(!self.keys.busy, egui::TextEdit::singleline(&mut self.keys.text).password(true).desired_width(190.).hint_text("Your key").background_color(shade));
                 let go = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let save = ui.add_enabled(!self.keys.busy && !self.keys.text.trim().is_empty(), egui::Button::new(if self.keys.busy { "Trying…" } else { "Save" })).clicked();
                 if (go || save) && !self.keys.busy && !self.keys.text.trim().is_empty() {
@@ -56,7 +58,7 @@ impl Bar {
                     let (tx, ctx, key) = (self.send.clone(), ui.ctx().clone(), self.keys.text.clone());
                     std::thread::spawn(move || { let _ = tx.send(Event::Key(crate::providers::whose::add(&key))); ctx.request_repaint(); });
                 }
-                if !self.keys.busy && ui.button("Cancel").clicked() { self.keys.open = false; self.keys.text.clear(); self.keys.said.clear(); }
+                if !self.keys.busy && (thinks(&self.agents) || !self.keys.text.is_empty()) && ui.button("Cancel").clicked() { self.keys.open = false; self.keys.text.clear(); self.keys.said.clear(); }
             });
         }
         #[cfg(feature = "realtime")]

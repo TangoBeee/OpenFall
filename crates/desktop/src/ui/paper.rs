@@ -6,7 +6,7 @@ use eframe::egui;
 use std::collections::HashMap;
 
 /// One picture: letters or an image, its colours already multiplied by how much they cover.
-struct Sheet { wide: usize, high: usize, dots: Vec<[u8; 4]> }
+struct Sheet { wide: usize, high: usize, dots: Vec<[u8; 4]>, changes: u64 }
 impl Sheet {
     /// The colour between the four dots around this place.
     fn at(&self, u: f32, v: f32) -> [f32; 4] {
@@ -39,10 +39,11 @@ impl Sheets {
             if w == 0 || h == 0 || dots.len() != w * h { continue; }
             self.changes += 1;
             match d.pos {
-                None => { self.all.insert(*id, Sheet { wide: w, high: h, dots }); }
+                None => { self.all.insert(*id, Sheet { wide: w, high: h, dots, changes: self.changes }); }
                 Some([x0, y0]) => if let Some(s) = self.all.get_mut(id) {
                     if x0 + w > s.wide || y0 + h > s.high { continue; }
                     for y in 0..h { let to = (y0 + y) * s.wide + x0; s.dots[to..to + w].copy_from_slice(&dots[y * w..(y + 1) * w]); }
+                    s.changes = self.changes;
                 }
             }
         }
@@ -78,24 +79,110 @@ pub(crate) fn same(a: &[egui::ClippedPrimitive], b: &[egui::ClippedPrimitive]) -
     })
 }
 
+/// Remembers what lies on each small square of a window. Only squares on which something is new are painted again, and
+/// several rows of them at the same time: that is what keeps a big window smooth without a graphics driver.
+#[derive(Default)]
+pub(crate) struct Tiles { all: Vec<u64>, of: (usize, usize, [i32; 2], u32) }
+const TILE: usize = 32;
+/// Stirs a number into what came before it.
+fn mixed(before: u64, new: u64) -> u64 { let x = (before.rotate_left(23) ^ new).wrapping_mul(0x9E37_79B9_7F4A_7C15); x ^ x >> 29 }
+/// One triangle: where it is, and what it belongs to.
+struct Piece { area: [i32; 4], part: usize, at: usize }
+impl Tiles {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn forget(&mut self) { self.all.clear(); }
+    /// Brings the dots from the last picture to this one. Says how many squares were painted.
+    pub fn paint(&mut self, paper: Paper<'_>, ground: [u8; 4], parts: &[egui::ClippedPrimitive], sheets: &Sheets, k: f32) -> usize {
+        let Paper { dots, row, wide, high, from } = paper;
+        if wide == 0 || high == 0 { return 0; }
+        let (across, down) = (wide.div_ceil(TILE), high.div_ceil(TILE));
+        let mut pieces = Vec::new();
+        let mut now = vec![0u64; across * down];
+        for (n, part) in parts.iter().enumerate() {
+            let Primitive::Mesh(m) = &part.primitive else { continue };
+            let Some(sheet) = sheets.all.get(&m.texture_id) else { continue };
+            let kind = match m.texture_id { TextureId::Managed(n) => 2 * n, TextureId::User(n) => 2 * n + 1 };
+            let clip = part.clip_rect * k;
+            let clip = [(clip.left().round() as i32 - from[0]).max(0), (clip.top().round() as i32 - from[1]).max(0), (clip.right().round() as i32 - from[0]).min(wide as i32), (clip.bottom().round() as i32 - from[1]).min(high as i32)];
+            if clip[0] >= clip[2] || clip[1] >= clip[3] { continue; }
+            for (at, t) in m.indices.chunks_exact(3).enumerate() {
+                let v = [t[0], t[1], t[2]].map(|i| m.vertices[i as usize]);
+                let edge = |f: fn(&Pos2) -> f32, least: bool| { let all = v.iter().map(|v| f(&v.pos) * k); if least { all.fold(f32::MAX, f32::min).floor() as i32 } else { all.fold(f32::MIN, f32::max).ceil() as i32 + 1 } };
+                let area = [(edge(|p| p.x, true) - from[0]).max(clip[0]), (edge(|p| p.y, true) - from[1]).max(clip[1]), (edge(|p| p.x, false) - from[0]).min(clip[2]), (edge(|p| p.y, false) - from[1]).min(clip[3])];
+                if area[0] >= area[2] || area[1] >= area[3] { continue; }
+                let two = |a: u32, b: u32| (a as u64) << 32 | b as u64;
+                let mut own = mixed(mixed(kind, sheet.changes), two(area[0] as u32, area[1] as u32));
+                own = mixed(own, two(area[2] as u32, area[3] as u32));
+                for v in &v { own = mixed(mixed(mixed(own, two(v.pos.x.to_bits(), v.pos.y.to_bits())), two(v.uv.x.to_bits(), v.uv.y.to_bits())), u32::from_ne_bytes(v.color.to_array()) as u64); }
+                for y in area[1] as usize / TILE..=(area[3] as usize - 1) / TILE { for x in area[0] as usize / TILE..=(area[2] as usize - 1) / TILE { let one = &mut now[y * across + x]; *one = mixed(*one, own); } }
+                pieces.push(Piece { area, part: n, at });
+            }
+        }
+        let of = (wide, high, from, k.to_bits());
+        let fresh = self.of != of || self.all.len() != now.len();
+        let mut count = 0;
+        // For each row of squares the stretches that are new.
+        let mut work: Vec<(usize, Vec<(usize, usize)>, &mut [[u8; 4]])> = Vec::new();
+        for (y, line) in dots.chunks_mut(row * TILE).take(down).enumerate() {
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for x in 0..across {
+                if !fresh && self.all[y * across + x] == now[y * across + x] { continue; }
+                count += 1;
+                match runs.last_mut() { Some(r) if r.1 == x => r.1 = x + 1, _ => runs.push((x, x + 1)) }
+            }
+            if !runs.is_empty() { work.push((y, runs, line)); }
+        }
+        (self.all, self.of) = (now, of);
+        if work.is_empty() { return 0; }
+        let paint = |(y, runs, line): (usize, Vec<(usize, usize)>, &mut [[u8; 4]])| for (a, b) in runs {
+            let (left, right) = (a * TILE, (b * TILE).min(wide));
+            let (top, low) = (y * TILE, ((y + 1) * TILE).min(high));
+            let mut paper = Paper { dots: &mut line[left..], row, wide: right - left, high: low - top, from: [from[0] + left as i32, from[1] + top as i32] };
+            paper.clear(ground);
+            let mut last = None;
+            for p in &pieces {
+                if p.area[2] <= left as i32 || p.area[0] >= right as i32 || p.area[3] <= top as i32 || p.area[1] >= low as i32 { continue; }
+                let Primitive::Mesh(m) = &parts[p.part].primitive else { continue };
+                if last.is_none_or(|(n, _, _)| n != p.part) { last = sheets.all.get(&m.texture_id).and_then(|s| Some((p.part, s, paper.clip(&parts[p.part], k)?))); }
+                let Some((n, sheet, clip)) = last else { continue };
+                if n != p.part { continue; }
+                let t = &m.indices[p.at * 3..p.at * 3 + 3];
+                paper.corner(m, [t[0] as usize, t[1] as usize, t[2] as usize], sheet, clip, k);
+            }
+        };
+        // A few squares are done sooner than other threads begin.
+        let hands = if count < 24 { 1 } else { std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8).min(work.len()) };
+        if hands == 1 { work.into_iter().for_each(paint); return count; }
+        let work = std::sync::Mutex::new(work);
+        std::thread::scope(|s| for _ in 0..hands { s.spawn(|| loop { let Some(one) = work.lock().ok().and_then(|mut w| w.pop()) else { return }; paint(one); }); });
+        count
+    }
+}
+
 /// Places are counted in 256ths of a dot, so that neighbours share an edge exactly and no dot is painted twice.
 const FINE: f32 = 256.;
 
 impl Paper<'_> {
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn clear(&mut self, color: [u8; 4]) { for y in 0..self.high { self.dots[y * self.row..y * self.row + self.wide].fill(color); } }
 
+    /// Where on this paper a part may be seen.
+    fn clip(&self, part: &egui::ClippedPrimitive, k: f32) -> Option<[i32; 4]> {
+        let clip = part.clip_rect * k;
+        let [fx, fy] = self.from;
+        let clip = [
+            (clip.left().round() as i32 - fx).max(0), (clip.top().round() as i32 - fy).max(0),
+            (clip.right().round() as i32 - fx).min(self.wide as i32), (clip.bottom().round() as i32 - fy).min(self.high as i32),
+        ];
+        (clip[0] < clip[2] && clip[1] < clip[3]).then_some(clip)
+    }
+
+    /// All of it, one after the other.
+    #[cfg(test)]
     pub fn draw(&mut self, parts: &[egui::ClippedPrimitive], sheets: &Sheets, k: f32) {
         for part in parts {
             let Primitive::Mesh(m) = &part.primitive else { continue };
             let Some(sheet) = sheets.all.get(&m.texture_id) else { continue };
-            let clip = part.clip_rect * k;
-            let [fx, fy] = self.from;
-            let clip = [
-                (clip.left().round() as i32 - fx).max(0), (clip.top().round() as i32 - fy).max(0),
-                (clip.right().round() as i32 - fx).min(self.wide as i32), (clip.bottom().round() as i32 - fy).min(self.high as i32),
-            ];
-            if clip[0] >= clip[2] || clip[1] >= clip[3] { continue; }
+            let Some(clip) = self.clip(part, k) else { continue };
             for t in m.indices.chunks_exact(3) { self.corner(m, [t[0] as usize, t[1] as usize, t[2] as usize], sheet, clip, k); }
         }
     }
@@ -183,7 +270,7 @@ mod tests {
 
     fn sheets() -> Sheets {
         let mut s = Sheets::default();
-        s.all.insert(TextureId::default(), Sheet { wide: 2, high: 1, dots: vec![[255; 4], [0; 4]] });
+        s.all.insert(TextureId::default(), Sheet { wide: 2, high: 1, dots: vec![[255; 4], [0; 4]], changes: 0 });
         s
     }
     fn part(mesh: egui::Mesh) -> egui::ClippedPrimitive { egui::ClippedPrimitive { clip_rect: Rect::from_min_size(Pos2::ZERO, vec2(100., 100.)), primitive: Primitive::Mesh(mesh) } }
@@ -243,6 +330,27 @@ mod tests {
         assert!(same(&a, &[part(m.clone())]));
         m.vertices[0].color = Color32::BLUE;
         assert!(!same(&a, &[part(m)]) && !same(&a, &[]));
+    }
+
+    #[test]
+    fn only_what_is_new_is_painted_and_it_looks_as_if_all_were() {
+        let (wide, high) = (300, 200);
+        let dot = |x: f32, y: f32, c: Color32| { let mut m = egui::Mesh::default(); m.add_colored_rect(Rect::from_min_size(pos2(x, y), vec2(21.5, 17.3)), c); egui::ClippedPrimitive { clip_rect: Rect::from_min_size(Pos2::ZERO, vec2(290., 190.)), primitive: Primitive::Mesh(m) } };
+        let half = Color32::from_rgba_premultiplied(90, 20, 60, 130);
+        let mut tiles = Tiles::default();
+        let mut kept = vec![[0; 4]; wide * high];
+        let mut counts = vec![];
+        for x in [10.2, 13.9, 13.9, 240.] {
+            let parts = [dot(3., 3., Color32::WHITE), dot(x, 60.4, half), dot(100., 150., half), dot(110., 155., Color32::RED)];
+            counts.push(tiles.paint(Paper { dots: &mut kept, row: wide, wide, high, from: [0, 0] }, [9, 9, 9, 255], &parts, &sheets(), 1.));
+            let mut whole = vec![[0; 4]; wide * high];
+            let mut paper = Paper { dots: &mut whole, row: wide, wide, high, from: [0, 0] };
+            paper.clear([9, 9, 9, 255]);
+            paper.draw(&parts, &sheets(), 1.);
+            assert!(kept == whole, "{x}");
+        }
+        assert_eq!((counts[0], counts[2]), (70, 0));
+        assert!(counts[1] < 7 && counts[3] < 10, "{counts:?}");
     }
 
     #[test]

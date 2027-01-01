@@ -7,11 +7,38 @@ mod mini;
 #[path = "bar/island.rs"]
 mod island;
 #[cfg(all(test, target_os = "macos"))]
+#[path = "bar/flight.rs"]
+#[allow(dead_code)]
+mod flight;
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+const FLIGHT: &str = "Openfall flight";
+#[cfg(all(test, target_os = "macos"))]
 #[path = "bar/place.rs"]
 mod place;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "bar/controls.rs"]
+#[allow(dead_code)]
 mod controls;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "bar/letters.rs"]
+#[allow(dead_code)]
+mod letters;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "bar/demo.rs"]
+#[allow(dead_code)]
+mod demo;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "bar/reply.rs"]
+#[allow(dead_code)]
+mod reply;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "bar/activity.rs"]
+#[allow(dead_code)]
+mod activity;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "bar/picture.rs"]
+#[allow(dead_code)]
+mod picture;
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub(crate) mod overlay;
 #[cfg(any(windows, all(test, not(target_os = "android"))))]

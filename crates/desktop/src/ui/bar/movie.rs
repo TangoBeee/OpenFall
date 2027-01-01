@@ -141,8 +141,9 @@ impl Movie {
     }
     /// For so long it records already.
     pub(super) fn seconds(&self) -> Option<u64> { self.active.as_ref().map(|a| a.since.map_or(0, |t| t.elapsed().as_secs())) }
+    pub(super) fn made(&self, result: &str) -> bool { result.ends_with(SAVED) && self.last.is_some() }
     pub(super) fn show(&self, ui: &mut egui::Ui, result: &str) {
-        if !result.ends_with(SAVED) {
+        if !self.made(result) {
             return;
         }
         if let Some((path, _)) = &self.last {
@@ -261,6 +262,8 @@ impl Bar {
                 Ok(Err(s)) => s,
                 Err(_) => "Recording interrupted.".into(),
             };
+            self.minute = false;
+            self.replied.clone_from(&self.result);
             ctx.request_repaint();
             return;
         }

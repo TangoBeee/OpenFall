@@ -1,6 +1,6 @@
 use eframe::egui::{self, Color32, ViewportCommand};
 use crate::agent::telling::{end, End};
-use super::tasks::{Answer, Confirm, TaskCmd, Tasks};
+use super::tasks::{Confirm, TaskCmd, Tasks};
 use std::{
     collections::HashMap,
     io::{self, BufRead, BufReader, Read, Write},
@@ -18,7 +18,17 @@ pub(super) use typing::typing_target;
 const SHORTCUTS: [&str; 4] = ["Alt-Space", "Ctrl-Alt-Space", "Shift-Alt-Space", "Off"];
 
 pub(super) fn shortcut(value: &str) -> &'static str {
-    SHORTCUTS.into_iter().find(|s| *s == value).unwrap_or(SHORTCUTS[0])
+    SHORTCUTS.into_iter().find(|s| *s == value).unwrap_or_else(usual_shortcut)
+}
+
+/// Alt-Space, or the next best where the desktop keeps that for itself.
+fn usual_shortcut() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !cfg!(test) && *KEPT.get_or_init(crate::platform::gnome::keeps_alt_space) { return SHORTCUTS[2]; }
+    }
+    SHORTCUTS[0]
 }
 
 fn save_shortcut(value: &str) -> io::Result<()> {
@@ -28,6 +38,7 @@ fn save_shortcut(value: &str) -> io::Result<()> {
 }
 
 enum Event {
+    TimersChanged,
     Preview(String),
     Detected((String, bool)),
     Progress(u8),
@@ -108,7 +119,27 @@ fn ago(secs: u64) -> Instant {
     now.checked_sub(Duration::from_secs(secs)).unwrap_or(now)
 }
 
+/// Another process can summon the bar or set a timer. Check without waking the painter.
+fn watch_signals(dir: PathBuf, send: mpsc::Sender<Event>, ctx: egui::Context) -> mpsc::Sender<()> {
+    let (stop, rx) = mpsc::channel();
+    let later = dir.join("later.json");
+    let changed = move || later.metadata().and_then(|m| m.modified()).ok();
+    let mut last = changed();
+    thread::spawn(move || {
+        while matches!(rx.recv_timeout(Duration::from_millis(500)), Err(mpsc::RecvTimeoutError::Timeout)) {
+            let now = changed();
+            if now != last || dir.join("summon.signal").exists() || dir.join("show.signal").exists() {
+                if now != last { let _ = send.send(Event::TimersChanged); }
+                last = now;
+                ctx.request_repaint();
+            }
+        }
+    });
+    stop
+}
+
 struct TaskProc {
+    began: Instant,
     tx: mpsc::Sender<Tell>,
     rx: mpsc::Receiver<TaskEvent>,
     dir: PathBuf,
@@ -140,7 +171,7 @@ struct Bar {
     window_watches: HashMap<u64, WindowWatchProc>,
     window_watch_retries: HashMap<u64, u8>,
     window_hits: Vec<u64>,
-    late_question: Option<(String, String)>,
+    prompt: Option<reply::Prompt>,
     release: Option<String>,
     updating: bool,
     summon: super::summon::Shortcut,
@@ -149,6 +180,8 @@ struct Bar {
     typing_launch: Option<(i64,u64)>,
     dictate: bool,
     tidy: bool,
+    shortcut_mic: bool,
+    keep_listening: bool,
     dictation: Option<typing::Dictation>,
     resident: bool,
     pending_summon: bool,
@@ -163,6 +196,7 @@ struct Bar {
     lock_seen: Option<mpsc::Receiver<bool>>,
     resume_after_lock: bool,
     focus_input: bool,
+    _signals: Option<mpsc::Sender<()>>,
     _bar_lock: Option<std::fs::File>,
     save_failed: bool,
     agents: serde_json::Value,
@@ -171,6 +205,8 @@ struct Bar {
     request: Option<serde_json::Value>,
     expanded: bool,
     island: island::Island,
+    flight: Option<(Option<Instant>, flight::Flight)>,
+    quit_timer: Option<mpsc::Sender<()>>,
     /// The field is open; and it has had the keyboard since.
     typing: bool,
     had_keyboard: bool,
@@ -185,6 +221,17 @@ struct Bar {
     fitted: Option<(egui::Vec2, Option<place::Hook>)>,
     /// Since when these words are shown.
     said: Option<(String, Instant)>,
+    /// The last thing a task has said. All else that is said comes from the bar itself, and stands under the island.
+    replied: String,
+    minute: bool,
+    reply: reply::Reply,
+    /// The size of the window itself, and where it hangs.
+    roomy: Option<(egui::Vec2, Option<place::Hook>)>,
+    #[cfg(target_os = "linux")]
+    own_id: Option<u32>,
+    /// When the keyboard was last given back to the window before.
+    #[cfg(target_os = "linux")]
+    gave: Option<Instant>,
     keys: keys::Keys,
     started: Instant,
     draft: String,
@@ -208,7 +255,6 @@ struct Bar {
     ear: crate::voice::ear::Listener,
     #[cfg(feature = "mic")]
     ear_worker: Option<crate::voice::ear::Worker>,
-    voice_consent: bool,
     window: window::Window,
     /// Asked once before everything is forgotten.
     forgets: bool,
@@ -240,7 +286,7 @@ struct Live {
     events: mpsc::Receiver<LiveEvent>,
 }
 impl Live {
-    fn start(provider: &str, model: &str, automatic: bool, can_offer: bool) -> io::Result<Live> {
+    fn start(provider: &str, model: &str, automatic: bool, can_offer: bool, ctx: &egui::Context) -> io::Result<Live> {
         let mut cmd = Command::new(std::env::current_exe()?);
         #[cfg(windows)]
         {
@@ -264,6 +310,7 @@ impl Live {
         let (tx, events) = mpsc::channel();
         let (out, err) = (child.stdout.take(), child.stderr.take());
         let errors = tx.clone();
+        let (wake, trouble) = (ctx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let Some(out) = out else { return };
             for line in io::BufReader::new(out).lines().map_while(|l| l.ok()) {
@@ -271,10 +318,12 @@ impl Live {
                 let ev = v["ev"].as_str().unwrap_or_default();
                 if ev == "timer" {
                     if tx.send(LiveEvent::Timer).is_err() { return; }
+                    wake.request_repaint();
                     continue;
                 }
                 if ev == "automatic" {
                     if can_offer && tx.send(LiveEvent::Automatic).is_err() { return; }
+                    wake.request_repaint();
                     continue;
                 }
                 let text = v["text"].as_str().unwrap_or_default();
@@ -291,14 +340,17 @@ impl Live {
                 if ev == "done" && tx.send(LiveEvent::Done).is_err() {
                     return;
                 }
+                wake.request_repaint();
             }
             let _ = tx.send(LiveEvent::Ended);
+            wake.request_repaint();
         });
         std::thread::spawn(move || {
             if let Some(err) = err {
                 for line in io::BufReader::new(err).lines().map_while(|l| l.ok()).filter(|l| !l.trim().is_empty()) {
                     if !line.starts_with('\u{1}') {
                         let _ = errors.send(LiveEvent::Text(line));
+                        trouble.request_repaint();
                     }
                 }
             }
@@ -447,6 +499,7 @@ impl Bar {
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
             match event {
+                Event::TimersChanged => self.last_later_poll = ago(2),
                 Event::Preview(text) => { if self.preview.is_some() { self.preview = Some(text); } }
                 Event::Key(got) => {
                     let again = self.keys.done(&got);
@@ -513,13 +566,13 @@ impl Bar {
         let low = if self.request.is_some() { 60. } else { 0. };
         match crate::ui::overlay::bar_monitor(&dir.join("bar-monitor"), selection) {
             Ok([x, y, w, h]) => {
-                self.home = Some(place::Hook::top([x, y, w, h], ctx.pixels_per_point()).lower(low));
+                self.home = Some(place::Hook::top(under_panel([x, y, w, h]), ctx.pixels_per_point()).lower(low));
                 self.hook = self.home;
             }
             Err(e) if selection.is_some() => self.setup = e,
             Err(_) => {
                 // None was chosen: the first one there is.
-                self.home = crate::platform::displays().first().map(|(_, r)| place::Hook::top(*r, ctx.pixels_per_point()).lower(low));
+                self.home = crate::platform::displays().first().map(|(_, r)| place::Hook::top(under_panel(*r), ctx.pixels_per_point()).lower(low));
                 self.hook = self.home;
             }
         }
@@ -528,12 +581,12 @@ impl Bar {
     fn back_on_screen(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "linux")]
         if super::kept_in_place() { return; }
-        let Some(r) = ctx.input(|i| i.viewport().outer_rect) else { return };
+        let Some(r) = self.seen(ctx) else { return };
         let scale = ctx.pixels_per_point();
         let bar = [r.left(), r.top(), r.width(), r.height()].map(|n| f64::from(n * scale));
         let screens = crate::platform::displays();
         if super::overlay::stranded(bar, &screens).is_some() {
-            self.home = screens.first().map(|(_, r)| place::Hook::top(*r, scale));
+            self.home = screens.first().map(|(_, r)| place::Hook::top(under_panel(*r), scale));
             self.hook = self.home;
         }
     }
@@ -551,6 +604,12 @@ impl Bar {
         for proc in self.procs.values() { let _ = proc.tx.send(Tell::Auto(on)); }
         if let Some((_, tx)) = &self.checking { let _ = tx.send(Tell::Auto(on)); }
         self.drop_warm();
+    }
+    /// What a task ended with.
+    fn says(&mut self, text: String) {
+        self.minute = reply::asks(&text);
+        self.replied.clone_from(&text);
+        self.result = text;
     }
     fn drop_warm(&mut self) {
         self.warm = None;
@@ -576,7 +635,7 @@ impl Bar {
                 return;
             }
         }
-        if !on { self.late_question = None; }
+        if !on && matches!(self.prompt, Some(reply::Prompt::Late(..))) { self.prompt = None; }
         self.automatic = on;
         self.signals = crate::ui::later::Signals::default();
         self.drop_warm();
@@ -613,7 +672,7 @@ impl Bar {
             return;
         }
         let mut on = self.automatic;
-        if controls::switch(ui, &mut on, "Automatic tasks", "Saved tasks and events may start while Openfall is open").changed() {
+        if controls::switch(ui, &mut on, "Automatic tasks", "At a time, or when a file or message comes in. Try “every Monday at 9, open my report”.").changed() {
             if on { self.offers_automatic = true; } else { self.set_automatic(false); }
         }
     }
@@ -669,7 +728,7 @@ impl Bar {
                         self.window_watch_retries.remove(&id);
                         let _ = later.cancel(id);
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                        self.result = msg;
+                        self.says(msg);
                         ctx.request_repaint();
                     }
                 }
@@ -693,7 +752,7 @@ impl Bar {
             && !self.is_listening()
             && !self.screen_locked
             && self.tasks.asking.is_none()
-            && self.late_question.is_none()
+            && self.prompt.is_none()
             && self.draft.is_empty()
             && !super::shortcut::in_call();
         if !idle {
@@ -723,16 +782,17 @@ impl Bar {
         match crate::ui::later::begin_action(&due, &when, late, self.auto && self.inside(), self.inside(), file_id) {
             crate::ui::later::BeginAction::Remind(msg) => {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                self.result = msg;
+                self.says(msg);
+                self.minute = true;
                 ctx.request_repaint();
             }
             crate::ui::later::BeginAction::Refuse(msg) => {
-                self.result = msg;
+                self.says(msg);
                 ctx.request_repaint();
             }
             crate::ui::later::BeginAction::AskLate { text, question } => {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                self.late_question = Some((text, question));
+                self.prompt = Some(reply::Prompt::Late(text, question));
                 ctx.request_repaint();
             }
             crate::ui::later::BeginAction::Run { text, place, file_event } => {
@@ -771,13 +831,14 @@ impl Bar {
             return;
         }
         let mut on = self.auto;
-        if controls::switch(ui, &mut on, "Auto mode", "Never ask, just do it").changed() {
+        let why = if self.inside() { "Asks nothing, not even before it orders, pays or deletes what you asked for" } else { "Not with this agent: it asks as ever" };
+        if ui.add_enabled_ui(self.inside() || on, |ui| controls::switch(ui, &mut on, "Auto mode", why)).inner.changed() {
             if on { self.offers = true; } else { self.set_auto(false); }
         }
     }
 
     fn monitor_choice(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Bar monitor", |ui| {
+        ui.menu_button("Show the bar on", |ui| {
             #[cfg(target_os = "linux")]
             if super::kept_in_place() {
                 ui.small("Move the bar with your desktop’s window controls on Wayland.");
@@ -819,7 +880,7 @@ impl Bar {
             self.preview_at = Some(Instant::now() + Duration::from_secs(3));
         }
         if ui.button("Show the welcome again").clicked() { (self.tour, self.window.open) = (Some(0), false); }
-        if controls::switch(ui, &mut self.checks, "Check uncertain actions with AI", "A second look before a step that could be the wrong one").changed() {
+        if controls::switch(ui, &mut self.checks, "Check uncertain actions with AI", "A second look when a click may have missed").changed() {
             if preference("checks-off", !self.checks).is_err() { self.checks = !self.checks; }
             self.drop_check();
             self.drop_warm();
@@ -901,7 +962,7 @@ impl Bar {
             let tag = url.rsplit('/').next().unwrap_or_default().to_owned();
             if !crate::net::upgrade::able() { ui.hyperlink_to("Update available", url); }
             // A running task is never cut off by it.
-            else if ui.add_enabled(self.procs.is_empty() && self.live.is_none() && !self.movie.running() && !self.watch.is_recording() && !self.is_listening() && self.voice_download.is_none(), egui::Button::new(format!("Update to {}", tag.trim_start_matches('v')))).clicked() {
+            else if ui.add_enabled(self.procs.is_empty() && self.live.is_none() && !self.movie.running() && !self.watch.is_recording() && !self.is_listening() && self.voice_download.is_none(), egui::Button::new(format!("Update to {}…", tag.trim_start_matches('v')))).clicked() {
                 self.updating = true;
                 let (tx, ctx) = (self.send.clone(), ui.ctx().clone());
                 std::thread::spawn(move || { let _ = tx.send(Event::Updated(crate::net::upgrade::install(&tag, std::process::id()))); ctx.request_repaint(); });
@@ -992,12 +1053,12 @@ impl Bar {
                 ctx.request_repaint();
             }
             crate::voice::whisper::ModelStatus::NeedsConsent => {
-                self.voice_consent = true;
+                self.ask_download(ctx);
                 ctx.request_repaint();
             }
             crate::voice::whisper::ModelStatus::Ready => {
                 let (Some(cli), Some(model)) = (crate::voice::whisper::find_cli(), crate::voice::whisper::find_model()) else {
-                    self.voice_consent = true;
+                    self.ask_download(ctx);
                     return;
                 };
                 let silero = crate::voice::whisper::find_silero_model();
@@ -1033,8 +1094,13 @@ impl Bar {
             }
         }
     }
+    fn ask_download(&mut self, ctx: &egui::Context) {
+        if self.prompt.is_some() || !self.draft.is_empty() || self.voice_download.is_some() || self.tasks.asking.is_some() { return; }
+        self.prompt = Some(reply::Prompt::Speech);
+        (self.typing, self.focus_input) = (true, true);
+        ctx.request_repaint();
+    }
     fn begin_model_download(&mut self, ctx: &egui::Context) {
-        self.voice_consent = false;
         let Some(dir) = crate::providers::config_dir() else {
             self.result = "No settings directory for the local speech model.".into();
             return;
@@ -1137,6 +1203,14 @@ impl Bar {
                     }
                 }
                 BarVoiceAction::Submit { text, spoken, doubtful, doubtful_ago } => {
+                    if !self.keep_listening && self.procs.is_empty() && self.tasks.asking.is_none() && self.prompt.is_none() {
+                        self.stop_listening();
+                        if !doubtful && self.draft.is_empty() {
+                            (self.draft, self.typing, self.focus_input) = (text, true, true);
+                            ctx.request_repaint();
+                        }
+                        continue;
+                    }
                     let doubt = doubtful.then_some(doubtful_ago);
                     self.submit_text_with(text, spoken, doubt);
                     ctx.request_repaint();
@@ -1177,6 +1251,7 @@ impl Bar {
     }
     fn submit(&mut self) {
         let text = std::mem::take(&mut self.draft);
+        if text.trim().is_empty() { return; }
         self.submit_text(text, false);
     }
     fn submit_text(&mut self, text: String, spoken: bool) {
@@ -1185,6 +1260,29 @@ impl Bar {
     fn submit_text_with(&mut self, text: String, spoken: bool, doubtful: Option<Option<u64>>) {
         if text.trim().is_empty() {
             return;
+        }
+        // Said or typed, it answers what was asked.
+        if let Some(prompt) = self.prompt.take_if(|_| doubtful.is_none()) {
+            if let Some(yes) = prompt.answer(&text) {
+                if !yes || self.tasks.asking.is_some() || self.screen_locked { return; }
+                match prompt {
+                    reply::Prompt::Speech => { let ctx = self.repaint.clone(); self.begin_model_download(&ctx); },
+                    reply::Prompt::Late(task, _) => {
+                        if !self.automatic || super::shortcut::in_call() || !self.start_due(task, None, None) {
+                            self.result = "I couldn’t start that task now.".into();
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        if doubtful.is_none() && self.tasks.running.is_empty() && self.tasks.asking.is_none() && self.picture.of(&self.result) {
+            let step = match text.trim().to_ascii_lowercase().as_str() {
+                "next" | "next one" | "next picture" => 1,
+                "back" | "go back" | "previous" | "previous one" | "previous picture" => -1,
+                _ => 0,
+            };
+            if step != 0 && self.picture.turn(step) { self.repaint.request_repaint(); return; }
         }
         self.keys.settled();
         self.drop_check();
@@ -1273,7 +1371,7 @@ impl Bar {
                 Ok(d) => d,
                 Err(e) => {
                     self.result = format!("Could not separate tasks: {e}");
-                    if let Some(Some(answer)) = self.tasks.complete(&id,"") { self.result = answer; }
+                    if let Some(Some(answer)) = self.tasks.complete(&id,"") { self.says(answer); }
                     let next = self.tasks.on_finished(&id);
                     self.apply_cmds(next);
                     return;
@@ -1288,7 +1386,7 @@ impl Bar {
         let linked_req = self.linked.name(&id).is_some();
         let can_offer_starts = !self.automatic && inside && !fired && !shared && !linked_req;
         let learn_watch = self.watch.enabled && !shared && !fired;
-        self.procs.insert(id.clone(), TaskProc { tx: cancel, rx, dir: dir.clone() });
+        self.procs.insert(id.clone(), TaskProc { began: Instant::now(), tx: cancel, rx, dir: dir.clone() });
         let wire = self.tasks.running.iter().find(|w| w.id==id).and_then(|w| w.part_wire())
             .or_else(|| (inside && !fired && doubtful.is_none() && !linked_req).then(|| "\u{1}divide".into()));
         let run_id = id.clone();
@@ -1327,11 +1425,13 @@ impl Bar {
                 let events = {
                     let err = child.stderr.take().unwrap();
                     let updates = tx.clone();
+                    let wake = repaint.clone();
                     std::thread::spawn(move || {
                         let mut rest = String::new();
                         let mut proof = None;
                         let mut shown = false;
                         for line in io::BufReader::new(err).lines().map_while(Result::ok) {
+                            let told = line.starts_with('\u{1}');
                             let words = |mark: &str| line.strip_prefix(mark).and_then(|v| serde_json::from_str::<String>(v).ok());
                             if let Some(data) = line.strip_prefix("\u{1}edit ") {
                                 proof = Some(data.to_owned());
@@ -1347,7 +1447,6 @@ impl Bar {
                                 let _ = updates.send(TaskEvent::Mini(line));
                             } else if let Some(point) = line.strip_prefix("\u{1}aim ").and_then(|p| serde_json::from_str(p).ok()) {
                                 let _ = updates.send(TaskEvent::Aim(point));
-                                repaint.request_repaint();
                             } else if let Some(msg) = line.strip_prefix("\u{1}status ") {
                                 let _ = updates.send(TaskEvent::Status(msg.to_owned()));
                             } else if line == "\u{1}asks" {
@@ -1388,6 +1487,7 @@ impl Bar {
                                 rest.push_str(&line);
                                 rest.push('\n');
                             }
+                            if told { wake.request_repaint(); }
                         }
                         (shown, rest, proof)
                     })
@@ -1424,6 +1524,8 @@ impl Bar {
             if let Some((done, proof)) = done {
                 let _ = tx.send(TaskEvent::Done(done, false, proof));
             }
+            drop(tx);
+            repaint.request_repaint();
         });
     }
     fn poll_tasks(&mut self, ctx: &egui::Context) -> bool {
@@ -1455,7 +1557,7 @@ impl Bar {
                     TaskEvent::NeedsAi(again) => if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id==id) { w.needs_ai = Some(again); },
                     TaskEvent::Success => if let Some(w) = self.tasks.running.iter_mut().find(|w| w.id==id) { w.success = true; },
                     TaskEvent::Aim(point) => {
-                        if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+                        if let Some(r) = self.seen(ctx) {
                             let bar = [r.left(),r.top(),r.width(),r.height()].map(f64::from);
                             if let Some([x,y]) = super::show::clear_point(bar,point,ctx.pixels_per_point().into(),crate::platform::displays) {
                                 self.hook = Some(place::Hook::beside([x as f32, y as f32], r));
@@ -1506,6 +1608,15 @@ impl Bar {
         for (id, done, checking, proof) in finished {
             let needs_ai = self.tasks.running.iter().find(|w| w.id==id && !w.cancelled && self.linked.name(&id).is_none())
                 .and_then(|w| w.needs_ai.map(|again| again.then(|| w.last_text.clone())));
+            let asked = self.tasks.running.iter().any(|w| w.id == id && w.asks && !w.cancelled && (w.success || checking));
+            if let Some(w) = self.tasks.running.iter().find(|w| w.id == id && !w.cancelled) {
+                if let End::Words(words) = &done {
+                    let ok = w.success || checking;
+                    if !ok || !(w.asks || reply::asks(words)) {
+                        self.island.flash(if ok { island::LEAF } else { island::EMBER }, ctx.input(|i| i.time));
+                    }
+                }
+            }
             self.linked.finish(&id,&done);
             self.minis.end(&id);
             let proc = self.procs.remove(&id);
@@ -1531,7 +1642,7 @@ impl Bar {
                 self.ear.note_exchange(self.started.elapsed().as_secs_f64());
             }
             if let Some(answer) = group {
-                if let Some(text) = answer { self.result = text; }
+                if let Some(text) = answer { self.says(text); }
                 changed = true;
                 continue;
             }
@@ -1543,7 +1654,8 @@ impl Bar {
                     self.expanded = true;
                     ctx.request_repaint();
                 }
-                self.result = text;
+                self.says(text);
+                self.minute |= asked;
                 self.picture.clear();
                 if let Some((_, scene)) = self.drawn.take_if(|(from, _)| *from == id) { self.picture.set(&scene, &self.result); }
             } else if self.procs.is_empty() {
@@ -1551,17 +1663,16 @@ impl Bar {
             }
             changed = true;
         }
-        if let Some((rx, _)) = &self.checking {
+        while let Some((rx, _)) = &self.checking {
             match rx.try_recv() {
                 Ok(TaskEvent::Done(done, _, _)) => {
                     self.checking = None;
-                    if let End::Words(text) = done {
-                        self.result = text;
-                    }
+                    if let End::Words(text) = done { self.says(text); }
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.checking = None,
-                _ => {}
+                Err(mpsc::TryRecvError::Empty) => break,
+                Ok(_) => {}
             }
         }
         changed
@@ -1610,6 +1721,7 @@ impl Bar {
         if locked == self.screen_locked { return; }
         self.screen_locked = locked;
         if locked {
+            self.prompt = None;
             self.drop_warm();
             if let Some(live) = self.live.take() { live.stop(); }
             if self.watch.is_recording() { self.watch.stop(true, &mut self.result, self.send.clone(), ctx.clone()); }
@@ -1633,19 +1745,25 @@ impl Bar {
 
     fn on_summon(&mut self, ctx: &egui::Context) {
         if self.screen_locked { return; }
+        if self.tour.is_some() { return; }
+        if self.typing && ctx.input(|i| i.focused && i.viewport().minimized != Some(true)) {
+            #[cfg(windows)]
+            if !self.movie.running() { ctx.send_viewport_cmd(ViewportCommand::Minimized(true)); }
+            (self.typing, self.focus_input, self.expanded) = (false, false, false);
+            self.welcomed();
+            ctx.request_repaint();
+            return;
+        }
         self.linked.ready(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         self.back_on_screen(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         (self.typing, self.had_keyboard, self.focus_input) = (true, false, true);
-        if self.ear.active {
-            self.stop_listening();
-            return;
-        }
+        if self.ear.active || self.live.is_some() || self.prompt.is_some() || !self.shortcut_mic || !self.keep_listening || !self.draft.is_empty() || !self.procs.is_empty() { return; }
         let use_live = self.use_live_voice();
-        if !use_live && crate::voice::whisper::model_status() == crate::voice::whisper::ModelStatus::NeedsConsent
+        if cfg!(feature = "mic") && !use_live && crate::voice::whisper::model_status() == crate::voice::whisper::ModelStatus::NeedsConsent
         {
-            self.voice_consent = true;
+            self.ask_download(ctx);
             ctx.request_repaint();
             return;
         }
@@ -1660,7 +1778,7 @@ impl Bar {
                 if use_live {
                     if self.live.is_none() {
                         let can_offer = !self.automatic && self.inside();
-                        match Live::start(&self.provider, &self.model, self.automatic, can_offer) {
+                        match Live::start(&self.provider, &self.model, self.automatic, can_offer, ctx) {
                             Ok(live) => {
                                 self.live = Some(live);
                                 self.result = "Listening…".into();
@@ -1685,8 +1803,16 @@ impl Bar {
         }
     }
 }
+/// Linux desktops keep windows out from under the panel at the top of a screen. Asked for a place there they choose another,
+/// and Openfall would not know where its island is.
+fn under_panel([x, y, w, h]: [f64; 4]) -> [f64; 4] {
+    #[cfg(target_os = "linux")]
+    if let Some(top) = crate::platform::work_area().map(|a| a[1]).filter(|t| (y..y + h / 4.).contains(t)) { return [x, top, w, h + y - top]; }
+    [x, y, w, h]
+}
 impl Drop for Bar {
     fn drop(&mut self) {
+        self.quit_timer.take();
         self.movie.shutdown();
         self.stop_listening();
         self.drop_warm();
@@ -1704,13 +1830,14 @@ impl Drop for Bar {
     }
 }
 
-/// Without the signs that are not in the font and would be drawn as a box. Letters stay, whatever they are.
-fn drawable(ctx: &egui::Context, text: &str) -> String {
-    ctx.fonts(|f| text.chars().filter(|&c| c.is_ascii() || c.is_alphanumeric() || c.is_whitespace() || f.has_glyph(&egui::FontId::default(), c)).collect())
-}
+use letters::drawable;
 
 mod view;
 mod island;
+mod flight;
+mod letters;
+mod demo;
+mod reply;
 mod controls;
 mod tour;
 mod place;
@@ -1783,6 +1910,8 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
         .with_active(!review)
         .with_always_on_top()
         .with_inner_size([island::WIDE + 2. * place::EDGE, island::HIGH + 2. * place::EDGE]);
+    #[cfg(target_os = "linux")]
+    if !review && !super::kept_in_place() { viewport = viewport.with_inner_size(place::ROOM); }
     if review { viewport = viewport.with_position([32., 110.]); }
     let icon = std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("bar/icon.png")).unwrap_or_default());
     viewport = viewport.with_icon(icon.clone());
@@ -1790,7 +1919,15 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
         "Openfall",
         viewport,
         Box::new(move |cc| {
-            island::dress(&cc.egui_ctx, place::letters());
+            letters::dress(&cc.egui_ctx, place::letters());
+            #[cfg(target_os = "linux")]
+            let own_id = {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                let id = cc.window_handle().ok().and_then(|h| match h.as_raw() { RawWindowHandle::Xlib(h) => Some(h.window as u32), RawWindowHandle::Xcb(h) => Some(h.window.get()), _ => None });
+                id
+            };
+            #[cfg(target_os = "linux")]
+            if let Some(id) = own_id { crate::platform::floats(id); }
             let (send, events) = mpsc::channel();
             if updates { check_update(send.clone(), cc.egui_ctx.clone()); }
             let agents = if review { serde_json::Value::Null } else { crate::providers::models::catalog() };
@@ -1802,17 +1939,21 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 .to_owned();
             let shortcut = crate::providers::config_dir()
                     .and_then(|dir| std::fs::read_to_string(dir.join("summon-shortcut")).ok())
-                    .map_or(SHORTCUTS[0], |value| shortcut(&value));
-            let mut summon = super::summon::Shortcut::new(cc.egui_ctx.clone());
+                    .map_or_else(usual_shortcut, |value| shortcut(&value));
+            let mut summon = super::summon::Shortcut::new(cc.egui_ctx.clone(), false);
+            #[cfg(target_os = "linux")]
+            if !review { std::thread::spawn(super::shortcut::into_the_menu); }
             if !review { summon.set(shortcut); }
             let dictate = !review && !dir.as_ref().is_some_and(|d| d.join("dictation-off").exists());
-            let mut typing_key = super::summon::Shortcut::new(cc.egui_ctx.clone());
+            let mut typing_key = super::summon::Shortcut::new(cc.egui_ctx.clone(), true);
             let typing_launch = if std::env::args().nth(1).as_deref() == Some("--dictation") {
                 std::env::args().nth(2).and_then(|v| v.parse().ok()).zip(std::env::args().nth(3).and_then(|v| v.parse().ok()))
             } else { None };
             if dictate && typing_launch.is_none() && shortcut != "Ctrl-Alt-Space" { typing_key.set("Ctrl-Alt-Space"); }
             Ok(Box::new(Bar {
                 typing_key, typing_launch, dictate, dictation: None,
+                keep_listening: !review && dir.as_ref().is_none_or(|d| !d.join("keep-listening-off").exists()),
+                shortcut_mic: !review && dir.as_ref().is_none_or(|d| !d.join("shortcut-mic-off").exists()),
                 tidy: !review && typing::tidy_enabled(),
                 shortcut, summon,
                 resident,
@@ -1827,6 +1968,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 lock_seen: None,
                 resume_after_lock: false,
                 focus_input: !review,
+                _signals: dir.clone().filter(|_| !review).map(|d| watch_signals(d, send.clone(), cc.egui_ctx.clone())),
                 _bar_lock: bar_lock,
                 save_failed: false,
                 linked: { let mut linked = linked::Linked::default(); if !review { linked.ready(&cc.egui_ctx); } linked },
@@ -1837,6 +1979,8 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 request,
                 expanded: false,
                 island: Default::default(),
+                flight: None,
+                quit_timer: None,
                 typing: !review && !summoned,
                 had_keyboard: false,
                 welcome: first,
@@ -1846,6 +1990,14 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 hook: None,
                 fitted: None,
                 said: None,
+                replied: String::new(),
+                minute: false,
+                reply: Default::default(),
+                roomy: None,
+                #[cfg(target_os = "linux")]
+                own_id,
+                #[cfg(target_os = "linux")]
+                gave: None,
                 send, events, updates, auto,
                 offers: false,
                 automatic,
@@ -1857,7 +2009,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 window_watches: HashMap::new(),
                 window_watch_retries: HashMap::new(),
                 window_hits: Vec::new(),
-                late_question: None,
+                prompt: None,
                 preview: None,
                 preview_at: None,
                 setup: String::new(),
@@ -1887,7 +2039,6 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 ear: crate::voice::ear::Listener::default(),
                 #[cfg(feature = "mic")]
                 ear_worker: None,
-                voice_consent: false,
                 window: window::Window::default(),
                 forgets: false,
                 look: if review { crate::ui::look::Look::default() } else { crate::ui::look::Look::load() },

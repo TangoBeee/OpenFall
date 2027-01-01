@@ -16,6 +16,7 @@ use std::{
 
 pub(super) struct MenuExtras {
     pub memory_on: bool,
+    asks_off: bool,
     pub run_mode: Mode,
     pub spending: String,
     limit_draft: String,
@@ -39,6 +40,7 @@ impl Default for MenuExtras {
     fn default() -> Self {
         Self {
             memory_on: true,
+            asks_off: false,
             run_mode: Mode::Run,
             spending: "$0.00 of $5.00".into(),
             limit_draft: String::new(),
@@ -68,6 +70,7 @@ pub(super) struct MenuCtx<'a> {
 
 impl MenuExtras {
     pub(super) fn refresh(&mut self) {
+        self.asks_off = false;
         self.memory_on = !Memory::load().off;
         self.run_mode = cli_mem::load_bar_mode();
         self.spending = limit::summary();
@@ -82,7 +85,16 @@ impl MenuExtras {
     pub(super) fn draw_memory(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
         part(ui, "Memory", |ui| {
             let mut on = self.memory_on;
-            if super::controls::switch(ui, &mut on, "Remember between tasks", "").changed() {
+            let changed = super::controls::switch(ui, &mut on, "Remember between tasks", "What you told it and what it learned. It stays on this computer.").changed();
+            if changed { self.asks_off = !on; }
+            if self.asks_off {
+                ui.label("Stop remembering?");
+                ui.weak("The log of your last tasks is deleted, and nothing new is remembered.");
+                if ui.button("Keep").clicked() { self.asks_off = false; }
+                if !ui.button("Turn off").clicked() { return; }
+                (self.asks_off, on) = (false, false);
+            } else if !changed { return; }
+            {
                 let mut mem = Memory::load();
                 mem.turn(on);
                 if !on {
@@ -92,7 +104,6 @@ impl MenuExtras {
                 self.memory_on = on;
                 *m.result = if on { "Memory is on.".into() } else { "Memory is off.".into() };
             }
-            ui.weak("What you told it and what it learned. It stays on this computer. Off also deletes the log.");
         });
     }
 
@@ -118,7 +129,8 @@ impl MenuExtras {
     }
 
     pub(super) fn draw_spending(&mut self, ui: &mut egui::Ui, m: &mut MenuCtx<'_>) {
-        part(ui, "API spending today", |ui| {
+        part(ui, "Cost", |ui| {
+            ui.label("API keys today");
             ui.label(&self.spending);
             ui.weak("Daily limit in US dollars, or off");
             ui.horizontal(|ui| {

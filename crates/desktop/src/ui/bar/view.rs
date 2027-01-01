@@ -434,14 +434,14 @@ impl Bar {
         if !self.typing && !self.expanded && !ctx.wants_keyboard_input() && ctx.input(|i| i.focused && !i.pointer.any_down()) { self.give_back(ctx); }
     }
 
-    /// Windows and macOS give the keyboard back by themselves when the bar does not take it. On Linux it stays with the last window clicked.
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables, clippy::unused_self))]
+    /// macOS gives the keyboard back by itself. Elsewhere it stays with the last window clicked.
     fn give_back(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.focused) || self.gave.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) { return; }
         #[cfg(target_os = "linux")]
-        if let Some(id) = self.own_id.filter(|_| ctx.input(|i| i.focused) && self.gave.is_none_or(|t| t.elapsed() > Duration::from_millis(400))) {
-            crate::platform::give_back(id);
-            self.gave = Some(Instant::now());
-        }
+        { let Some(id) = self.own_id else { return }; crate::platform::give_back(id); }
+        #[cfg(windows)]
+        crate::platform::give_back();
+        self.gave = Some(Instant::now());
     }
 
     pub(super) fn press_knob(&mut self, knob: island::Knob, ctx: &egui::Context) {

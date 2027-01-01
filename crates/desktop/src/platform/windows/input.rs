@@ -22,16 +22,55 @@ pub(super) fn one_key(vk: u16, scan: u16, flags: u32) -> Result<()> {
     Ok(())
 }
 
-/// Text goes in as text, and not as keys: which key makes a letter depends on the keyboard layout of
-/// the app in front, and many letters have no key there at all.
-pub(super) fn letters(text: &str) -> Result<()> {
-    let key = |scan, flags| Input { kind: 1, data: InputData { keyboard: KeyboardInput { vk: 0, scan, flags, time: 0, extra: 0 } } };
-    // KEYEVENTF_UNICODE, and with KEYEVENTF_KEYUP.
-    let keys: Vec<Input> = text.encode_utf16().flat_map(|unit| [key(unit, 4), key(unit, 4 | 2)]).collect();
-    if unsafe { SendInput(keys.len() as u32, keys.as_ptr(), std::mem::size_of::<Input>() as i32) } as usize != keys.len() {
-        return Err("Windows refused keyboard input".into());
+/// The key that writes `c` on the keyboard layout of the app in front, and whether Shift belongs to it.
+fn key_of(c: u16, layout: isize) -> Option<(u16, u16, bool)> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn VkKeyScanExW(c: u16, layout: isize) -> i16;
+        fn MapVirtualKeyExW(code: u32, kind: u32, layout: isize) -> u32;
+        fn ToUnicodeEx(vk: u32, scan: u32, keys: *const u8, out: *mut u16, room: i32, flags: u32, layout: isize) -> i32;
     }
-    Ok(())
+    let found = unsafe { VkKeyScanExW(c, layout) };
+    let (vk, shift) = ((found & 0xFF) as u16, found >> 8 == 1);
+    if found == -1 || !matches!(found >> 8, 0 | 1) { return None; }
+    let scan = unsafe { MapVirtualKeyExW(u32::from(vk), 0, layout) };
+    // A key that waits for the next letter, as ^ does on many keyboards, writes nothing by itself.
+    let (mut keys, mut out) = ([0u8; 256], [0u16; 8]);
+    if shift { keys[0x10] = 0x80; }
+    let wrote = unsafe { ToUnicodeEx(u32::from(vk), scan, keys.as_ptr(), out.as_mut_ptr(), 8, 4, layout) };
+    (scan != 0 && wrote == 1 && out[0] == c).then_some((vk, scan as u16, shift))
+}
+
+/// Letters go in by their own keys, as from a keyboard. Those that have no key there go in as text: Windows allows that
+/// for all, but some apps, its own Notepad among them, then write the newest letter for every one they had not read yet.
+pub(super) fn letters(text: &str) -> Result<()> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetKeyState(key: i32) -> i16;
+        fn GetKeyboardLayout(thread: u32) -> isize;
+        fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
+    }
+    let key = |vk, scan, flags| Input { kind: 1, data: InputData { keyboard: KeyboardInput { vk, scan, flags, time: 0, extra: 0 } } };
+    let send = |keys: &[Input]| if unsafe { SendInput(keys.len() as u32, keys.as_ptr(), std::mem::size_of::<Input>() as i32) } as usize == keys.len() {
+        Ok(())
+    } else { Err("Windows refused keyboard input".into()) };
+    let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut())) };
+    let capitals = unsafe { GetKeyState(0x14) } & 1 != 0;
+    let mut keys = vec![];
+    for c in text.chars() {
+        let own = u16::try_from(c as u32).ok().filter(|_| !capitals).and_then(|c| key_of(c, layout));
+        if let Some((vk, scan, shift)) = own {
+            if shift { keys.push(key(0x10, 0x2A, 0)); }
+            keys.extend([key(vk, scan, 0), key(vk, scan, 2)]);
+            if shift { keys.push(key(0x10, 0x2A, 2)); }
+        } else {
+            // KEYEVENTF_UNICODE, and with KEYEVENTF_KEYUP.
+            keys.extend(c.encode_utf16(&mut [0; 2]).iter().flat_map(|&unit| [key(0, unit, 4), key(0, unit, 4 | 2)]));
+            send(&std::mem::take(&mut keys))?;
+            std::thread::sleep(Duration::from_millis(std::env::var("OF_GAP").ok().and_then(|n| n.parse().ok()).unwrap_or(12)));
+        }
+    }
+    if keys.is_empty() { Ok(()) } else { send(&keys) }
 }
 
 pub(super) fn click(el: &UIElement) -> Result<()> {

@@ -238,7 +238,6 @@ struct Bar {
     #[cfg(target_os = "linux")]
     own_id: Option<u32>,
     /// When the keyboard was last given back to the window before.
-    #[cfg(target_os = "linux")]
     gave: Option<Instant>,
     keys: keys::Keys,
     started: Instant,
@@ -2025,7 +2024,6 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 roomy: None,
                 #[cfg(target_os = "linux")]
                 own_id,
-                #[cfg(target_os = "linux")]
                 gave: None,
                 send, events, updates, auto,
                 offers: false,

@@ -222,6 +222,14 @@ pub(super) fn running(pid: u32) -> Option<(u32, u64, PathBuf)> {
     };
     process(pid).ok().map(|(started, path)| (parent, started, path))
 }
+/// Gives the keyboard back to the window that had it before the island: the topmost of the others, or the desktop.
+pub(crate) fn give_back() {
+    let Some(w) = tree::windows(false).into_iter().next() else { return };
+    unsafe {
+        let top = GetLastActivePopup(w.hwnd);
+        SetForegroundWindow(if top == 0 { w.hwnd } else { top });
+    }
+}
 pub fn doctor() -> Result<String> {
     let ui = api()?;
     ui.get_root_element().map_err(err)?;

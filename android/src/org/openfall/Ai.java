@@ -6,6 +6,8 @@ import java.nio.charset.StandardCharsets;
 // The services that can do the thinking. Requests go only to these addresses.
 enum Ai {
     OPENROUTER("openrouter","OpenRouter","https://openrouter.ai/api/v1/","key","https://openrouter.ai/settings/keys","sk-or-"),
+    // The person's own ChatGPT plan, after signing in. There is no key to paste.
+    CHATGPT("chatgpt","ChatGPT","https://api.openai.com/v1/","models","",""),
     OPENAI("openai","OpenAI","https://api.openai.com/v1/","models","https://platform.openai.com/api-keys","sk-"),
     ANTHROPIC("anthropic","Anthropic","https://api.anthropic.com/v1/","models?limit=1","https://platform.claude.com/settings/keys","sk-ant-"),
     GEMINI("gemini","Gemini","https://generativelanguage.googleapis.com/v1beta/","models?pageSize=1","https://aistudio.google.com/apikey","AIza"),

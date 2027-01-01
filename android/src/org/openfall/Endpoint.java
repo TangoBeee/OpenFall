@@ -21,4 +21,11 @@ final class Endpoint {
         } catch (java.io.IOException | RuntimeException failed) { plain.close(); throw failed; }
     }
     static boolean preview() { return false; }
+    // Only a test brings its own sound.
+    static java.io.InputStream microphone() throws java.io.IOException { return null; }
+    static void browse(android.content.Context c, String url) {
+        android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse(url));
+        if (!(c instanceof android.app.Activity)) i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+        c.startActivity(i);
+    }
 }

@@ -9,13 +9,13 @@ fn said_of(what: &str) -> Option<String> { described(&cached()?, what) }
 /// reads pictures as well.
 pub fn usual() -> Option<String> { said_of("everyday work").or_else(|| said_of("computer use")) }
 /// The same for a list that came from somewhere else: what to offer, and which one is usual.
-#[cfg(feature = "realtime")]
+#[cfg(any(feature = "realtime", target_os = "android"))]
 pub(crate) fn choice(bytes: &[u8]) -> (Vec<String>, Option<String>) {
     let usual = described(bytes, "everyday work").or_else(|| described(bytes, "computer use")).or_else(|| parse(bytes).into_iter().next());
     first(major(parse(bytes)), usual)
 }
 /// How much thinking this one offers.
-#[cfg(feature = "realtime")]
+#[cfg(any(feature = "realtime", target_os = "android"))]
 pub(crate) fn levels(bytes: &[u8], model: &str) -> Option<Vec<String>> {
     let data: Value = serde_json::from_slice(bytes).ok()?;
     let row = data["models"].as_array()?.iter().find(|row| row["slug"] == model)?;

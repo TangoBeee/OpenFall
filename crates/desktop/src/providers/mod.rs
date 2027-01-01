@@ -38,7 +38,7 @@ mod ollama;
 mod openai;
 #[cfg(test)]
 mod stubs;
-#[cfg(feature = "realtime")]
+#[cfg(any(feature = "realtime", target_os = "android"))]
 mod socket;
 pub(crate) mod whose;
 pub(crate) mod gemini;
@@ -48,9 +48,9 @@ pub(crate) mod stuck;
 pub(crate) mod usage;
 pub(crate) mod limit;
 pub(crate) mod plan;
-#[cfg(feature = "realtime")]
+#[cfg(any(feature = "realtime", target_os = "android"))]
 pub(crate) mod chatgpt;
-#[cfg(feature = "realtime")]
+#[cfg(any(feature = "realtime", target_os = "android"))]
 pub(crate) mod signin;
 
 use anthropic::Anthropic;
@@ -243,7 +243,7 @@ pub fn connect(provider: &str, model: &str, system: &str, gate: &dyn Gate) -> Re
     match provider {
         "codex" => Ok(Box::new(Codex::start(model, system, gate)?)),
         "claude" => Ok(Box::new(Claude::start(model, system)?)),
-        #[cfg(feature = "realtime")]
+        #[cfg(any(feature = "realtime", target_os = "android"))]
         chatgpt::NAME => Ok(Box::new(chatgpt::ChatGpt::new(model, system)?)),
         #[cfg(feature = "live")]
         p if models::is_live(p) => Ok(Box::new(crate::voice::realtime::Realtime::start_provider(p, model, gate)?)),

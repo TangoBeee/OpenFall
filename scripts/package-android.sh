@@ -49,7 +49,7 @@ if [ "$variant" = --device-test ]; then
     sed -e 's/<application /<application android:usesCleartextTraffic="true" /' -e '/<\/application>/i\
         <receiver android:name=".Check" android:exported="true" android:permission="android.permission.DUMP"/>
 ' android/AndroidManifest.xml > "$manifest"
-    set -- android/tests/Check.java android/tests/Endpoint.java
+    set -- android/tests/Check.java android/tests/Endpoint.java android/tests/SignInTest.java
     for src in android/src/org/openfall/*.java; do
         case $src in */Endpoint.java) ;; *) set -- "$@" "$src" ;; esac
     done

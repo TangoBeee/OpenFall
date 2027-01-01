@@ -2,6 +2,7 @@
 //! conversation on it, so a turn sends only what is new and the answer starts sooner.
 //! Nothing is stored there (`store: false`): when the connection ends, the next turn sends
 //! everything again. Whatever goes wrong here, the plain request in `openai.rs` still works.
+#![cfg_attr(target_os = "android", allow(dead_code))]
 use super::{Result, EARLY, PATIENCE};
 use crate::engine::session::Gate;
 use serde_json::{json, Value};
@@ -82,6 +83,7 @@ impl Socket {
         let (ws, _) = tungstenite::connect(req).map_err(|e| crate::providers::redact::scrub(e.to_string()))?;
         let _ = match ws.get_ref() {
             MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(Duration::from_millis(10))),
+            #[cfg(feature = "realtime")]
             MaybeTlsStream::Rustls(s) => { let _ = s.sock.set_nodelay(true); s.sock.set_read_timeout(Some(Duration::from_millis(10))) }
             _ => Ok(()),
         };

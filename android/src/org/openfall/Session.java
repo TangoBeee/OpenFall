@@ -159,6 +159,11 @@ final class Session {
         }
     }
 
+    void settings() {
+        try { app.startActivity(new Intent(app,Main.class).setAction("org.openfall.SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+        catch (RuntimeException denied) { }
+    }
+
     void speak() {
         typing = false;
         if (listening) { voice.listen(); draw(); }
@@ -204,10 +209,14 @@ final class Session {
 
     void removeKey() {
         saving = true;
+        bySigning = false;
+        stopSigning();
         new Thread(() -> {
             String result = "";
             try {
-                new Vault(app).save(Ai.OPENAI, "", false);
+                Vault vault = new Vault(app);
+                vault.leave();
+                vault.save(Ai.OPENAI, "", false);
                 app.getSharedPreferences("setup", 0).edit().remove("custom_base").apply();
             } catch (Exception failed) {
                 result = "Android couldn’t remove the key, unlock your phone and try again.";
@@ -221,22 +230,65 @@ final class Session {
         }).start();
     }
 
+    // A sign-in that is under way in the browser. A new one, or a key, takes its place.
+    private volatile SignIn.Door door;
+    boolean signing() { return door != null; }
+    void stopSigning() {
+        SignIn.Door old = door;
+        door = null;
+        if (old != null) old.close();
+    }
+    void signIn(Ai ai) {
+        if (saving) return;
+        stopSigning();
+        SignIn.Door mine;
+        try { door = mine = ai == Ai.CHATGPT ? SignIn.chatGptDoor() : new SignIn.Door(0,"/callback"); }
+        catch (IOException none) { signed("The browser can’t come back to Openfall on this phone. Use a key instead."); return; }
+        SignIn.Browser browser = url -> ui.post(() -> {
+            if (door != mine) return;
+            try { Endpoint.browse(screen != null ? screen : app,url); }
+            catch (RuntimeException none) { stopSigning(); signed("There is no browser on this phone. Use a key instead."); }
+        });
+        new Thread(() -> {
+            String result = "";
+            try (SignIn.Door waits = mine) {
+                String value = ai == Ai.CHATGPT ? SignIn.chatGpt(app,waits,browser,300000) : SignIn.openRouter(waits,browser,300000);
+                if (door != mine) return;
+                Vault vault = new Vault(app);
+                vault.leave();
+                vault.save(ai,value);
+                app.getSharedPreferences("setup",0).edit().remove("custom_base").apply();
+            } catch (SignIn.Problem told) { result = told.getMessage(); }
+            catch (Exception failed) { result = "Android couldn’t save the sign-in, unlock your phone and try again."; }
+            String told = result;
+            ui.post(() -> {
+                if (door != mine) return;
+                door = null;
+                signed(told);
+                // Back from the browser.
+                try { app.startActivity(new Intent(app,Main.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); } catch (RuntimeException denied) { }
+                if (told.isEmpty()) offerAgain();
+            });
+        }).start();
+    }
+    boolean bySigning;
+    private void signed(String told) {
+        bySigning = true;
+        saved = told;
+        if (screen != null) screen.saved();
+    }
+
     // Tried once with the service: only a clear no keeps a key out, not a missing connection.
     // For custom servers, address and key are saved together only on success.
-    // The secret of a sign-in that is under way in the browser. Good for ten minutes there, and once.
-    String signing = "";
     void save(Ai ai, String given, String customBase) {
         saving = true;
-        String secret = ai == Ai.OPENROUTER && !given.startsWith("sk-") ? signing : "";
+        bySigning = false;
+        stopSigning();
         String root = ai == Ai.CUSTOM ? Ai.normalizeCustomBase(customBase) : ai.base;
         boolean allowEmpty = ai == Ai.CUSTOM && Ai.isLocalBase(root);
         new Thread(() -> {
             String result = "", value = given;
             boolean offline = false;
-            if (!secret.isEmpty()) try {
-                value = Provider.key(Endpoint.open(root + "auth/keys"), given, secret);
-                if (value == null) { value = ""; result = "OpenRouter didn’t accept this code. Sign in again and paste the new one."; }
-            } catch (IOException lost) { value = ""; result = "OpenRouter can’t be reached, check your internet and try again."; }
             try {
                 if (result.isEmpty() && !root.isEmpty() && (!value.isEmpty() || allowEmpty)
                     && Provider.wrong(Endpoint.open(root + ai.probe), ai, value.getBytes(StandardCharsets.UTF_8)))
@@ -244,8 +296,9 @@ final class Session {
             } catch (IOException lost) { offline = true; }
             try {
                 if (result.isEmpty()) {
-                    new Vault(app).save(ai, value, allowEmpty);
-                    signing = "";
+                    Vault vault = new Vault(app);
+                    vault.leave();
+                    vault.save(ai, value, allowEmpty);
                     SharedPreferences.Editor ed = app.getSharedPreferences("setup", 0).edit();
                     if (ai == Ai.CUSTOM) ed.putString("custom_base", root);
                     else ed.remove("custom_base");
@@ -374,6 +427,7 @@ final class Session {
     private void connected(Map<String,String> env, Bridge link) {
         if (link.ai == Ai.OPENFALL) env.put("OPENAI_BASE_URL",link.ai.base);
         else if (link.ai == Ai.CUSTOM && !customBase().isEmpty()) env.put("OPENAI_BASE_URL",customBase());
+        if (link.ai == Ai.CHATGPT) env.put("OPENFALL_CHATGPT_MODELS",SignIn.offered(app));
         env.put("OPENFALL_SOCKET",link.name);
         env.put("OPENFALL_WORD",link.word);
     }

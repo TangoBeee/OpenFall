@@ -1,6 +1,7 @@
 //! Signing in instead of pasting a key, only where the company offers it to other programs: ChatGPT and
 //! OpenRouter. It happens in the person's own browser; no password is ever seen here. Claude Code and Codex
 //! sign in by themselves, so those are only opened.
+#![cfg_attr(target_os = "android", allow(dead_code))]
 use super::*;
 use std::net::{TcpListener, TcpStream};
 

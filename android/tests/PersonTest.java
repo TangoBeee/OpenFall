@@ -32,7 +32,7 @@ public class PersonTest {
             failures.add("external launch starts mic");
         if (!bridge.contains("catch (Exception rejected)") || !bridge.contains("if (claimed) break"))
             failures.add("bad handshake closes listener");
-        if (!session.contains("new Vault(app).save") || !session.contains("new Thread(() ->"))
+        if (!session.contains("new Vault(app);") || !session.contains("new Thread(() ->"))
             failures.add("main thread keystore");
         if (!source("Island").contains("InvalidDisplayException") || !source("Island").contains("catch (IllegalArgumentException"))
             failures.add("detached overlay");
@@ -169,12 +169,12 @@ public class PersonTest {
         byte[] sealed = Envelope.seal(key,sample);
         assert !java.util.Arrays.equals(sealed,Envelope.seal(key,sample));
         assert java.util.Arrays.equals(sample,Envelope.open(key,sealed));
-        for (int n : new int[]{0,27,28,1052,1053}) {
+        for (int n : new int[]{0,27,28,1052,Envelope.MOST+28,Envelope.MOST+29}) {
             byte[] data = new byte[n];
             try {
                 assert Envelope.read(new java.io.ByteArrayInputStream(data),n).length == n;
-                assert n == 28 || n == 1052;
-            } catch (java.io.IOException bad) { assert n < 28 || n > 1052; }
+                assert n >= 28 && n <= Envelope.MOST+28;
+            } catch (java.io.IOException bad) { assert n < 28 || n > Envelope.MOST+28; }
         }
         try {
             Envelope.read(new java.io.ByteArrayInputStream(new byte[28]),29);

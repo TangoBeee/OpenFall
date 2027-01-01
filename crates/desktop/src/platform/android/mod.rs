@@ -876,7 +876,7 @@ fn events(mut io: impl BufRead, gate: &dyn Gate, line: &mut dyn FnMut(&str) -> R
             return Err(failure::phone(lost(),"cut"));
         }
         if event.trim_end() == "data: [DONE]" { return Ok(()); }
-        last |= event.starts_with("data:") && ["\"message_stop\"","\"finishReason\"","\"finish_reason\":\""].iter().any(|w| event.contains(w));
+        last |= event.starts_with("data:") && ["\"message_stop\"","\"response.completed\"","\"response.incomplete\"","\"response.failed\"","\"finishReason\"","\"finish_reason\":\""].iter().any(|w| event.contains(w));
         line(event.trim_end())?;
     }
 }

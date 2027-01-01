@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 refuse() { echo "Use a fresh, unlocked ARM64 Android emulator (API 34+) with no accessibility services enabled." >&2; exit 1; }
 [ "$#" -le 2 ] && [ "$#" -ge 1 ] || refuse
-case ${2:-all} in all|record|record-saved|update) ;; *) refuse ;; esac
+case ${2:-all} in all|record|record-saved|update|signin) ;; *) refuse ;; esac
 serial=$1
 printf '%s\n' "$serial" | grep -Eq '^emulator-[0-9]+$' || refuse
 device() { adb -s "$serial" "$@"; }
@@ -174,7 +174,7 @@ if [ "${2:-}" = record ]; then record; exit; fi
 if [ "${2:-}" = record-saved ]; then record_saved list && record_saved long; exit; fi
 failed=0
 failures=
-if [ "${2:-}" != update ]; then
+if [ "${2:-}" != update ] && [ "${2:-}" != signin ]; then
 if ! record; then failed=1; failures="$failures record"; fi
 if ! record_saved list; then failed=1; failures="$failures record-saved"; fi
 if ! record_saved long; then failed=1; failures="$failures record-long"; fi
@@ -324,7 +324,35 @@ renew() {
     await update-kept || return 1
     echo "update passed"
 }
+# The sign-in goes through Chrome, which must not greet a new person first.
+ai_page() { device shell am start -W -n org.openfall/.Main --ei page 3 >/dev/null; sleep 1; }
+signin() {
+    for right in POST_NOTIFICATIONS RECORD_AUDIO; do device shell pm grant org.openfall android.permission.$right; done
+    device shell 'echo "_ --disable-fre --no-default-browser-check --no-first-run" > /data/local/tmp/chrome-command-line'
+    device shell am set-debug-app --persistent com.android.chrome
+    device shell am force-stop com.android.chrome
+    ai_page
+    island sign-rules || { echo "a wrong sign-in counted" >&2; return 1; }
+    for no in sign-no sign-forged; do
+        ai_page
+        island $no && await signed-not || { broadcast_island signed-not >&2; return 1; }
+    done
+    ai_page
+    island sign-plan && await signed-plan || { broadcast_island signed-plan >&2; return 1; }
+    resumed | grep -q org.openfall/ || { echo "it did not come back from the browser" >&2; return 1; }
+    engine
+    island plan-ask && await plan-check || { broadcast_island plan-check >&2; return 1; }
+    device shell am broadcast -n org.openfall/.Check --es screen pressed | grep -q 'result=71' || { echo "nothing was pressed" >&2; return 1; }
+    island end
+    ai_page
+    island sign-router && await signed-router || { broadcast_island signed-router >&2; return 1; }
+    island forget
+    device shell am clear-debug-app
+    echo "sign-in passed"
+}
 if [ "${2:-}" = update ]; then renew; exit; fi
+if [ "${2:-}" = signin ]; then signin; exit; fi
+if ! signin; then failed=1; failures="$failures signin"; fi
 if ! keypath; then failed=1; failures="$failures keypath"; fi
 if ! renew; then failed=1; failures="$failures update"; fi
 echo "total $(( $(date +%s) - t0 ))s"

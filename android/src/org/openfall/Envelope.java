@@ -7,9 +7,10 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 final class Envelope {
+    static final int MOST = 20000;
     static byte[] read(InputStream in, long size) throws IOException {
-        // Twelve bytes of IV, zero to 1024 key bytes and a sixteen-byte tag.
-        if (size < 28 || size > 1052) throw new IOException();
+        // Twelve bytes of IV, the key or the sign-in, and a sixteen-byte tag.
+        if (size < 28 || size > MOST + 28) throw new IOException();
         byte[] sealed = new byte[(int)size];
         new DataInputStream(in).readFully(sealed);
         return sealed;

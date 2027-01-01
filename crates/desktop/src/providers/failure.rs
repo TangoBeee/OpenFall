@@ -71,6 +71,7 @@ const PHONE: &[&str] = &[
 
 #[cfg(any(test,target_os = "android"))]
 pub(crate) fn phone_error(error: &str) -> (&'static str,&'static str) {
+    for words in [CHATGPT_AGAIN, CHATGPT_LIMIT, CHATGPT_NOT_HERE] { if error.contains(words) { return ("key",words); } }
     for &words in PHONE {
         if error.contains(words) {
             let action = if words.contains("key") || words.contains("settings") { "key" }
@@ -93,7 +94,9 @@ pub(crate) fn phone_error(error: &str) -> (&'static str,&'static str) {
 }
 
 #[cfg(any(test,target_os = "android"))]
-pub(crate) fn phone(f: Failure, kind: &str) -> String {
+pub(crate) fn phone(mut f: Failure, kind: &str) -> String {
+    // Waiting helps none of these.
+    f.quota |= kind.starts_with("plan_");
     let words = match (kind,f.status) {
         ("vault",_) => PHONE[0],
         ("timeout",_) => PHONE[1],
@@ -102,6 +105,9 @@ pub(crate) fn phone(f: Failure, kind: &str) -> String {
         ("tier",_) => PHONE[11],
         ("temperature",_) => PHONE[12],
         ("key",_) => PHONE[6],
+        ("plan_again",_) => CHATGPT_AGAIN,
+        ("plan_limit",_) => CHATGPT_LIMIT,
+        ("plan_denied",_) => CHATGPT_NOT_HERE,
         _ if f.network => PHONE[4],
         _ if f.quota => PHONE[5],
         (_,Some(401 | 403)) => PHONE[6],
@@ -404,4 +410,13 @@ fn phone_quota_error_tells_what_to_do() {
     let msg = phone(Failure { status: Some(429), quota: true, ..Default::default() }, "");
     assert!(msg.contains("credit") && msg.contains("settings"), "{msg}");
     assert_eq!(phone_error(&msg), ("key", msg.as_str()));
+}
+
+#[test]
+fn a_phone_says_what_is_wrong_with_the_plan() {
+    for (kind, words) in [("plan_again", CHATGPT_AGAIN), ("plan_limit", CHATGPT_LIMIT), ("plan_denied", CHATGPT_NOT_HERE)] {
+        let msg = phone(Failure { status: Some(429), ..Default::default() }, kind);
+        assert_eq!(msg, words);
+        assert_eq!(phone_error(&msg).1, words, "{kind}");
+    }
 }

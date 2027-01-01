@@ -1,6 +1,7 @@
 //! ChatGPT as the AI, paid with the person's own plan, the way OpenAI documents it for open programs that run on
 //! somebody's own computer: "Sign in with ChatGPT". This program gets its own permission, which the person can
 //! take back at any time; the sign-ins of other programs are never touched.
+#![cfg_attr(target_os = "android", allow(dead_code))]
 use super::{signin::{self, Door}, socket::{item, Socket}, *};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -157,6 +158,11 @@ pub(crate) fn models() -> (Vec<String>, Option<String>) { Place::real().map(|p| 
 
 /// A permission that is good for the next minutes. `not` is one that was just refused.
 fn access(at: &Place, not: Option<&str>) -> Result<Record> {
+    // On the phone the app signs in, keeps the permission and adds it to every request. It never comes here.
+    if cfg!(target_os = "android") {
+        let models = env::var("OPENFALL_CHATGPT_MODELS").ok().and_then(|m| serde_json::from_str(&m).ok()).unwrap_or_default();
+        return Ok(Record { access: "in the app".into(), models, ..Default::default() });
+    }
     let good = |r: &Record| !r.access.is_empty() && r.expires > now() + 120 && not != Some(r.access.as_str());
     let known = |r: Record| { for s in [&r.access, &r.refresh, &r.id_token] { redact::register(s); } r };
     let r = at.read();
@@ -194,7 +200,7 @@ pub(super) struct ChatGpt { at: Place, token: String, model: String, levels: Opt
 impl ChatGpt {
     pub(super) fn new(model: &str, system: &str) -> Result<Self> {
         let mut m = Self::at(Place::real()?, model, system)?;
-        if !BRIEF.get() && env::var("OPENFALL_SOCKET").map_or(true, |v| v != "off") {
+        if !cfg!(target_os = "android") && !BRIEF.get() && env::var("OPENFALL_SOCKET").map_or(true, |v| v != "off") {
             let mut socket = Socket::new(&m.at.api, &m.token);
             socket.warm(&m.body(), &m.history);
             m.socket = Some(socket);

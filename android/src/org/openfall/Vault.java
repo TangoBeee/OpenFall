@@ -15,14 +15,15 @@ import javax.crypto.*;
 final class Vault {
     private static final String NAME = "openfall.provider";
     private final AtomicFile file;
-    Vault(Context c) { file = new AtomicFile(new File(c.getNoBackupFilesDir(),"provider")); }
+    private final Context context;
+    Vault(Context c) { context = c.getApplicationContext(); file = new AtomicFile(new File(c.getNoBackupFilesDir(),"provider")); }
     boolean enabled() { return file.getBaseFile().exists(); }
 
     // The file begins with the name of the service. One from before there was a choice has none.
     private byte[] all() throws IOException {
         try (FileInputStream in = file.openRead()) {
             long size = in.getChannel().size();
-            if (size < 28 || size > 1100) throw new IOException();
+            if (size < 28 || size > Envelope.MOST + 64) throw new IOException();
             byte[] all = new byte[(int)size];
             new DataInputStream(in).readFully(all);
             return all;
@@ -65,7 +66,7 @@ final class Vault {
             return;
         }
         value = value.trim();
-        if (!(allowEmpty && ai == Ai.CUSTOM && value.isEmpty()) && !value.matches("[!-~]{1,1024}"))
+        if (!(allowEmpty && ai == Ai.CUSTOM && value.isEmpty()) && !value.matches(ai == Ai.CHATGPT ? "[!-~]{1,"+Envelope.MOST+"}" : "[!-~]{1,1024}"))
             throw new IllegalArgumentException();
         byte[] sealed = Envelope.seal(key(NAME+".v2",true),value.getBytes(StandardCharsets.UTF_8));
         FileOutputStream out = file.startWrite();
@@ -90,6 +91,24 @@ final class Vault {
         return Envelope.open(key(NAME,false),sealed);
     }
 
+    // ChatGPT gives a permission for an hour. A used one is good only once, so one renews it at a time.
+    // Empty when the person has to sign in again.
+    private byte[] permission(String not) throws Exception {
+        synchronized (Vault.class) {
+            org.json.JSONObject old = new org.json.JSONObject(new String(read(Ai.CHATGPT),StandardCharsets.UTF_8)), now = SignIn.fresh(context,old,not);
+            if (now == null) return new byte[0];
+            if (now != old) save(Ai.CHATGPT,now.toString());
+            return now.getString("access").getBytes(StandardCharsets.UTF_8);
+        }
+    }
+    // Before something else takes its place: ChatGPT is told that the permission is not needed any more.
+    void leave() {
+        synchronized (Vault.class) {
+            try { if (ai() == Ai.CHATGPT) SignIn.leave(context,new org.json.JSONObject(new String(read(Ai.CHATGPT),StandardCharsets.UTF_8))); }
+            catch (Exception unreadable) { }
+        }
+    }
+
     // Opens the live connection and sends the engine's request with the key in it.
     java.net.Socket live(Ai ai, String head) throws Exception {
         byte[] secret = read(ai);
@@ -108,6 +127,7 @@ final class Vault {
     java.util.List<String> models(Ai ai, String customBase) {
         String root = ai == Ai.CUSTOM ? Ai.normalizeCustomBase(customBase) : ai.base;
         if (root.isEmpty()) return java.util.Collections.emptyList();
+        if (ai == Ai.CHATGPT) return SignIn.models(context);
         byte[] secret;
         try { secret = read(ai); }
         catch (Exception unavailable) { return java.util.Collections.emptyList(); }
@@ -122,8 +142,31 @@ final class Vault {
         }
     }
 
+    private void planned(String url, String[] headers, byte[] body, OutputStream out, Bridge.Completion call) throws Exception {
+        String refused = null;
+        for (int go=0;go<2;go++) {
+            byte[] secret;
+            try { secret = permission(refused); }
+            catch (IOException lost) { Provider.status(out,0,"network",0); return; }
+            catch (Exception unavailable) { Provider.status(out,0,"vault",0); return; }
+            if (secret.length == 0) { Provider.status(out,401,"plan_again",0); return; }
+            try {
+                HttpURLConnection c = Endpoint.open(url);
+                call.connection = c;
+                if (call.closed()) { c.disconnect(); return; }
+                // Taken back, or too old: one new permission, then the person has to help.
+                if (Provider.stream(c,Ai.CHATGPT,headers,body,secret,out,go == 0)) return;
+                refused = new String(secret,StandardCharsets.UTF_8);
+            } finally {
+                Arrays.fill(secret,(byte)0);
+                call.connection = null;
+            }
+        }
+    }
+
     void stream(Ai ai, String customBase, String url, String[] headers, byte[] body, OutputStream out, Bridge.Completion call) throws Exception {
         if (!ai.allows(url, customBase)) { Provider.status(out,0,"network",0); return; }
+        if (ai == Ai.CHATGPT) { planned(url,headers,body,out,call); return; }
         byte[] secret;
         try { secret = read(ai); }
         catch (Exception unavailable) {

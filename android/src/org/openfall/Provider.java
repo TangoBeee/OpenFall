@@ -12,6 +12,7 @@ final class Provider {
     }
 
     private static String reason(HttpURLConnection c, Ai ai, int code) {
+        if (ai == Ai.CHATGPT && code == 401) return "plan_again";
         if (code != 429 && code != 400 && code != 403) return "refused";
         try (InputStream in = c.getErrorStream()) {
             if (in != null) {
@@ -19,6 +20,11 @@ final class Provider {
                 int n = 0, count;
                 while (n < bytes.length && (count = in.read(bytes,n,bytes.length-n)) > 0) n += count;
                 String s = new String(bytes,0,n,StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
+                if (ai == Ai.CHATGPT) {
+                    if (s.contains("usage_limit_exceeded")) return "plan_limit";
+                    if (s.contains("invalid_user") || s.contains("chatpass_v2_")) return "plan_again";
+                    return code == 403 ? "plan_denied" : "refused";
+                }
                 // Google calls every limit a quota, also the one that passes in a minute.
                 if (ai == Ai.GEMINI) {
                     if (code == 429) return s.contains("perday") || s.contains("quota_exceeded") ? "quota" : "refused";
@@ -43,9 +49,12 @@ final class Provider {
         new java.security.SecureRandom().nextBytes(random);
         return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(random);
     }
-    static String signIn(String secret) throws java.security.GeneralSecurityException {
+    static String challenge(String secret) throws java.security.GeneralSecurityException {
         byte[] print = java.security.MessageDigest.getInstance("SHA-256").digest(secret.getBytes(StandardCharsets.US_ASCII));
-        return "https://openrouter.ai/auth?code_challenge="+java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(print)
+        return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(print);
+    }
+    static String signIn(String secret) throws java.security.GeneralSecurityException {
+        return "https://openrouter.ai/auth?code_challenge="+challenge(secret)
             +"&code_challenge_method=S256&key_label=Openfall";
     }
     // The key for this code. Null when the code was refused.
@@ -194,6 +203,10 @@ final class Provider {
     }
 
     static void stream(HttpURLConnection c, Ai ai, String[] headers, byte[] body, byte[] secret, OutputStream out) throws IOException {
+        stream(c,ai,headers,body,secret,out,false);
+    }
+    // False when the key was refused and another one may be tried: then nothing was told yet.
+    static boolean stream(HttpURLConnection c, Ai ai, String[] headers, byte[] body, byte[] secret, OutputStream out, boolean again) throws IOException {
         boolean streaming = false;
         try {
             c.setInstanceFollowRedirects(false);
@@ -211,10 +224,11 @@ final class Provider {
             ai.sign(c,secret);
             try (OutputStream request = c.getOutputStream()) { request.write(body); }
             int code = c.getResponseCode();
+            if (code == 401 && again) return false;
             if (code != 200) {
                 int delay = c.getHeaderFieldInt("Retry-After",ai == Ai.GEMINI && code == 429 ? 10 : 0);
                 status(out,code,reason(c,ai,code),delay);
-                return;
+                return true;
             }
             try (InputStream in = c.getInputStream()) {
                 streaming = true;
@@ -226,5 +240,6 @@ final class Provider {
         } catch (IOException failed) {
             if (!streaming) status(out,0,failed instanceof SocketTimeoutException ? "timeout" : "network",0);
         } finally { c.disconnect(); }
+        return true;
     }
 }

@@ -69,9 +69,11 @@ public final class Main extends Activity {
         }
         if (Endpoint.preview() && intent.hasExtra("page")) page = intent.getIntExtra("page",0);
         else if ("org.openfall.UPDATE".equals(intent.getAction()) && prefs.getBoolean("ready",false)) page = 5;
+        else if ("org.openfall.SETTINGS".equals(intent.getAction()) && prefs.getBoolean("ready",false)) page = 5;
         else if ("org.openfall.KEY".equals(intent.getAction()) && prefs.getBoolean("ready",false)) page = 3;
         else if ("org.openfall.LINKED".equals(intent.getAction())) { openLinks(); return; }
-        show(session.saving || session.saved != null ? 6 : page);
+        if (session.saved != null) { saved(); return; }
+        show(session.saving ? 6 : page);
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -178,6 +180,17 @@ public final class Main extends Activity {
         return new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x33888888),bg,shape(-1,16));
     }
 
+    // Gives way a little under the finger.
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private static void press(View b) {
+        b.setOnTouchListener((v,e) -> {
+            int kind = e.getActionMasked();
+            if (kind == MotionEvent.ACTION_DOWN) v.animate().scaleX(.97f).scaleY(.97f).setDuration(120).start();
+            else if (kind == MotionEvent.ACTION_UP || kind == MotionEvent.ACTION_CANCEL) v.animate().scaleX(1).scaleY(1).setDuration(160).start();
+            return false;
+        });
+    }
+
     private void tap(View v,Runnable action) {
         v.setFilterTouchesWhenObscured(true);
         v.setOnClickListener(x -> action.run());
@@ -191,6 +204,7 @@ public final class Main extends Activity {
         b.setTextColor(primary ? paper : ink);
         b.setAllCaps(false);
         b.setStateListAnimator(null);
+        press(b);
         GradientDrawable bg = shape(primary ? ink : 0,64);
         b.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x44888888),bg,shape(-1,64)));
         b.setMinHeight(dp(52));
@@ -312,7 +326,7 @@ public final class Main extends Activity {
     private static String on(boolean yes) { return yes ? "On" : "Off"; }
 
     private void show(int next) {
-        boolean changed = page != next && column != null;
+        boolean changed = page != next || column == null;
         boolean back = next < page;
         page = next;
         sessionStatus = null;
@@ -354,7 +368,7 @@ public final class Main extends Activity {
         add(title,page == 5 ? 8 : 16);
         switch (page) {
             case 0:
-                label("Say what you want done and watch it happen in your apps.");
+                label("Say it, and watch it happen in your apps.");
                 demo();
                 button("Get started",true,() -> { show(1); render(); });
                 break;
@@ -390,10 +404,14 @@ public final class Main extends Activity {
         }
         if (page == 11 && !settingText.isEmpty()) scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
         if (changed && android.animation.ValueAnimator.areAnimatorsEnabled()) {
-            column.setAlpha(0);
-            column.setTranslationX(dp(back ? -16 : 16));
-            column.animate().alpha(1).translationX(0).setDuration(220)
-                .setInterpolator(new android.view.animation.PathInterpolator(.23f,1,.32f,1)).start();
+            // One after the other, from where the page comes. The first line stands still.
+            for (int i=1;i<column.getChildCount();i++) {
+                View v = column.getChildAt(i);
+                v.setAlpha(0);
+                v.setTranslationX(dp(back ? -16 : 16));
+                v.animate().alpha(1).translationX(0).setStartDelay(Math.min(i-1,7)*35).setDuration(260)
+                    .setInterpolator(new android.view.animation.PathInterpolator(.23f,1,.32f,1)).start();
+            }
         }
     }
 
@@ -418,72 +436,34 @@ public final class Main extends Activity {
 
     // What it is, shown rather than told.
     private void demo() {
-        LinearLayout stage = new LinearLayout(this);
-        stage.setOrientation(LinearLayout.VERTICAL);
-        stage.setGravity(Gravity.CENTER);
-        stage.setPadding(0,dp(32),0,dp(32));
-        stage.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        LinearLayout pill = new LinearLayout(this);
-        pill.setGravity(Gravity.CENTER_VERTICAL);
-        pill.setPadding(dp(16),dp(8),dp(16),dp(8));
-        pill.setMinimumHeight(dp(48));
-        GradientDrawable black = shape(0xff000000,24);
-        black.setStroke(1,0x1fffffff);
-        pill.setBackground(black);
-        ImageView bird = new ImageView(this);
-        bird.setImageResource(R.drawable.mark);
-        pill.addView(bird,dp(24),dp(24));
-        TextView words = text("",16,0xffffffff);
-        words.setPadding(dp(12),0,dp(12),0);
-        pill.addView(words,new LinearLayout.LayoutParams(-2,-2,1));
-        ImageView sound = new ImageView(this);
-        sound.setImageResource(R.drawable.sound);
-        pill.addView(sound,dp(24),dp(24));
-        stage.addView(pill,-2,-2);
-        TextView done = text("",16,0xffffffff);
-        done.setBackground(shape(0xff000000,20));
-        done.setPadding(dp(16),dp(12),dp(16),dp(12));
-        LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(-2,-2);
-        at.topMargin = dp(8);
-        stage.addView(done,at);
-        column.addView(stage,new LinearLayout.LayoutParams(-1,-2,1));
-        boolean moves = android.animation.ValueAnimator.areAnimatorsEnabled() && !Endpoint.preview();
-        String[] said = {"Set an alarm for 7:30","Find a cafe near me","Turn on dark mode"},
-            result = {"Your alarm is set ⏰","Three are open now ☕","It’s dark now 🌙"};
-        new Runnable() {
-            int beat;
-            public void run() {
-                if (page != 0 || !moves && beat > 0 || beat > 0 && !stage.isAttachedToWindow()) return;
-                int n = beat/2%said.length;
-                boolean answer = beat++%2 == 1;
-                if (!moves) { words.setText(said[0]); done.setText(result[0]); return; }
-                if (!answer) {
-                    done.animate().alpha(0).translationY(-dp(12)).setDuration(160).start();
-                    words.animate().alpha(0).setDuration(120).withEndAction(() -> {
-                        words.setText(said[n]);
-                        words.animate().alpha(1).setDuration(200).start();
-                    }).start();
-                } else {
-                    done.setText(result[n]);
-                    done.animate().alpha(1).translationY(0).setDuration(300)
-                        .setInterpolator(new android.view.animation.PathInterpolator(.23f,1,.32f,1)).start();
-                }
-                stage.postDelayed(this,answer ? 2600 : 1400);
-            }
-        }.run();
+        Tour tour = new Tour(this,(getResources().getConfiguration().uiMode & 48) == 32);
+        LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(-1,dp(260),1);
+        at.topMargin = dp(24);
+        column.addView(tour,at);
     }
 
     private void ai() {
         Ai used = new Vault(this).ai();
-        label("It does the thinking. You bring a key and pay that service for what you use.");
+        label(session.signing() ? "Finish signing in in your browser. You can also start again here."
+            : "It does the thinking. Use your ChatGPT plan, or pay a service for what you use.");
+        if (!problem.isEmpty()) {
+            TextView wrong = label(problem);
+            problem = "";
+            wrong.setTextColor(ink);
+            wrong.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        }
+        if (used != Ai.CHATGPT) button("Continue with ChatGPT",used == null,() -> { session.signIn(Ai.CHATGPT); show(3); });
+        if (used != Ai.OPENROUTER) button("Continue with OpenRouter",false,() -> { session.signIn(Ai.OPENROUTER); show(3); });
+        label("Or with a key of your own:");
         LinearLayout card = group();
-        for (Ai ai : Ai.values()) if (ai.shown()) row(card,ai.title,ai == used ? "In use" : "→",() -> { maker = ai; show(6); });
+        if (used == Ai.CHATGPT) row(card,used.title,"In use",() -> { session.signIn(Ai.CHATGPT); show(3); });
+        for (Ai ai : Ai.values()) if (ai.shown() && ai != Ai.CHATGPT) row(card,ai.title,ai == used ? "In use" : "→",() -> { maker = ai; show(6); });
         if (used != null) {
             String curModel = session.selectedModel(used);
             row(card,"Model",curModel.isEmpty() ? "Default" : curModel,() -> pickModel(used));
         }
         space();
-        button(used != null ? "Remove key" : "Go on without AI",false,this::removeKey);
+        button(used == Ai.CHATGPT ? "Sign out" : used != null ? "Remove key" : "Go on without AI",false,this::removeKey);
     }
 
     private void pickModel(Ai used) {
@@ -558,7 +538,7 @@ public final class Main extends Activity {
         field.setBackground(shape(soft,16));
         EditText key = new EditText(this);
         key.setSingleLine(true);
-        key.setHint(maker == Ai.CUSTOM ? "Key (optional on localhost)" : maker == Ai.OPENROUTER && !session.signing.isEmpty() ? "Code from the page" : maker.title+" key");
+        key.setHint(maker == Ai.CUSTOM ? "Key (optional on localhost)" : maker.title+" key");
         key.setTextSize(16);
         key.setTextColor(ink);
         key.setHintTextColor(quiet);
@@ -587,7 +567,7 @@ public final class Main extends Activity {
         wrong.setTextColor(ink);
         wrong.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         space();
-        button(maker == Ai.OPENROUTER && !session.signing.isEmpty() ? "Go on" : "Save key",true,() -> {
+        button("Save key",true,() -> {
             String base = "";
             if (maker == Ai.CUSTOM) {
                 base = Ai.normalizeCustomBase(serverInput == null ? "" : serverInput.getText().toString());
@@ -603,17 +583,8 @@ public final class Main extends Activity {
                 return;
             }
             key.getText().clear();
-            if (!value.isEmpty() && (maker != Ai.OPENROUTER || session.signing.isEmpty() || value.startsWith("sk-"))) maker = Ai.of(value,maker);
+            if (!value.isEmpty()) maker = Ai.of(value,maker);
             save(value,base);
-        });
-        if (maker == Ai.OPENROUTER) button("Sign in with OpenRouter",false,() -> {
-            try {
-                String secret = Provider.secret();
-                startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(Provider.signIn(secret))));
-                session.signing = secret;
-                problem = "Allow Openfall there, copy the code and paste it here.";
-                render();
-            } catch (ActivityNotFoundException | java.security.GeneralSecurityException none) { wrong.setText("There is no browser on this phone. Paste a key instead."); }
         });
         if (!maker.site.isEmpty()) button("Get a key",false,() -> {
             try { startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(maker.site))); }
@@ -645,12 +616,7 @@ public final class Main extends Activity {
         sound.setImageResource(R.drawable.sound);
         pill.addView(sound,dp(32),dp(32));
         pill.setContentDescription("Start Openfall");
-        pill.setOnTouchListener((v,e) -> {
-            int kind = e.getActionMasked();
-            if (kind == MotionEvent.ACTION_DOWN) v.animate().scaleX(.97f).scaleY(.97f).setDuration(120).start();
-            else if (kind == MotionEvent.ACTION_UP || kind == MotionEvent.ACTION_CANCEL) v.animate().scaleX(1).scaleY(1).setDuration(160).start();
-            return false;
-        });
+        press(pill);
         tap(pill,() -> start(""));
         stage.addView(pill,dp(240),dp(72));
         TextView hint = text("It stays with you in every app. Just speak.",16,quiet);
@@ -1377,7 +1343,7 @@ public final class Main extends Activity {
         if (session.saved == null) return;
         problem = session.saved;
         session.saved = null;
-        if (!problem.isEmpty()) { show(6); return; }
+        if (!problem.isEmpty()) { show(session.bySigning ? 3 : 6); return; }
         boolean first = !prefs.getBoolean("ready",false);
         prefs.edit().putBoolean("ready",true).apply();
         show(4);

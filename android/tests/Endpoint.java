@@ -104,6 +104,99 @@ final class Endpoint {
         } catch (Exception over) { }
     }
 
+    private static volatile java.io.File sound;
+    static InputStream microphone() throws IOException {
+        if (sound == null) return null;
+        InputStream said = new FileInputStream(sound);
+        byte[] none = new byte[32000*60];
+        java.util.Random room = new java.util.Random(1);
+        for (int i=0;i<none.length;i+=2) none[i] = (byte)(room.nextInt(21)-10);
+        return new SequenceInputStream(new SequenceInputStream(new ByteArrayInputStream(none,0,32000),said),new ByteArrayInputStream(none));
+    }
+    // The phone's own browser, at a pretend ChatGPT and OpenRouter that say yes at once.
+    static void browse(Context c, String url) {
+        c.startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse("http://127.0.0.1:"+server.getLocalPort()+"/"+url))
+            .setPackage("com.android.chrome").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
+    }
+    private static volatile String told = "";
+    static String signStatus(Context c) { return "told=" + told + " ai=" + new Vault(c).ai() + " models=" + SignIn.offered(c) + " signing=" + Session.get(c).signing() + " saved=" + Session.get(c).saved + " reply=" + Session.get(c).reply; }
+    private static String b64(byte[] b) { return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(b); }
+    private static java.util.Map<String,String> form(String s) {
+        java.util.Map<String,String> all = new java.util.HashMap<>();
+        for (String p : s.split("&")) if (p.indexOf('=') > 0) all.put(p.substring(0,p.indexOf('=')),URLDecoder.decode(p.substring(p.indexOf('=')+1),StandardCharsets.UTF_8));
+        return all;
+    }
+    private static void plan(ServerSocket socket) {
+        java.util.Map<String,String> asked = new java.util.HashMap<>();
+        java.security.KeyPair pair;
+        try {
+            java.security.KeyPairGenerator g = java.security.KeyPairGenerator.getInstance("RSA");
+            g.initialize(2048);
+            pair = g.generateKeyPair();
+        } catch (java.security.GeneralSecurityException never) { return; }
+        int given = 0, good = 0;
+        while (!socket.isClosed()) try (Socket peer = socket.accept()) {
+            peer.setSoTimeout(4000);
+            BufferedReader in = new BufferedReader(new InputStreamReader(peer.getInputStream(),StandardCharsets.ISO_8859_1));
+            String first = in.readLine(), header, bearer = "";
+            int length = 0;
+            while (!(header = in.readLine()).isEmpty()) {
+                if (header.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:")) length = Integer.parseInt(header.substring(15).trim());
+                if (header.startsWith("Authorization: Bearer ")) bearer = header.substring(22);
+            }
+            char[] chars = new char[length];
+            for (int i=0;i<length;) i += in.read(chars,i,length-i);
+            String body = new String(new String(chars).getBytes(StandardCharsets.ISO_8859_1),StandardCharsets.UTF_8), answer = "{}", more = "";
+            int code = 200;
+            if (first.contains("/authorize?") || first.contains("openrouter.ai/auth?")) {
+                asked = form(first.substring(first.indexOf('?')+1,first.lastIndexOf(' ')));
+                boolean router = first.contains("openrouter");
+                code = 302;
+                more = "Location: "+asked.get(router ? "callback_url" : "redirect_uri")+"?state="+asked.get("state")
+                    +(mode.equals("sign-no") ? "&error=access_denied" : router ? "&code=c-1" : "&code=c-1&client_id=oaiapp_test")+"\r\n";
+                told += router ? "router " : "page ";
+            } else if (first.contains("/oauth/token")) {
+                java.util.Map<String,String> f = form(body);
+                boolean begins = "authorization_code".equals(f.get("grant_type"));
+                if (begins ? !"c-1".equals(f.get("code")) || !Provider.challenge(f.get("code_verifier")).equals(asked.get("code_challenge")) : !("refresh-"+given).equals(f.get("refresh_token"))) code = 400;
+                good = ++given;
+                String head = b64("{\"alg\":\"RS256\",\"kid\":\"k\"}".getBytes(StandardCharsets.UTF_8))+"."+b64(new JSONObject().put("iss","https://auth.openai.com")
+                    .put("aud","oaiapp_test").put("sub","somebody").put("nonce",asked.get("nonce")).put("exp",4102444800L).toString().getBytes(StandardCharsets.UTF_8));
+                java.security.Signature s = java.security.Signature.getInstance("SHA256withRSA");
+                s.initSign(pair.getPrivate());
+                s.update(head.getBytes(StandardCharsets.US_ASCII));
+                // The first one is nearly over, so the first request has to renew it.
+                answer = new JSONObject().put("access_token","access-"+given).put("refresh_token","refresh-"+given).put("id_token",mode.equals("sign-forged") ? head+"."+b64(new byte[256]) : head+"."+b64(s.sign()))
+                    .put("expires_in",begins ? 30 : 3600).put("scope","openid chatgpt.tokens.use.direct").toString();
+                told += begins ? "token " : "renewed ";
+            } else if (first.contains("jwks.json")) {
+                java.security.interfaces.RSAPublicKey k = (java.security.interfaces.RSAPublicKey)pair.getPublic();
+                answer = new JSONObject().put("keys",new JSONArray().put(new JSONObject().put("kty","RSA").put("kid","k").put("e","AQAB").put("n",b64(java.util.Arrays.copyOfRange(k.getModulus().toByteArray(),1,257))))).toString();
+            } else if (first.contains("/revoke")) told += "revoked ";
+            else if (first.contains("/auth/keys")) answer = "{\"key\":\"sk-or-pretend-key\"}";
+            else if (!bearer.equals("access-"+good)) { code = 401; told += "refused "; }
+            else if (first.contains("/models")) answer = "{\"models\":[{\"slug\":\"big\",\"visibility\":\"list\",\"description\":\"The most capable.\"},{\"slug\":\"quick\",\"visibility\":\"list\",\"description\":\"Good at computer use.\",\"supported_reasoning_levels\":[{\"effort\":\"low\"}]}]}";
+            else if (first.contains("/responses ")) {
+                JSONObject request = new JSONObject(body);
+                JSONArray input = request.getJSONArray("input"), messages = new JSONArray();
+                if (!request.getString("model").equals("quick") || request.getBoolean("store") || !input.getJSONObject(0).getString("role").equals("developer")) { told += "wrong "; continue; }
+                for (int i=0;i<input.length();i++) {
+                    JSONArray parts = input.getJSONObject(i).getJSONArray("content");
+                    messages.put(new JSONObject().put("role",input.getJSONObject(i).getString("role")).put("content",parts.getJSONObject(parts.length()-1).getString("text")));
+                }
+                if (calls == 1 && !told.contains("refused")) { good = -1; code = 401; told += "refused "; }
+                else {
+                    String id = Check.elementId(new JSONObject().put("messages",messages),"Star"), says = calls++ == 0 && id != null ? "click "+id : "done \"Finished\"";
+                    answer = "event: x\ndata: "+new JSONObject().put("type","response.output_text.delta").put("output_index",0).put("delta",says)
+                        +"\n\nevent: y\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"usage\":{\"input_tokens\":9,\"output_tokens\":2}}}\n\n";
+                }
+            } else code = 404;
+            OutputStream out = peer.getOutputStream();
+            out.write(("HTTP/1.1 "+code+" Test\r\nConnection: close\r\n"+more+"\r\n"+(code == 302 ? "" : answer)).getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        } catch (Exception disconnected) { }
+    }
+
     private static void serve(ServerSocket socket) {
         while (!socket.isClosed()) try (Socket peer = socket.accept()) {
             peer.setSoTimeout(4000);
@@ -276,6 +369,43 @@ final class Endpoint {
                     || island.recordingIndicator() || island.recordingConsentHint()) return false;
             return !recordingNotification(c);
         }
+        // The same as if the phone's recognizer had written it down.
+        if (test.startsWith("heard-")) {
+            if (!s.active || s.work == null || s.running()) return false;
+            s.typing = false;
+            s.listening = true;
+            s.heard(test.equals("heard-close") ? "Close Chrome" : "Open Chrome");
+            return s.running();
+        }
+        if (test.startsWith("sound")) {
+            java.io.File f = new java.io.File("/data/local/tmp/said.pcm");
+            sound = test.equals("sound") ? f : null;
+            return sound == null || f.canRead();
+        }
+        if (test.equals("plan-why")) { told = "active=" + s.active + " running=" + s.running() + " work=" + (s.work != null) + " listening=" + s.listening + " typing=" + s.typing + " words=" + s.words + " speech=" + Voice.available(c) + " front=" + Hands.handle(new JSONObject().put("op","front"),() -> false); return false; }
+        // Through the phone's real browser, with a pretend service behind it.
+        if (test.equals("sign-rules")) { SignInTest.tokens(); return true; }
+        if (test.startsWith("sign-")) {
+            if (s.screen == null) return false;
+            if (server != null) server.close();
+            server = new ServerSocket(0,8,InetAddress.getByName("127.0.0.1"));
+            ServerSocket socket = server;
+            mode = test;
+            told = "";
+            calls = 0;
+            new Thread(() -> plan(socket)).start();
+            return find(s.screen.getWindow().getDecorView(),test.equals("sign-router") ? "Continue with OpenRouter" : "Continue with ChatGPT").performClick();
+        }
+        if (test.equals("signed-plan")) return !s.signing() && new Vault(c).ai() == Ai.CHATGPT && told.equals("page token ") && new Vault(c).models(Ai.CHATGPT,"").toString().equals("[big, quick]");
+        if (test.equals("signed-router")) return !s.signing() && new Vault(c).ai() == Ai.OPENROUTER && told.contains("router") && told.contains("revoked");
+        if (test.equals("signed-not")) return !s.signing() && new Vault(c).ai() == null && told.contains("page");
+        if (test.equals("plan-ask")) {
+            if (!s.active || s.running() || s.work == null || !Check.fixture()) return false;
+            s.submit("Please find the star control on this screen and switch it on for me",false);
+            return true;
+        }
+        if (test.equals("plan-check")) return !s.running() && s.reply.contains("Finished") && told.equals("page token renewed refused renewed ") && calls > 1;
+        if (test.equals("forget")) { s.end(); new Vault(c).save(Ai.OPENAI,""); return new Vault(c).ai() == null; }
         // The key itself tells whose it is, whatever was chosen on the page.
         if (test.startsWith("save-")) {
             if (s.screen == null) return false;

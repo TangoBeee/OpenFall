@@ -74,8 +74,10 @@ Offline commands use exact matches: “open settings”, “go home”, “go ba
 “show recent apps”, “show notifications”, “open alarms”, “set an alarm for 7:30”,
 “dial ...” or “share ...”. Dialing and sharing ask first and open Android’s
 dialer or chooser so you finish the call or send yourself. For general multi-step
-tasks across apps, choose OpenRouter, OpenAI, Anthropic or Gemini in Setup
-and paste a key of your own. It is tried once, and a pasted key also tells which service it belongs to. Requests, control text and
+tasks across apps, sign in with ChatGPT or OpenRouter in
+Setup, or paste a key of your own from OpenRouter, OpenAI, Anthropic or Gemini. The
+sign-in happens in your browser, so Openfall never sees a password; with ChatGPT it
+counts towards your plan's limits, and **Sign out** ends it. A pasted key is tried once, and a pasted key also tells which service it belongs to. Requests, control text and
 — only when controls are insufficient on Android 14+ and never for a secure or
 blocked window — a separate window image can then go to that provider and incur
 charges. Android Keystore protects the saved key, which stays out of backups.
@@ -135,8 +137,10 @@ builds, runs the checks, and restores settings and removes both APKs on exit.
 Setup is needed once. After it, everything happens on a small black island over
 whatever app is open:
 
-- Tap: microphone on or off. It keeps listening in every app until you pause it.
-- Hold or swipe down: type instead.
+- Tap: type what you want.
+- Hold: the settings of Openfall.
+- The small wave on it: microphone on or off. It keeps listening in every app until
+  you pause it.
 - Swipe up: end the session. A small dot stays at the edge, tap it to start again
   (Settings can hide it).
 - While it works, the island shows the present step and a stop button.
@@ -146,6 +150,10 @@ off. The same start is on the Quick Settings tile, the shortcut under the launch
 icon and the assistant gesture. In full-screen apps the island shrinks to the dot,
 over protected windows it goes away, and it pauses while the phone is locked.
 
-Speech is recognised on the phone only. Without on-device recognition, type.
+Speech is recognised on the phone only. If its speech files are missing, Android is
+asked to get them. Without on-device recognition, type.
+
+Plain commands such as “open Chrome” and “close Chrome” need no AI. Closing pushes the
+app out of the recent apps, as a finger would.
 Say “stop” to stop, or add a detail during a task. Stop and spoken yes/no use
 English. Recognition quality and languages depend on the phone.

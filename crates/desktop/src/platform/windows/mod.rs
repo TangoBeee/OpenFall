@@ -43,6 +43,7 @@ extern "system" {
     fn IsIconic(hwnd: isize) -> i32;
     fn ShowWindowAsync(hwnd: isize, how: i32) -> i32;
     fn GetWindow(hwnd: isize, which: u32) -> isize;
+    fn GetWindowLongPtrW(hwnd: isize, which: i32) -> isize;
     fn GetLastActivePopup(hwnd: isize) -> isize;
     fn GetShellWindow() -> isize;
     fn GetWindowTextLengthW(hwnd: isize) -> i32;
@@ -238,10 +239,19 @@ pub(crate) fn bring(window: isize) {
 pub(crate) fn give_back() {
     // The task that starts now may put what it opens in front, also of a window of the administrator.
     unsafe { AllowSetForegroundWindow(u32::MAX) };
-    let Some(w) = tree::windows(false).into_iter().next() else { return };
+    let other = tree::windows(false).into_iter().next().map_or(0, |w| w.hwnd);
+    // Our own settings are a window like any other, and may be the one that was in front. The island and what hangs
+    // from it are not: they have no place among the windows of the taskbar.
+    let (me, mut w) = (std::process::id(), unsafe { GetWindow(GetForegroundWindow(), 0) }); // GW_HWNDFIRST
+    while w != 0 && w != other {
+        if unsafe { IsWindowVisible(w) != 0 && IsIconic(w) == 0 && GetWindowLongPtrW(w, -20) & 0x80 == 0 } && owner(w) == me { break; } // GWL_EXSTYLE, WS_EX_TOOLWINDOW
+        w = unsafe { GetWindow(w, 2) }; // GW_HWNDNEXT
+    }
+    let w = if w == 0 { other } else { w };
+    if w == 0 { return; }
     unsafe {
-        let top = GetLastActivePopup(w.hwnd);
-        bring(if top == 0 { w.hwnd } else { top });
+        let top = GetLastActivePopup(w);
+        bring(if top == 0 { w } else { top });
     }
 }
 pub fn doctor() -> Result<String> {

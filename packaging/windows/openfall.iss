@@ -8,6 +8,11 @@ UninstallDisplayIcon={app}\openfall.ico
 SetupIconFile=openfall.ico
 CloseApplications=force
 RestartApplications=no
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+DisableReadyPage=yes
+DisableFinishedPage=yes
+WizardStyle=modern
 
 [Files]
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
@@ -29,6 +34,17 @@ begin
   { The old one closes itself first. }
   if Relaunch then Sleep(2000);
   Result := True;
+end;
+{ A program that runs cannot be replaced. Its name alone is closed, never what it has opened for the person. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  if FileExists(ExpandConstant('{app}\openfall.exe')) then begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im openfall.exe /im openfall-runner.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Sleep(500);
+  end;
+  Result := '';
 end;
 
 [Icons]

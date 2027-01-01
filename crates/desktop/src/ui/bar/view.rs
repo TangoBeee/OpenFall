@@ -68,10 +68,7 @@ impl eframe::App for Bar {
         if self.edit.as_ref().is_some_and(|(until,_)| *until <= Instant::now()) { self.edit = None; }
         let show_signal = crate::providers::config_dir()
             .is_some_and(|d| crate::ui::shortcut::take_show_signal(&d, &mut self.show_seen));
-        if show_signal && self.request.is_none() {
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-        }
+        if show_signal && self.request.is_none() { self.come_back(ctx); }
         let signal = crate::providers::config_dir()
             .is_some_and(|d| crate::ui::shortcut::take_summon_signal(&d, &mut self.summon_seen));
         let pending = std::mem::take(&mut self.pending_summon);
@@ -84,6 +81,7 @@ impl eframe::App for Bar {
             self.on_summon(ctx);
         }
         self.poll_later(ctx);
+        self.tend_cursor(ctx);
         if let Some(wait) = crate::ui::later::next_poll_wait(
             self.automatic,
             &self.waiting_tasks,
@@ -97,7 +95,8 @@ impl eframe::App for Bar {
             self.monitor(ctx, None);
             if let Some(nest) = self.nest(ctx) {
                 self.flight = Some((None, in_sight(ctx, nest, flight::Flight::arrive(nest))));
-            }
+                self.bring_cursor(ctx, true);
+            } else { self.bring_cursor(ctx, false); }
         }
         self.island.waiting = self.show_flight(ctx);
         egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(place::EDGE)).show(ctx, |ui| {
@@ -125,12 +124,33 @@ impl Bar {
     fn nest(&self, ctx: &egui::Context) -> Option<egui::Pos2> {
         if self.request.is_some() || self.updating || self.screen_locked || !own_window() || place::still()
             || std::env::var_os("OPENFALL_SHOWN").is_some() || ctx.input(|i| i.viewport().minimized == Some(true)) { return None; }
+        self.middle()
+    }
+    pub(super) fn middle(&self) -> Option<egui::Pos2> {
         let size = self.fitted.map_or(egui::vec2(island::WIDE, island::HIGH) + egui::Vec2::splat(2. * place::EDGE), |(size, _)| size);
         let at = self.hook?.at(size);
         Some(at + egui::vec2(size.x / 2., place::EDGE + island::HIGH / 2.))
     }
+    /// Out of sight, with its pointer. The shortcut and the small bird beside the clock bring it back.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn go_away(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        self.away = true;
+        if self.procs.is_empty() && self.live.is_none() { self.cursor_goes(ctx); }
+    }
+    pub(super) fn come_back(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        (self.typing, self.had_keyboard, self.focus_input) = (true, false, true);
+        self.is_back(ctx);
+    }
+    pub(super) fn is_back(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.away) && !self.cursor.alive() { self.bring_cursor(ctx, true); }
+    }
 
-    fn quit(&mut self, ctx: &egui::Context) {
+    pub(super) fn quit(&mut self, ctx: &egui::Context) {
+        self.cursor_goes(ctx);
+        tray::gone();
         let Some(nest) = self.nest(ctx) else { ctx.send_viewport_cmd(ViewportCommand::Close); return };
         let start = Instant::now();
         let width = self.island.now(ctx.input(|i| i.time)).max(island::HIGH);
@@ -424,7 +444,7 @@ impl Bar {
         }
     }
 
-    fn press_knob(&mut self, knob: island::Knob, ctx: &egui::Context) {
+    pub(super) fn press_knob(&mut self, knob: island::Knob, ctx: &egui::Context) {
         if self.dictation.is_some() { self.finish_typing(); return; }
         match knob {
             island::Knob::Stop => { let cmds = self.tasks.stop_all(); self.apply_cmds(cmds); }
@@ -435,7 +455,7 @@ impl Bar {
             // Only on-device listening can check a speaker before forwarding the request.
             island::Knob::Mic if self.use_live_voice() => {
                 let can_offer = !self.automatic && self.inside();
-                match Live::start(&self.provider, &self.model, self.automatic, can_offer, ctx) {
+                match Live::start(&self.provider, &self.model, self.automatic, can_offer, self.cursor.clone(), ctx) {
                     Ok(live) => { self.live = Some(live); self.typing = false; self.result = "Starting…".into(); }
                     Err(_) => self.result = "Could not start live voice.".into(),
                 }
@@ -636,7 +656,7 @@ impl Bar {
         #[cfg(windows)]
         if !recording && ui.button("Hide Openfall").clicked() {
             self.expanded = false;
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            self.go_away(&ctx);
         }
         ui.separator();
         if self.live.is_none() {
@@ -665,29 +685,7 @@ fn picture(jpeg: &[u8]) -> Option<egui::ColorImage> {
 }
 
 impl Bar {
-    pub(super) fn preview_look(&self) {
-        if !self.procs.is_empty() || self.live.is_some() || !self.tasks.running.is_empty() {
-            return;
-        }
-        let ev = self.look.event(true).to_string();
-        thread::spawn(move || {
-            let Ok(exe) = std::env::current_exe() else { return };
-            let mut cmd = Command::new(exe);
-            cmd.arg("--overlay").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            if let Ok(mut child) = cmd.spawn() {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = writeln!(stdin, "{ev}");
-                    let _ = stdin.flush();
-                }
-                let _ = child.wait();
-            }
-        });
-    }
+    pub(super) fn preview_look(&self) { self.cursor.say(&self.look.event(true).to_string()); }
 
     pub(super) fn waiting(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();

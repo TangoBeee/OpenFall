@@ -13,7 +13,7 @@ use windows::Win32::{
     UI::{
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
-            GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos, UpdateLayeredWindow, GWL_EXSTYLE, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos, UpdateLayeredWindow, GWL_EXSTYLE, STYLESTRUCT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
             SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, ULW_ALPHA, WM_STYLECHANGING, WS_EX_LAYERED,
         },
     },
@@ -61,10 +61,13 @@ fn info(wide: usize, high: usize) -> BITMAPINFO {
     }
 }
 
+/// See-through, and no app of its own: neither in the taskbar nor among the windows that Alt and Tab show.
+fn floating(style: u32) -> u32 { (style | WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0 }
+
 /// Without this the style is lost whenever the window library writes its own, and with it the picture.
 unsafe extern "system" fn stays_layered(window: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
     if msg == WM_STYLECHANGING && w.0 as i32 == GWL_EXSTYLE.0 {
-        if let Some(style) = unsafe { (l.0 as *mut STYLESTRUCT).as_mut() } { style.styleNew |= WS_EX_LAYERED.0; }
+        if let Some(style) = unsafe { (l.0 as *mut STYLESTRUCT).as_mut() } { style.styleNew = floating(style.styleNew); }
     }
     unsafe { DefSubclassProc(window, msg, w, l) }
 }
@@ -84,6 +87,8 @@ struct Pane {
     place: [i32; 4],
     moved: bool,
     shown: bool,
+    /// Put away by the person. Without a button in the taskbar there is nothing to be minimized to.
+    away: bool,
     board: Option<Board>,
     tiles: paper::Tiles,
     last: Option<(Vec<egui::ClippedPrimitive>, u64, [i32; 4])>,
@@ -96,12 +101,12 @@ impl Pane {
         let first = builder.clone().with_visible(false).with_transparent(false);
         let window = egui_winit::create_window(ctx, events, &first).map_err(|e| e.to_string())?;
         let state = egui_winit::State::new(ctx.clone(), id, events, Some(window.scale_factor() as f32), events.system_theme(), Some(8192));
-        let mut pane = Self { window, state, info: ViewportInfo::default(), parent, clear, ghost: builder.mouse_passthrough == Some(true) && id != ViewportId::from_hash_of(super::FLIGHT), builder, place: [0; 4], moved: false, shown: false, board: None, tiles: Default::default(), last: None };
+        let mut pane = Self { window, state, info: ViewportInfo::default(), parent, clear, ghost: builder.mouse_passthrough == Some(true) && id != ViewportId::from_hash_of(super::FLIGHT), builder, place: [0; 4], moved: false, shown: false, away: false, board: None, tiles: Default::default(), last: None };
         if clear {
             let h = pane.hwnd();
             unsafe {
                 let _ = SetWindowSubclass(h, Some(stays_layered), 1, 0);
-                SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) | WS_EX_LAYERED.0 as isize);
+                SetWindowLongPtrW(h, GWL_EXSTYLE, floating(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32) as isize);
             }
             pane.place = pane.real();
         }
@@ -122,6 +127,7 @@ impl Pane {
         egui_winit::update_viewport_info(&mut self.info, ctx, &self.window, false);
         let mut raw = self.state.take_egui_input(&self.window);
         if self.clear {
+            self.info.minimized = Some(self.away);
             // The person may have moved it.
             if !self.moved && !self.ghost && self.info.minimized != Some(true) { self.place = self.real(); }
             let k = self.scale(ctx);
@@ -143,6 +149,7 @@ impl Pane {
                 ViewportCommand::OuterPosition(p) if self.clear => (to[0], to[1]) = ((p.x * k).round() as i32, (p.y * k).round() as i32),
                 ViewportCommand::InnerSize(s) if self.clear => (to[2], to[3]) = ((s.x * k).round().max(1.) as i32, (s.y * k).round().max(1.) as i32),
                 ViewportCommand::Transparent(_) => {}
+                ViewportCommand::Minimized(away) if self.clear => if self.away != away { self.away = away; self.window.set_visible(!away); },
                 c => rest.push(c),
             }
         }

@@ -1,12 +1,13 @@
-//! Windows and Linux overlay: the same picture as the macOS helper. A ghost
-//! cursor flies to each target, a ring marks it, a caption says what is about
-//! to happen, and a card lists the steps with their verified marks. The window
-//! is transparent, click-through, never takes focus and (on Windows) is
+//! Windows and Linux overlay: the same picture as the macOS helper. Openfall's
+//! own pointer (`pointer.rs`) flies to each place and is pressed there. Drawings
+//! the person asked for are here too, and without the bar a card with the steps.
+//! The window is transparent, click-through, never takes focus and (on Windows) is
 //! excluded from screen capture so models never see it.
 //!
 //! Reads the JSON-lines protocol from `show.rs` on stdin; prints `stop` when
 //! the person presses Escape twice (Windows and Linux X11; elsewhere use the bar's Stop).
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, ViewportCommand};
+use super::pointer::{Glow, Mood, Pointer, Tint};
 use serde_json::Value;
 use std::{
     io::{self, BufRead},
@@ -45,17 +46,20 @@ struct Overlay {
     look: crate::ui::look::Look,
     status: String,
     steps: Vec<Step>,
-    caption: String,
-    worker: Option<(String,Color32)>,
-    target: Option<Rect>,
+    /// The bar has started it and keeps it: the pointer is always there.
+    persistent: bool,
+    born: Instant,
+    hand: Pointer,
+    /// While several work at once each has a pointer of its own.
+    workers: Vec<(String, Pointer)>,
+    glow: Option<Glow>,
+    /// Something the person is shown, with its words and until when.
+    mark: Option<(Rect, String, Instant)>,
+    /// Where it rests before it has worked, where it comes from, and when.
+    home: Option<(Pos2, Option<(Pos2, Instant)>)>,
+    /// A task is at work.
+    active: bool,
     sketches: Vec<Value>,
-    locating: bool,
-    /// Live control moves the pointer, many times a second: how long the way to the next place takes,
-    /// and whether a button is down.
-    live: Option<(Duration, bool)>,
-    from: Pos2,
-    to: Pos2,
-    moved: Instant,
     last: Instant,
     closing: Option<Instant>,
     display: Option<Rect>,
@@ -64,9 +68,6 @@ struct Overlay {
     placed: Instant,
     badges: Vec<[f64; 4]>,
     numbered: Instant,
-    reduce_motion: bool,
-    base_flight: Duration,
-    flight: Duration,
     esc: (bool, Option<Instant>),
     /// The window an app under Wayland told of, and where on the screen it begins.
     #[cfg(target_os = "linux")]
@@ -132,24 +133,24 @@ fn system_reduce_motion() -> bool {
 
 impl Overlay {
     #[cfg(test)]
-    fn new(rx: mpsc::Receiver<Option<Value>>, flight: Duration) -> Self {
-        Self::with_look(rx, flight, crate::ui::look::Look::default())
-    }
-    fn with_look(rx: mpsc::Receiver<Option<Value>>, flight: Duration, look: crate::ui::look::Look) -> Self {
+    fn new(rx: mpsc::Receiver<Option<Value>>) -> Self { Self::with_look(rx, false, crate::ui::look::Look::default()) }
+    fn with_look(rx: mpsc::Receiver<Option<Value>>, persistent: bool, look: crate::ui::look::Look) -> Self {
+        let mut hand = Pointer::new(Tint::of(look.color));
+        (hand.speed, hand.still) = (look.speed.factor(), system_reduce_motion());
         Overlay {
             rx,
             look,
             status: String::new(),
             steps: vec![],
-            caption: String::new(),
-            worker: None,
-            target: None,
+            persistent,
+            born: Instant::now(),
+            hand,
+            workers: vec![],
+            glow: None,
+            mark: None,
+            home: None,
+            active: false,
             sketches: vec![],
-            locating: false,
-            live: None,
-            from: pos2(200., 200.),
-            to: pos2(200., 200.),
-            moved: Instant::now(),
             last: Instant::now(),
             closing: None,
             display: None,
@@ -158,9 +159,6 @@ impl Overlay {
             placed: Instant::now(),
             badges: vec![],
             numbered: Instant::now(),
-            reduce_motion: system_reduce_motion(),
-            base_flight: flight,
-            flight,
             esc: (false, None),
             #[cfg(target_os = "linux")]
             stands: None,
@@ -170,14 +168,37 @@ impl Overlay {
             hidden: false,
         }
     }
+    fn now(&self) -> f64 { self.born.elapsed().as_secs_f64() }
     fn accent(&self) -> Color32 {
-        if let Some((_,c)) = &self.worker { return *c; }
         let [r, g, b] = self.look.color.rgb();
         Color32::from_rgb(r, g, b)
     }
     fn accent_ink(&self) -> Color32 {
         let [r, g, b] = self.look.color.ink_rgb();
         Color32::from_rgb(r, g, b)
+    }
+    /// A place in points of this window, from one on the whole desktop.
+    fn here(&self, x: f64, y: f64) -> Option<Pos2> { local([x - 0.5, y - 0.5, 1., 1.], self.display, self.scale).map(|r| r.center()) }
+    fn middle(&self, rect: &Value) -> Option<Pos2> {
+        let [x, y, w, h] = serde_json::from_value::<[f64; 4]>(rect.clone()).ok()?;
+        self.here(x + w / 2., y + h / 2.)
+    }
+    fn pair(&self, v: &Value) -> Option<Pos2> { self.here(v[0].as_f64()?, v[1].as_f64()?) }
+    /// The pointers of the jobs at work, each in its colour and with its name.
+    fn roster(&mut self, jobs: &Value) {
+        let now = self.now();
+        let jobs: Vec<(String, String, [u8; 3])> = jobs.as_array().into_iter().flatten()
+            .filter_map(|j| Some((j["id"].as_str()?.to_owned(), j["label"].as_str()?.to_owned(), serde_json::from_value(j["rgb"].clone()).ok()?))).collect();
+        self.workers.retain(|(id, _)| jobs.iter().any(|j| j.0 == *id));
+        let from = self.hand.where_at(now).unwrap_or(pos2(200., 200.));
+        for (i, (id, label, rgb)) in jobs.into_iter().enumerate() {
+            if self.workers.iter().any(|w| w.0 == id) { continue; }
+            let mut p = Pointer::new(Tint::one(rgb));
+            (p.speed, p.still, p.name) = (self.hand.speed, self.hand.still, Some(label));
+            p.place(from + vec2(-60., i as f32 * 36.));
+            p.show(now);
+            self.workers.push((id, p));
+        }
     }
     fn apply(&mut self, ctx: &egui::Context, #[allow(unused_mut)] mut v: Value) {
         self.last = Instant::now();
@@ -192,21 +213,22 @@ impl Overlay {
             }
         }
         let ev = v["ev"].as_str().unwrap_or_default();
+        if ev == "workers" { self.roster(&v["jobs"]); return; }
         if ev == "colour" {
-            let task = v["task"].as_str().unwrap_or_default();
-            self.worker = serde_json::from_value::<[u8;3]>(v["rgb"].clone()).ok().filter(|_| !task.is_empty())
-                .map(|[r,g,b]| (task.to_owned(),Color32::from_rgb(r,g,b)));
+            // The bar tells of all of them itself.
+            if self.persistent { return; }
+            if let (Some(name), Ok(rgb)) = (v["task"].as_str().filter(|t| !t.is_empty()), serde_json::from_value::<[u8; 3]>(v["rgb"].clone())) {
+                (self.hand.tint, self.hand.name) = (Tint::one(rgb), Some(name.to_owned()));
+            } else { (self.hand.tint, self.hand.name) = (Tint::of(self.look.color), None); }
             return;
         }
-        let mark = &v["shapes"][0];
-        let locate = ev == "draw" && mark["locate"] == true;
-        if ev == "end" && self.locating { return; }
-        self.locating = locate;
-        let window = serde_json::from_value(if locate { mark["rect"].clone() } else { v["window"].clone() }).ok();
-        let elsewhere = window != self.window;
+        let shown = &v["shapes"][0];
+        let locate = ev == "draw" && shown["locate"] == true;
+        let window: Option<[f64; 4]> = serde_json::from_value(if locate { shown["rect"].clone() } else { v["window"].clone() }).ok();
+        // What the bar says of its own is about no window.
+        let elsewhere = window != self.window && !matches!(ev, "home" | "leave" | "state" | "look" | "rest");
         if elsewhere {
             self.badges.clear();
-            self.target = None;
             if !locate { self.sketches.clear(); }
             self.window = window;
         }
@@ -214,38 +236,61 @@ impl Overlay {
         if ev != "at" || elsewhere || self.display.is_none() {
             self.place(ctx);
         }
+        let now = self.now();
+        // Moments come on the clock that all programs here share.
+        let until = |v: &Value| v.as_f64().map(|t| t - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64());
         let text = v["text"].as_str().unwrap_or_default().to_owned();
+        let mood = v["state"].as_str().and_then(Mood::parse).filter(|_| ev == "state");
+        let starts = matches!(ev, "status" | "step" | "aim" | "click" | "at") || mood.is_some_and(Mood::starts);
+        if starts { self.active = true; }
+        let mut hand = match v["worker"].as_str().and_then(|id| self.workers.iter().position(|w| w.0 == id)) {
+            Some(i) => std::mem::replace(&mut self.workers[i].1, Pointer::new(self.hand.tint)),
+            None => std::mem::replace(&mut self.hand, Pointer::new(Tint::of(self.look.color))),
+        };
+        if matches!(ev, "aim" | "click" | "end") || mood.is_some_and(|m| !m.starts()) { hand.let_go(now); }
+        if matches!(ev, "aim" | "click" | "at") && !hand.placed() {
+            hand.place(self.home.map(|h| h.0).unwrap_or_else(|| ctx.screen_rect().center()));
+        }
         match ev {
-            "at" => {
-                let at = |k: &str| v[k].as_f64().filter(|n| n.is_finite());
-                if let Some(r) = at("x").zip(at("y")).and_then(|(x, y)| local([x - 0.5, y - 0.5, 1., 1.], self.display, self.scale)) {
-                    // There by the time the next of these comes, so that all look like one movement.
-                    let way = self.moved.elapsed().clamp(Duration::from_millis(16), Duration::from_millis(50));
-                    self.from = self.cursor();
-                    self.to = r.center();
-                    self.moved = Instant::now();
-                    self.live = Some((way, v["down"] == true));
-                    self.target = None;
-                    self.caption.clear();
-                }
+            "home" => if let Some(at) = self.pair(&v["at"]) {
+                let from = self.pair(&v["from"]).filter(|_| !hand.still && !hand.placed());
+                self.home = Some((at, from.map(|p| (p, Instant::now() + Duration::from_secs_f64(v["after"].as_f64().unwrap_or(0.).clamp(0., 5.))))));
+                if from.is_none() && !hand.aimed { if hand.placed() { hand.fly(at, None, now); } else { hand.place(at); hand.show(now); } }
+            },
+            "leave" => if let Some(at) = self.pair(&v["to"]) {
+                self.home = None;
+                if hand.seen() && !hand.still { hand.fly(at, Some(0.3), now); }
+                self.closing = Some(Instant::now() + Duration::from_millis(200));
+            },
+            "state" => if let Some(m) = mood {
+                hand.set(m, now);
+                if m == Mood::Idle { self.active = false; }
+            },
+            // An engine that was ended by force could not tell that the work is over.
+            "rest" => {
+                self.active = false;
+                if hand.mood().starts() { hand.set(Mood::Idle, now); }
             }
+            "at" => if let Some(p) = v["x"].as_f64().zip(v["y"].as_f64()).and_then(|(x, y)| self.here(x, y)) {
+                if !matches!(hand.mood(), Mood::Approval | Mood::Asking) { hand.set(Mood::Working, now); }
+                hand.go_along(p, v["down"] == true, now);
+            },
             "badges" => {
                 self.badges = serde_json::from_value(v["rects"].clone()).unwrap_or_default();
                 self.numbered = Instant::now();
             }
-            "status" => self.status = text,
-            "say" | "end" => {
+            "status" => { self.status = text; hand.thinks(now); }
+            "say" => self.status = text,
+            "end" => {
+                self.badges.clear();
+                self.active = false;
+                hand.set(if text.starts_with("Stopped") || text.starts_with("Error") { Mood::Error } else { Mood::Done }, now);
                 self.status = text;
-                if ev == "end" {
-                    self.badges.clear();
-                    self.target = None;
-                    self.live = None;
-                    self.caption.clear();
-                }
             }
             "step" => {
                 let id = v["id"].as_u64().unwrap_or(0);
                 let state = v["state"].as_str().unwrap_or("run").to_owned();
+                if state == "ask" { hand.set(Mood::Approval, now); } else if state == "run" && matches!(hand.mood(), Mood::Approval | Mood::Asking) { hand.set(Mood::Working, now); }
                 match self.steps.iter_mut().find(|s| s.id == id) {
                     Some(s) => {
                         s.text = text;
@@ -259,10 +304,7 @@ impl Overlay {
             }
             "draw" if locate => {
                 if let Some(rect) = window.and_then(|r| local(r, self.display, self.scale)) {
-                    self.target = Some(rect);
-                    self.to = rect.center();
-                    self.from = self.to;
-                    self.caption = mark["text"].as_str().unwrap_or_default().to_string();
+                    self.mark = Some((rect, shown["text"].as_str().unwrap_or_default().to_owned(), Instant::now() + Duration::from_secs(6)));
                 }
             }
             "draw" => {
@@ -272,47 +314,35 @@ impl Overlay {
             }
             "clear" => {
                 self.sketches.clear();
-                self.target = None;
-                self.locating = false;
+                self.mark = None;
             }
             "look" => {
                 self.look = crate::ui::look::Look::from_value(&v);
-                let busy = !self.steps.is_empty() || self.live.is_some() || (!self.status.is_empty() && self.closing.is_none());
-                if v["sample"] == true && !busy {
-                    let area = self.display.map(|r| r.size() / self.scale.max(1.)).unwrap_or(vec2(1280., 800.));
-                    let cx = area.x * 0.5;
-                    let cy = area.y * 0.42;
-                    self.from = pos2((cx - 110.).max(24.), cy + 28.);
-                    self.to = pos2(cx, cy);
-                    self.live = None;
-                    self.moved = Instant::now();
-                    self.flight = Duration::from_secs_f64(self.look.speed.flight_duration(0.35, false));
-                    self.target = Some(Rect::from_center_size(self.to, vec2(44., 44.)));
-                    self.caption = "Openfall".into();
-                    self.closing = Some(Instant::now() + Duration::from_millis(2200));
+                (hand.tint, hand.speed) = (Tint::of(self.look.color), self.look.speed.factor());
+                if v["sample"] == true && !self.active {
+                    let middle = ctx.screen_rect().center();
+                    hand.place(middle - vec2(110., -24.));
+                    hand.show(now);
+                    hand.fly(middle, None, now);
+                    self.mark = Some((Rect::from_center_size(middle, vec2(44., 44.)), "Openfall".into(), Instant::now() + Duration::from_millis(2200)));
+                    if !self.persistent { self.closing = Some(Instant::now() + Duration::from_millis(2200)); }
                 }
             }
-            "aim" => {
-                if let Ok(r) = serde_json::from_value(v["rect"].clone()) {
-                    let Some(rect) = local(r, self.display, self.scale) else { return };
-                    self.from = self.cursor();
-                    self.live = None;
-                    self.to = rect.center();
-                    self.moved = Instant::now();
-                    // Visual cursor speed never delays a flight with a landing time.
-                    if let Some(at) = v["land"].as_f64() {
-                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-                        let base = (at - now).clamp(0.05, 2.);
-                        self.flight = Duration::from_secs_f64(self.look.speed.flight_duration(base, true));
-                    } else {
-                        self.flight = Duration::from_secs_f64(self.look.speed.flight_duration(self.base_flight.as_secs_f64(), false));
-                    }
-                    self.target = Some(rect);
-                    self.caption = text;
-                }
-            }
+            "aim" => if let Some(p) = self.middle(&v["rect"]) {
+                self.mark = None;
+                hand.set(Mood::Working, now);
+                hand.fly(p, until(&v["land"]), now);
+                hand.aimed = true;
+            },
+            "click" => if let Some(p) = self.middle(&v["rect"]).or_else(|| self.pair(&v["at"])) {
+                self.mark = None;
+                hand.set(Mood::Working, now);
+                let down = now + until(&v["down"]).unwrap_or(0.05);
+                hand.click(p, down, now + until(&v["up"]).unwrap_or(0.12), now);
+            },
             _ => {}
         }
+        match v["worker"].as_str().and_then(|id| self.workers.iter().position(|w| w.0 == id)) { Some(i) => self.workers[i].1 = hand, None => self.hand = hand }
     }
     fn place(&mut self, ctx: &egui::Context) {
         let scale = ctx.pixels_per_point();
@@ -328,34 +358,16 @@ impl Overlay {
             if let Some(old) = self.display {
                 let shift = old.min - display.unwrap_or(old).min;
                 let project = |p: Pos2| (p * self.scale + shift) / scale;
-                self.from = project(self.from);
-                self.to = project(self.to);
-                self.target = self.target.map(|r| Rect::from_min_max(project(r.min), project(r.max)));
+                self.hand.shift(project);
+                for (_, p) in &mut self.workers { p.shift(project); }
+                self.mark = self.mark.take().map(|(r, text, until)| (Rect::from_min_max(project(r.min), project(r.max)), text, until));
+                self.home = self.home.map(|(at, from)| (project(at), from.map(|(p, t)| (project(p), t))));
             }
             self.display = display;
             self.scale = scale;
         }
     }
-    /// How long the pointer is on its way.
-    fn way(&self) -> Duration { self.live.map_or(self.flight, |l| l.0) }
-    fn cursor(&self) -> Pos2 {
-        let t = if self.reduce_motion || self.way().is_zero() {
-            1.
-        } else {
-            (self.moved.elapsed().as_secs_f32() / self.way().as_secs_f32()).min(1.)
-        };
-        let e = if self.live.is_some() { t } else { 1. - (1. - t).powi(3) };
-        self.from + (self.to - self.from) * e
-    }
-    /// Does live control hold a button? It says so again and again: when that ends, nothing is held.
-    fn pressed(&self) -> bool { self.live.is_some_and(|l| l.1) && self.moved.elapsed() < Duration::from_millis(800) }
-    fn alpha(&self) -> f32 {
-        match self.closing {
-            Some(at) => 1. - (at.elapsed().as_secs_f32() / 0.6).min(1.),
-            None if self.last.elapsed() > Duration::from_secs(30) => 0.,
-            None => 1.,
-        }
-    }
+    fn alpha(&self) -> f32 { self.closing.map_or(1., |at| 1. - (Instant::now().saturating_duration_since(at).as_secs_f32() / 0.3).min(1.)) }
     fn step_escape(&mut self, down: bool, now: Instant) -> bool {
         let mut triggered = false;
         if down && !self.esc.0 {
@@ -400,47 +412,26 @@ impl Overlay {
     /// Next wake needed for animation or expiry; None when completely still (stdin wakes us).
     fn next_repaint(&self, now: Instant) -> Option<Duration> {
         let mut wake: Option<Duration> = None;
-        let mut need = |d: Duration| {
-            wake = Some(match wake { Some(cur) => cur.min(d), None => d });
-        };
-        if now.saturating_duration_since(self.moved) < self.way() + Duration::from_millis(50) {
-            return Some(Duration::from_millis(16));
+        let mut need = |d: Duration| wake = Some(wake.map_or(d, |w| w.min(d)));
+        let t = now.saturating_duration_since(self.born).as_secs_f64();
+        for p in std::iter::once(&self.hand).filter(|_| self.workers.is_empty()).chain(self.workers.iter().map(|w| &w.1)) {
+            if let Some(s) = p.next(t) { need(Duration::from_secs_f64(s)); }
         }
-        if let Some(at) = self.closing {
-            if now >= at {
-                return Some(Duration::from_millis(16));
-            }
-            need(at.saturating_duration_since(now));
-        }
-        let marks_left = Duration::from_secs(6).checked_sub(now.saturating_duration_since(self.last));
-        if let Some(left) = marks_left {
-            if self.target.is_some() {
-                need(if self.reduce_motion { left } else { Duration::from_millis(120).min(left) });
-            } else if self.live.is_some() {
-                need(left);
-            }
-        }
+        if let Some(at) = self.closing { need(at.saturating_duration_since(now).max(Duration::from_millis(8))); }
+        if let Some((_, Some((_, at)))) = &self.home { need(at.saturating_duration_since(now)); }
+        if let Some((_, _, until)) = &self.mark { need(until.saturating_duration_since(now)); }
         if !self.badges.is_empty() {
-            if let Some(left) = Duration::from_secs(20).checked_sub(now.saturating_duration_since(self.numbered)) {
-                need(left);
-            }
+            if let Some(left) = Duration::from_secs(20).checked_sub(now.saturating_duration_since(self.numbered)) { need(left); }
         }
-        #[cfg(windows)]
-        need(Duration::from_millis(120));
-        #[cfg(target_os = "linux")]
-        if self.x11_esc.is_some() {
-            need(Duration::from_millis(120));
-        }
+        if self.watches_escape() { need(Duration::from_millis(120)); }
         wake
     }
-}
-
-fn arrow(at: Pos2, color: Color32, size: f32) -> Vec<Shape> {
-    let pts = [(0., 0.), (0., 17.), (4.5, 13.), (7.5, 20.), (10., 19.), (7., 12.), (13., 12.)]
-        .iter()
-        .map(|(x, y)| at + vec2(*x, *y) * size)
-        .collect::<Vec<_>>();
-    vec![Shape::convex_polygon(pts, color, Stroke::new(1.5, Color32::WHITE))]
+    /// Escape only stops something that is at work.
+    fn watches_escape(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.x11_esc.is_none() { return false; }
+        self.active || !self.persistent && self.closing.is_none()
+    }
 }
 
 impl eframe::App for Overlay {
@@ -452,7 +443,7 @@ impl eframe::App for Overlay {
         if !self.hidden {
             self.hidden = std::env::var("OPENFALL_OVERLAY_IN_CAPTURES").as_deref() == Ok("1") || exclude_window(TITLE);
         }
-        self.watch_escape();
+        if self.watches_escape() { self.watch_escape(); }
         if self.scale != ctx.pixels_per_point() || self.placed.elapsed() >= Duration::from_secs(3) {
             self.place(ctx);
         }
@@ -460,23 +451,33 @@ impl eframe::App for Overlay {
             match msg {
                 Some(v) => self.apply(ctx, v),
                 None => {
-                    let mut at = Instant::now() + Duration::from_millis(2900);
-                    if self.locating { at = self.last + Duration::from_secs(6); }
-                    if !self.sketches.is_empty() { at = at.max(self.last + Duration::from_secs(30)); }
+                    self.active = false;
+                    let mut at = Instant::now() + Duration::from_millis(if self.persistent { 0 } else { 1300 });
+                    if let Some((_, _, until)) = &self.mark { at = at.max(*until); }
+                    if !self.persistent && !self.sketches.is_empty() { at = at.max(self.last + Duration::from_secs(30)); }
                     if !self.badges.is_empty() { at = at.max(self.numbered + Duration::from_secs(20)); }
                     self.closing.get_or_insert(at);
                 }
             }
         }
-        if self.closing.is_some_and(|at| at.elapsed() > Duration::from_millis(650)) {
+        if self.closing.is_some_and(|at| at.elapsed() > Duration::from_millis(350)) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
-        let a = if self.closing.is_some_and(|at| Instant::now() < at) { 1. } else { self.alpha() };
+        let now = self.now();
+        if let Some((at, Some((from, _)))) = self.home.filter(|h| h.1.is_some_and(|(_, t)| t <= Instant::now())) {
+            self.home = Some((at, None));
+            // A task was quicker.
+            if !self.hand.aimed { self.hand.place(from); self.hand.show(now); self.hand.fly(at, Some(0.45), now); }
+        }
+        if self.mark.as_ref().is_some_and(|m| m.2 <= Instant::now()) {
+            self.mark = None;
+            if let Some((home, _)) = self.home.filter(|_| !self.hand.aimed) { self.hand.fly(home, None, now); }
+        }
+        let a = self.alpha();
         let fade = |c: Color32, k: f32| c.gamma_multiply(a * k);
         let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("overlay"));
         let painter = ctx.layer_painter(layer);
-        let marks = if self.last.elapsed() > Duration::from_secs(6) { 0. } else { 1. };
 
         let accent = self.accent();
         let accent_ink = self.accent_ink();
@@ -485,45 +486,25 @@ impl eframe::App for Overlay {
         for s in &self.sketches {
             paint_sketch(&painter, s, self.display, self.scale, accent, word_size, fade);
         }
-
-        if let Some(rect) = self.target.filter(|_| marks > 0.) {
-            let pulse = 0.5 + 0.5 * (self.moved.elapsed().as_secs_f32() * 4.).sin().abs();
-            painter.rect_stroke(rect.expand(4.), 6., Stroke::new(2.5, fade(accent, 0.6 + 0.4 * pulse)), egui::StrokeKind::Outside);
-            painter.rect_filled(rect.expand(4.), 6., fade(accent, 0.08));
-            let tip = self.cursor();
-            painter.extend(arrow(tip, fade(accent, 1.), 1.));
-            if self.worker.is_none() && !self.caption.is_empty() {
-                let font = FontId::proportional(word_size);
-                let galley = painter.layout_no_wrap(self.caption.chars().take(80).collect(), font, fade(INK, 1.));
-                let size = galley.size() + vec2(18., 10.);
-                let edge = painter.clip_rect().max - size - vec2(4., 4.);
-                let at = pos2((tip.x + 18.).min(edge.x).max(4.), if tip.y + 22. > edge.y { (tip.y - 22. - size.y).max(4.) } else { tip.y + 22. });
-                let pill = Rect::from_min_size(at, size);
-                painter.rect_filled(pill, 10., fade(Color32::from_rgb(28, 26, 24), 0.92));
-                painter.galley(at + vec2(9., 5.), galley, fade(INK, 1.));
-            }
-        } else if self.live.is_some() && marks > 0. {
-            let pressed = if self.look.color == crate::ui::look::Color::Usual { Color32::from_rgb(205, 84, 40) } else { accent.gamma_multiply(0.8) };
-            let (color, size) = if self.pressed() { (pressed, 0.8) } else { (accent, 1.) };
-            painter.extend(arrow(self.cursor(), fade(color, 1.), size));
+        if let Some((rect, text, _)) = &self.mark {
+            painter.rect_stroke(rect.expand(5.), 5., Stroke::new(7., fade(Color32::BLACK, 0.5)), egui::StrokeKind::Middle);
+            painter.rect_stroke(rect.expand(5.), 5., Stroke::new(4., fade(accent, 1.)), egui::StrokeKind::Middle);
+            let high = word_size + 22.;
+            let y = if rect.top() - high - 5. > 4. { rect.top() - high - 5. } else { rect.bottom() + 13. };
+            paint_label(&painter, pos2(rect.left(), y), text, accent, word_size, fade);
         }
-
-        if let Some((name,c)) = self.worker.as_ref().filter(|_| marks > 0. && (self.target.is_some() || self.live.is_some())) {
-            let text = painter.layout_no_wrap(name.clone(),FontId::proportional(14.),fade(*c,1.));
-            let size = text.size() + vec2(16.,8.);
-            let tip = self.cursor();
-            let edge = painter.clip_rect().max-size;
-            let at = pos2((tip.x+19.).min(edge.x).max(0.),(tip.y+19.).min(edge.y).max(0.));
-            painter.rect_filled(Rect::from_min_size(at,size),7.,fade(Color32::from_gray(24),0.96));
-            painter.galley(at+vec2(8.,4.),text,fade(*c,1.));
-        }
+        let glow = self.glow.get_or_insert_with(|| Glow::new(ctx));
+        self.hand.tick(now);
+        for (_, p) in &mut self.workers { p.tick(now); }
+        if self.workers.is_empty() { self.hand.draw(&painter, glow, now, a); }
+        for (_, p) in &self.workers { p.draw(&painter, glow, now, a); }
         // The step card, top right.
         let screen = ctx.screen_rect();
         let w = 300.;
         let rows = self.steps.len() as f32;
         let card = Rect::from_min_size(pos2(screen.right() - w - 18., 18.), vec2(w, 64. + rows * 20.));
         // A task of the island shows its steps there.
-        let island = std::env::var_os("OPENFALL_RUNNER_PID").is_some();
+        let island = self.persistent || std::env::var_os("OPENFALL_RUNNER_PID").is_some();
         if !island && a > 0. && (!self.status.is_empty() || !self.steps.is_empty()) {
             painter.rect_filled(card, 12., fade(Color32::from_rgb(24, 23, 21), 0.9));
             painter.rect_stroke(card, 12., Stroke::new(1., fade(Color32::from_gray(80), 1.)), egui::StrokeKind::Inside);
@@ -586,7 +567,7 @@ fn leave_alone(cc: &eframe::CreationContext<'_>) {
 
 pub fn run() -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
-    let pace = if crate::platform::rhythm::slow() { 450 } else { 120 };
+    let persistent = std::env::args().any(|a| a == "--persistent");
     let viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
         .with_decorations(false)
@@ -617,7 +598,7 @@ pub fn run() -> Result<(), String> {
                 let _ = tx.send(None);
                 ctx.request_repaint();
             });
-            Ok(Box::new(Overlay::with_look(rx, Duration::from_millis(pace.max(120)), crate::ui::look::Look::load())))
+            Ok(Box::new(Overlay::with_look(rx, persistent, crate::ui::look::Look::load())))
         }),
     )
 }
@@ -840,38 +821,33 @@ fn staggered_displays() {
 }
 
 #[test]
-fn live_control_moves_the_pointer_itself() {
-    let mut o = Overlay::new(mpsc::channel().1, Duration::from_millis(400));
-    (o.display, o.scale, o.reduce_motion) = (Some(Rect::from_min_size(pos2(100., 0.), vec2(1000., 800.))), 2., false);
+fn the_pointer_goes_where_it_is_told_without_a_ring() {
+    let mut o = Overlay::new(mpsc::channel().1);
+    (o.display, o.scale, o.hand.still) = (Some(Rect::from_min_size(pos2(100., 0.), vec2(1000., 800.))), 2., true);
     let ctx = egui::Context::default();
-    let near = |a: Pos2, b: Pos2| (a - b).length() < 0.6;
-    let tell = |o: &mut Overlay, x: f64, down: bool| o.apply(&ctx, serde_json::json!({"ev":"at","x":x,"y":200.,"down":down}));
-    tell(&mut o, 300., true);
-    assert!(o.pressed() && o.target.is_none(), "no ring around a place that changes all the time");
-    std::thread::sleep(Duration::from_millis(60));
-    assert!(near(o.cursor(), pos2(100., 100.)), "there within the time of the next one: {:?}", o.cursor());
-    // The next one starts from there, and a button that is up looks so.
-    tell(&mut o, 500., false);
-    assert!(!o.pressed() && o.cursor().x < 199.);
-    std::thread::sleep(Duration::from_millis(60));
-    assert!(near(o.cursor(), pos2(200., 100.)));
-    // What is not told any more is not held any more.
-    tell(&mut o, 500., true);
-    o.moved -= Duration::from_millis(900);
-    assert!(!o.pressed());
-    // An ordinary step takes its own time again, from where the pointer is.
-    tell(&mut o, 500., true);
-    std::thread::sleep(Duration::from_millis(60));
     o.apply(&ctx, serde_json::json!({"ev":"aim","rect":[800.,600.,40.,20.],"text":"Click Save"}));
-    assert!(o.live.is_none() && o.target.is_some() && !o.pressed() && o.way() == Duration::from_millis(400));
-    tell(&mut o, 500., true);
+    assert!(o.active && o.mark.is_none() && o.hand.mood() == Mood::Working);
+    // No screen is known here, so the place is counted from what the window was given.
+    assert!(o.hand.where_at(o.now()).is_some());
     o.apply(&ctx, serde_json::json!({"ev":"end","text":"Score 12"}));
-    assert!(o.live.is_none() && !o.pressed());
+    assert!(!o.active && o.hand.mood() == Mood::Done);
+}
+
+#[test]
+fn each_job_at_once_has_a_pointer_of_its_own() {
+    let mut o = Overlay::with_look(mpsc::channel().1, true, Default::default());
+    let ctx = egui::Context::default();
+    o.apply(&ctx, serde_json::json!({"ev":"workers","jobs":[{"id":"a","label":"Notes","rgb":[255,0,0]},{"id":"b","label":"Mail","rgb":[0,0,255]}]}));
+    assert_eq!(o.workers.len(), 2);
+    o.apply(&ctx, serde_json::json!({"ev":"state","state":"thinking","worker":"b"}));
+    assert!(o.workers[1].1.mood() == Mood::Thinking && o.workers[0].1.mood() == Mood::Idle && o.hand.mood() == Mood::Idle);
+    o.apply(&ctx, serde_json::json!({"ev":"workers","jobs":[]}));
+    assert!(o.workers.is_empty());
 }
 
 #[test]
 fn draw_clear_and_colors_work_on_non_mac_overlay() {
-    let mut o = Overlay::new(mpsc::channel().1, Duration::from_millis(120));
+    let mut o = Overlay::new(mpsc::channel().1);
     (o.display, o.scale) = (Some(Rect::from_min_size(pos2(0., 0.), vec2(1280., 800.))), 1.);
     let ctx = egui::Context::default();
     o.apply(&ctx, serde_json::json!({"ev":"draw","window":[0.,0.,800.,600.],"shapes":[
@@ -900,47 +876,13 @@ fn draw_clear_and_colors_work_on_non_mac_overlay() {
 
 #[test]
 fn idle_overlay_stops_repainting() {
-    let mut o = Overlay::new(mpsc::channel().1, Duration::from_millis(120));
-    let now = Instant::now();
-    // Moving right after creation: 60 fps.
-    assert_eq!(o.next_repaint(now), Some(Duration::from_millis(16)));
-    // Settled and nothing active: no periodic repaint (except Windows escape check).
-    let settled = now + Duration::from_secs(10);
-    #[cfg(not(windows))]
-    assert_eq!(o.next_repaint(settled), None);
-    // Scheduled close in the future waits until fade starts rather than spinning at 60 fps.
-    o.closing = Some(settled + Duration::from_secs(5));
-    #[cfg(not(windows))]
-    assert_eq!(o.next_repaint(settled), Some(Duration::from_secs(5)));
-    // Once fade starts, animates at 60 fps.
-    assert_eq!(o.next_repaint(settled + Duration::from_secs(5)), Some(Duration::from_millis(16)));
-}
-
-#[test]
-fn calm_speed_never_delays_aim_with_landing_time() {
-    let mut o = Overlay::with_look(
-        mpsc::channel().1,
-        Duration::from_millis(300),
-        crate::ui::look::Look { color: crate::ui::look::Color::Usual, size: crate::ui::look::WordSize::Usual, speed: crate::ui::look::CursorSpeed::Calm },
-    );
-    (o.display, o.scale) = (Some(Rect::from_min_size(pos2(0., 0.), vec2(1280., 800.))), 1.);
-    let ctx = egui::Context::default();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-    o.apply(&ctx, serde_json::json!({"ev":"aim","rect":[100.,100.,40.,20.],"text":"Click","land":now + 0.25}));
-    assert!(o.way() <= Duration::from_millis(260), "calm must not exceed landing time: {:?}", o.way());
-    // Without a landing time, calm slows the flight.
-    o.apply(&ctx, serde_json::json!({"ev":"aim","rect":[200.,200.,40.,20.],"text":"Point"}));
-    assert!(o.way() > Duration::from_millis(450), "calm slows flights without landing time: {:?}", o.way());
-    // Fast arrives earlier than the landing time.
-    o.look.speed = crate::ui::look::CursorSpeed::Fast;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-    o.apply(&ctx, serde_json::json!({"ev":"aim","rect":[300.,300.,40.,20.],"text":"Click","land":now + 0.40}));
-    assert!(o.way() < Duration::from_millis(250), "fast may arrive earlier: {:?}", o.way());
+    let o = Overlay::with_look(mpsc::channel().1, true, Default::default());
+    assert_eq!(o.next_repaint(Instant::now() + Duration::from_secs(10)), None);
 }
 
 #[test]
 fn double_escape_triggers_only_on_two_quick_presses() {
-    let mut o = Overlay::new(mpsc::channel().1, Duration::from_millis(120));
+    let mut o = Overlay::new(mpsc::channel().1);
     let t0 = Instant::now();
     // Holding Escape down counts as one press, never two.
     assert!(!o.step_escape(true, t0));

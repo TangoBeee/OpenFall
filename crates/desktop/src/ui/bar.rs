@@ -38,6 +38,9 @@ fn save_shortcut(value: &str) -> io::Result<()> {
 }
 
 enum Event {
+    /// Escape twice: whatever is at work ends.
+    Halt,
+    Tray(tray::Tray),
     TimersChanged,
     Preview(String),
     Detected((String, bool)),
@@ -206,6 +209,11 @@ struct Bar {
     expanded: bool,
     island: island::Island,
     flight: Option<(Option<Instant>, flight::Flight)>,
+    cursor: cursor::Cursor,
+    /// Something was at work in the last turn.
+    cursor_works: bool,
+    /// The person has hidden the island.
+    away: bool,
     quit_timer: Option<mpsc::Sender<()>>,
     /// The field is open; and it has had the keyboard since.
     typing: bool,
@@ -286,14 +294,14 @@ struct Live {
     events: mpsc::Receiver<LiveEvent>,
 }
 impl Live {
-    fn start(provider: &str, model: &str, automatic: bool, can_offer: bool, ctx: &egui::Context) -> io::Result<Live> {
+    fn start(provider: &str, model: &str, automatic: bool, can_offer: bool, cursor: cursor::Cursor, ctx: &egui::Context) -> io::Result<Live> {
         let mut cmd = Command::new(std::env::current_exe()?);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        cmd.args(["live", "--mic", "--events"]);
+        cmd.args(["live", "--mic", "--events"]).env("OPENFALL_BAR_OVERLAY", "1");
         if provider != "realtime" {
             cmd.args(["--provider", provider]);
         }
@@ -310,6 +318,7 @@ impl Live {
         let (tx, events) = mpsc::channel();
         let (out, err) = (child.stdout.take(), child.stderr.take());
         let errors = tx.clone();
+        let hears = cursor.clone();
         let (wake, trouble) = (ctx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let Some(out) = out else { return };
@@ -326,6 +335,7 @@ impl Live {
                     wake.request_repaint();
                     continue;
                 }
+                if matches!(ev, "ready" | "listening") { hears.say(r#"{"ev":"state","state":"listening"}"#); }
                 let text = v["text"].as_str().unwrap_or_default();
                 let shown = match ev {
                     "ready" | "listening" => "Listening…".to_owned(),
@@ -348,7 +358,8 @@ impl Live {
         std::thread::spawn(move || {
             if let Some(err) = err {
                 for line in io::BufReader::new(err).lines().map_while(|l| l.ok()).filter(|l| !l.trim().is_empty()) {
-                    if !line.starts_with('\u{1}') {
+                    if let Some(v) = line.strip_prefix("\u{1}overlay ") { cursor.relay(v, ""); }
+                    else if !line.starts_with('\u{1}') {
                         let _ = errors.send(LiveEvent::Text(line));
                         trouble.request_repaint();
                     }
@@ -482,6 +493,8 @@ fn spawn(provider: &str, model: &str, auto: bool, checks: bool, starts: bool, id
         .env("OPENFALL_CLAIM", dir.join("claimed"))
         .env("OPENFALL_ASKS", "voice")
         .env("OPENFALL_BAR_STATUS", "1")
+        // The pointer belongs to the bar.
+        .env("OPENFALL_BAR_OVERLAY", "1")
         .env("OPENFALL_BESIDE", if checks { "1" } else { "0" })
         .current_dir(dir)
         .stdin(Stdio::piped())
@@ -499,6 +512,10 @@ impl Bar {
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
             match event {
+                Event::Halt => if self.live.is_some() || !self.procs.is_empty() { self.press_knob(if self.live.is_some() { island::Knob::Hears(0.) } else { island::Knob::Stop }, ctx); },
+                Event::Tray(tray::Tray::Show) => self.come_back(ctx),
+                Event::Tray(tray::Tray::Settings) => self.open_window(window::Page::default()),
+                Event::Tray(tray::Tray::Quit) => if self.quit_timer.is_none() { self.quit(ctx); },
                 Event::TimersChanged => self.last_later_poll = ago(2),
                 Event::Preview(text) => { if self.preview.is_some() { self.preview = Some(text); } }
                 Event::Key(got) => {
@@ -1390,6 +1407,7 @@ impl Bar {
         let wire = self.tasks.running.iter().find(|w| w.id==id).and_then(|w| w.part_wire())
             .or_else(|| (inside && !fired && doubtful.is_none() && !linked_req).then(|| "\u{1}divide".into()));
         let run_id = id.clone();
+        let cursor = self.cursor.clone();
         std::thread::spawn(move || {
             let exec = || -> io::Result<Option<(End, Option<String>)>> {
                 let (mut child, mut input) = match warm.and_then(Warm::claim) {
@@ -1426,11 +1444,14 @@ impl Bar {
                     let err = child.stderr.take().unwrap();
                     let updates = tx.clone();
                     let wake = repaint.clone();
+                    let job = run_id.clone();
                     std::thread::spawn(move || {
                         let mut rest = String::new();
                         let mut proof = None;
                         let mut shown = false;
                         for line in io::BufReader::new(err).lines().map_while(Result::ok) {
+                            // At once, not with the next picture of the bar: it is moved many times a second.
+                            if let Some(v) = line.strip_prefix("\u{1}overlay ") { cursor.relay(v, &job); continue; }
                             let told = line.starts_with('\u{1}');
                             let words = |mark: &str| line.strip_prefix(mark).and_then(|v| serde_json::from_str::<String>(v).ok());
                             if let Some(data) = line.strip_prefix("\u{1}edit ") {
@@ -1748,7 +1769,7 @@ impl Bar {
         if self.tour.is_some() { return; }
         if self.typing && ctx.input(|i| i.focused && i.viewport().minimized != Some(true)) {
             #[cfg(windows)]
-            if !self.movie.running() { ctx.send_viewport_cmd(ViewportCommand::Minimized(true)); }
+            if !self.movie.running() { self.go_away(ctx); }
             (self.typing, self.focus_input, self.expanded) = (false, false, false);
             self.welcomed();
             ctx.request_repaint();
@@ -1756,6 +1777,7 @@ impl Bar {
         }
         self.linked.ready(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        self.is_back(ctx);
         self.back_on_screen(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         (self.typing, self.had_keyboard, self.focus_input) = (true, false, true);
@@ -1778,7 +1800,7 @@ impl Bar {
                 if use_live {
                     if self.live.is_none() {
                         let can_offer = !self.automatic && self.inside();
-                        match Live::start(&self.provider, &self.model, self.automatic, can_offer, ctx) {
+                        match Live::start(&self.provider, &self.model, self.automatic, can_offer, self.cursor.clone(), ctx) {
                             Ok(live) => {
                                 self.live = Some(live);
                                 self.result = "Listening…".into();
@@ -1833,6 +1855,8 @@ impl Drop for Bar {
 use letters::drawable;
 
 mod view;
+mod cursor;
+mod tray;
 mod island;
 mod flight;
 mod letters;
@@ -1909,6 +1933,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
         // Who has just started it wants to write.
         .with_active(!review)
         .with_always_on_top()
+        .with_taskbar(false)
         .with_inner_size([island::WIDE + 2. * place::EDGE, island::HIGH + 2. * place::EDGE]);
     #[cfg(target_os = "linux")]
     if !review && !super::kept_in_place() { viewport = viewport.with_inner_size(place::ROOM); }
@@ -1940,6 +1965,7 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
             let shortcut = crate::providers::config_dir()
                     .and_then(|dir| std::fs::read_to_string(dir.join("summon-shortcut")).ok())
                     .map_or_else(usual_shortcut, |value| shortcut(&value));
+            if !review { tray::start(send.clone(), cc.egui_ctx.clone()); }
             let mut summon = super::summon::Shortcut::new(cc.egui_ctx.clone(), false);
             #[cfg(target_os = "linux")]
             if !review { std::thread::spawn(super::shortcut::into_the_menu); }
@@ -1980,6 +2006,9 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 expanded: false,
                 island: Default::default(),
                 flight: None,
+                cursor: Default::default(),
+                cursor_works: false,
+                away: false,
                 quit_timer: None,
                 typing: !review && !summoned,
                 had_keyboard: false,

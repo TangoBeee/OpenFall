@@ -54,6 +54,10 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 windows = { version = "0.62", features = ["Data_Pdf", "Devices_Radios", "Foundation_Collections", "Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_Security", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(any(target_os="linux",windows))'.dependencies]
+# Already part of eframe: emojis in colour, from the computer's own font.
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "variable-fonts"] }
+ab_glyph_rasterizer = "0.1.10"
+png = "0.18"
 cpal = { version = "0.16", optional = true }
 rten = { version = "=0.28.0", features = ["contrib"], optional = true }
 rten-tensor = { version = "=0.28.0", optional = true }
@@ -81,6 +85,9 @@ rquickjs = { version = "0.15", default-features = false }
 [target.'cfg(target_os="macos")'.dev-dependencies]
 # Already part of eframe: the island of Windows and Linux is drawn and looked at here too.
 egui = "=0.31.1"
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "variable-fonts"] }
+ab_glyph_rasterizer = "0.1.10"
+png = "0.18"
 rten = { version = "=0.28.0", features = ["contrib"] }
 rten-tensor = "=0.28.0"
 

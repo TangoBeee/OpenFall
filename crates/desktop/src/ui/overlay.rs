@@ -16,8 +16,8 @@ use std::{
 };
 
 const TITLE: &str = "Openfall overlay";
-#[cfg(test)]
-const ACCENT: Color32 = Color32::from_rgb(255, 122, 69);
+/// The usual colour of the pointer, as on the Mac.
+const ACCENT: Color32 = Color32::from_rgb(64, 140, 255);
 const INK: Color32 = Color32::from_rgb(250, 248, 242);
 
 #[cfg(windows)]
@@ -178,10 +178,12 @@ impl Overlay {
     }
     fn now(&self) -> f64 { self.born.elapsed().as_secs_f64() }
     fn accent(&self) -> Color32 {
+        if self.look.color == super::look::Color::Usual { return ACCENT; }
         let [r, g, b] = self.look.color.rgb();
         Color32::from_rgb(r, g, b)
     }
     fn accent_ink(&self) -> Color32 {
+        if self.look.color == super::look::Color::Usual { return Color32::WHITE; }
         let [r, g, b] = self.look.color.ink_rgb();
         Color32::from_rgb(r, g, b)
     }

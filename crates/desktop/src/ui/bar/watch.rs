@@ -774,9 +774,9 @@ impl WatchUi {
         ctx: &egui::Context,
         start_task: &mut Option<String>,
     ) {
+        use super::controls;
         let mut on = self.enabled;
-        if super::controls::switch(ui, &mut on, "Learn by watching", "Say “watch me”, do it once, then ask for it by name")
-            .on_hover_text("Off by default. When on, say “watch me” to teach Openfall a routine.")
+        if controls::switch(ui, &mut on, "Learn by watching", "Say “watch me”, do it once, then ask for it by name")
             .changed()
         {
             if preference("learn-by-watching", on).is_ok() {
@@ -799,77 +799,34 @@ impl WatchUi {
         if !self.enabled {
             return;
         }
-        let label = if self.recorder.is_some() { "Watching you now" } else { "New routine" };
-        ui.menu_button(label, |ui| {
-            if self.recorder.is_some() {
-                if ui.button("● Stop watching").clicked() {
-                    self.stop(false, result, send.clone(), ctx.clone());
-                    ui.close_menu();
-                }
-            } else if ui.button("Start watching").clicked() {
-                self.start(result, send.clone(), ctx.clone());
-                ui.close_menu();
+        let watching = self.recorder.is_some();
+        if controls::line(ui, if watching { "Watching you now" } else { "New routine" }, "", |ui| ui.button(if watching { "Stop" } else { "Start" }).clicked()) {
+            if watching { self.stop(false, result, send.clone(), ctx.clone()); } else { self.start(result, send.clone(), ctx.clone()); }
+        }
+        let (mut rename, mut delete) = (None, None);
+        for name in &self.routines {
+            controls::line(ui, name, "", |ui| {
+                if ui.button("Delete").clicked() { delete = Some(name.clone()); }
+                if ui.button("Rename…").clicked() { (self.rename_from, self.rename_to) = (Some(name.clone()), name.clone()); }
+                if ui.button("Run").clicked() { *start_task = Some(format!("run routine {name}")); }
+            });
+            if self.rename_from.as_ref() == Some(name) {
+                controls::block(ui, |ui| ui.horizontal(|ui| {
+                    let field = controls::field(ui, &mut self.rename_to, "Name").desired_width(260.);
+                    ui.add(field);
+                    if ui.add_enabled(!self.rename_to.trim().is_empty(), egui::Button::new("Save")).clicked() { rename = Some((name.clone(), self.rename_to.trim().to_owned())); }
+                    if ui.button("Cancel").clicked() { self.rename_from = None; }
+                }));
             }
-            if !self.routines.is_empty() {
-                ui.separator();
-                let mut run_name = None;
-                let mut delete_name = None;
-                let mut do_rename: Option<(String, String)> = None;
-                for name in &self.routines {
-                    ui.menu_button(name, |ui| {
-                        if ui.button("Run").clicked() {
-                            run_name = Some(name.clone());
-                            ui.close_menu();
-                        }
-                        if self.rename_from.as_deref() == Some(name.as_str()) {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut self.rename_to).desired_width(130.));
-                                if ui.button("Save").clicked() {
-                                    let next = self.rename_to.trim().to_owned();
-                                    if !next.is_empty() {
-                                        do_rename = Some((name.clone(), next));
-                                    }
-                                    self.rename_from = None;
-                                    ui.close_menu();
-                                }
-                            });
-                        } else if ui.button("Rename…").clicked() {
-                            self.rename_from = Some(name.clone());
-                            self.rename_to = name.clone();
-                        }
-                        if ui.button("Delete").clicked() {
-                            delete_name = Some(name.clone());
-                            ui.close_menu();
-                        }
-                    });
-                }
-                if let Some(name) = run_name {
-                    *start_task = Some(format!("run routine {name}"));
-                }
-                if let Some((old, new)) = do_rename {
-                    if let Ok(store) = Store::default_store() {
-                        match store.rename(&old, &new) {
-                            Ok(r) => {
-                                *result = format!("Renamed to “{}”.", r.name);
-                                self.refresh();
-                            }
-                            Err(e) => *result = e,
-                        }
-                    }
-                }
-                if let Some(name) = delete_name {
-                    if let Ok(store) = Store::default_store() {
-                        match store.delete(&name) {
-                            Ok(()) => {
-                                *result = format!("Deleted routine “{name}”.");
-                                self.refresh();
-                            }
-                            Err(e) => *result = e,
-                        }
-                    }
-                }
-            }
-        });
+        }
+        if rename.is_none() && delete.is_none() { return; }
+        let Ok(store) = Store::default_store() else { return };
+        let got = match (rename, delete) {
+            (Some((old, new)), _) => { self.rename_from = None; store.rename(&old, &new).map(|_| ()) }
+            (_, Some(name)) => store.delete(&name).map(|_| ()),
+            _ => Ok(()),
+        };
+        match got { Ok(()) => self.refresh(), Err(e) => *result = e }
     }
 
     pub(super) fn draw_save_prompt(

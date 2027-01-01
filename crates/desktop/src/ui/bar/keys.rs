@@ -25,6 +25,15 @@ impl Keys {
         self.trouble.take().flatten()
     }
 }
+impl Bar {
+    pub(super) fn plan_line(&mut self, ui: &mut egui::Ui) {
+        let has = self.agents.as_array().into_iter().flatten().any(|a| a["id"] == "openfall" && a["available"] == true);
+        if has && crate::providers::plan::address().is_some() && controls::line(ui, "Your plan", "", |ui| ui.button("Open…").clicked()) {
+            let (tx, ctx) = (self.send.clone(), ui.ctx().clone());
+            std::thread::spawn(move || { if let Err(e) = crate::providers::plan::open() { let _ = tx.send(Event::Said(e)); ctx.request_repaint(); } });
+        }
+    }
+}
 /// Something that can think, not only direct commands.
 pub(super) fn thinks(agents: &serde_json::Value) -> bool {
     agents.as_array().into_iter().flatten().any(|a| a["available"] == true && a["id"] != "local")
@@ -38,19 +47,12 @@ impl Bar {
         if !self.keys.asked { (self.keys.asked, self.keys.open) = (true, !thinks(&self.agents)); }
         let plan = crate::providers::plan::address().is_some();
         if !self.keys.open {
-            ui.horizontal(|ui| {
-                if ui.button(if plan { "Add a licence or key…" } else { "Add a key…" }).clicked() { self.keys.open = true; self.keys.said.clear(); }
-                if plan && self.agents.as_array().into_iter().flatten().any(|a| a["id"] == "openfall" && a["available"] == true) && ui.button("Your plan…").clicked() {
-                    let (tx, ctx) = (self.send.clone(), ui.ctx().clone());
-                    std::thread::spawn(move || { if let Err(e) = crate::providers::plan::open() { let _ = tx.send(Event::Said(e)); ctx.request_repaint(); } });
-                }
-            });
-        } else {
+            if controls::line(ui, if plan { "API key or licence" } else { "API key" }, "", |ui| ui.button("Add…").clicked()) { self.keys.open = true; self.keys.said.clear(); }
+        } else { controls::block(ui, |ui| {
             ui.label(if plan { "Paste your Openfall licence, or a key from OpenAI, Anthropic, Gemini or OpenRouter." } else { "Paste a key from OpenAI, Anthropic, Gemini or OpenRouter. It stays on this computer." });
             ui.horizontal(|ui| {
-                // White on white nobody finds it.
-                let shade = ui.visuals().text_color().gamma_multiply(0.07);
-                let field = ui.add_enabled(!self.keys.busy, egui::TextEdit::singleline(&mut self.keys.text).password(true).desired_width(190.).hint_text("Your key").background_color(shade));
+                let edit = controls::field(ui, &mut self.keys.text, "Your key").password(true).desired_width(240.);
+                let field = ui.add_enabled(!self.keys.busy, edit);
                 let go = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let save = ui.add_enabled(!self.keys.busy && !self.keys.text.trim().is_empty(), egui::Button::new(if self.keys.busy { "Trying…" } else { "Save" })).clicked();
                 if (go || save) && !self.keys.busy && !self.keys.text.trim().is_empty() {
@@ -60,33 +62,35 @@ impl Bar {
                 }
                 if !self.keys.busy && (thinks(&self.agents) || !self.keys.text.is_empty()) && ui.button("Cancel").clicked() { self.keys.open = false; self.keys.text.clear(); self.keys.said.clear(); }
             });
-        }
+        }); }
         #[cfg(feature = "realtime")]
-        ui.horizontal_wrapped(|ui| {
-            let in_chatgpt = self.agents.as_array().into_iter().flatten().any(|a| a["id"] == "chatgpt" && a["available"] == true);
-            let mut start = None;
-            if !in_chatgpt && ui.button("Continue with ChatGPT").clicked() { start = Some("chatgpt"); }
-            ui.menu_button("Sign in to…", |ui| {
-                for (what, title) in [("openrouter", "OpenRouter"), ("claude", "Claude Code"), ("codex", "Codex")] { if ui.button(title).clicked() { start = Some(what); ui.close_menu(); } }
-            });
-            if in_chatgpt { ui.menu_button("ChatGPT…", |ui| {
-                if ui.button("Manage usage").clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab("https://chatgpt.com/settings/usage")); ui.close_menu(); }
-                if ui.button("Sign out").clicked() {
-                    let (tx, ctx) = (self.send.clone(), ui.ctx().clone());
-                    std::thread::spawn(move || { let said = crate::providers::chatgpt::sign_out("chatgpt").unwrap_or_else(|e| e); let _ = tx.send(Event::Left(said, crate::providers::models::catalog())); ctx.request_repaint(); });
-                    ui.close_menu();
-                }
-            }); }
+        {
+            let has = |id: &str| self.agents.as_array().into_iter().flatten().any(|a| a["id"] == id && a["available"] == true);
+            let (mut start, mut leave) = (None, false);
+            controls::line(ui, "ChatGPT", "", |ui| if has("chatgpt") {
+                leave = ui.button("Sign out").clicked();
+                if ui.button("Usage…").clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab("https://chatgpt.com/settings/usage")); }
+            } else if ui.button("Sign in…").clicked() { start = Some("chatgpt"); });
+            for (id, name) in [("openrouter", "OpenRouter"), ("claude", "Claude Code"), ("codex", "Codex")] {
+                controls::line(ui, name, "", |ui| {
+                    if ui.button(if has(id) { "Sign in again…" } else { "Sign in…" }).clicked() { start = Some(id); }
+                    if has(id) { controls::told(ui, "Ready"); }
+                });
+            }
+            if leave {
+                let (tx, ctx) = (self.send.clone(), ui.ctx().clone());
+                std::thread::spawn(move || { let said = crate::providers::chatgpt::sign_out("chatgpt").unwrap_or_else(|e| e); let _ = tx.send(Event::Left(said, crate::providers::models::catalog())); ctx.request_repaint(); });
+            }
             // The browser may stay open for minutes: meanwhile a key can still be pasted.
             if let Some(what) = start {
                 self.keys.said = if ["claude", "codex"].contains(&what) { "Opening its own sign-in…" } else { "Finish signing in in your browser." }.into();
                 let (tx, ctx) = (self.send.clone(), ui.ctx().clone());
                 std::thread::spawn(move || { let _ = tx.send(Event::Key(crate::providers::signin::run(what))); ctx.request_repaint(); });
             }
-        });
-        if !self.keys.said.is_empty() { ui.label(&self.keys.said); }
+        }
+        if !self.keys.said.is_empty() { controls::block(ui, |ui| ui.label(&self.keys.said)); }
         // They signed in somewhere else, or take another AI from the list below.
-        if self.keys.trouble.as_ref().is_some_and(|t| t.is_some()) && !self.keys.busy && self.procs.is_empty() && ui.button("Try again").clicked() {
+        if self.keys.trouble.as_ref().is_some_and(|t| t.is_some()) && !self.keys.busy && self.procs.is_empty() && controls::line(ui, "Something new installed or started?", "", |ui| ui.button("Try again").clicked()) {
             self.agents = crate::providers::models::catalog();
             if self.provider == "local" { if let Some(id) = first_that_thinks(&self.agents) { (self.provider, self.model) = (id, String::new()); } }
             if self.provider == "local" { self.keys.said = "There is still no AI. Continue with ChatGPT, add a key, or sign in to Codex or Claude Code.".into(); return; }

@@ -1,6 +1,6 @@
 //! Draws the island without any screen. With OPENFALL_LOOK=<folder> each state is also written there as a picture.
 use super::*;
-use super::super::{demo::{self, Scene}, letters::{dress, main_button}};
+use super::super::{demo::{self, Scene}, letters::dress};
 use crate::ui::paper::{Paper, Sheets, Tiles};
 
 /// Every state it can be in, by name.
@@ -12,7 +12,7 @@ fn states() -> Vec<(&'static str, Shown<'static>, &'static str)> {
         ("typed", Shown { form: Form::Open, knob: Knob::Send, ..rests() }, "Put my downloads in folders by kind"),
         ("works", Shown { form: Form::Line, line: "Reading the page…", mood: Mood::Works, knob: Knob::Stop, ..rests() }, ""),
         ("long", Shown { form: Form::Line, line: "Comparing the prices of the three laptops that are left on the second page of the shop", mood: Mood::Works, knob: Knob::Stop, auto: true, ..rests() }, ""),
-        ("waits", Shown { form: Form::Line, line: "Waiting for you", mood: Mood::Waits, knob: Knob::Stop, ..rests() }, ""),
+        ("waits", Shown { form: Form::Line, line: "Yes or no?", mood: Mood::Waits, knob: Knob::Stop, ..rests() }, ""),
         ("hears", Shown { knob: Knob::Hears(0.6), ..rests() }, ""),
         ("done", Shown { ticked: true, ..rests() }, ""),
         ("auto", Shown { auto: true, ..rests() }, ""),
@@ -65,7 +65,6 @@ fn pictures_of_all_states() {
     let Some(dir) = std::env::var_os("OPENFALL_LOOK").map(std::path::PathBuf::from) else { return };
     let mut all = states();
     all.push(("answer", Shown { ..states().remove(0).1 }, ""));
-    all.push(("question", Shown { ..states().remove(5).1 }, ""));
     all.push(("first", Shown { ..states().remove(1).1 }, ""));
     for dim in [false, true] {
         let brain = |name: &str| Scene::Brain { name: name.into(), near: false };
@@ -83,7 +82,7 @@ fn pictures_of_all_states() {
                 c::switch(ui, &mut false, "Learn by watching", "Say “watch me”, show it once, and it can do it again");
                 c::choice(ui, Some(Sign::Terminal), true, "Codex", "With your own sign-in", true); c::choice(ui, Some(Sign::Key), false, "OpenAI", "Your API key", false);
                 c::trial(ui, Sign::Moon, "Explain how an eclipse works");
-                ui.horizontal(|ui| { let mut now = 1; for (i, n) in ["Small", "Usual", "Large"].into_iter().enumerate() { c::chip(ui, &mut now, i, n); } let _ = ui.button("Add an API key…"); });
+                
                 ui.horizontal(|ui| { for end in ["done", "not done", "stopped"] { let (r, _) = ui.allocate_exact_size(vec2(18., 18.), Sense::hover()); c::ended(ui.painter(), r.center(), dim, end); } });
             }); });
         });
@@ -97,7 +96,6 @@ fn pictures_of_all_states() {
         for t in [1., 1.05, 2.3] {
             let out = look(&ctx, &mut island, &s, draft, t, pointer, &mut |ui| match name {
                 "answer" => { note(ui, "Add an AI first. Click the bird."); }
-                "question" => { bubble(ui, |ui| { ui.label("This pays ₹1,240 to the electricity board. Shall I?"); ui.horizontal(|ui| { let _ = main_button(ui, "Yes"); let _ = ui.button("No"); }); }); }
                 "first" => { bubble(ui, |ui| { ui.heading("Hi, I’m Openfall"); ui.label("Tell me what you want done and I do it on this computer. Press Alt-Space to call me any time."); for t in ["Put my downloads in folders by kind", "Compare three laptops under $900"] { let _ = ui.button(t); } }); }
                 _ => {}
             });
@@ -106,6 +104,77 @@ fn pictures_of_all_states() {
         }
         paper.write(&dir.join(format!("{name}.ppm")));
     }
+}
+
+/// The page of the shortcut and the one of the tasks, line by line as in the pictures of the Mac's window.
+#[test]
+fn pictures_of_settings() {
+    use super::super::controls as c;
+    let Some(dir) = std::env::var_os("OPENFALL_LOOK").map(std::path::PathBuf::from) else { return };
+    let part = |ui: &mut Ui, name: &str, add: &mut dyn FnMut(&mut Ui)| {
+        ui.spacing_mut().item_spacing.y = 0.;
+        if ui.min_rect().height() > 1. { ui.add_space(if name.is_empty() { 10. } else { 30. }); }
+        if !name.is_empty() { c::heading(ui, name); }
+        c::card(ui).show(ui, |ui| { ui.set_width(ui.available_width()); ui.push_id(name, |ui| c::rows(ui, |ui| add(ui))); });
+    };
+    for dim in [false, true] { for tasks in [false, true] {
+        page(&dir, &format!("settings-{}{}", if tasks { "tasks" } else { "look" }, if dim { "-dark" } else { "" }), dim, vec2(600., 760.), &mut |ui| {
+            ui.painter().rect_filled(ui.max_rect(), 0., ui.visuals().panel_fill);
+            let inside = ui.max_rect().shrink2(vec2(20., 20.));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inside), |ui| if tasks {
+                part(ui, "", &mut |ui| {
+                    c::switch(ui, &mut false, "Auto mode", "Asks nothing, not even before it orders, pays or deletes what you asked for");
+                    c::line(ui, "On a request, Openfall", "", |ui| c::picker(ui, &mut 0, &[(0, "Does it".into())]));
+                });
+                part(ui, "Later", &mut |ui| { c::switch(ui, &mut false, "Automatic tasks", "At a time, or when a file or message comes in. Try “every Monday at 9, open my report”."); });
+                part(ui, "Shown once, done again", &mut |ui| { c::switch(ui, &mut true, "Learn by watching", "Say “watch me”, do it once, then ask for it by name"); });
+                part(ui, "Saved workflows", &mut |ui| {
+                    c::line(ui, "weekly report", "Asks for week", |ui| { let _ = ui.button("Forget…"); let _ = ui.button("Run…"); });
+                    c::line(ui, "Another one", "", |ui| { let _ = ui.button("Save…"); });
+                });
+            } else {
+                part(ui, "Shortcut", &mut |ui| {
+                    c::line(ui, "Open Openfall with", "", |ui| c::picker(ui, &mut 0, &[(0, "Option-Space".into())]));
+                    c::trouble(ui, "Option-Space is taken by macOS or another app. Try Control-Space.");
+                    c::switch(ui, &mut true, "Works after quitting", "The shortcut starts Openfall again");
+                    c::switch(ui, &mut false, "Open at login", "Starts out of sight, so the shortcut works right away");
+                });
+                part(ui, "Cursor and drawings", &mut |ui| {
+                    use crate::ui::look::Color;
+                    c::line(ui, "Colour", "", |ui| c::colours(ui, &mut Color::Usual, &Color::ALL.map(|c| (c, c.label(), if c == Color::Usual { [64, 140, 255] } else { c.rgb() }))));
+                    for (name, all) in [("Words on screen", ["Small", "Usual", "Large"]), ("Cursor speed", ["Calm", "Usual", "Fast"])] {
+                        c::line(ui, name, "", |ui| c::segments(ui, &mut 1, &[(0, all[0]), (1, all[1]), (2, all[2])]));
+                    }
+                });
+            });
+        });
+    } }
+}
+
+/// The same replies and questions as in the pictures of the Mac's bar, to lay them side by side.
+#[test]
+fn pictures_of_replies_and_questions() {
+    use super::super::{letters::drawable, reply::{Reply, Words, SHADE}};
+    let Some(dir) = std::env::var_os("OPENFALL_LOOK").map(std::path::PathBuf::from) else { return };
+    let said = |text: &str, about: &str, asked: bool| Words { text: text.into(), about: about.into(), asked, ..Default::default() };
+    let replies = [Words { from: "open-meteo.com".into(), ..said("28°C and clear in Lisbon, 31° at most today ☀️", "", false) }, said("Your blue pen is in the cart 🛒 It costs ₹45 and comes tomorrow.", "", false),
+        said("Found two people called Priya 🙂 Which one do you mean, Priya Sharma or Priya from work?", "", true)];
+    let questions = [said("Place this order for ₹699?", "", true), said("Send this to Anna?", "“I will be ten minutes late, please start without me. The slides are in the shared folder.”", true),
+        said("This command can destroy something. Run it?", "rm -rf build/output", true)];
+    for (name, all) in [("bubbles", replies), ("questions", questions)] { for dim in [false, true] {
+        page(&dir, &format!("{name}{}", if dim { "-dark" } else { "" }), dim, vec2(420., 430.), &mut |ui| {
+            ui.painter().rect_filled(ui.max_rect(), 0., if dim { Color32::from_gray(36) } else { Color32::from_rgb(236, 238, 241) });
+            let mut top = 8.;
+            for words in &all {
+                let mut r = Reply::default();
+                let words = Words { text: drawable(ui.ctx(), &words.text), about: drawable(ui.ctx(), &words.about), ..words.clone() };
+                r.tell(ui.ctx(), Some(words), None, false, 0.);
+                let place = Rect::from_min_size(pos2((420. - r.size.x) / 2. - SHADE, top), r.size + Vec2::splat(2. * SHADE));
+                top += place.height() - 8.;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(place).id_salt(top as i32), |ui| { r.draw(ui, true, 5., &mut |_| false, &mut |_| {}); });
+            }
+        });
+    } }
 }
 
 fn page(dir: &std::path::Path, name: &str, dim: bool, size: Vec2, add: &mut dyn FnMut(&mut Ui)) {

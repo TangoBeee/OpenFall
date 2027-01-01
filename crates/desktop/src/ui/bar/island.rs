@@ -62,6 +62,10 @@ pub(crate) struct Island {
     mouse: (Option<Pos2>, f64),
 }
 
+/// While a question is open: with a microphone it is said, in a call only together with its name, and else it is typed.
+pub(crate) fn how_to_answer(hears: bool, call: bool) -> &'static str {
+    if !hears { "Type yes or no…" } else if call { "Say “Openfall, yes” or “no”" } else { "Yes or no?" }
+}
 pub(crate) fn faint(color: Color32, part: f32) -> Color32 { color.gamma_multiply(part.clamp(0., 1.)) }
 pub(crate) fn ease(t: f64) -> f32 { 1. - (1. - t.clamp(0., 1.) as f32).powi(3) }
 /// The one movement of the island and its bubbles: how much of the way is left. It never goes past its end.
@@ -120,10 +124,12 @@ pub(crate) fn note(ui: &mut Ui, text: &str) -> Response {
     let part = comes(ui, Id::new("island note"));
     let words = fitted(ui.ctx(), text, medium(13.), IVORY, 300., 2.);
     let size = words.size() + vec2(26., 16.);
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), size.y), Sense::hover());
-    let body = Rect::from_center_size(row.center() - vec2(0., 5. * (1. - part)), size);
+    // With room for its shadow, which is softer and smaller than that of a reply.
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), size.y + 16.), Sense::hover());
+    let body = Rect::from_center_size(pos2(row.center().x, row.top() + size.y / 2. - 5. * (1. - part)), size);
     let mut p = ui.painter().clone();
     p.multiply_opacity(part);
+    p.add(egui::Shadow { offset: [0, 4], blur: 13, spread: 0, color: Color32::from_black_alpha(84) }.as_shape(body, 14.));
     p.rect(body, 14., NIGHT, Stroke::new(1., faint(IVORY, 0.6)), StrokeKind::Inside);
     p.galley(body.min + vec2(13., 8.), words, IVORY);
     ui.interact(body, ui.next_auto_id(), Sense::click())

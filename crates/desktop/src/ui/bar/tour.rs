@@ -120,6 +120,7 @@ impl Bar {
         }
     }
     fn which_ai(&mut self, ui: &mut egui::Ui, dim: bool) {
+        controls::buttons(ui);
         let ready: Vec<(String, String)> = self.agents.as_array().into_iter().flatten().filter(|a| a["available"] == true && a["id"] != "local")
             .map(|a| (a["id"].as_str().unwrap_or_default().to_owned(), a["name"].as_str().unwrap_or_default().to_owned())).collect();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -138,7 +139,7 @@ impl Bar {
                 });
                 ui.add_space(6.);
             }
-            self.keys(ui);
+            controls::card(ui).show(ui, |ui| { ui.set_width(ui.available_width()); controls::rows(ui, |ui| self.keys(ui)); });
         });
     }
     fn try_it(&mut self, ui: &mut egui::Ui, end: &mut bool) {

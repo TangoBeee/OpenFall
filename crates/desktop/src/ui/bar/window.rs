@@ -29,14 +29,18 @@ pub(super) fn wish(text: &str) -> Option<Page> {
     Some(if rest.iter().any(|w| is(SETTINGS, w)) { Page::Agent } else { Page::Activity })
 }
 
-/// A part of a page: its name, and what belongs to it.
+/// A part of a page: its name, if it needs one, and the lines that belong to it.
 pub(super) fn part(ui: &mut egui::Ui, name: impl Into<String>, add: impl FnOnce(&mut egui::Ui)) {
     let name = name.into();
-    ui.add_space(16.);
-    ui.horizontal(|ui| { ui.add_space(12.); ui.label(egui::RichText::new(&name).font(letters::bold(13.))); });
+    let first = ui.min_rect().height() < 1.;
+    ui.spacing_mut().item_spacing.y = 0.;
+    if !first { ui.add_space(if name.is_empty() { 10. } else { 30. }); }
+    if !name.is_empty() {
+        controls::heading(ui, &name);
+    }
     controls::card(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.push_id(name, add);
+        ui.push_id(name, |ui| controls::rows(ui, add));
     });
 }
 
@@ -77,7 +81,8 @@ impl Bar {
         if page == Page::Tasks { self.watch.refresh(); }
         self.refresh_waiting();
         self.instructions_draft = crate::agent::instructions::load();
-        self.memory_facts = crate::agent::memory::Memory::load().all_facts();
+        self.instructions_saved.clone_from(&self.instructions_draft);
+        self.read_memory();
         self.read_activity();
     }
     fn read_activity(&mut self) {
@@ -138,10 +143,9 @@ impl Bar {
     }
     fn page(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let free = self.procs.is_empty() && self.live.is_none() && !self.is_listening();
+        let free = self.procs.is_empty() && self.live.is_none();
         let mut start = None;
-        ui.label(egui::RichText::new(Page::ALL.iter().find(|(p, _)| *p == self.window.page).map_or("", |(_, n)| *n)).font(letters::bold(15.)));
-        ui.add_space(if self.window.page == Page::Activity { 12. } else { 0. });
+        controls::buttons(ui);
         let busy_for_log = !self.procs.is_empty() || self.live.is_some();
         match self.window.page {
             Page::Activity => match self.window.activity.show(ui, self.extras.memory_on, busy_for_log, |t| drawable(&ctx, t)) {
@@ -150,17 +154,25 @@ impl Bar {
                 None => {}
             },
             Page::Agent => {
-                part(ui, "Agent and model", |ui| { ui.add_enabled_ui(free, |ui| self.agent_choice(ui)); });
-                part(ui, "Add another", |ui| self.keys(ui));
-                part(ui, "Model on this computer", |ui| { ui.add_enabled_ui(free, |ui| self.local_model(ui)); });
-                self.extras.draw_spending(ui, &mut menu::MenuCtx { result: &mut self.result, memory_facts: &mut self.memory_facts, start_task: &mut start });
+                part(ui, "", |ui| { ui.add_enabled_ui(free, |ui| self.agent_choice(ui)); });
+                part(ui, "Add another", |ui| {
+                    self.keys(ui);
+                    ui.add_enabled_ui(free, |ui| self.local_model(ui));
+                    if !self.keys.wrong() && controls::line(ui, "Something new installed or started?", "", |ui| ui.button("Look again").clicked()) { self.agents = crate::providers::models::catalog(); }
+                });
+                part(ui, "Cost", |ui| {
+                    self.extras.draw_spending(ui, &mut menu::MenuCtx { result: &mut self.result, memory_facts: &mut self.memory_facts, start_task: &mut start });
+                    self.plan_line(ui);
+                });
                 part(ui, "What it works on", |ui| { ui.add_enabled_ui(free, |ui| self.seeing(ui)); });
             }
             Page::Voice => { self.voice_setting(ui); self.typing_choice(ui); }
             Page::Look => { self.shortcut_choice(ui); self.look_setting(ui); self.monitor_choice(ui); }
             Page::Tasks => {
-                if self.live.is_none() { part(ui, "Tasks", |ui| self.auto_mode(ui)); }
-                self.extras.draw_preview_mode(ui, &mut menu::MenuCtx { result: &mut self.result, memory_facts: &mut self.memory_facts, start_task: &mut start });
+                part(ui, "", |ui| {
+                    if self.live.is_none() { self.auto_mode(ui); }
+                    self.extras.draw_preview_mode(ui, &mut menu::MenuCtx { result: &mut self.result, memory_facts: &mut self.memory_facts, start_task: &mut start });
+                });
                 part(ui, "Later", |ui| {
                     if self.live.is_none() { self.automatic_mode(ui); }
                     self.waiting(ui);
@@ -173,7 +185,7 @@ impl Bar {
                 self.instructions(ui);
                 self.extras.draw_app_notes(ui, &mut menu::MenuCtx { result: &mut self.result, memory_facts: &mut self.memory_facts, start_task: &mut start });
                 self.remembered(ui);
-                part(ui, "Your other devices", |ui| if ui.button("Linked devices…").clicked() { self.linked.open = true; });
+                part(ui, "", |ui| if controls::line(ui, "Use it on your other devices", "Off until you link one", |ui| ui.button("Linked devices…").clicked()) { self.linked.open = true; });
             }
             Page::Tools => {
                 #[cfg(feature = "realtime")]
@@ -181,7 +193,8 @@ impl Bar {
                 self.extras.draw_external_tools(ui, &mut menu::MenuCtx { result: &mut self.result, memory_facts: &mut self.memory_facts, start_task: &mut start });
             }
             Page::System => {
-                part(ui, "Updates", |ui| { self.updates(ui); ui.weak(concat!("Version ", env!("CARGO_PKG_VERSION"))); });
+                part(ui, "Updates", |ui| { self.updates(ui); controls::line(ui, "Version", "", |ui| controls::told(ui, env!("CARGO_PKG_VERSION"))); });
+                part(ui, "", |ui| if controls::line(ui, "Quick tour", "", |ui| ui.add_enabled(free, egui::Button::new("Start")).clicked()) { (self.tour, self.window.open) = (Some(0), false); });
             }
         }
         if self.window.page != Page::Activity && !self.result.is_empty() && self.result != self.window.before {

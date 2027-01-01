@@ -5,9 +5,10 @@ use super::island::{IVORY, NIGHT};
 use eframe::egui;
 use egui::{vec2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Theme};
 
-/// Without the signs that are not in the font and would be drawn as a box. Letters stay, whatever they are.
+/// With emojis in colour where the computer has them, and without the signs that are not in the font and would be drawn as a box. Letters stay, whatever they are.
 pub(super) fn drawable(ctx: &egui::Context, text: &str) -> String {
-    learn(ctx, text);
+    let text = super::emoji::mark(text);
+    learn(ctx, &text);
     ctx.fonts(|f| text.chars().filter(|&c| c.is_ascii() || c.is_alphanumeric() || c.is_whitespace() || f.has_glyph(&egui::FontId::default(), c)).collect())
 }
 
@@ -101,13 +102,17 @@ pub(crate) fn dress(ctx: &egui::Context, system: Option<Vec<u8>>) {
         (FontFamily::Name("bold".into()), "Inter SemiBold", &include_bytes!("font/Inter-SemiBold.ttf")[..]),
     ] {
         fonts.font_data.insert(name.into(), std::sync::Arc::new(FontData::from_static(bytes)));
-        fonts.families.insert(family, [name.to_owned()].into_iter().chain(more.iter().cloned()).chain(rest.iter().cloned()).collect());
+        fonts.families.insert(family, [name.to_owned()].into_iter().chain(more.iter().cloned()).chain(["emojis".to_owned()]).chain(rest.iter().cloned()).collect());
     }
     for (family, name, bytes) in [("signs", "Phosphor", &include_bytes!("font/Phosphor.ttf")[..]), ("signs full", "Phosphor Fill", &include_bytes!("font/Phosphor-Fill.ttf")[..])] {
         fonts.font_data.insert(name.into(), std::sync::Arc::new(FontData::from_static(bytes)));
         fonts.families.insert(FontFamily::Name(family.into()), vec![name.to_owned()]);
     }
+    fonts.font_data.insert("emojis".into(), std::sync::Arc::new(super::emoji::blank()));
     ctx.set_fonts(fonts);
+    if !ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(egui::Id::new("emojis are painted")), true)) {
+        ctx.on_end_pass("emojis", std::sync::Arc::new(super::emoji::paint));
+    }
     // The island is black in light mode too. A page asks for its own look with `page`.
     ctx.set_theme(Theme::Dark);
     for theme in [Theme::Dark, Theme::Light] { ctx.style_mut_of(theme, |s| style(s, theme == Theme::Dark)); }

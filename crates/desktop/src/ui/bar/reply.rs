@@ -2,14 +2,18 @@
 //! looks at. They go by themselves, but not while the pointer is on them; a click puts them away. As on the Mac.
 #[cfg(not(target_os = "macos"))]
 use eframe::egui;
-use super::island::{ease, faint, fitted, left, IVORY, NIGHT};
+use super::island::{ease, faint, left, IVORY, NIGHT};
 use super::letters::{medium, regular};
 use egui::{pos2, vec2, Galley, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
 use std::sync::Arc;
 
-const EDGE: Vec2 = vec2(17., 13.);
+const EDGE: Vec2 = vec2(19., 13.);
 const LETTERS: f32 = 14.5;
 const SPACE: f32 = 3.;
+/// What a line with the site takes.
+const UNDER: f32 = 20.;
+/// The room around it for its soft shadow.
+pub(crate) const SHADE: f32 = 22.;
 /// Until it is gone.
 const GOES: f64 = 0.15;
 /// The room for one button under the words.
@@ -37,7 +41,7 @@ pub(super) fn asks(text: &str) -> bool {
 
 pub(super) fn copy_menu(got: &egui::Response, text: &str) {
     got.context_menu(|ui| {
-        if ui.button("Copy").clicked() { ui.ctx().copy_text(text.to_owned()); ui.close_menu(); }
+        if ui.button("Copy").clicked() { ui.ctx().copy_text(super::emoji::plain(sourced(text).0)); ui.close_menu(); }
     });
 }
 
@@ -73,31 +77,46 @@ pub(crate) fn spot(size: Vec2, screen: Rect, window: Option<Rect>, pointer: Opti
     pos2(if at_right { right } else { left }.round(), level.min(inside.bottom() - size.y).max(inside.top()).round())
 }
 
-/// At most 300 points wide and eight lines high; a long one gets some more.
+/// At most 300 points wide and eight lines high; a long one gets some more. A shorter one is no wider than its lines
+/// need: a last line with one word in it looks lost.
 fn set(ctx: &egui::Context, text: &str, about: &str, picture: Option<f32>) -> Arc<Galley> {
-    if about.is_empty() && picture.is_none() {
-        let words = fitted(ctx, text, medium(LETTERS), IVORY, 300., SPACE);
-        if words.rows.len() <= 8 { return words; }
-    }
     let make = |wide: f32, most: usize| {
         let mut job = egui::text::LayoutJob::default();
-        for (words, font, ink) in [(text, medium(LETTERS), IVORY), (about, regular(13.), faint(IVORY, 0.72))] {
+        for (words, font, ink) in [(text, medium(LETTERS), IVORY), (about, regular(13.), faint(IVORY, 0.85))] {
             if words.is_empty() { continue; }
+            let words = super::emoji::held(words);
             let line = font.size * 1.21 + SPACE;
-            let words = if job.is_empty() { words.to_owned() } else { format!("\n{words}") };
+            let words = if job.is_empty() { words } else { format!("\n{words}") };
             job.append(&words, 0., egui::TextFormat { font_id: font, color: ink, line_height: Some(line), ..Default::default() });
         }
         (job.wrap.max_width, job.wrap.max_rows) = (wide, most);
         ctx.fonts(|f| f.layout_job(job))
     };
     if let Some(wide) = picture { return make(wide, 9); }
-    let small = make(300., 9);
-    if small.rows.len() <= 8 { small } else { make(390., 9) }
+    let full = make(300., 9);
+    if full.rows.len() > 8 { return make(390., 9); }
+    let (mut narrow, mut wide) = (80f32.min(full.size().x), full.size().x);
+    while wide - narrow > 4. {
+        let half = ((narrow + wide) / 2.).round();
+        if make(half, 9).size().y > full.size().y + 0.5 { narrow = half } else { wide = half }
+    }
+    make(wide.ceil() + 1., 9)
+}
+/// The site an answer is from: small and grey under it.
+fn origin(ctx: &egui::Context, site: &str) -> Arc<Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(site.to_owned(), regular(11.5), faint(IVORY, 0.68));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(300.);
+    ctx.fonts(|f| f.layout_job(job))
 }
 
 /// What it says now.
 #[derive(Clone, PartialEq, Default, Debug)]
-pub(crate) struct Words { pub text: String, pub about: String, pub asked: bool }
+pub(crate) struct Words { pub text: String, pub about: String, /// The site it is from.
+    pub from: String, pub asked: bool }
+/// An answer, and apart from it the site it is from.
+pub(crate) fn sourced(said: &str) -> (&str, &str) {
+    said.rsplit_once('\n').and_then(|(text, last)| Some((text, last.strip_prefix(crate::agent::telling::FROM)?))).unwrap_or((said, ""))
+}
 
 /// How high and wide the picture with it is, and whether it has pages.
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
@@ -109,6 +128,7 @@ pub(crate) struct Reply {
     drawn: Option<Drawn>,
     button: bool,
     galley: Option<Arc<Galley>>,
+    site: Option<Arc<Galley>>,
     /// With how many fonts that was set: another one may have come since.
     fonts: usize,
     pub came: f64,
@@ -117,6 +137,7 @@ pub(crate) struct Reply {
     goes: Option<f64>,
     /// These were put away, though they are still there: a question that waits.
     away: Option<Words>,
+    /// Where the black box stands and how large it is, without its shadow.
     pub at: Pos2,
     pub size: Vec2,
 }
@@ -139,7 +160,10 @@ impl Reply {
         if same && self.drawn == drawn && self.button == button && self.fonts == fonts { return false; }
         self.fonts = fonts;
         let galley = set(ctx, &words.text, &words.about, drawn.map(|d| d.size.x));
-        let mut size = galley.size();
+        // No space between lines after the last one.
+        let mut size = galley.size() - vec2(0., SPACE);
+        self.site = (!words.from.is_empty()).then(|| origin(ctx, &words.from));
+        if let Some(site) = &self.site { size = vec2(size.x.max(site.size().x), size.y + UNDER); }
         if let Some(d) = drawn { size = vec2(d.size.x.max(size.x), size.y + d.size.y + 14. + if d.pages { 18. } else { 0. }); }
         if button { size = vec2(size.x.max(BUTTON.x), size.y + 6. + BUTTON.y); }
         self.size = (size + 2. * EDGE).ceil();
@@ -147,6 +171,8 @@ impl Reply {
         if !same { (self.came, self.waits, self.goes) = (now, now, None); }
         !same
     }
+    /// The window it needs, with its shadow.
+    pub(crate) fn window(&self) -> Rect { Rect::from_min_size(self.at, self.size).expand(SHADE) }
     /// Is there anything to be seen?
     pub(crate) fn up(&self) -> bool { self.words.is_some() }
 
@@ -181,13 +207,14 @@ impl Reply {
         let up = now - self.came;
         let gone = self.goes.map_or(0., |g| ((now - g) / GOES).clamp(0., 1.));
         ui.multiply_opacity((up / 0.1).clamp(0., 1.) as f32 * (1. - gone as f32));
-        let all = Rect::from_min_size(ui.max_rect().min, self.size);
+        let all = Rect::from_min_size(ui.max_rect().min + Vec2::splat(SHADE), self.size);
         let got = ui.interact(all, ui.id().with("reply"), egui::Sense::click());
-        got.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, words.text()));
+        got.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, super::emoji::plain(words.text())));
         let large = if still { 1. } else { 1. - 0.1 * left(up, 0.2) - 0.06 * ease(gone) };
         let body = Rect::from_center_size(all.center(), all.size() * large);
         // Thick at first: what changes is noticed from the corner of the eye.
         let line = if still { 1.5 } else { 6. - 4.5 * ((up / 0.9).clamp(0., 1.) as f32).powi(2) };
+        ui.painter().add(egui::Shadow { offset: [0, 5], blur: 17, spread: 0, color: egui::Color32::from_black_alpha(92) }.as_shape(body, 18. * large));
         ui.painter().rect(body, 18. * large, NIGHT, Stroke::new(line, faint(IVORY, 0.9)), StrokeKind::Inside);
         // The words come a moment after the box they stand in.
         let after = (up - 0.03).max(0.);
@@ -203,6 +230,7 @@ impl Reply {
                 top += place.height() + 14.;
             }
             ui.painter().galley(pos2(all.left() + EDGE.x, top), words.clone(), IVORY);
+            if let Some(site) = &self.site { ui.painter().galley(pos2(all.left() + EDGE.x, top + words.size().y - SPACE + UNDER - site.size().y), site.clone(), IVORY); }
             if self.button {
                 let place = Rect::from_min_size(pos2(all.left() + EDGE.x, all.bottom() - EDGE.y - BUTTON.y), BUTTON);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| button(ui));
@@ -261,7 +289,7 @@ mod tests {
         let mut r = Reply::default();
         let turn = |r: &mut Reply, words: Option<&str>, asked: bool, on: bool, closed: bool, now: f64| {
             let mut new = false;
-            let _ = ctx.run(egui::RawInput::default(), |ctx| new = r.tell(ctx, words.map(|t| Words { text: t.into(), about: String::new(), asked }), None, false, now));
+            let _ = ctx.run(egui::RawInput::default(), |ctx| new = r.tell(ctx, words.map(|t| Words { text: t.into(), asked, ..Default::default() }), None, false, now));
             (new, r.settle(&Touched { on, closed }, words.map_or(0., |w| time(w, asked)), || Some(0.), now))
         };
         assert_eq!(turn(&mut r, Some("Done! 🎉"), false, false, false, 1.), (true, false));
@@ -286,6 +314,10 @@ mod tests {
         super::super::letters::dress(&ctx, None);
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             assert_eq!(set(ctx, "Which one, the blue or the red one?", "Shirt, size M", None).rows.len(), 2);
+            // The site it is from has a smaller line of its own, and none where there is none.
+            assert_eq!(sourced("8,611 m\n\u{2063}en.wikipedia.org"), ("8,611 m", "en.wikipedia.org"));
+            assert_eq!(sourced("One\nTwo"), ("One\nTwo", ""));
+            assert_eq!(origin(ctx, "en.wikipedia.org").rows.len(), 1);
             let long = set(ctx, &"many words in a row ".repeat(80), "", None);
             assert!(long.rows.len() == 9 && long.size().x > 330. && long.size().x <= 391., "{:?} {}", long.size(), long.rows.len());
         });

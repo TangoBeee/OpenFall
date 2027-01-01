@@ -161,6 +161,8 @@ struct Bar {
     checks: bool,
     #[cfg(feature = "realtime")]
     ext: bool,
+    #[cfg(feature = "realtime")]
+    ext_seen: (Option<Instant>, crate::browser::bridge::Status),
     /// Auto mode: nothing is asked. Whether it is on, and whether the one question before it is open.
     auto: bool,
     offers: bool,
@@ -267,7 +269,9 @@ struct Bar {
     forgets: bool,
     look: crate::ui::look::Look,
     instructions_draft: String,
+    instructions_saved: String,
     memory_facts: Vec<String>,
+    memory_phrases: Vec<String>,
     extras: menu::MenuExtras,
     watch: watch::WatchUi,
     #[cfg(feature = "mic")]
@@ -679,11 +683,13 @@ impl Bar {
     }
     fn automatic_mode(&mut self, ui: &mut egui::Ui) {
         if self.offers_automatic {
-            ui.heading("Turn on Automatic tasks?");
-            ui.label("Saved tasks can start while Openfall is open. Openfall still asks before risky steps, even in auto mode.");
-            ui.horizontal(|ui| {
-                if ui.button("Turn On").clicked() { self.set_automatic(true); }
-                if ui.button("Cancel").clicked() { self.offers_automatic = false; }
+            controls::block(ui, |ui| {
+                ui.label(egui::RichText::new("Turn on Automatic tasks?").font(letters::bold(13.)));
+                ui.label("Saved tasks can start while Openfall is open. Openfall still asks before risky steps, even in auto mode.");
+                ui.horizontal(|ui| {
+                    if ui.button("Turn On").clicked() { self.set_automatic(true); }
+                    if ui.button("Cancel").clicked() { self.offers_automatic = false; }
+                });
             });
             return;
         }
@@ -837,12 +843,14 @@ impl Bar {
     /// One question before it is on, and none before it is off.
     fn auto_mode(&mut self, ui: &mut egui::Ui) {
         if self.offers {
-            ui.heading("Turn on auto mode?");
-            ui.label("Openfall will not ask you anything any more. When you write “order it”, “pay the bill”, “send it” or “delete it”, it does that at once, and some of it cannot be undone.");
-            ui.label("It still does only what you asked for. It never types passwords, card numbers or codes, and never pays twice for one request.");
-            ui.horizontal(|ui| {
-                if ui.button("Turn On").clicked() { self.set_auto(true); }
-                if ui.button("Cancel").clicked() { self.offers = false; }
+            controls::block(ui, |ui| {
+                ui.label(egui::RichText::new("Turn on auto mode?").font(letters::bold(13.)));
+                ui.label("Openfall will not ask you anything any more. When you write “order it”, “pay the bill”, “send it” or “delete it”, it does that at once, and some of it cannot be undone.");
+                ui.label("It still does only what you asked for. It never types passwords, card numbers or codes, and never pays twice for one request.");
+                ui.horizontal(|ui| {
+                    if ui.button("Turn On").clicked() { self.set_auto(true); }
+                    if ui.button("Cancel").clicked() { self.offers = false; }
+                });
             });
             return;
         }
@@ -853,29 +861,37 @@ impl Bar {
         }
     }
 
+    /// Only where there is more than one screen.
     fn monitor_choice(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Show the bar on", |ui| {
-            #[cfg(target_os = "linux")]
-            if super::kept_in_place() {
-                ui.small("Move the bar with your desktop’s window controls on Wayland.");
-                return;
-            }
-            for (id, [_,_,w,h]) in crate::platform::displays() {
-                if ui.button(format!("{id} · {w} × {h}")).clicked() {
-                    self.monitor(ui.ctx(), Some(&id));
-                    ui.close_menu();
-                }
-            }
+        #[cfg(target_os = "linux")]
+        if super::kept_in_place() { return; }
+        let (id, now) = (egui::Id::new("the screens"), ui.input(|i| i.time));
+        let screens = match ui.data(|d| d.get_temp::<(f64, Vec<(String, [f64; 4])>)>(id)) {
+            Some((at, all)) if now - at < 3. => all,
+            _ => { let all = crate::platform::displays(); ui.data_mut(|d| d.insert_temp(id, (now, all.clone()))); all }
+        };
+        if screens.len() < 2 { return; }
+        window::part(ui, "", |ui| {
+            let all: Vec<(String, String)> = screens.iter().map(|(id, [_, _, w, h])| (id.to_string(), format!("{id} · {w} × {h}"))).collect();
+            let mut now = crate::providers::config_dir().and_then(|d| std::fs::read_to_string(d.join("bar-monitor")).ok()).map(|s| s.trim().to_owned())
+                .filter(|s| all.iter().any(|(id, _)| id == s)).unwrap_or_else(|| all[0].0.clone());
+            if controls::line(ui, "Show the bar on", "", |ui| controls::picker(ui, &mut now, &all)) { self.monitor(ui.ctx(), Some(&now)); }
         });
     }
     fn seeing(&mut self, ui: &mut egui::Ui) {
+        let (shown, mut show, mut close) = (self.preview.is_some(), false, false);
+        controls::line(ui, "What the agent sees", "Nothing is sent anywhere for this", |ui| {
+            let got = ui.button(if shown { "Close" } else { "Show…" }).clicked();
+            if shown { close = got } else { show = got }
+        });
+        if close { (self.preview, self.preview_at) = (None, None); }
+        if show {
+            self.preview = Some("Switch to the target window within 3 seconds…".into());
+            self.preview_at = Some(Instant::now() + Duration::from_secs(3));
+        }
         if let Some(text) = &self.preview {
-            let close = ui.button("Close local preview").clicked();
-            ui.monospace(text);
-            if close {
-                self.preview = None;
-                self.preview_at = None;
-            } else if let Some(at) = self.preview_at {
+            controls::block(ui, |ui| ui.monospace(text));
+            if let Some(at) = self.preview_at {
                 if Instant::now() >= at {
                     self.preview_at = None;
                     self.preview = Some("Waiting for observation…".into());
@@ -889,13 +905,7 @@ impl Bar {
                     ui.ctx().request_repaint_after(at.saturating_duration_since(Instant::now()));
                 }
             }
-            return;
         }
-        if ui.button("Show what the agent sees").clicked() {
-            self.preview = Some("Switch to the target window within 3 seconds…".into());
-            self.preview_at = Some(Instant::now() + Duration::from_secs(3));
-        }
-        if ui.button("Show the welcome again").clicked() { (self.tour, self.window.open) = (Some(0), false); }
         if controls::switch(ui, &mut self.checks, "Check uncertain actions with AI", "A second look when a click may have missed").changed() {
             if preference("checks-off", !self.checks).is_err() { self.checks = !self.checks; }
             self.drop_check();
@@ -903,11 +913,8 @@ impl Bar {
         }
     }
     fn local_model(&mut self, ui: &mut egui::Ui) {
-        if self.pulling {
-            ui.label(&self.setup);
-            return;
-        }
-        if ui.button("Set up a local model").clicked() {
+        let about = if self.pulling { self.setup.clone() } else { "Free and private, but slower".into() };
+        if controls::line(ui, "Model on this computer", &about, |ui| ui.add_enabled(!self.pulling, egui::Button::new("Set up…")).clicked()) {
             self.setup.clear();
             let tx = self.send.clone();
             let ctx = ui.ctx().clone();
@@ -916,11 +923,15 @@ impl Bar {
                 ctx.request_repaint();
             });
         }
+        if self.pulling { return; }
         if let Some((names, installed)) = &self.servers {
-            ui.label(format!("Local ports detected: {}", if names.is_empty() { "none" } else { names }));
-            if !installed {
-                ui.hyperlink_to("Download Ollama", "https://ollama.com/download");
-            } else if ui.button(format!("Download and select {} via Ollama", crate::net::local_server::MODEL)).clicked() {
+            let found = format!("Found on this computer: {}", if names.is_empty() { "nothing yet" } else { names });
+            let (installed, mut pull) = (*installed, false);
+            controls::line(ui, &format!("{} with Ollama", crate::net::local_server::MODEL), &found, |ui| {
+                if installed { pull = ui.button("Download").clicked(); }
+                else if ui.button("Get Ollama…").clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab("https://ollama.com/download")); }
+            });
+            if pull {
                 self.servers = None;
                 self.pulling = true;
                 self.setup = "Downloading…".into();
@@ -936,14 +947,23 @@ impl Bar {
                 });
             }
         }
-        if !self.setup.is_empty() { ui.label(&self.setup); }
-        if self.setup == "Ollama is not installed." {
-            ui.hyperlink_to("Download Ollama", "https://ollama.com/download");
-        }
+        if !self.setup.is_empty() { controls::trouble(ui, &self.setup); }
     }
     #[cfg(feature = "realtime")]
     fn extension(&mut self, ui: &mut egui::Ui) {
-        if controls::switch(ui, &mut self.ext, "Use the extension", "Works in the tabs of your own browser").changed() {
+        use crate::browser::bridge::{self, Status};
+        // Asked anew once a second while the page is open, not for every picture.
+        if self.ext_seen.0.is_none_or(|at| at.elapsed() > Duration::from_secs(1)) {
+            self.ext_seen = (Some(Instant::now()), bridge::state_dir().map_or(Status::Off, |d| bridge::status(&d)));
+        }
+        let about = match self.ext_seen.1 {
+            Status::WaitingPair => "Waiting for the pairing code in your browser",
+            Status::Paired { connected: true } => "Connected",
+            Status::Paired { .. } => "Paired, but the browser is not open",
+            Status::Off => "Works in your own browser, with your open pages",
+        };
+        if self.ext { ui.ctx().request_repaint_after(Duration::from_secs(1)); }
+        if controls::switch(ui, &mut self.ext, "Use the extension", about).changed() {
             let targets = crate::browser::bridge::default_targets();
             let res = crate::browser::bridge::state_dir().and_then(|dir| {
                 if self.ext {
@@ -958,10 +978,19 @@ impl Bar {
                 }
             });
             if res.is_err() { self.ext = !self.ext; }
+            self.ext_seen.0 = None;
+        }
+        if self.ext && controls::line(ui, "Pair again", "", |ui| ui.button("New code…").clicked()) {
+            self.result = match bridge::state_dir().and_then(|d| bridge::new_pair_code(&d)) {
+                Ok(code) => format!("One-time pairing code: {code}"),
+                Err(_) => "Could not make a new pairing code.".into(),
+            };
+            self.ext_seen.0 = None;
         }
     }
     fn updates(&mut self, ui: &mut egui::Ui) {
-        if controls::switch(ui, &mut self.updates, "Check for updates daily", "").changed() {
+        self.update_now(ui);
+        if controls::switch(ui, &mut self.updates, "Look for updates daily", "").changed() {
             if preference("updates-off", !self.updates).is_err() {
                 self.updates = !self.updates;
             } else if self.updates {
@@ -970,15 +999,17 @@ impl Bar {
                 self.release = None;
             }
         }
-        self.update_now(ui);
     }
     fn update_now(&mut self, ui: &mut egui::Ui) {
-        if self.updating { ui.label("Updating… Openfall opens again by itself."); }
+        if self.updating { controls::line(ui, "Updating… Openfall opens again by itself", "", |_| {}); }
         else if let Some(url) = self.release.clone() {
             let tag = url.rsplit('/').next().unwrap_or_default().to_owned();
-            if !crate::net::upgrade::able() { ui.hyperlink_to("Update available", url); }
             // A running task is never cut off by it.
-            else if ui.add_enabled(self.procs.is_empty() && self.live.is_none() && !self.movie.running() && !self.watch.is_recording() && !self.is_listening() && self.voice_download.is_none(), egui::Button::new(format!("Update to {}…", tag.trim_start_matches('v')))).clicked() {
+            let free = self.procs.is_empty() && self.live.is_none() && !self.movie.running() && !self.watch.is_recording() && !self.is_listening() && self.voice_download.is_none();
+            let able = crate::net::upgrade::able();
+            if !controls::line(ui, &format!("Version {} is here", tag.trim_start_matches('v')), "", |ui| ui.add_enabled(free || !able, egui::Button::new(if able { "Update" } else { "Open…" })).clicked()) { return; }
+            if !able { ui.ctx().open_url(egui::OpenUrl::new_tab(url)); }
+            else {
                 self.updating = true;
                 let (tx, ctx) = (self.send.clone(), ui.ctx().clone());
                 std::thread::spawn(move || { let _ = tx.send(Event::Updated(crate::net::upgrade::install(&tag, std::process::id()))); ctx.request_repaint(); });
@@ -1861,6 +1892,7 @@ mod tray;
 mod island;
 mod flight;
 mod letters;
+mod emoji;
 mod demo;
 mod reply;
 mod controls;
@@ -2078,7 +2110,11 @@ fn run_with(review: bool, summoned: bool) -> Result<(), String> {
                 forgets: false,
                 look: if review { crate::ui::look::Look::default() } else { crate::ui::look::Look::load() },
                 instructions_draft: String::new(),
+                instructions_saved: String::new(),
                 memory_facts: Vec::new(),
+                memory_phrases: Vec::new(),
+                #[cfg(feature = "realtime")]
+                ext_seen: (None, crate::browser::bridge::Status::Off),
                 extras: {
                     let mut e = menu::MenuExtras::default();
                     if !review { e.run_mode = crate::cli::memory::load_bar_mode(); }
@@ -2130,7 +2166,9 @@ fn the_signs_are_in_the_font() {
     let ctx = egui::Context::default();
     let _ = ctx.run(Default::default(), |_| {});
     assert!(ctx.fonts(|f| f.has_glyphs(&egui::FontId::default(), "✔☰■×🎤…·")));
-    assert_eq!(drawable(&ctx, "K2: 8,611 m \u{1f3d4}\u{fe0f} ₹45 ☀\u{fe0f}"), "K2: 8,611 m  ₹45 ☀");
+    // An emoji is there in colour, or not at all, but never as a box.
+    let shown = emoji::plain(&drawable(&ctx, "K2: 8,611 m \u{1f3d4}\u{fe0f} ₹45"));
+    assert!(["K2: 8,611 m  ₹45", "K2: 8,611 m \u{1f3d4}\u{fe0f} ₹45"].contains(&shown.as_str()), "{shown}");
 }
 
 #[test]

@@ -24,6 +24,10 @@ mod controls;
 #[allow(dead_code)]
 mod letters;
 #[cfg(all(test, target_os = "macos"))]
+#[path = "bar/emoji.rs"]
+#[allow(dead_code)]
+mod emoji;
+#[cfg(all(test, target_os = "macos"))]
 #[path = "bar/demo.rs"]
 #[allow(dead_code)]
 mod demo;

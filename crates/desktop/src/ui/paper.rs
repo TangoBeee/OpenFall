@@ -6,7 +6,7 @@ use eframe::egui;
 use std::collections::HashMap;
 
 /// One picture: letters or an image, its colours already multiplied by how much they cover.
-struct Sheet { wide: usize, high: usize, dots: Vec<[u8; 4]>, changes: u64 }
+struct Sheet { wide: usize, high: usize, dots: Vec<[u8; 4]>, changes: u64, letters: bool }
 impl Sheet {
     /// The colour between the four dots around this place.
     fn at(&self, u: f32, v: f32) -> [f32; 4] {
@@ -39,7 +39,7 @@ impl Sheets {
             if w == 0 || h == 0 || dots.len() != w * h { continue; }
             self.changes += 1;
             match d.pos {
-                None => { self.all.insert(*id, Sheet { wide: w, high: h, dots, changes: self.changes }); }
+                None => { self.all.insert(*id, Sheet { wide: w, high: h, dots, changes: self.changes, letters: matches!(d.image, egui::ImageData::Font(_)) }); }
                 Some([x0, y0]) => if let Some(s) = self.all.get_mut(id) {
                     if x0 + w > s.wide || y0 + h > s.high { continue; }
                     for y in 0..h { let to = (y0 + y) * s.wide + x0; s.dots[to..to + w].copy_from_slice(&dots[y * w..(y + 1) * w]); }
@@ -208,6 +208,9 @@ impl Paper<'_> {
         let flat = v[0].color == v[1].color && v[1].color == v[2].color;
         let plain = v[0].uv == v[1].uv && v[1].uv == v[2].uv;
         let ink = v.map(|v| v.color.to_array().map(f32::from));
+        // Letters are handed out a little bold, which is right for light ones on black. Dark ones on white look heavy with
+        // it where a point is only one dot, so they get their true weight there.
+        let thin = (sheet.letters && !plain && k < 2. && ink[0][3] > 0.).then(|| (1. + 0.7 * (2. - k).min(1.), (ink[0][0] + ink[0][1] + ink[0][2]) * 255. / ink[0][3]));
         let solid = plain.then(|| sheet.at(v[0].uv.x, v[0].uv.y));
         for y in top..low {
             let cy = y * one + one / 2;
@@ -244,8 +247,9 @@ impl Paper<'_> {
                     let c: [(f32, f32); 4] = std::array::from_fn(|c| if flat { (ink[0][c], 0.) } else { mix(&|i| ink[i][c]) });
                     for (n, d) in line.iter_mut().enumerate() {
                         let n = n as f32;
-                        let t = sheet.at(u.0 + u.1 * n, vv.0 + vv.1 * n);
+                        let mut t = sheet.at(u.0 + u.1 * n, vv.0 + vv.1 * n);
                         if t[3] == 0. { continue; }
+                        if let Some((power, _)) = thin.filter(|(_, own)| t[3] < 255. && d[3] == 255 && d[0] as f32 + d[1] as f32 + d[2] as f32 > *own) { t = [255. * (t[3] / 255.).powf(power); 4]; }
                         over(d, std::array::from_fn(|i| ((c[i].0 + c[i].1 * n) * t[i] / 255. + 0.5) as u8));
                     }
                 }
@@ -270,7 +274,7 @@ mod tests {
 
     fn sheets() -> Sheets {
         let mut s = Sheets::default();
-        s.all.insert(TextureId::default(), Sheet { wide: 2, high: 1, dots: vec![[255; 4], [0; 4]], changes: 0 });
+        s.all.insert(TextureId::default(), Sheet { wide: 2, high: 1, dots: vec![[255; 4], [0; 4]], changes: 0, letters: false });
         s
     }
     fn part(mesh: egui::Mesh) -> egui::ClippedPrimitive { egui::ClippedPrimitive { clip_rect: Rect::from_min_size(Pos2::ZERO, vec2(100., 100.)), primitive: Primitive::Mesh(mesh) } }

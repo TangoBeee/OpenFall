@@ -297,12 +297,13 @@ impl Bar {
         let mood = if waiting { Mood::Waits } else if active || self.updating { Mood::Works } else { Mood::Rests };
         if let Some(mode) = &self.dictation { return (Form::Line, mode.line.clone(), mood, Knob::Stop); }
         let line = if self.updating { "Updating… Openfall opens again by itself.".into() }
+            // How to answer, not that it waits: the question itself stands beside the window.
+            else if self.tasks.asking.is_some() { island::how_to_answer(hears, hears && crate::ui::shortcut::in_call()).into() }
             else if !jobs.is_empty() {
                 let mut labels = jobs.iter().map(|(s, _)| s.as_str()).collect::<String>();
                 if !self.tasks.backlog.is_empty() { labels.push_str(&format!(" +{}", self.tasks.backlog.len())); }
                 labels
             }
-            else if self.tasks.asking.is_some() { "Waiting for you".into() }
             else if self.voice_download.is_some() { "Downloading local speech model…".into() }
             else if self.pulling { self.setup.clone() }
             else if let Some(w) = running.first() {
@@ -545,7 +546,7 @@ impl Bar {
 
     fn question(&self, ctx: &egui::Context) -> Option<reply::Words> {
         if let Some((asking, prompt)) = self.tasks.display_question() {
-            return Some(reply::Words { text: drawable(ctx, &prompt), about: drawable(ctx, &asking.confirm.about), asked: true });
+            return Some(reply::Words { text: drawable(ctx, &prompt), about: drawable(ctx, &asking.confirm.about), asked: true, ..Default::default() });
         }
         let text = match self.prompt.as_ref()? {
             reply::Prompt::Speech => format!("To hear you, I need a speech model ({}). It works on this computer only. Download it now?", crate::voice::whisper::MODEL_SIZE_LABEL),
@@ -560,7 +561,10 @@ impl Bar {
         let now = ctx.input(|i| i.time);
         let question = self.question(ctx);
         let asks = question.is_some();
-        let words = question.or_else(|| (self.has_answer() && self.beside()).then(|| reply::Words { text: drawable(ctx, &self.result), asked: self.minute, ..Default::default() }));
+        let words = question.or_else(|| (self.has_answer() && self.beside()).then(|| {
+            let (text, from) = reply::sourced(&self.result);
+            reply::Words { text: drawable(ctx, text), from: drawable(ctx, from), asked: self.minute, ..Default::default() }
+        }));
         let drawn = self.picture.drawn().filter(|_| !asks && self.picture.of(&self.result));
         let stays = words.as_ref().map_or(0., |w| reply::time(&w.text, w.asked)).max(if drawn.is_some() { self.picture.time() } else { 0. });
         // Nobody can say yes before it can listen.
@@ -579,8 +583,8 @@ impl Bar {
             .with_transparent(true)
             .with_taskbar(false)
             .with_resizable(false)
-            .with_position(self.reply.at)
-            .with_inner_size(self.reply.size);
+            .with_position(self.reply.window().min)
+            .with_inner_size(self.reply.window().size());
         let (mut touched, mut load) = (reply::Touched::default(), false);
         let (reply, picture, movie, result) = (&mut self.reply, &mut self.picture, &self.movie, &self.result);
         // Each one has its own window: the next one does not jump out of the last one.
@@ -635,7 +639,7 @@ impl Bar {
 
     fn small_menu(&mut self, ui: &mut egui::Ui) {
         // What was asked waits for an AI: only that matters now.
-        if self.keys.wrong() { self.keys(ui); return; }
+        if self.keys.wrong() { controls::rows(ui, |ui| self.keys(ui)); return; }
         let ctx = ui.ctx().clone();
         let stop = if self.dictation.is_some() { Some("Stop voice typing") }
             else if self.live.is_some() { Some("End live voice") }
@@ -661,7 +665,7 @@ impl Bar {
         }
         ui.separator();
         if self.live.is_none() {
-            self.auto_mode(ui);
+            controls::rows(ui, |ui| self.auto_mode(ui));
             if self.offers { return; }
         }
         if self.summon.busy() && ui.button("Shortcut does not work…").clicked() {
@@ -671,7 +675,7 @@ impl Bar {
         if self.needs_ai() && ui.button("Which AI thinks for me?").clicked() { self.open_window(window::Page::Agent); self.expanded = false; }
         if ui.button("Settings and activity…").clicked() { self.open_window(window::Page::default()); self.expanded = false; }
         ui.separator();
-        if self.updating || self.release.is_some() { self.update_now(ui); }
+        if self.updating || self.release.is_some() { controls::rows(ui, |ui| self.update_now(ui)); }
         if ui.button("Quit Openfall").clicked() { self.expanded = false; self.quit(&ctx); }
     }
 }
@@ -685,55 +689,59 @@ fn picture(jpeg: &[u8]) -> Option<egui::ColorImage> {
     (w > 0 && h > 0 && pixels.len() == w * h * 3).then(|| egui::ColorImage::from_rgb([w, h], &pixels))
 }
 
+/// "gpt-6-luna" is "GPT 6 Luna", as on the Mac.
+fn model_name(id: &str) -> String {
+    let big = |w: &str| { let mut c = w.chars(); c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect()) };
+    if let Some(rest) = id.strip_prefix("gpt-") { return format!("GPT {}", rest.split('-').map(big).collect::<Vec<_>>().join(" ")); }
+    if let Some((family, rest)) = id.strip_prefix("claude-").and_then(|r| r.split_once('-')) { return format!("{} {}", big(family), rest.replace('-', ".")); }
+    if let Some((name, size)) = id.split_once(':') { return format!("{name} · {size}"); }
+    big(id)
+}
+
+#[test]
+fn models_are_named_as_on_the_mac() {
+    for (id, name) in [("gpt-6-luna", "GPT 6 Luna"), ("gpt-6.1-terra", "GPT 6.1 Terra"), ("claude-haiku-5-5", "Haiku 5.5"), ("sonnet", "Sonnet"), ("qwen3:8b", "qwen3 · 8b")] { assert_eq!(model_name(id), name); }
+}
+
 impl Bar {
     pub(super) fn preview_look(&self) { self.cursor.say(&self.look.event(true).to_string()); }
 
     pub(super) fn waiting(&mut self, ui: &mut egui::Ui) {
-        let ctx = &ui.ctx().clone();
-            let now = chrono::Local::now();
-            let mut cancel_id = None;
-            for t in &self.waiting_tasks {
-                ui.horizontal(|ui| {
-                    let short: String = t.text.chars().take(36).collect();
-                    ui.small(drawable(ctx, &format!("{} · {short}", t.label(now))));
-                    if ui.small_button("Cancel").clicked() {
-                        cancel_id = Some(t.id);
-                    }
-                });
-            }
-            if let Some(id) = cancel_id {
-                let _ = crate::agent::later::Later::load().cancel(id);
-                self.refresh_waiting();
-            }
+        let (ctx, now) = (ui.ctx().clone(), chrono::Local::now());
+        let mut cancel_id = None;
+        for t in &self.waiting_tasks {
+            ui.push_id(t.id, |ui| if controls::line(ui, &drawable(&ctx, &t.text), &t.label(now).to_string(), |ui| ui.button("Cancel").clicked()) { cancel_id = Some(t.id); });
+        }
+        if let Some(id) = cancel_id {
+            let _ = crate::agent::later::Later::load().cancel(id);
+            self.refresh_waiting();
+        }
     }
 
     pub(super) fn shortcut_choice(&mut self, ui: &mut egui::Ui) {
         super::window::part(ui, "Shortcut", |ui| {
-            let previous = self.shortcut;
-            ui.weak("Opens Openfall in any app");
-            ui.horizontal_wrapped(|ui| for key in SHORTCUTS { controls::chip(ui, &mut self.shortcut, key, key.replace('-', " + ")); });
-            if previous != self.shortcut {
+            let (previous, all) = (self.shortcut, SHORTCUTS.map(|k| (k, k.to_owned())));
+            if controls::line(ui, "Open Openfall with", "", |ui| controls::picker(ui, &mut self.shortcut, &all)) {
                 self.save_failed = save_shortcut(self.shortcut).is_err();
                 if self.save_failed {
                     self.shortcut = previous;
-                } else { self.conflict_shown = false; 
+                } else {
+                    self.conflict_shown = false;
                     self.bind_typing();
                     self.summon.set(self.shortcut);
                     #[cfg(target_os = "linux")]
                     if self.shortcut == "Off" { crate::platform::gnome::forget_key(); }
                 }
             }
-            if self.save_failed {
-                ui.label("Could not save shortcut.");
-            }
-            ui.small(&self.summon.status);
-            if controls::switch(ui, &mut self.resident, "Always ready", "The shortcut works after closing Openfall and after the start of the computer").changed() {
+            if self.save_failed { controls::trouble(ui, "Could not save the shortcut."); }
+            else if self.summon.busy() || !["Global shortcut", "Registering"].iter().any(|w| self.summon.status.starts_with(w)) { controls::trouble(ui, &self.summon.status); }
+            if controls::switch(ui, &mut self.resident, "Always ready", "The shortcut works after quitting and after the start of the computer").changed() {
                 let saved = preference("shortcut-after-quit", self.resident).is_ok()
                     && crate::ui::shortcut::set_autostart(self.resident).is_ok();
                 if !saved {
                     self.resident = !self.resident;
                     let _ = preference("shortcut-after-quit", self.resident);
-                    self.setup = "Could not update login shortcut setting.".into();
+                    self.result = "Could not change that setting.".into();
                 }
             }
         });
@@ -757,89 +765,82 @@ impl Bar {
     }
 
     pub(super) fn agent_choice(&mut self, ui: &mut egui::Ui) {
-        if let Some(agents) = self.agents.as_array() {
-            for entry in agents {
-                let id = entry["id"].as_str().unwrap_or_default();
-                if entry["available"] != true {
-                    continue;
-                }
-                let name = entry["name"].as_str().unwrap_or_default();
-                if controls::row(ui, self.provider == id, name, "").clicked() && self.provider != id {
-                    self.provider = id.into();
-                    self.model = if id == "ollama" { entry["models"][0].as_str().unwrap_or_default().to_owned() } else { String::new() };
-                }
-                if self.provider == id {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(8.);
-                        if id != "ollama" { controls::chip(ui, &mut self.model, String::new(), entry["usual"].as_str().map_or("Default".into(), |m| format!("Default ({m})"))); }
-                        for model in entry["models"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) { controls::chip(ui, &mut self.model, model.to_owned(), model); }
-                    });
-                }
-            }
+        let Some(agents) = self.agents.as_array() else { return };
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+        let all: Vec<(String, String)> = agents.iter().filter(|a| a["available"] == true || a["id"] == self.provider.as_str()).map(|a| (text(&a["id"]), text(&a["name"]))).collect();
+        let of = |id: &str| agents.iter().find(|a| a["id"] == id);
+        let about = of(&self.provider).map(|a| text(&a["hint"])).unwrap_or_default();
+        let mut provider = self.provider.clone();
+        if controls::line(ui, "Agent", &about, |ui| controls::picker(ui, &mut provider, &all)) {
+            self.model = if provider == "ollama" { of(&provider).map(|a| text(&a["models"][0])).unwrap_or_default() } else { String::new() };
+            self.provider = provider;
         }
+        let Some(entry) = of(&self.provider) else { return };
+        let mut models: Vec<(String, String)> = entry["models"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).map(|m| (m.to_owned(), model_name(m))).collect();
+        if models.is_empty() { return; }
+        if self.provider != "ollama" { models.insert(0, (String::new(), entry["usual"].as_str().map_or("Default".into(), |m| format!("Default ({})", model_name(m))))); }
+        controls::line(ui, "Model", "", |ui| controls::picker(ui, &mut self.model, &models));
     }
 
     /// Standing wishes, and what is remembered.
     pub(super) fn instructions(&mut self, ui: &mut egui::Ui) {
         use crate::agent::instructions::{self, MAX_CHARS};
         super::window::part(ui, "My instructions", |ui| {
-            let edit = egui::TextEdit::multiline(&mut self.instructions_draft).hint_text("Use the mail app of this computer. Answer in German.").desired_width(f32::INFINITY).desired_rows(4);
-            if ui.add(edit).changed() && self.instructions_draft.chars().count() > MAX_CHARS { self.instructions_draft = self.instructions_draft.chars().take(MAX_CHARS).collect(); }
-            ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
-                    match instructions::save(&self.instructions_draft) {
-                        Ok(saved) => { self.instructions_draft = saved; self.result = "Instructions saved.".into(); }
-                        Err(_) => self.result = "Could not save instructions.".into(),
-                    }
+            let edit = egui::TextEdit::multiline(&mut self.instructions_draft).frame(false).margin(egui::Margin::symmetric(0, 4)).font(letters::regular(13.)).desired_width(f32::INFINITY).desired_rows(5);
+            if controls::block(ui, |ui| ui.add(edit)).changed() && self.instructions_draft.chars().count() > MAX_CHARS { self.instructions_draft = self.instructions_draft.chars().take(MAX_CHARS).collect(); }
+            let count = self.instructions_draft.chars().count();
+            let about = if count + 100 > MAX_CHARS { format!("{count} of {MAX_CHARS} characters") } else { "Sent with every task, such as “answer in Hindi”".into() };
+            let new = self.instructions_draft.trim() != self.instructions_saved.trim();
+            if controls::line(ui, &about, "", |ui| ui.add_enabled(new, egui::Button::new("Save")).clicked()) {
+                match instructions::save(&self.instructions_draft) {
+                    Ok(saved) => { self.instructions_saved.clone_from(&saved); self.instructions_draft = saved; }
+                    Err(_) => self.result = "Could not save instructions.".into(),
                 }
-                ui.weak(format!("Sent with every task. They never approve a risky step. {} / {MAX_CHARS}", self.instructions_draft.chars().count()));
-            });
+            }
         });
     }
     pub(super) fn remembered(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         super::window::part(ui, "What it remembers", |ui| {
-            if self.memory_facts.is_empty() { ui.weak("Nothing yet. Say “remember that I am vegetarian”."); }
-            let mut forget = None;
-            for fact in &self.memory_facts {
-                ui.horizontal_wrapped(|ui| { if ui.small_button("Forget").clicked() { forget = Some(fact.clone()); } ui.label(drawable(&ctx, fact)); });
-            }
-            if let Some(fact) = forget {
+            if self.memory_facts.is_empty() && self.memory_phrases.is_empty() { controls::block(ui, |ui| controls::told(ui, "Nothing yet. Say “remember that I am vegetarian”.")); }
+            let (mut fact, mut phrase) = (None, None);
+            for f in &self.memory_facts { if controls::line(ui, &drawable(&ctx, f), "", |ui| ui.button("Forget").clicked()) { fact = Some(f.clone()); } }
+            for p in &self.memory_phrases { if controls::line(ui, &drawable(&ctx, p), "Voice shortcut", |ui| ui.button("Forget").clicked()) { phrase = Some(p.clone()); } }
+            if fact.is_some() || phrase.is_some() {
                 let mut m = crate::agent::memory::Memory::load();
-                if m.forget_fact(&fact) { self.memory_facts = m.all_facts(); }
+                if let Some(f) = fact { m.forget_fact(&f); }
+                if let Some(p) = phrase { m.forget_shortcut(&p); }
+                self.read_memory();
             }
-            if !self.forgets { self.forgets = ui.button("Forget everything…").clicked(); return; }
-            ui.label("What Openfall remembers and the log of your last tasks are deleted. Your instructions and app notes stay.");
-            ui.horizontal(|ui| {
-                if ui.button("Forget everything").clicked() {
-                    self.forgets = false;
-                    crate::agent::memory::Memory::load().clear();
-                    crate::agent::diary::clear();
-                    self.memory_facts.clear();
-                }
-                if ui.button("Keep").clicked() { self.forgets = false; }
+            if !self.forgets { self.forgets = controls::line(ui, "Everything, with the log", "", |ui| ui.button("Forget…").clicked()); return; }
+            controls::block(ui, |ui| {
+                ui.label(egui::RichText::new("Forget everything?").font(letters::bold(13.)));
+                ui.label("What Openfall remembers and the log of your last tasks are deleted. Your instructions and app notes stay.");
+                ui.horizontal(|ui| {
+                    if ui.button("Forget everything").clicked() {
+                        self.forgets = false;
+                        crate::agent::memory::Memory::load().clear();
+                        crate::agent::diary::clear();
+                        self.read_memory();
+                    }
+                    if ui.button("Keep").clicked() { self.forgets = false; }
+                });
             });
         });
+    }
+    pub(super) fn read_memory(&mut self) {
+        let m = crate::agent::memory::Memory::load();
+        (self.memory_facts, self.memory_phrases) = (m.all_facts(), m.shortcuts().iter().map(|s| s.phrase.clone()).collect());
     }
 
     pub(super) fn look_setting(&mut self, ui: &mut egui::Ui) {
         use crate::ui::look::{Color, CursorSpeed, WordSize};
         super::window::part(ui, "Cursor and drawings", |ui| {
             let before = self.look;
-            ui.weak("Colour");
-            ui.horizontal_wrapped(|ui| for c in Color::ALL {
-                controls::chip(ui, &mut self.look.color, c, c.label());
-            });
-            ui.add_space(6.);
-            ui.weak("Words on screen");
-            ui.horizontal_wrapped(|ui| for s in WordSize::ALL {
-                controls::chip(ui, &mut self.look.size, s, s.label());
-            });
-            ui.add_space(6.);
-            ui.weak("Cursor speed");
-            ui.horizontal_wrapped(|ui| for sp in CursorSpeed::ALL {
-                controls::chip(ui, &mut self.look.speed, sp, sp.label());
-            });
+            let colours = Color::ALL.map(|c| (c, c.label(), if c == Color::Usual { [64, 140, 255] } else { c.rgb() }));
+            controls::line(ui, "Colour", "", |ui| controls::colours(ui, &mut self.look.color, &colours));
+            controls::line(ui, "Words on screen", "", |ui| controls::segments(ui, &mut self.look.size, &WordSize::ALL.map(|s| (s, s.label()))));
+            controls::line(ui, "Cursor speed", "", |ui| controls::segments(ui, &mut self.look.speed, &CursorSpeed::ALL.map(|s| (s, s.label()))));
             if self.look != before {
                 if self.look.save().is_err() {
                     self.result = "Could not save look settings.".into();
@@ -852,7 +853,7 @@ impl Bar {
 
     pub(super) fn voice_setting(&mut self, ui: &mut egui::Ui) {
         #[cfg(feature = "mic")]
-        super::window::part(ui, "Voice", |ui| {
+        super::window::part(ui, "", |ui| {
             let ready = self.procs.is_empty() && self.live.is_none() && self.dictation.is_none() && !self.enrolling();
             if ui.add_enabled_ui(ready, |ui| controls::switch(ui, &mut self.keep_listening, "Keep listening", "Talk on after a request. Say “stop listening” to end. Speech becomes text on this computer.")).inner.changed() {
                 if preference("keep-listening-off", !self.keep_listening).is_err() { self.keep_listening = !self.keep_listening; }
@@ -861,51 +862,46 @@ impl Bar {
             let key = if self.shortcut == "Off" { "the shortcut".into() } else { self.shortcut.replace('-', " + ") };
             if controls::switch(ui, &mut self.shortcut_mic, "Shortcut opens the microphone", &format!("Speak right after you press {key}")).changed()
                 && preference("shortcut-mic-off", !self.shortcut_mic).is_err() { self.shortcut_mic = !self.shortcut_mic; }
+            self.only_my_voice(ui);
         });
-        #[cfg(not(feature = "mic"))]
-        ui.label("Only my voice is unavailable in this build.");
-        #[cfg(feature = "mic")]
-        super::window::part(ui, "Only my voice", |ui| {
-            if let Some(samples) = &self.voice_enrollment {
-                ui.label(format!("Say short sentence {} of 3.", samples.len() + 1));
-                if ui.button("Cancel").clicked() {
-                    self.stop_listening();
-                    if matches!(self.prompt, Some(reply::Prompt::Speech)) { self.prompt = None; }
-                    self.result.clear();
-                    ui.close_menu();
-                }
-            } else if self.voice_print.is_some() {
-                ui.label("On. Other voices are ignored.");
-                if crate::providers::models::is_live(&self.provider) { ui.label(crate::voice::print::UNAVAILABLE); }
-                if ui.button("Remove").clicked() {
-                    let removed = crate::providers::config_dir().is_some_and(|d| {
-                        std::fs::remove_file(d.join(crate::voice::print::FILE))
-                            .map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |_| true)
-                    });
-                    if removed {
-                        let listening = self.is_listening();
-                        self.stop_listening();
-                        self.voice_print = None;
-                        if listening { self.start_listening(ui.ctx()); }
-                    } else { self.result = "Could not remove your voice print.".into(); }
-                    ui.close_menu();
-                }
+    }
+    #[cfg(feature = "mic")]
+    fn only_my_voice(&mut self, ui: &mut egui::Ui) {
+        let free = self.procs.is_empty() && self.live.is_none();
+        let about = match (&self.voice_enrollment, self.voice_print.is_some()) {
+            (Some(samples), _) => format!("Say short sentence {} of 3.", samples.len() + 1),
+            (None, true) if crate::providers::models::is_live(&self.provider) => format!("On. {}", crate::voice::print::UNAVAILABLE),
+            (None, true) => "On. Other voices are ignored.".into(),
+            (None, false) => "Off. Your voice print would stay on this computer.".into(),
+        };
+        let word = if self.voice_enrollment.is_some() { "Cancel" } else if self.voice_print.is_some() { "Remove" } else { "Set up…" };
+        if !controls::line(ui, "Only my voice", &about, |ui| ui.add_enabled(word != "Set up…" || free, egui::Button::new(word)).clicked()) { return; }
+        if self.voice_enrollment.is_some() {
+            self.stop_listening();
+            if matches!(self.prompt, Some(reply::Prompt::Speech)) { self.prompt = None; }
+            self.result.clear();
+        } else if self.voice_print.is_some() {
+            let removed = crate::providers::config_dir().is_some_and(|d| {
+                std::fs::remove_file(d.join(crate::voice::print::FILE))
+                    .map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |_| true)
+            });
+            if removed {
+                let listening = self.is_listening();
+                self.stop_listening();
+                self.voice_print = None;
+                if listening { self.start_listening(ui.ctx()); }
+            } else { self.result = "Could not remove your voice print.".into(); }
+        } else {
+            self.stop_listening();
+            if crate::voice::whisper::model_status() == crate::voice::whisper::ModelStatus::Ready {
+                self.voice_enrollment = Some(Vec::new());
+                self.start_listening(ui.ctx());
+                if self.is_listening() { self.result.clear(); }
+                else { self.voice_enrollment = None; }
             } else {
-                ui.label("Off. Your voice print would stay on this computer.");
-                if ui.add_enabled(self.procs.is_empty() && self.live.is_none(), egui::Button::new("Set up…")).clicked() {
-                    self.stop_listening();
-                    if crate::voice::whisper::model_status() == crate::voice::whisper::ModelStatus::Ready {
-                        self.voice_enrollment = Some(Vec::new());
-                        self.start_listening(ui.ctx());
-                        if self.is_listening() { self.result.clear(); }
-                        else { self.voice_enrollment = None; }
-                    } else {
-                        self.result = "Only my voice needs on-device speech. Set up local speech first.".into();
-                    }
-                    ui.close_menu();
-                }
+                self.result = "Only my voice needs on-device speech. Set up local speech first.".into();
             }
-        });
+        }
     }
 
     /// Draw stacked non-focusing live preview cards in the lower-right corner of the screen.

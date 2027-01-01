@@ -1398,7 +1398,7 @@ fn plan_inner(session: &mut Session, gate: &dyn Gate, request: &str, model: &mut
                                     typed = true;
                                 }
                                 // What it said is known only now, and it may be what was asked for.
-                                followed |= v["output"].as_str().is_some_and(|o| !o.is_empty());
+                                followed |= v["output"].as_str().is_some_and(|o| !o.is_empty()) && !matches!(&step, Step::Run { line } if crate::platform::file_step::changes(line));
                                 // Drawn after all, in the same or in other places; or it saw what was missing, and put that right.
                                 if let Step::Sketch { shapes, .. } = &step { if looked_over { refused.clear(); } else { refused.retain(|s| !craft::same_things(s, shapes)); } }
                                 if let Some(p) = picture { (drew, sketched, spared) = (true, true, None); there_now.push(p); }

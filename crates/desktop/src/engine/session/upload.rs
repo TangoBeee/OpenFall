@@ -208,8 +208,15 @@ impl Session {
     /// Such a field takes no path, and the way to the folder by hand is long.
     pub(super) fn save_as(&mut self, id: usize, to: &str, text: &str, gate: &dyn Gate) -> Option<Result<Value>> {
         let field = self.save_field()?;
-        if !(to.starts_with("~/") || std::path::Path::new(to).is_absolute()) || to.contains(char::is_control) || field != self.index(id).ok()? { return None; }
-        let path = to.strip_prefix("~/").map_or_else(|| Some(std::path::PathBuf::from(to)), |r| self.desk.home().map(|h| h.join(r)))?;
+        if to.contains(char::is_control) || field != self.index(id).ok()? { return None; }
+        let path = match to.strip_prefix("~/") {
+            Some(r) => self.desk.home()?.join(r),
+            None if std::path::Path::new(to).is_absolute() => to.into(),
+            // "Desktop/Trips/list.txt"
+            None => crate::platform::files::path(to)?,
+        };
+        // Written the way of this system: the window of Windows refuses a path with "/" in it.
+        let path: std::path::PathBuf = path.components().collect();
         let (folder, name) = (path.parent()?.to_str()?.to_owned(), path.file_name()?.to_str()?.to_owned());
         if !std::path::Path::new(&folder).is_dir() { return Some(Err(format!("There is no folder {folder:?} to save in."))); }
         if self.desk.file_field(field, true) && cfg!(windows) {

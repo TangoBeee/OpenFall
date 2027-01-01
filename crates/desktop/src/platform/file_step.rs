@@ -16,9 +16,22 @@ pub enum Search {
     Ordered { folder: String, query: String, kind: String, order: String, limit: usize },
 }
 
+/// "C:\\Users\\sam\\Notes" the way that all systems write it here: "~/Notes".
+fn short(path: &str, home: &str) -> String {
+    let (path, home) = (path.replace('\\', "/"), home.replace('\\', "/"));
+    match path.get(..home.len()) {
+        Some(start) if !home.is_empty() && start.eq_ignore_ascii_case(&home) && matches!(path.as_bytes().get(home.len()), None | Some(b'/')) => format!("~{}", &path[home.len()..]),
+        _ => path,
+    }
+}
+
+/// A file step that does something and is done once it reports so. What a search found is still to be read.
+pub fn changes(line: &str) -> bool { line.strip_prefix("files ").is_some_and(|l| Action::parse(l.trim()).is_ok_and(|a| !matches!(a, Action::Find(..)))) }
+
 impl Action {
     pub fn parse(s: &str) -> Result<Self> {
-        let action: Self = serde_json::from_str(s).map_err(|_| "Give one file operation and its paths.")?;
+        let mut action: Self = serde_json::from_str(s).map_err(|_| "Give one file operation and its paths.")?;
+        if cfg!(windows) { action.each(&|p| *p = short(p, &std::env::var("USERPROFILE").unwrap_or_default())); }
         let (a,b) = action.args();
         // "The biggest file in here" has no name to look for.
         let b = if matches!(&action, Self::Find(Search::Ordered { query, .. }) if query.is_empty()) { None } else { b };
@@ -28,10 +41,30 @@ impl Action {
         Ok(action)
     }
 
+    fn each(&mut self, f: &dyn Fn(&mut String)) {
+        match self {
+            Self::Folder(a) | Self::Trash(a) => f(a),
+            Self::Move(a,b) | Self::Rename(a,b) | Self::Copy(a,b) => { f(a); f(b); }
+            Self::Find(Search::Plain(a,_) | Search::Ordered { folder: a, .. }) => f(a),
+        }
+    }
+
     fn args(&self) -> (&str,Option<&str>) {
         match self {
             Self::Folder(a) | Self::Trash(a) => (a,None),
             Self::Move(a,b) | Self::Rename(a,b) | Self::Copy(a,b) | Self::Find(Search::Plain(a,b) | Search::Ordered { folder: a, query: b, .. }) => (a,Some(b)),
+        }
+    }
+
+    /// What it does, with the names: those tell which part of a request it was for.
+    pub fn called(&self) -> String {
+        match self {
+            Self::Folder(a) => format!("Make the folder {a}"),
+            Self::Move(a,b) => format!("Move {a} to {b}"),
+            Self::Rename(a,b) => format!("Rename {a} to {b}"),
+            Self::Copy(a,b) => format!("Copy {a} to {b}"),
+            Self::Trash(a) => format!("Move {a} to the trash"),
+            Self::Find(Search::Plain(a,b) | Search::Ordered { folder: a, query: b, .. }) => format!("Find files {b} in {a}"),
         }
     }
 
@@ -439,4 +472,18 @@ fn file_undo_is_opt_in() {
     let saved = fs::read_to_string(&setting).unwrap();
     fs::remove_dir_all(home).unwrap();
     assert!(saved.contains("Second") && !saved.contains("First"));
+}
+
+#[test]
+fn a_file_step_is_called_by_what_it_does() {
+    let called = |l: &str| Action::parse(l).unwrap().called();
+    assert_eq!(called(r#"{"folder":"~/Desktop/Trips/Paris"}"#), "Make the folder ~/Desktop/Trips/Paris");
+    assert_eq!(called(r#"{"move":["~/a.txt","~/Notes/a.txt"]}"#), "Move ~/a.txt to ~/Notes/a.txt");
+    assert!(changes(r#"files {"folder":"~/Trips"}"#) && !changes(r#"files {"find":["~","trips"]}"#) && !changes("ls ~") && !changes("files nonsense"));
+}
+
+#[test]
+fn a_path_of_windows_is_one_in_the_home_folder() {
+    let short = |p| short(p, r"C:\Users\sam");
+    for (p, is) in [(r"C:\Users\sam\Desktop\Trips", "~/Desktop/Trips"), (r"c:\users\Sam", "~"), (r"C:\Users\samuel\a", "C:/Users/samuel/a"), ("~/Desktop", "~/Desktop"), (r"D:\a", "D:/a")] { assert_eq!(short(p), is); }
 }

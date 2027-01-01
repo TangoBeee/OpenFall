@@ -120,7 +120,7 @@ impl Step {
             Step::TextRange { edit: false } => "Select text".into(),
             Step::Menu { id: None, name } => format!("Choose {}", clip(name.trim(), 60)),
             Step::Menu { id: Some(id), name } => format!("{} {}", clip(name.trim(), 60), label(*id)),
-            Step::Run { line } if line.starts_with("files ") => "Work with files".into(),
+            Step::Run { line } if line.starts_with("files ") => crate::platform::file_step::Action::parse(line[6..].trim()).map_or("Work with files".into(), |a| clip(&a.called(), 120)),
             Step::Run { line } => format!("Run {}", clip(line.trim(), 80)),
             Step::Web { what } => format!("Look up {}", clip(what.trim(), 80)),
             Step::ToolInfo { target } => format!("Inspect tool {}", clip(target.trim(), 80)),

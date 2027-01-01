@@ -34,11 +34,28 @@ enum Tok {
     Quoted(String),
 }
 
+/// "C:\Users\sam\notes.txt" as Windows writes it: its strokes are no signs for tabs or other characters.
+fn drive_path(line: &str) -> Option<(&str, &str)> {
+    let b = line.as_bytes();
+    if b.len() < 5 || b[0] != b'"' || !b[1].is_ascii_alphabetic() || &b[2..4] != b":\\" || b[4] == b'\\' { return None; }
+    line[1..].split_once('"')
+}
+#[test]
+fn a_path_of_windows_is_taken_as_it_stands() {
+    let quoted = |l: &str| match tokens(l).unwrap().pop() { Some(Tok::Quoted(s)) => s, t => panic!("{t:?}") };
+    assert_eq!(quoted(r#"fill 23 "C:\Users\tester\notes.txt""#), r"C:\Users\tester\notes.txt");
+    assert_eq!(quoted(r#"fill 23 "C:\\Users\\tester\\notes.txt""#), r"C:\Users\tester\notes.txt");
+    assert_eq!(quoted(r#"type "one\ntwo""#), "one\ntwo");
+}
+
 fn tokens(line: &str) -> Result<Vec<Tok>, String> {
     let mut out = vec![];
     let mut rest = line.trim();
     while !rest.is_empty() {
-        if rest.starts_with('"') {
+        if let Some((path, after)) = drive_path(rest) {
+            out.push(Tok::Quoted(path.into()));
+            rest = after.trim_start();
+        } else if rest.starts_with('"') {
             let mut de = serde_json::Deserializer::from_str(rest).into_iter::<String>();
             let s = de.next().ok_or("Unclosed quote")?.map_err(|_| "Bad quoted text")?;
             rest = rest[de.byte_offset()..].trim_start();

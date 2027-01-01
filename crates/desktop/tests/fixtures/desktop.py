@@ -32,7 +32,8 @@ def child(command, **kwargs):
 def fixture():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         state = Path(directory) / "state"
-        title = "Fixture" + secrets.token_hex(6)
+        # Letters only: many digits in a row are hidden like a phone number.
+        title = "Fixture" + letters(12)
         if sys.platform == "win32":
             # Under its own name the window would be a terminal, where Ctrl+C stops what runs.
             program = Path(directory) / f"{title}.exe"
@@ -58,6 +59,10 @@ def check_state(path, expected, process=None):
             pass
         time.sleep(0.05)
     raise RuntimeError("fixture state mismatch")
+
+
+def letters(count):
+    return "".join(secrets.choice("bcdfghjkmnpqrstvwxz") for _ in range(count))
 
 
 class Server:
@@ -188,7 +193,7 @@ def isolated():
 def observe(path, test, action=None):
     ack = None
     if action:
-        ack = action + " " + secrets.token_hex(4)
+        ack = action + " " + letters(8)
         path.with_suffix(".new").write_text(ack)
         path.with_suffix(".new").replace(path.with_suffix(".cmd"))
     until = time.monotonic() + 1.5

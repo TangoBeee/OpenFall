@@ -59,6 +59,7 @@ pub(crate) struct Island {
     line: String, before: String, line_at: f64, form_at: f64, form: Option<Form>,
     flash: Option<(Color32, f64)>, ticked: bool, ticked_at: f64, works: bool, works_at: f64,
     knob: Option<u8>, knob_at: f64, bars: [f32; 4], heard: [f32; 4], heard_at: f64, near: bool, near_at: f64, near_from: f32,
+    mouse: (Option<Pos2>, f64),
 }
 
 pub(crate) fn faint(color: Color32, part: f32) -> Color32 { color.gamma_multiply(part.clamp(0., 1.)) }
@@ -178,9 +179,11 @@ impl Island {
         let current = if self.to == 0. { wide } else { self.now(now) };
         let near = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| Rect::from_center_size(area.center(), vec2(current, HIGH)).contains(p));
         // A desktop with Wayland may keep it to itself that the mouse has left. One that lies still is taken for gone.
-        let still = ui.input(|i| i.pointer.time_since_last_movement());
+        let mouse = ui.input(|i| i.pointer.hover_pos());
+        if mouse != self.mouse.0 { self.mouse = (mouse, now); }
+        let still = now - self.mouse.1;
         let near = near && (!cfg!(target_os = "linux") || still < 2.);
-        if near && cfg!(target_os = "linux") { ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32(2.05 - still)); }
+        if near && cfg!(target_os = "linux") { ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(2.05 - still)); }
         if near && s.form != Form::Open && self.form != Some(Form::Open) { wide = wide.max(self.to); }
         // It comes round the bird and opens to both sides.
         let born = *self.born.get_or_insert(now);

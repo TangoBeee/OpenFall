@@ -125,15 +125,27 @@ pub(super) fn click(el: &UIElement) -> Result<()> {
 }
 
 impl Native {
+    /// Does this belong to the app that is worked in? What is inside the window of a Store app belongs to a second process.
+    pub(super) fn ours(&self, el: &UIElement) -> bool {
+        let Ok(pid) = el.get_process_id() else { return false };
+        if pid == self.pid { return true; }
+        if !self.shared { return false; }
+        let name: Vec<u16> = "Windows.UI.Core.CoreWindow\0".encode_utf16().collect();
+        let inner = unsafe { FindWindowExW(self.hwnd, 0, name.as_ptr(), std::ptr::null()) };
+        let mut inside = 0;
+        unsafe { GetWindowThreadProcessId(inner, &mut inside) };
+        inner != 0 && inside == pid
+    }
+
     pub(super) fn voice_field(&self) -> Option<usize> {
         let el = self.ui().ok()?.get_focused_element().ok()?;
-        if el.get_process_id().ok()? != self.pid || is_password_or_unknown(el.is_password()) { return None; }
+        if !self.ours(&el) || is_password_or_unknown(el.is_password()) { return None; }
         Some(field_hash(&key(&el)?))
     }
 
     fn focused_editable(&self) -> Option<(UIElement, bool)> {
         let el = self.ui().ok()?.get_focused_element().ok()?;
-        if el.get_process_id().ok() != Some(self.pid) { return None; }
+        if !self.ours(&el) { return None; }
         if is_password_or_unknown(el.is_password()) { return Some((el, true)); }
         let kind = el.get_control_type().ok()?;
         if !matches!(kind, ControlType::Edit | ControlType::Document | ControlType::ComboBox) { return None; }

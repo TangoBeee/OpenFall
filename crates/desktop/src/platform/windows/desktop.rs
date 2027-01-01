@@ -431,7 +431,7 @@ impl Desktop for Native {
                 let walker = self.ui()?.get_control_view_walker().map_err(err)?;
                 let mut at = match index {
                     Some(i) => Some(self.element(Some(i))?.clone()),
-                    None => self.ui()?.get_focused_element().ok().filter(|e| e.get_process_id().ok() == Some(self.pid)),
+                    None => self.ui()?.get_focused_element().ok().filter(|e| self.ours(e)),
                 };
                 for _ in 0..12 {
                     let Some(el) = at else { break };

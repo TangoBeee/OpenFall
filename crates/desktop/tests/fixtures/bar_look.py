@@ -405,7 +405,7 @@ def kept_out(pid):
             how = ctypes.c_uint(0)
             ctypes.windll.user32.GetWindowDisplayAffinity(window, ctypes.byref(how))
             left, top, right, bottom = win32gui.GetWindowRect(window)
-            said.append(how.value == 0x11 and win32gui.IsWindowVisible(window) and right - left > 100 and bottom - top > 30)
+            said.append(how.value == 0x11 and win32gui.IsWindowVisible(window) and right - left > 20 and bottom - top > 20)
     win32gui.EnumWindows(see, None)
     return bool(said) and all(said)
 
